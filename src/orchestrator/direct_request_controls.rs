@@ -222,7 +222,10 @@ where
         };
         let metadata = view.introduction.as_ref().ok_or_else(invalid)?;
         let id = view.first_message_id.as_ref().ok_or_else(invalid)?;
-        if self.storage().message_exists(id).await? {
+        if self
+            .durable_message_exists_in_conversation(&view.conversation_id, id, false)
+            .await?
+        {
             return Ok(None);
         }
         let message = Message {

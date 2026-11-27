@@ -666,7 +666,7 @@ pub trait MlsCryptoContext: MlsCryptoContextBounds {
     /// transaction: the candidate after this device's last confirmed `sendCounter`, the
     /// sender-ratchet advance that encrypts `plaintext` under `aad` at `expected_epoch` (raw MLS
     /// TLS framing), and the journal `complete(send_counter, ciphertext)` builds. A journal
-    /// already reserved for `message_id` is returned unchanged; nothing else is encrypted. The
+    /// already reserved for `(conversation_id, message_id)` is returned unchanged; nothing else is encrypted. The
     /// accepted-counter watermark is unchanged until a verified response or own echo.
     #[allow(clippy::too_many_arguments)]
     fn reserve_application_send(
@@ -695,6 +695,17 @@ pub trait MlsCryptoContext: MlsCryptoContextBounds {
         Err(MLSError::OperationNotSupported {
             reason: "journaled application send reservation is unavailable".into(),
         })
+    }
+
+    /// Drop the refused send in this conversation. Providers with a globally
+    /// unique send journal can continue using the message-ID-only method.
+    fn discard_application_send_in_conversation(
+        &self,
+        _conversation_id: &str,
+        message_id: &str,
+        stale_send: bool,
+    ) -> Result<(), MLSError> {
+        self.discard_application_send(message_id, stale_send)
     }
 
     /// Spend the journal of `message_id` once it is known sequenced: record `proof` for its echo

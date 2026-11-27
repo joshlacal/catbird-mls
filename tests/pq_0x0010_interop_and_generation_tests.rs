@@ -250,14 +250,14 @@ fn libcrux_and_rustcrypto_mls_group_0x0010_roundtrip_interop() {
 
 #[test]
 fn local_state_generation_gate_rejects_v1_and_stale_generation_stores() {
-    assert_eq!(LOCAL_STATE_FORMAT_VERSION, 2);
+    assert_eq!(LOCAL_STATE_FORMAT_VERSION, 3);
     assert_eq!(CHAT_DATA_GENERATION, "2026-12-pq0010");
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("acct.db");
     let key = [0x33u8; 32];
 
-    // Fresh DB stamps format version 2 and generation 2026-12-pq0010.
+    // Fresh DB stamps format version 3 and generation 2026-12-pq0010.
     {
         let db = MlsAccountDb::open_native(&db_path, &key, OpenMode::App).expect("open fresh db");
         let ver = db
@@ -266,7 +266,7 @@ fn local_state_generation_gate_rejects_v1_and_stale_generation_stores() {
         let generation = db
             .read_tx(|tx| tx.get_account_meta(CHAT_DATA_GENERATION_KEY))
             .unwrap();
-        assert_eq!(ver.as_deref(), Some("2"));
+        assert_eq!(ver.as_deref(), Some("3"));
         assert_eq!(generation.as_deref(), Some("2026-12-pq0010"));
     }
 
@@ -297,13 +297,13 @@ fn local_state_generation_gate_rejects_v1_and_stale_generation_stores() {
             err,
             MLSError::LocalStateFormatUnsupported {
                 found: 1,
-                required: 2
+                required: 3
             }
         ),
-        "expected LocalStateFormatUnsupported {{ found: 1, required: 2 }}, got {err:?}"
+        "expected LocalStateFormatUnsupported {{ found: 1, required: 3 }}, got {err:?}"
     );
 
-    // Simulate a DB with format version 2 but wrong generation string.
+    // Simulate a DB with format version 3 but wrong generation string.
     let db_path2 = dir.path().join("acct2.db");
     {
         let db = MlsAccountDb::open_native(&db_path2, &key, OpenMode::App).expect("open fresh db2");
@@ -318,8 +318,8 @@ fn local_state_generation_gate_rejects_v1_and_stale_generation_stores() {
         matches!(
             err2,
             MLSError::LocalStateFormatUnsupported {
-                found: 2,
-                required: 2
+                found: 3,
+                required: 3
             }
         ),
         "expected LocalStateFormatUnsupported on stale generation, got {err2:?}"

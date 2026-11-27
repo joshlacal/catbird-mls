@@ -281,7 +281,7 @@ impl PlatformTransport for SyncMockTransport {
             }
             let repo = q.get("repo").cloned().unwrap_or_default();
             let devices = st.pds_devices.get(&repo).cloned().unwrap_or_default();
-            let records: Vec<Value> = devices
+            let mut records: Vec<Value> = devices
                 .into_iter()
                 .map(|(dev_id, pk)| {
                     let value = json!({
@@ -290,36 +290,41 @@ impl PlatformTransport for SyncMockTransport {
                         "mlsSignaturePublicKey": { "$bytes": STANDARD.encode(pk) },
                         "createdAt": "2026-11-14T00:00:00.000Z",
                     });
-                    #[allow(unused_mut)]
-                    let mut entry = json!({
+                    json!({
                         "uri": format!("at://{repo}/blue.catbird.chat.device/{dev_id}"),
                         "value": value,
-                    });
-                    #[cfg(feature = "labyrinth")]
-                    {
-                        let secret = plc_atproto_secret(&repo);
-                        let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-                            &secret,
-                            format!("{repo}#atproto"),
-                        );
-                        let (record_cid, record_cbor) =
-                            crate::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(
-                                &entry["value"],
-                            )
-                            .unwrap();
-                        let (_, car_bytes) = crate::labyrinth::repo_proof::build_repo_proof_car_v1(
-                            &repo,
-                            "3lb2zzzzzzzzz",
-                            &[(format!("blue.catbird.chat.device/{dev_id}"), record_cbor)],
-                            &signing_key,
-                        )
-                        .unwrap();
-                        entry["cid"] = json!(record_cid.to_string());
-                        entry["proof"] = json!(STANDARD.encode(car_bytes));
-                    }
-                    entry
+                    })
                 })
                 .collect();
+            let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+                &plc_atproto_secret(&repo),
+                format!("{repo}#atproto"),
+            );
+            let mut paths = Vec::new();
+            for row in &mut records {
+                let (cid, dag) =
+                    crate::repo_proof::encode_atproto_json_record_dagcbor(&row["value"]).unwrap();
+                row["cid"] = json!(cid.to_string());
+                paths.push((
+                    row["uri"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix(&format!("at://{repo}/"))
+                        .unwrap()
+                        .to_owned(),
+                    dag,
+                ));
+            }
+            let (_, car) = crate::repo_proof::build_repo_proof_car_v1(
+                &repo,
+                "3lb2zzzzzzzzz",
+                &paths,
+                &signing_key,
+            )
+            .unwrap();
+            for row in &mut records {
+                row["proof"] = json!(STANDARD.encode(&car));
+            }
             return json_http(200, &json!({ "records": records }));
         }
         if request.url.contains("/xrpc/blue.catbird.chat.getEntries") {

@@ -26,6 +26,7 @@ use crate::chat_v2::wire::{
 use crate::client::chat_wire;
 use crate::client::traits::{
     PlatformChangeEvent, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse,
+    PlatformTransport,
 };
 use crate::client::{LeaveConversationOutcome, QueuedLabyrinthArchivePayload};
 use crate::error::MLSError;
@@ -58,6 +59,14 @@ use crate::storage::{
 };
 
 use super::native_client::CatbirdMlsClient;
+
+pub(crate) fn verified_device_directory_key(did: &str) -> String {
+    format!("verified_device_directory_v1:{did}")
+}
+
+pub(crate) fn verified_device_directory_digest(raw: &str) -> String {
+    hex::encode(Sha256::digest(raw.as_bytes()))
+}
 
 const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
 
@@ -1030,10 +1039,25 @@ impl CatbirdMlsClient {
         &self,
         target_did: &str,
     ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
-        self.fetch_and_cache_authorized_pds_device_keys_checked(
-            target_did,
-            target_did != self.normalized_did,
-        )
+        let cache_key = format!("authorized_device_keys:{target_did}");
+        let result = self.fetch_verified_device_directory(target_did);
+        if let Ok(mut guard) = self.cached_pds_device_keys.lock() {
+            match &result {
+                Ok(keys) => {
+                    guard.insert(target_did.to_string(), (self.hooks.now_ms(), keys.clone()));
+                }
+                Err(_) => {
+                    guard.remove(target_did);
+                }
+            }
+        }
+        if result.is_err() {
+            self.db.write_tx(|tx| {
+                tx.delete_account_meta(&cache_key)?;
+                tx.delete_account_meta(&verified_device_directory_key(target_did))
+            })?;
+        }
+        result
     }
 
     fn paginate_pds_list_records(
@@ -1044,6 +1068,7 @@ impl CatbirdMlsClient {
         allow_404_empty: bool,
     ) -> Result<Option<Vec<Value>>, MLSError> {
         let mut all_records = Vec::new();
+        let mut total_bytes = 0;
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
         let base = pds_endpoint.trim_end_matches('/');
@@ -1060,12 +1085,10 @@ impl CatbirdMlsClient {
                     chat_wire::urlencode_form_component(c)
                 ));
             }
-            let resp = self.transport.execute_http(PlatformHttpRequest {
-                method: "GET".to_string(),
-                url: list_url,
-                headers: Vec::new(),
-                body: None,
-            })?;
+            let resp = self
+                .transport
+                .get_public(&list_url, chat_wire::MAX_PDS_LIST_PAGE_BYTES)?;
+            chat_wire::account_pds_page_bytes(&mut total_bytes, resp.body.len())?;
             if page_idx == 0
                 && resp.status == 503
                 && collection == "blue.catbird.chat.device"
@@ -1114,16 +1137,15 @@ impl CatbirdMlsClient {
         Ok(Some(all_records))
     }
 
-    #[cfg(feature = "labyrinth")]
-    fn verify_pds_record_car_proof_and_pin_rev(
-        &self,
+    fn verified_device_record_proof(
+        transport: &dyn PlatformTransport,
         pds_endpoint: &str,
         target_did: &str,
         collection: &str,
         rkey: &str,
         record_entry: &Value,
         atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(Vec<u8>, cid::Cid, String), MLSError> {
         let expected_uri = format!("at://{target_did}/{collection}/{rkey}");
         let Some(expected_cid) = record_entry["cid"].as_str().filter(|c| !c.is_empty()) else {
             return Err(MLSError::Cryptography(format!(
@@ -1139,15 +1161,7 @@ impl CatbirdMlsClient {
             p.as_str()
                 .or_else(|| p.get("$bytes").and_then(Value::as_str))
         });
-        let max_car_bytes = if matches!(
-            collection,
-            super::deletion_authority::DEVICE_RECORD_COLLECTION
-                | super::deletion_authority::DEVICE_REVOCATION_COLLECTION
-        ) {
-            super::deletion_authority::MAX_REVOCATION_PROOF_BYTES
-        } else {
-            crate::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES
-        };
+        let max_car_bytes = super::deletion_authority::MAX_REVOCATION_PROOF_BYTES;
         let car_bytes = if let Some(b64) = inline_proof {
             if b64.len() > max_car_bytes.saturating_mul(2) {
                 return Err(MLSError::Cryptography(format!(
@@ -1167,12 +1181,7 @@ impl CatbirdMlsClient {
                 chat_wire::urlencode_form_component(collection),
                 chat_wire::urlencode_form_component(rkey),
             );
-            let proof_resp = self.transport.execute_http(PlatformHttpRequest {
-                method: "GET".to_string(),
-                url: proof_url,
-                headers: Vec::new(),
-                body: None,
-            })?;
+            let proof_resp = transport.get_public(&proof_url, max_car_bytes)?;
             if proof_resp.status >= 400 {
                 return Err(MLSError::Cryptography(format!(
                     "I4 sync.getRecord({expected_uri}) failed with HTTP {}",
@@ -1187,7 +1196,7 @@ impl CatbirdMlsClient {
                 car_bytes.len()
             )));
         }
-        let (_, commit_rev) = crate::labyrinth::repo_proof::verify_car_record_json_match_with_rev(
+        let (_, commit_rev) = crate::repo_proof::verify_car_record_json_match_with_rev(
             &car_bytes,
             target_did,
             collection,
@@ -1197,22 +1206,11 @@ impl CatbirdMlsClient {
             atproto_key,
         )
         .map_err(|error| {
-            MLSError::Cryptography(format!(
-                "I4 CARv1 repo proof failed for `{expected_uri}`: {error}"
-            ))
+            MLSError::Cryptography(format!("I4 CAR proof failed for `{expected_uri}`: {error}"))
         })?;
-        crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(
-            &self.db,
-            target_did,
-            &commit_rev,
-            self.hooks.now_ms(),
-        )
-        .map_err(|error| {
-            MLSError::Cryptography(format!(
-                "I4 repository commit rev check failed for `{expected_uri}`: {error}"
-            ))
-        })?;
-        Ok(())
+        let (root, _) =
+            crate::repo_proof::parse_verified_car_v1(&car_bytes).map_err(MLSError::Cryptography)?;
+        Ok((car_bytes, root, commit_rev))
     }
 
     /// Resolve `ADR-009` `blue.catbird.chat.device` records for `target_did`, reusing an in-memory
@@ -1220,7 +1218,9 @@ impl CatbirdMlsClient {
     ///
     /// Used on the 0-RTT live WebSocket push path (`WP-1`) so warm steady-state pushes execute in
     /// zero PDS/DS HTTP round-trips while refreshing device revocations at least every 60s and
-    /// immediately on any newly enrolled `actor_dev_id` or full `sync()`.
+    /// immediately on any newly enrolled `actor_dev_id` or full `sync()`. A persisted snapshot is
+    /// reused only when its verified-directory digest matches, so it must have been written by
+    /// [`Self::verify_device_directory_records`].
     pub(crate) fn fresh_or_fetch_authorized_pds_device_keys(
         &self,
         target_did: &str,
@@ -1239,9 +1239,10 @@ impl CatbirdMlsClient {
             }
         }
         let cache_key = format!("authorized_device_keys:{target_did}");
-        let meta_row: Option<(String, i64)> = self.db.read_tx(|tx| {
+        let meta_row: Option<(String, i64, Option<String>)> = self.db.read_tx(|tx| {
             use rusqlite::OptionalExtension as _;
-            tx.conn()
+            let row: Option<(String, i64)> = tx
+                .conn()
                 .prepare_cached(
                     "SELECT value_text, updated_at_ms FROM account_meta WHERE key = ?1;",
                 )
@@ -1251,11 +1252,17 @@ impl CatbirdMlsClient {
                     })
                     .optional()
                 })
-                .map_err(|e| map_rusqlite_err("read cached pds device keys", &e))
+                .map_err(|e| map_rusqlite_err("read cached pds device keys", &e))?;
+            let Some((encoded, updated_at_ms)) = row else {
+                return Ok(None);
+            };
+            let proof = tx.get_account_meta(&verified_device_directory_key(target_did))?;
+            Ok(Some((encoded, updated_at_ms, proof)))
         })?;
-        if let Some((encoded, updated_at_ms)) = meta_row {
+        if let Some((encoded, updated_at_ms, proof)) = meta_row {
             if now_ms >= updated_at_ms
                 && now_ms.saturating_sub(updated_at_ms) < LIVE_PUSH_PDS_KEYS_TTL_MS
+                && proof.as_deref() == Some(verified_device_directory_digest(&encoded).as_str())
             {
                 if let Ok(keys) = serde_json::from_str::<Vec<AuthorizedPeerDeviceKey>>(&encoded) {
                     if keys.iter().any(|k| k.device_id == actor_dev_id) {
@@ -1270,260 +1277,380 @@ impl CatbirdMlsClient {
         self.fetch_and_cache_authorized_pds_device_keys(target_did)
     }
 
-    pub(crate) fn fetch_and_cache_authorized_pds_device_keys_checked(
+    /// The enrollment proof often includes the whole revocation range. For a larger tree,
+    /// fetch exactly the missing evidence under the same signed commit.
+    fn device_revocation_inventory(
+        transport: &dyn PlatformTransport,
+        pds_endpoint: &str,
+        did: &str,
+        proof: &[u8],
+        root: &str,
+        rev: &str,
+        key: &atproto_spaces::tokens::SpaceVerifyingKey,
+    ) -> Result<Vec<(String, String)>, MLSError> {
+        use crate::repo_proof::{verify_revocation_inventory, RevocationInventory};
+        if let Ok(inventory) = verify_revocation_inventory(proof, did, root, rev, key) {
+            return Ok(inventory);
+        }
+        let fetch = |method: &str, cid: Option<&str>| {
+            let mut url = format!(
+                "{}/xrpc/com.atproto.sync.{method}?did={}",
+                pds_endpoint.trim_end_matches('/'),
+                chat_wire::urlencode_form_component(did)
+            );
+            if let Some(cid) = cid {
+                url.push_str("&cids=");
+                url.push_str(&chat_wire::urlencode_form_component(cid));
+            }
+            transport.get_public(&url, crate::repo_proof::MAX_CAR_ARCHIVE_BYTES)
+        };
+        let mut verifier =
+            RevocationInventory::new(did, root, rev, key).map_err(MLSError::Cryptography)?;
+        while let Some(cid) = verifier.next_block() {
+            let reply = fetch("getBlocks", Some(&cid))?;
+            let unsupported = matches!(reply.status, 404 | 405 | 501)
+                || reply.status == 400
+                    && serde_json::from_slice::<Value>(&reply.body)
+                        .ok()
+                        .is_some_and(|body| {
+                            matches!(
+                                body["error"].as_str(),
+                                Some("MethodNotImplemented" | "XRPCNotSupported")
+                            )
+                        });
+            if unsupported {
+                let repo = fetch("getRepo", None)?;
+                if repo.status != 200 {
+                    return Err(MLSError::Cryptography(
+                        "I4 repository snapshot unavailable".into(),
+                    ));
+                }
+                return verify_revocation_inventory(&repo.body, did, root, rev, key)
+                    .map_err(MLSError::Cryptography);
+            }
+            if reply.status != 200 {
+                return Err(MLSError::Cryptography(
+                    "I4 revocation inventory incomplete".into(),
+                ));
+            }
+            verifier
+                .ingest(&reply.body)
+                .map_err(MLSError::Cryptography)?;
+        }
+        verifier.finish().map_err(MLSError::Cryptography)
+    }
+
+    fn fetch_verified_device_directory(
         &self,
         target_did: &str,
-        require_repo_proof: bool,
     ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
-        let cache_key = format!("authorized_device_keys:{target_did}");
-        let invalidate = || {
-            if let Ok(mut guard) = self.cached_pds_device_keys.lock() {
-                guard.remove(target_did);
-            }
-            self.db.write_tx(|tx| tx.delete_account_meta(&cache_key))
-        };
-        let resolved = match self.resolve_did_document(target_did) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                invalidate()?;
-                return Err(error);
-            }
-        };
-        #[cfg(feature = "labyrinth")]
+        let resolved = self.resolve_did_document(target_did)?;
         let atproto_key = resolved
             .as_deref()
             .and_then(|bytes| {
                 atproto_spaces::did_resolver::DidDocument::parse_json(target_did, bytes).ok()
             })
-            .and_then(|d| d.atproto_key);
-        #[cfg(not(feature = "labyrinth"))]
-        let _ = require_repo_proof;
-        let pds_endpoint = match self.repo_pds_endpoint(target_did, resolved.as_deref()) {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                // A missing repository host cannot authorize a chat device. Service DIDs are
-                // excluded before device-directory prefetch; they do not justify an empty set.
-                invalidate()?;
-                return Err(error);
-            }
-        };
-
-        let raw_device_records = match self.paginate_pds_list_records(
-            &pds_endpoint,
-            target_did,
-            "blue.catbird.chat.device",
-            false,
-        ) {
-            Ok(Some(records)) => records,
-            Ok(None) => {
-                // P14 calibration: an empty directory is interpreted by the leaf verifier as TOFU.
-                return Ok(Vec::new());
-            }
-            Err(error) => {
-                invalidate()?;
-                return Err(error);
-            }
-        };
-
-        let entries = chat_wire::parse_pds_device_entries(target_did, &raw_device_records);
-        if entries.is_empty() {
-            invalidate()?;
-            return Err(MLSError::insufficient_permissions(format!(
-                "I4: zero valid blue.catbird.chat.device records on PDS for `{target_did}`"
-            )));
-        }
-        #[cfg(feature = "labyrinth")]
-        if require_repo_proof {
-            let Some(ref atproto_key) = atproto_key else {
-                invalidate()?;
-                return Err(MLSError::Cryptography(format!(
+            .and_then(|d| d.atproto_key)
+            .ok_or_else(|| {
+                MLSError::Cryptography(format!(
                     "I4 missing #atproto repository signing key in DID document for `{target_did}`"
-                )));
-            };
-            for (device_id, _, record_entry) in &entries {
-                if let Err(error) = self.verify_pds_record_car_proof_and_pin_rev(
-                    &pds_endpoint,
-                    target_did,
-                    "blue.catbird.chat.device",
-                    device_id,
-                    record_entry,
-                    atproto_key,
-                ) {
-                    invalidate()?;
-                    return Err(error);
-                }
-            }
-        }
+                ))
+            })?;
+        let pds_endpoint = self.repo_pds_endpoint(target_did, resolved.as_deref())?;
 
-        let mut enrolled_map = BTreeMap::new();
-        for (device_id, pk, _) in &entries {
-            enrolled_map.insert(device_id.clone(), pk.clone());
-        }
-
-        let raw_revocation_records = match self.paginate_pds_list_records(
+        let Some(raw_device_records) = self.paginate_pds_list_records(
             &pds_endpoint,
             target_did,
-            "blue.catbird.chat.deviceRevocation",
-            !require_repo_proof,
-        ) {
-            Ok(Some(records)) => records,
-            Ok(None) => Vec::new(),
-            Err(error) => {
-                invalidate()?;
-                return Err(error);
-            }
+            super::deletion_authority::DEVICE_RECORD_COLLECTION,
+            false,
+        )?
+        else {
+            // Available only to the explicit simulation fault.
+            return Ok(Vec::new());
         };
-        let revocation_prefix = format!("at://{target_did}/blue.catbird.chat.deviceRevocation/");
-        let mut revoked_device_ids = std::collections::BTreeSet::new();
-        for rev_entry in &raw_revocation_records {
-            let Some(uri) = rev_entry.get("uri").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(rkey) = uri
-                .strip_prefix(&revocation_prefix)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('/'))
-            else {
-                continue;
-            };
-            let Some(record_val) = rev_entry.get("value") else {
-                invalidate()?;
-                return Err(MLSError::Cryptography(format!(
-                    "I4 missing value on `{uri}`"
-                )));
-            };
-            #[cfg(feature = "labyrinth")]
-            if require_repo_proof {
-                let Some(ref atproto_key) = atproto_key else {
-                    invalidate()?;
-                    return Err(MLSError::Cryptography(format!(
-                        "I4 missing #atproto key for `{target_did}`"
-                    )));
-                };
-                if let Err(error) = self.verify_pds_record_car_proof_and_pin_rev(
-                    &pds_endpoint,
-                    target_did,
-                    "blue.catbird.chat.deviceRevocation",
-                    rkey,
-                    rev_entry,
-                    atproto_key,
-                ) {
-                    invalidate()?;
-                    return Err(error);
-                }
-            }
-            match chat_wire::verify_pds_device_revocation_record(
+        let raw_revocation_records = self
+            .paginate_pds_list_records(
+                &pds_endpoint,
                 target_did,
-                rkey,
-                record_val,
-                &enrolled_map,
-            ) {
-                Ok(target_id) => {
-                    // Preserve positive, repository-proven revocation evidence after the PDS
-                    // disappears. Account deletion later checks it at the device-signed instant.
-                    #[cfg(feature = "labyrinth")]
-                    if require_repo_proof {
-                        let revoked_at_ms = record_val["createdAt"]
-                            .as_str()
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|at| at.timestamp_millis())
-                            .ok_or_else(|| {
-                                MLSError::Cryptography(
-                                    "I4 verified revocation has invalid createdAt".into(),
-                                )
-                            })?;
-                        // Record the exact revocation timestamp plus, only when the earliest
-                        // revocation is a self-deletion (`deleteAccountData:<op>`), that specific
-                        // operation ID. A sibling revocation at or before that timestamp clears the
-                        // self-op allowance so it always blocks `deleteAccountData`.
-                        let self_op_id = record_val["actorDeviceId"]
-                            .as_str()
-                            .filter(|actor| *actor == target_id.as_str())
-                            .and_then(|_| record_val["reason"].as_str())
-                            .and_then(|r| {
-                                r.strip_prefix(
-                                    super::deletion_authority::DELETE_ACCOUNT_DATA_REVOCATION_REASON_PREFIX,
-                                )
-                            })
-                            .filter(|op| {
-                                op.len() == 32
-                                    && op
-                                        .bytes()
-                                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                            });
-                        let key = super::deletion_authority::verified_device_revocation_key(
-                            target_did, &target_id,
-                        );
-                        let self_op_key =
-                            super::deletion_authority::verified_device_revocation_self_op_key(
-                                target_did, &target_id,
-                            );
-                        let now_ms = self.hooks.now_ms();
-                        self.db.write_tx(|tx| {
-                            let old_earliest = tx
-                                .get_account_meta(&key)?
-                                .and_then(|raw| raw.parse::<i64>().ok());
-                            let existing_self_op = tx.get_account_meta(&self_op_key)?;
-                            let earliest =
-                                old_earliest.map_or(revoked_at_ms, |old| old.min(revoked_at_ms));
-                            tx.put_account_meta(&key, &earliest.to_string(), now_ms)?;
-                            if let Some(op) = self_op_id {
-                                let should_store = old_earliest.is_none()
-                                    || old_earliest.is_some_and(|old| revoked_at_ms < old)
-                                    || (old_earliest == Some(revoked_at_ms)
-                                        && existing_self_op.as_deref() == Some(op));
-                                if should_store {
-                                    tx.put_account_meta(&self_op_key, op, now_ms)?;
-                                }
-                            } else if old_earliest.is_none_or(|old| revoked_at_ms <= old) {
-                                tx.delete_account_meta(&self_op_key)?;
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    revoked_device_ids.insert(target_id);
-                }
-                Err(error) => {
-                    invalidate()?;
-                    return Err(error);
-                }
-            }
-        }
-
-        let authorized: Vec<AuthorizedPeerDeviceKey> = entries
-            .into_iter()
-            .filter(|(device_id, _, _)| !revoked_device_ids.contains(device_id))
-            .map(
-                |(device_id, signature_public_key, _)| AuthorizedPeerDeviceKey {
-                    did: target_did.to_string(),
-                    device_id,
-                    signature_public_key,
-                },
-            )
-            .collect();
+                super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
+                false,
+            )?
+            .ok_or_else(|| MLSError::Cryptography("I4 revocation inventory unavailable".into()))?;
+        let (authorized, _) = Self::verify_device_directory_records(
+            &self.db,
+            self.transport.as_ref(),
+            self.hooks.now_ms(),
+            target_did,
+            &pds_endpoint,
+            &atproto_key,
+            &raw_device_records,
+            &raw_revocation_records,
+        )?;
         if authorized.is_empty() {
-            invalidate()?;
             return Err(MLSError::insufficient_permissions(format!(
                 "I4: all blue.catbird.chat.device records on PDS for `{target_did}` are revoked"
             )));
         }
-
-        let now_ms = self.hooks.now_ms();
-        let encoded =
-            serde_json::to_string(&authorized).map_err(|e| MLSError::Internal(e.to_string()))?;
-        let unchanged = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&cache_key))?
-            .as_deref()
-            == Some(encoded.as_str());
-        if !unchanged {
-            self.db
-                .write_tx(|tx| tx.put_account_meta(&cache_key, &encoded, now_ms))?;
-        }
-        if let Ok(mut guard) = self.cached_pds_device_keys.lock() {
-            guard.insert(target_did.to_string(), (now_ms, authorized.clone()));
-        }
         Ok(authorized)
+    }
+
+    /// Verify a consistent signed directory and atomically publish its live and historical
+    /// authorization evidence. Historical keys carry the exclusive archive-validity cutoff.
+    pub(crate) fn verify_device_directory_records(
+        db: &crate::storage::MlsAccountDb,
+        transport: &dyn PlatformTransport,
+        now_ms: i64,
+        target_did: &str,
+        pds_endpoint: &str,
+        atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+        raw_device_records: &[Value],
+        raw_revocation_records: &[Value],
+    ) -> Result<(Vec<AuthorizedPeerDeviceKey>, Vec<([u8; 32], u64)>), MLSError> {
+        let cache_key = format!("authorized_device_keys:{target_did}");
+        let entries = chat_wire::parse_pds_device_entries(target_did, raw_device_records);
+        let mut snapshot: Option<(cid::Cid, String)> = None;
+        let mut proven_revocations = BTreeMap::new();
+        let mut enrolled_map = BTreeMap::new();
+        for (device_id, pk, record) in &entries {
+            let (car, root, rev) = Self::verified_device_record_proof(
+                transport,
+                pds_endpoint,
+                target_did,
+                super::deletion_authority::DEVICE_RECORD_COLLECTION,
+                device_id,
+                record,
+                atproto_key,
+            )?;
+            if let Some((expected, _)) = &snapshot {
+                if *expected != root {
+                    return Err(MLSError::Cryptography(
+                        "I4 device records name different repository commits".into(),
+                    ));
+                }
+            } else {
+                proven_revocations = Self::device_revocation_inventory(
+                    transport,
+                    pds_endpoint,
+                    target_did,
+                    &car,
+                    &root.to_string(),
+                    &rev,
+                    atproto_key,
+                )?
+                .into_iter()
+                .collect();
+                snapshot = Some((root, rev));
+            }
+            if enrolled_map.insert(device_id.clone(), pk.clone()).is_some() {
+                return Err(MLSError::Cryptography("I4 duplicate device record".into()));
+            }
+        }
+        let (_, revision) = snapshot.ok_or_else(|| {
+            MLSError::insufficient_permissions(format!(
+                "I4: zero valid blue.catbird.chat.device records on PDS for `{target_did}`"
+            ))
+        })?;
+        let revocation_prefix = format!("at://{target_did}/blue.catbird.chat.deviceRevocation/");
+        let mut verified_revocations = Vec::new();
+        for rev_entry in raw_revocation_records {
+            let rkey = rev_entry["uri"]
+                .as_str()
+                .and_then(|uri| uri.strip_prefix(&revocation_prefix))
+                .ok_or_else(|| MLSError::Cryptography("I4 invalid revocation URI".into()))?;
+            let record_val = &rev_entry["value"];
+            let (actual_cid, _) = crate::repo_proof::encode_atproto_json_record_dagcbor(record_val)
+                .map_err(MLSError::Cryptography)?;
+            let actual_cid = actual_cid.to_string();
+            if proven_revocations.remove(rkey).as_deref() != Some(actual_cid.as_str())
+                || rev_entry["cid"].as_str() != Some(actual_cid.as_str())
+            {
+                return Err(MLSError::Cryptography(
+                    "I4 revocation differs from signed repository inventory".into(),
+                ));
+            }
+            let target_id = chat_wire::verify_pds_device_revocation_record(
+                target_did,
+                rkey,
+                record_val,
+                &enrolled_map,
+            )?;
+            let revoked_at_ms = record_val["createdAt"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|at| at.timestamp_millis())
+                .ok_or_else(|| {
+                    MLSError::Cryptography("I4 verified revocation has invalid createdAt".into())
+                })?;
+            // Record the exact revocation timestamp plus, only when the earliest
+            // revocation is a self-deletion (`deleteAccountData:<op>`), that specific
+            // operation ID. A sibling revocation at or before that timestamp clears the
+            // self-op allowance so it always blocks `deleteAccountData`.
+            let self_op_id = record_val["actorDeviceId"]
+                .as_str()
+                .filter(|actor| *actor == target_id.as_str())
+                .and_then(|_| record_val["reason"].as_str())
+                .and_then(|r| {
+                    r.strip_prefix(
+                        super::deletion_authority::DELETE_ACCOUNT_DATA_REVOCATION_REASON_PREFIX,
+                    )
+                })
+                .filter(|op| {
+                    op.len() == 32
+                        && op
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+            verified_revocations.push((target_id, revoked_at_ms, self_op_id));
+        }
+        if !proven_revocations.is_empty() {
+            return Err(MLSError::Cryptography(
+                "I4 directory omitted a proven device revocation".into(),
+            ));
+        }
+        db.write_tx(|tx| {
+            let floor_key = format!("pds_repo_rev_floor:{target_did}");
+            if tx.get_account_meta(&floor_key)?.is_some_and(|floor| {
+                !crate::repo_proof::is_valid_tid(&floor) || floor.as_str() > revision.as_str()
+            }) {
+                return Err(MLSError::Cryptography(format!(
+                    "I4 repository commit rev rolled back for `{target_did}`"
+                )));
+            }
+            tx.put_account_meta(&floor_key, &revision, now_ms)?;
+            let cutoff_key = |device: &str| {
+                format!("native.verified_device_archive_cutoff:{target_did}:{device}")
+            };
+            let cutoff = |raw: i64, self_deleted: bool| {
+                let millis = raw.max(1) as u64;
+                if self_deleted {
+                    super::deletion_authority::self_deletion_archive_revocation_bound_ms(millis)
+                } else {
+                    millis
+                }
+            };
+            let read_time = |value: &str| {
+                value.parse::<i64>().map_err(|_| {
+                    MLSError::Cryptography("corrupt retained device revocation".into())
+                })
+            };
+            for (target_id, revoked_at_ms, self_op_id) in verified_revocations {
+                let key = super::deletion_authority::verified_device_revocation_key(
+                    target_did, &target_id,
+                );
+                let self_op_key = super::deletion_authority::verified_device_revocation_self_op_key(
+                    target_did, &target_id,
+                );
+                let old_earliest = tx
+                    .get_account_meta(&key)?
+                    .as_deref()
+                    .map(read_time)
+                    .transpose()?;
+                let existing_self_op = tx.get_account_meta(&self_op_key)?;
+                let retained_cutoff = tx
+                    .get_account_meta(&cutoff_key(&target_id))?
+                    .map(|s| {
+                        s.parse::<u64>().map_err(|_| {
+                            MLSError::Cryptography("corrupt retained archive cutoff".into())
+                        })
+                    })
+                    .transpose()?
+                    .or_else(|| old_earliest.map(|raw| cutoff(raw, existing_self_op.is_some())));
+                let current_cutoff = cutoff(revoked_at_ms, self_op_id.is_some());
+                let archive_cutoff =
+                    retained_cutoff.map_or(current_cutoff, |old| old.min(current_cutoff));
+                tx.put_account_meta(&cutoff_key(&target_id), &archive_cutoff.to_string(), now_ms)?;
+                let earliest = old_earliest.map_or(revoked_at_ms, |old| old.min(revoked_at_ms));
+                tx.put_account_meta(&key, &earliest.to_string(), now_ms)?;
+                if let Some(op) = self_op_id {
+                    let should_store = old_earliest.is_none()
+                        || old_earliest.is_some_and(|old| revoked_at_ms < old)
+                        || (old_earliest == Some(revoked_at_ms)
+                            && existing_self_op.as_deref() == Some(op));
+                    if should_store {
+                        tx.put_account_meta(&self_op_key, op, now_ms)?;
+                    }
+                } else if old_earliest.is_none_or(|old| revoked_at_ms <= old) {
+                    tx.delete_account_meta(&self_op_key)?;
+                }
+            }
+            // Archive signatures identify the device key itself. A second enrollment of
+            // retired key material must respect the earliest cutoff for those same bytes.
+            let retirement_key = |pk: &[u8]| {
+                format!(
+                    "native.verified_archive_key_cutoff:{target_did}:{}",
+                    hex::encode(pk)
+                )
+            };
+            let parse_cutoff = |value: String| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| MLSError::Cryptography("corrupt retained archive cutoff".into()))
+            };
+            for (device_id, pk) in &enrolled_map {
+                let revoked_key = super::deletion_authority::verified_device_revocation_key(
+                    target_did, device_id,
+                );
+                if let Some(raw) = tx.get_account_meta(&revoked_key)? {
+                    let historical_cutoff =
+                        if let Some(saved) = tx.get_account_meta(&cutoff_key(device_id))? {
+                            saved.parse::<u64>().map_err(|_| {
+                                MLSError::Cryptography("corrupt retained archive cutoff".into())
+                            })?
+                        } else {
+                            let self_op_key =
+                                super::deletion_authority::verified_device_revocation_self_op_key(
+                                    target_did, device_id,
+                                );
+                            cutoff(
+                                read_time(&raw)?,
+                                tx.get_account_meta(&self_op_key)?.is_some(),
+                            )
+                        };
+                    let retired = retirement_key(pk);
+                    let current = tx
+                        .get_account_meta(&retired)?
+                        .map(parse_cutoff)
+                        .transpose()?
+                        .map_or(historical_cutoff, |old| old.min(historical_cutoff));
+                    tx.put_account_meta(&retired, &current.to_string(), now_ms)?;
+                }
+            }
+            let mut authorized = Vec::new();
+            let mut historical = BTreeMap::new();
+            for (device_id, signature_public_key) in enrolled_map {
+                let retired = retirement_key(&signature_public_key);
+                if let Some(end) = tx
+                    .get_account_meta(&retired)?
+                    .map(parse_cutoff)
+                    .transpose()?
+                {
+                    let pk: [u8; 32] =
+                        signature_public_key.as_slice().try_into().map_err(|_| {
+                            MLSError::Cryptography("invalid enrolled device key size".into())
+                        })?;
+                    historical.insert(pk, end);
+                } else {
+                    authorized.push(AuthorizedPeerDeviceKey {
+                        did: target_did.to_string(),
+                        device_id,
+                        signature_public_key,
+                    });
+                }
+            }
+            if authorized.is_empty() {
+                tx.delete_account_meta(&cache_key)?;
+                tx.delete_account_meta(&verified_device_directory_key(target_did))?;
+            } else {
+                let encoded = serde_json::to_string(&authorized)?;
+                tx.put_account_meta(&cache_key, &encoded, now_ms)?;
+                tx.put_account_meta(
+                    &verified_device_directory_key(target_did),
+                    &verified_device_directory_digest(&encoded),
+                    now_ms,
+                )?;
+            }
+            Ok((authorized, historical.into_iter().collect()))
+        })
     }
 
     /// `mls-ds` bootstrap: `enrollDevice`, PDS device + declaration records, request keys and
@@ -1953,7 +2080,7 @@ impl CatbirdMlsClient {
 
         // Cross-verify against PDS `blue.catbird.chat.device` (enforcing CARv1 repo proof if `#atproto` is present).
         let authorized_pds =
-            self.fetch_and_cache_authorized_pds_device_keys_checked(&self.normalized_did, true)?;
+            self.fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)?;
         let pds_match = authorized_pds
             .iter()
             .find(|k| k.device_id == canonical_target)
@@ -4766,8 +4893,12 @@ impl CatbirdMlsClient {
                     )?;
                     tx.put_account_meta(&counter_key, &confirmed.to_string(), self.hooks.now_ms())?;
                 }
-                tx.delete_pending_op("application_send", &canonical_msg_id)
-                    .map(drop)
+                tx.delete_message_pending_op(
+                    "application_send",
+                    &canonical_convo_id,
+                    &canonical_msg_id,
+                )
+                .map(drop)
             })
         };
         // Strictly outside `write_tx` (`I6`); retries reuse the journal's exact signed body.
@@ -5021,7 +5152,11 @@ impl CatbirdMlsClient {
 
         self.db.write_tx(|tx| {
             // Existing journal retry takes precedence over `NSE_DEFERRED_CONTROL_OP` preflight.
-            if let Some(raw) = tx.get_pending_op("application_send", &canonical_msg_id)? {
+            if let Some(raw) = tx.get_message_pending_op(
+                "application_send",
+                &canonical_convo_id,
+                &canonical_msg_id,
+            )? {
                 let _convo = tx.get_conversation(&canonical_convo_id)?.ok_or_else(|| {
                     MLSError::GroupNotFound {
                         message: format!("conversation {canonical_convo_id} not found"),
@@ -5453,10 +5588,14 @@ impl CatbirdMlsClient {
                         crate::planted::PlantedBug::P4SkipLabyrinthEnqueueAfterSendRetry,
                     ))
             {
-                tx.dequeue_labyrinth_item(&queued.message_id)?;
+                tx.dequeue_conversation_item(&queued.conversation_id, &queued.message_id)?;
                 enqueue_labyrinth_archive(tx, &queued)?;
             }
-            tx.delete_pending_op("application_send", &queued.message_id)?;
+            tx.delete_message_pending_op(
+                "application_send",
+                &queued.conversation_id,
+                &queued.message_id,
+            )?;
             Ok((row, gap))
         })
     }

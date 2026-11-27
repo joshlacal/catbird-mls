@@ -818,7 +818,7 @@ fn two_seeded_clients_produce_byte_identical_enrollment_and_ciphertexts() {
         let keystore = Arc::new(DeterministicKeyStore::new());
         let transport = Arc::new(DeterministicMockTransport::new(hooks.clock.clone()));
         let client =
-            CatbirdMlsClient::open_with_hooks(cfg, keystore, transport.clone(), None, hooks)
+            CatbirdMlsClient::open_with_hooks(cfg, keystore, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks)
                 .unwrap();
         transport.attach_client(&client);
 
@@ -906,7 +906,7 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
         let keystore = Arc::new(DeterministicKeyStore::new());
         let transport = Arc::new(DeterministicMockTransport::new(hooks.clock.clone()));
         let client =
-            CatbirdMlsClient::open_with_hooks(cfg, keystore, transport.clone(), None, hooks)
+            CatbirdMlsClient::open_with_hooks(cfg, keystore, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks)
                 .unwrap();
         transport.attach_client(&client);
 
@@ -1010,11 +1010,11 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
         let keystore2 = Arc::new(DeterministicKeyStore::new());
         let transport = Arc::new(DeterministicMockTransport::new(shared_clock));
         let client =
-            CatbirdMlsClient::open_with_hooks(cfg1, keystore1, transport.clone(), None, hooks1)
+            CatbirdMlsClient::open_with_hooks(cfg1, keystore1, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks1)
                 .unwrap();
         transport.attach_client(&client);
         let client2 =
-            CatbirdMlsClient::open_with_hooks(cfg2, keystore2, transport.clone(), None, hooks2)
+            CatbirdMlsClient::open_with_hooks(cfg2, keystore2, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks2)
                 .unwrap();
 
         client.enroll_device(&default_test_scopes()).unwrap();
@@ -1725,7 +1725,7 @@ fn buggify_controller_fires_all_three_initial_sites_under_sim_feature() {
     let keystore = Arc::new(DeterministicKeyStore::new());
     let transport = Arc::new(DeterministicMockTransport::new(hooks.clock.clone()));
     let client =
-        CatbirdMlsClient::open_with_hooks(cfg, keystore, transport.clone(), None, hooks).unwrap();
+        CatbirdMlsClient::open_with_hooks(cfg, keystore, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks).unwrap();
     transport.attach_client(&client);
 
     client.enroll_device(&default_test_scopes()).unwrap();

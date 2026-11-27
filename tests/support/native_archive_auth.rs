@@ -251,8 +251,29 @@ impl NativeArchiveAuthFixture {
             did
         };
         let signing_key = SpaceSigningKey::from_p256_secret(&key(signing_did, b"sign"), "#atproto");
-        let entries = if fault == Some("exclusion") {
-            Vec::new()
+        let mut entries = BTreeMap::new();
+        if matches!(
+            collection,
+            "blue.catbird.chat.device" | "blue.catbird.chat.deviceRevocation"
+        ) {
+            let world = self.world.lock().unwrap();
+            for (coll, rows) in [
+                ("blue.catbird.chat.device", &world.chat_devices),
+                (
+                    "blue.catbird.chat.deviceRevocation",
+                    &world.chat_device_revocations,
+                ),
+            ] {
+                for ((owner, id), rec) in rows {
+                    if owner == did {
+                        entries.insert(format!("{coll}/{id}"), rec.dagcbor.clone());
+                    }
+                }
+            }
+        }
+        let path = format!("{collection}/{rkey}");
+        if fault == Some("exclusion") {
+            entries.remove(&path);
         } else if let Some(val) = value {
             let mut effective = val.clone();
             if fault == Some("tampered_value") {
@@ -260,11 +281,11 @@ impl NativeArchiveAuthFixture {
                     obj.insert("createdAt".into(), json!("1999-01-01T00:00:00.000Z"));
                 }
             }
-            let rec = record(&effective)?;
-            vec![(format!("{collection}/{rkey}"), rec.dagcbor)]
+            entries.insert(path, record(&effective)?.dagcbor);
         } else {
             return Ok(reply(404, json!({"error": "RecordNotFound"})));
-        };
+        }
+        let entries: Vec<_> = entries.into_iter().collect();
         let commit_rev = if fault == Some("rev_rollback") {
             "3la2zzzzzzzzz"
         } else {
@@ -391,6 +412,28 @@ impl NativeArchiveAuthFixture {
                 "https://pds.catbird.test/xrpc/com.atproto.identity.resolveDid",
             )?;
             return Ok(reply(200, document.clone()));
+        }
+        if let Some(host) = request
+            .url
+            .strip_prefix("https://")
+            .and_then(|s| s.strip_suffix("/.well-known/did.json"))
+            .filter(|s| !s.contains('/'))
+        {
+            let original = raw(request)?;
+            if original.status != 200 {
+                return Ok(original);
+            }
+            let mut doc = parse(&original.body)?;
+            let did = format!("did:web:{host}");
+            if doc["id"].as_str() == Some(&did) {
+                self.augment_document(
+                    &did,
+                    &mut doc,
+                    "https://pds.catbird.test/xrpc/com.atproto.identity.resolveDid",
+                )?;
+                return Ok(reply(200, doc));
+            }
+            return Ok(original);
         }
         let Some((_, target)) = request.url.split_once("/xrpc/") else {
             return raw(request);

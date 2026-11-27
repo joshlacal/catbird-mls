@@ -30,6 +30,8 @@ pub mod traits;
 use serde::{Deserialize, Serialize};
 
 pub use chat_wire::{PendingGroupCreationState, PendingGroupCreationStatus};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use live_plane::{verified_device_directory_digest, verified_device_directory_key};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::wipe_pre_cutover_local_artifacts;
@@ -1636,8 +1638,6 @@ pub(crate) mod native_client {
 
             struct PrefetchedPushTransport {
                 bundle: crate::push::PushFetchBundle,
-                authorized_by_did:
-                    std::collections::HashMap<String, Vec<crate::push::AuthorizedPeerDeviceKey>>,
             }
             impl crate::push::PushFetchTransport for PrefetchedPushTransport {
                 fn fetch_missing_entries(
@@ -1650,14 +1650,12 @@ pub(crate) mod native_client {
                 }
                 fn get_authorized_device_keys(
                     &self,
-                    did: String,
+                    _did: String,
                     _chat_dpop_token: Option<String>,
                 ) -> Result<Vec<crate::push::AuthorizedPeerDeviceKey>, MLSError> {
-                    Ok(self
-                        .authorized_by_did
-                        .get(&did)
-                        .cloned()
-                        .unwrap_or_default())
+                    // Directory refreshes are already in SQLite. A missing row here may be a
+                    // newer foreground invalidation, so never replay a prefetched key.
+                    Ok(Vec::new())
                 }
             }
 
@@ -1679,14 +1677,12 @@ pub(crate) mod native_client {
                     self.canonical_uuid_v4_device_id(),
                     self.load_enrolled_signer_and_auth_gen(),
                 ) {
-                    if self
-                        .db
-                        .read_tx(|tx| {
-                            tx.get_account_meta(&format!("did_doc:{}", convo.sequencer_did))
-                        })
-                        .ok()
-                        .flatten()
-                        .is_none()
+                    if super::did_resolution::fresh_cached_did_document(
+                        &self.db,
+                        &convo.sequencer_did,
+                        self.hooks.now_ms(),
+                    )?
+                    .is_none()
                     {
                         let _ = self.resolve_did_document(&convo.sequencer_did);
                     }
@@ -1704,11 +1700,6 @@ pub(crate) mod native_client {
                     ) {
                         let mut entries = Vec::new();
                         let mut sender_dids = std::collections::BTreeSet::new();
-                        if let Some(ref s) = wake.sender_did {
-                            if !s.is_empty() {
-                                sender_dids.insert(s.clone());
-                            }
-                        }
                         if let Some(arr) = entries_val.get("entries").and_then(|v| v.as_array()) {
                             for entry in arr {
                                 let signed_req = entry.get("signedRequest");
@@ -1760,12 +1751,8 @@ pub(crate) mod native_client {
                                 });
                             }
                         }
-                        let mut authorized_by_did = std::collections::HashMap::new();
                         for did in sender_dids {
-                            if let Ok(keys) = self.fetch_and_cache_authorized_pds_device_keys(&did)
-                            {
-                                authorized_by_did.insert(did, keys);
-                            }
+                            let _ = self.fetch_and_cache_authorized_pds_device_keys(&did);
                         }
                         prefetched_transport = Some(Arc::new(PrefetchedPushTransport {
                             bundle: crate::push::PushFetchBundle {
@@ -1773,7 +1760,6 @@ pub(crate) mod native_client {
                                 metadata_snapshot: None,
                                 authorized_device_keys: Vec::new(),
                             },
-                            authorized_by_did,
                         }));
                     }
                 }
@@ -3359,7 +3345,7 @@ pub(crate) mod native_client {
                         gap_key =
                             super::chat_wire::unavailable_message_key(conversation_id, &msg.message_id);
                     }
-                    let local = tx.get_message(&msg.message_id)?;
+                    let local = tx.get_conversation_message(conversation_id, &msg.message_id)?;
                     let gap = local.is_some() && tx.get_labyrinth_state(&gap_key)?.is_some();
                     if let Some(retained) = tx.get_labyrinth_state(&format!(
                         "native.message:{conversation_id}:{}",

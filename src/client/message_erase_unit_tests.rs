@@ -42,7 +42,7 @@ fn seed(db: &MlsAccountDb, message_id: &str) {
         tx.put_pending_op(
             crate::push::processor::NATIVE_ARCHIVE_RECEIPT_OP,
             message_id,
-            "{}",
+            &serde_json::json!({"conversation_id": CID, "seq": 7}).to_string(),
             1,
         )
     })

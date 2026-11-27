@@ -208,6 +208,21 @@ struct TwoPeerGroupFixture {
     sequencer_signer: P256SigningKey,
 }
 
+fn seed_verified_directory_marker(
+    tx: &catbird_mls::storage::SqlTx<'_>,
+    did: &str,
+) -> Result<(), MLSError> {
+    use sha2::{Digest, Sha256};
+    let raw = tx
+        .get_account_meta(&format!("authorized_device_keys:{did}"))?
+        .expect("seeded directory");
+    tx.put_account_meta(
+        &format!("verified_device_directory_v1:{did}"),
+        &hex::encode(Sha256::digest(raw.as_bytes())),
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
 fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFixture {
     let temp_dir = TempDir::new().expect("tempdir");
     let alice_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -328,6 +343,11 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
                     .to_string(),
                     now_ms,
                 )?;
+                tx.put_account_meta(
+                    "did_doc_meta:did:web:ds.example",
+                    &serde_json::json!({"source": "strict-v1", "fetchedAtMs": chrono::Utc::now().timestamp_millis()}).to_string(),
+                    now_ms,
+                )?;
                 let alice_keys = vec![AuthorizedPeerDeviceKey {
                     did: alice_did.to_string(),
                     device_id: "dev-alice".to_string(),
@@ -338,6 +358,7 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
                     &serde_json::to_string(&alice_keys).unwrap(),
                     now_ms,
                 )?;
+                seed_verified_directory_marker(tx, alice_did)?;
                 if authorize_bob_in_alice_db {
                     let bob_keys = vec![AuthorizedPeerDeviceKey {
                         did: bob_did.to_string(),
@@ -349,6 +370,7 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
                         &serde_json::to_string(&bob_keys).unwrap(),
                         now_ms,
                     )?;
+                    seed_verified_directory_marker(tx, bob_did)?;
                 }
 
                 tx.upsert_conversation(&ConversationRow {
@@ -1277,12 +1299,22 @@ fn unverified_sender_leaf_key_fails_i4_and_never_persists_message() {
         fixture.alice_db_key,
         Some("cached-chat-dpop-jwt".into()),
     ));
-    let transport = receipt_bound_transport(
+    let mut transport = receipt_bound_transport(
         &fixture,
         UNVERIFIED_MESSAGE_ID,
         "Forged/unverified device wake",
         ciphertext.clone(),
     );
+
+    Arc::get_mut(&mut transport)
+        .unwrap()
+        .bundle
+        .authorized_device_keys
+        .push(AuthorizedPeerDeviceKey {
+            did: fixture.bob_did.clone(),
+            device_id: fixture.bob_device_id.clone(),
+            signature_public_key: fixture.bob_signer.public().to_vec(),
+        });
 
     let wake = PushWakePayload {
         kind: "application_message".to_string(),
@@ -1296,19 +1328,16 @@ fn unverified_sender_leaf_key_fails_i4_and_never_persists_message() {
         inline_ciphertext: Some(ciphertext),
     };
 
-    let err = process_push_notification(
+    let preview = process_push_notification(
         fixture.temp_dir.path(),
         &fixture.alice_hash,
         keystore,
         Some(transport),
         &wake,
     )
-    .expect_err("unverified sender leaf key must fail I4");
-
-    assert!(
-        matches!(err, MLSError::InsufficientPermissions { .. }),
-        "expected InsufficientPermissions for I4 violation, got {err:?}"
-    );
+    .expect("unproven device directory defers to foreground");
+    assert!(preview.fallback_generic);
+    assert!(!preview.receipt_verified);
 
     // Confirm zero message rows were persisted in Alice's DB.
     let alice_db = MlsAccountDb::open_native(
@@ -1783,6 +1812,12 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
             if let Some(did) = request.url.strip_prefix("https://plc.directory/") {
                 let did_doc = serde_json::json!({
                     "id": did,
+                    "verificationMethod": [{
+                        "id": format!("{did}#atproto"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": self.sequencer_pub_multibase,
+                    }],
                     "service": [{
                         "id": "#atproto_pds",
                         "type": "AtprotoPersonalDataServer",
@@ -1805,10 +1840,32 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
                         {
                             let rkey = v.get("rkey").and_then(|r| r.as_str()).unwrap_or("dev");
                             let repo = v.get("repo").and_then(|r| r.as_str()).unwrap_or("");
+                            let path = format!("blue.catbird.chat.device/{rkey}");
+                            let (cid, dag) =
+                                catbird_mls::sim_hooks::encode_atproto_json_record_dagcbor(
+                                    &v["record"],
+                                )
+                                .unwrap();
+                            let secret =
+                                p256::SecretKey::from_slice(&self.sequencer_signing_key.to_bytes())
+                                    .unwrap();
+                            let signing_key =
+                                atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+                                    &secret,
+                                    format!("{repo}#atproto"),
+                                );
+                            let (_, proof) = catbird_mls::sim_hooks::build_repo_proof_car_v1(
+                                repo,
+                                "3lb2zzzzzzzzz",
+                                &[(path.clone(), dag)],
+                                &signing_key,
+                            )
+                            .unwrap();
                             self.pds_records.lock().unwrap().push(serde_json::json!({
-                                "uri": format!("at://{repo}/blue.catbird.chat.device/{rkey}"),
-                                "cid": "bafyreimock",
+                                "uri": format!("at://{repo}/{path}"),
+                                "cid": cid.to_string(),
                                 "value": v["record"],
+                                "proof": STANDARD.encode(proof),
                             }));
                         }
                     }
@@ -2045,7 +2102,7 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
             pds_endpoint: "https://swan.place".to_string(),
         },
         keystore,
-        transport.clone(),
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
         None,
     )
     .expect("open client");
@@ -2384,6 +2441,82 @@ fn receipt_bound_transport(
     })
 }
 
+#[test]
+fn push_defers_a_verified_application_after_the_sender_directory_changes() {
+    struct RefreshDuringFetch {
+        db_path: PathBuf,
+        db_key: [u8; 32],
+        did: String,
+        transport: Arc<ReceiptBoundTransport>,
+    }
+    impl PushFetchTransport for RefreshDuringFetch {
+        fn fetch_missing_entries(
+            &self,
+            cid: String,
+            seq: i64,
+            token: String,
+        ) -> Result<PushFetchBundle, MLSError> {
+            let db = MlsAccountDb::open_native(&self.db_path, &self.db_key, OpenMode::App)?;
+            db.write_tx(|tx| {
+                tx.delete_account_meta(&format!("authorized_device_keys:{}", self.did))
+            })?;
+            self.transport.fetch_missing_entries(cid, seq, token)
+        }
+
+        fn get_authorized_device_keys(
+            &self,
+            did: String,
+            token: Option<String>,
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+            self.transport.get_authorized_device_keys(did, token)
+        }
+    }
+
+    let fixture = setup_alice_and_bob_group(true);
+    let ciphertext = bob_encrypt_app_message(&fixture, "message", INLINE_MESSAGE_ID, |_, _| {});
+    let transport =
+        receipt_bound_transport(&fixture, INLINE_MESSAGE_ID, "message", ciphertext.clone());
+    let wake = inline_wake(&fixture, INLINE_MESSAGE_ID, ciphertext);
+    let preview = process_push_notification(
+        fixture.temp_dir.path(),
+        &fixture.alice_hash,
+        Arc::new(MemoryPushKeystore::new(
+            &fixture.alice_hash,
+            fixture.alice_db_key,
+            Some("cached-chat-dpop-jwt".into()),
+        )),
+        Some(Arc::new(RefreshDuringFetch {
+            db_path: fixture.alice_db_path.clone(),
+            db_key: fixture.alice_db_key,
+            did: fixture.bob_did.clone(),
+            transport,
+        })),
+        &wake,
+    )
+    .unwrap();
+    assert!(preview.fallback_generic);
+    assert!(!preview.receipt_verified);
+    let db =
+        MlsAccountDb::open_native(&fixture.alice_db_path, &fixture.alice_db_key, OpenMode::App)
+            .unwrap();
+    db.read_tx(|tx| {
+        assert_eq!(
+            tx.get_conversation(&fixture.conversation_id)?
+                .unwrap()
+                .last_seq,
+            1
+        );
+        assert!(tx
+            .list_messages(&fixture.conversation_id, None, 20)?
+            .is_empty());
+        assert!(tx
+            .get_account_meta(&format!("authorized_device_keys:{}", fixture.bob_did))?
+            .is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// R4: the NSE displays, sequences and queues for archive only an application message whose
 /// original sender attestation verifies for its authenticated conversation, message and archive
 /// commitment. A forged attestation is refused whether or not the canonical AAD binds it: by the
@@ -2510,7 +2643,7 @@ fn push_cache_recheck_answers_only_the_cached_conversation_and_seq() {
         let reused = PushWakePayload {
             conversation_id: conversation_id.to_string(),
             entry_seq,
-            // Never parsed: the recheck refuses before any MLS processing.
+            // A reusable message ID must never return a different conversation's plaintext.
             inline_ciphertext: Some(b"not an MLS message".to_vec()),
             ..wake.clone()
         };
@@ -2522,10 +2655,17 @@ fn push_cache_recheck_answers_only_the_cached_conversation_and_seq() {
             &reused,
         )
         .expect_err("a reused message id never answers with another entry's cached preview");
-        assert!(
-            matches!(&error, MLSError::Cryptography(message) if message.contains("cached message")),
-            "{conversation_id}#{entry_seq}: {error:?}"
-        );
+        if conversation_id == fixture.conversation_id {
+            assert!(
+                matches!(&error, MLSError::Cryptography(message) if message.contains("cached message"))
+            );
+        } else {
+            // The requested conversation has no local MLS group. Its scoped lookup misses.
+            assert!(
+                matches!(&error, MLSError::GroupNotFound { .. }),
+                "{error:?}"
+            );
+        }
     }
 
     let db =
@@ -2565,7 +2705,23 @@ fn push_cache_hit_requires_persisted_verified_receipt_marker() {
         "verified then re-read",
         ciphertext.clone(),
     );
-    let wake = inline_wake(&fixture, INLINE_MESSAGE_ID, ciphertext);
+    let mut wake = inline_wake(&fixture, INLINE_MESSAGE_ID, ciphertext);
+    let wake_hint = "did:plc:cccccccccccccccccccccccc";
+    wake.sender_did = Some(wake_hint.into());
+    let db =
+        MlsAccountDb::open_native(&fixture.alice_db_path, &fixture.alice_db_key, OpenMode::App)
+            .unwrap();
+    db.write_tx(|tx| {
+        tx.conn()
+            .execute(
+                "INSERT INTO participant_profiles(did,display_name) VALUES(?1,'Bob'),(?2,'Hint')",
+                rusqlite::params![fixture.bob_did, wake_hint],
+            )
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
     let first = process_push_notification(
         fixture.temp_dir.path(),
         &fixture.alice_hash,
@@ -2574,6 +2730,8 @@ fn push_cache_hit_requires_persisted_verified_receipt_marker() {
         &wake,
     )
     .expect("initial verified decrypt");
+    assert_eq!(first.sender_did, fixture.bob_did);
+    assert_eq!(first.sender_display_name.as_deref(), Some("Bob"));
     assert!(first.receipt_verified, "{first:?}");
 
     // Cache hit with persisted `push.verified_receipt:{cid}:{msg_id}` preserves `receipt_verified = true`.
@@ -2585,6 +2743,7 @@ fn push_cache_hit_requires_persisted_verified_receipt_marker() {
         &wake,
     )
     .expect("cache hit with verified marker");
+    assert_eq!(cached_verified.sender_display_name.as_deref(), Some("Bob"));
     assert!(cached_verified.receipt_verified, "{cached_verified:?}");
 
     // Removing the persisted verified-receipt proof from `labyrinth_state` causes `from_cache` to report `receipt_verified = false`.
@@ -2596,6 +2755,26 @@ fn push_cache_hit_requires_persisted_verified_receipt_marker() {
         fixture.conversation_id, INLINE_MESSAGE_ID
     );
     db.write_tx(|tx| {
+        let mut imported = tx
+            .get_conversation_message(&fixture.conversation_id, INLINE_MESSAGE_ID)?
+            .unwrap();
+        imported.message_id = "different-message".into();
+        tx.insert_message(&imported)?;
+        tx.put_sequencer_receipt(
+            &fixture.conversation_id,
+            1,
+            wake.entry_seq,
+            "different-entry",
+            "{}",
+        )?;
+        tx.enqueue_labyrinth_item(&catbird_mls::storage::LabyrinthQueueRow {
+            item_id: "different-message".into(),
+            conversation_id: fixture.conversation_id.clone(),
+            group_id_hex: hex::encode(&fixture.group_id),
+            seq: wake.entry_seq,
+            payload_bytes: br#"{"sequencer_receipt_json":"{}"}"#.to_vec(),
+            created_at_ms: 1,
+        })?;
         tx.conn()
             .execute(
                 "DELETE FROM labyrinth_state WHERE state_key = ?1;",
@@ -2606,6 +2785,21 @@ fn push_cache_hit_requires_persisted_verified_receipt_marker() {
     })
     .unwrap();
     drop(db);
+
+    let seq_only = PushWakePayload {
+        message_id: String::new(),
+        ..wake.clone()
+    };
+    let ambiguous = process_push_notification(
+        fixture.temp_dir.path(),
+        &fixture.alice_hash,
+        keystore.clone(),
+        None,
+        &seq_only,
+    )
+    .unwrap();
+    assert!(ambiguous.fallback_generic);
+    assert!(!ambiguous.receipt_verified);
 
     let cached_unverified = process_push_notification(
         fixture.temp_dir.path(),

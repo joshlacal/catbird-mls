@@ -436,9 +436,8 @@ where
                     }
                 }
                 if self
-                    .durable_message_exists_in_conversation(conversation_id, &m.message_id)
+                    .durable_message_exists_in_conversation(conversation_id, &m.message_id, false)
                     .await?
-                    || self.storage().message_exists(&m.message_id).await?
                 {
                     report.already_present += 1;
                     continue;

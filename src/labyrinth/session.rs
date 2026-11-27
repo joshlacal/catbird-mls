@@ -201,6 +201,16 @@ pub trait LocalConversationAuthority: MaybeSend + MaybeSync {
             .collect())
     }
 
+    /// Active keys and historical cutoffs for one directory observation. Native clients
+    /// derive both from the same signed repository commit and local revocation history.
+    async fn chat_device_authorization(
+        &self,
+        did: &str,
+    ) -> Result<(Option<Vec<[u8; 32]>>, Vec<([u8; 32], u64)>)> {
+        let revoked = self.revoked_chat_device_keys_with_times(did).await?;
+        Ok((self.authorized_chat_device_keys(did).await?, revoked))
+    }
+
     /// `did`'s live leaf signing keys across active local MLS groups shared with
     /// this device. Every such leaf must be present and non-revoked in any
     /// device-key directory response for `did`.
@@ -278,12 +288,12 @@ impl MailboxDirectory for LocallyCheckedDirectory {
                 labyrinth::Error::Backend(format!("verified deleted account: {error}"))
             })?;
         let mut revoked_times = std::collections::BTreeMap::<[u8; 32], u64>::new();
-        for (key, at_ms) in self
+        let (allowed, revoked) = self
             .authority
-            .revoked_chat_device_keys_with_times(did)
+            .chat_device_authorization(did)
             .await
-            .map_err(|error| labyrinth::Error::Backend(format!("revoked PDS devices: {error}")))?
-        {
+            .map_err(|error| labyrinth::Error::Backend(format!("verified PDS devices: {error}")))?;
+        for (key, at_ms) in revoked {
             revoked_times
                 .entry(key)
                 .and_modify(|prev| *prev = (*prev).min(at_ms))
@@ -295,14 +305,7 @@ impl MailboxDirectory for LocallyCheckedDirectory {
             }
         }
         let mut had_pds_device_list = false;
-        if let Some(allowed) = self
-            .authority
-            .authorized_chat_device_keys(did)
-            .await
-            .map_err(|error| {
-                labyrinth::Error::Backend(format!("authorized PDS devices: {error}"))
-            })?
-        {
+        if let Some(allowed) = allowed {
             had_pds_device_list = true;
             let allowed_set: std::collections::BTreeSet<[u8; 32]> = allowed.into_iter().collect();
             reported.retain(|entry| {
@@ -1089,6 +1092,7 @@ impl SessionDeps {
         LabyrinthSession {
             did: self.did.clone(),
             transport_key: self.signer.public_key(),
+            transport: self.transport,
             lab,
             directory,
             space: self.space.clone(),
@@ -1699,6 +1703,7 @@ pub enum PeerEpochTrust {
 pub struct LabyrinthSession {
     did: String,
     transport_key: [u8; 32],
+    transport: Arc<GatewayXrpcTransport>,
     lab: Labyrinth,
     directory: Arc<dyn MailboxDirectory>,
     space: Option<Arc<dyn SpaceRpc>>,
@@ -1823,12 +1828,76 @@ impl LabyrinthSession {
 
     /// `[CB-18]`/`[CB-27]` for a stored record: `epoch` verifies for `did`
     /// and its attestation key is one of `did`'s chat devices that may vouch
-    /// at `at`.
+    /// at `at`. A sender-chosen time can only authorize a current device.
+    /// Callers using server order must authenticate it against the record.
     pub async fn check_peer_epoch_attested(
         &self,
         did: &str,
         epoch: &EpochPublic,
         at: VouchAt,
+    ) -> Result<PeerEpochTrust> {
+        let at = match at {
+            VouchAt::SenderClaim(_) => VouchAt::Current,
+            other => other,
+        };
+        self.check_peer_attestation_with(did, epoch, |key| {
+            keys_valid_for(std::slice::from_ref(key), None, at).contains(&key.key)
+        })
+        .await
+    }
+
+    /// Authorize a Circle record after its post signature, decryption, and
+    /// payload checks pass. Only a successful current-device check can create
+    /// a local observation. Later directory revocations bound that observation.
+    pub(crate) async fn check_circle_post_attested(
+        &self,
+        did: &str,
+        epoch: &EpochPublic,
+        post_uri: &str,
+        record_digest: [u8; 32],
+    ) -> Result<PeerEpochTrust> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.device_key_pub());
+        hash.update(epoch.attestation.transport_public_key);
+        hash.update(record_digest);
+        hash.update(post_uri.as_bytes());
+        let key = format!(
+            "circle-post-observation-v1:{}",
+            hex::encode(hash.finalize())
+        );
+        let observed = self.placements.load(&key).map_err(OrchestratorError::Mls)?;
+        let observed_ms = observed
+            .as_deref()
+            .map(|bytes| {
+                bytes.try_into().map(u64::from_be_bytes).map_err(|_| {
+                    OrchestratorError::Storage("invalid Circle post observation".into())
+                })
+            })
+            .transpose()?;
+        let trust = self
+            .check_peer_attestation_with(did, epoch, |device| {
+                device.is_current() || observed_ms.is_some_and(|ms| ms > 0 && device.valid_at(ms))
+            })
+            .await?;
+        if trust == PeerEpochTrust::Verified && observed_ms.is_none() {
+            // A concurrent successful reader can win this write. Preserve its
+            // observation on subsequent reads, including after revocation.
+            let now = self.transport.now_ms();
+            if now > 0 {
+                self.placements
+                    .compare_exchange(&key, None, &now.to_be_bytes())
+                    .map_err(OrchestratorError::Mls)?;
+            }
+        }
+        Ok(trust)
+    }
+
+    async fn check_peer_attestation_with(
+        &self,
+        did: &str,
+        epoch: &EpochPublic,
+        may_vouch: impl FnOnce(&ChatDeviceKey) -> bool,
     ) -> Result<PeerEpochTrust> {
         if let Err(e) = epoch.verify(did, None) {
             return Ok(PeerEpochTrust::Untrusted(format!(
@@ -1844,11 +1913,17 @@ impl LabyrinthSession {
             }
             Err(err) => return Err(map_error(err)),
         };
-        if keys_valid_for(&keys, None, at).contains(&epoch.attestation.transport_public_key) {
+        // Conflicting entries for the same device must honor the earliest
+        // revocation even if another entry still lists the key as current.
+        let device = keys
+            .iter()
+            .filter(|device| device.key == epoch.attestation.transport_public_key)
+            .min_by_key(|device| (device.is_current(), device.removed_at));
+        if device.is_some_and(may_vouch) {
             Ok(PeerEpochTrust::Verified)
         } else {
             Ok(PeerEpochTrust::Untrusted(format!(
-                "epoch is not attested by a chat device of {did} valid at the record's time"
+                "epoch has no chat device of {did} authorized for this record"
             )))
         }
     }

@@ -29,6 +29,7 @@ use crate::client::traits::{
     PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
 };
 use crate::keychain::KeychainAccess;
+#[cfg(feature = "labyrinth")]
 use crate::labyrinth::journal::{
     recover_pending_labyrinth_rotations, RotationCommitTransport, RotationJournalPayload,
     RotationJournalStage, LABYRINTH_ROTATION_OP_TYPE,
@@ -50,9 +51,11 @@ use crate::push::{
     INLINE_CIPHERTEXT_MAX_BYTES,
 };
 use crate::sim_hooks::{ChaChaSimEntropy, FixedStepClock, SimClientHooks};
+#[cfg(feature = "labyrinth")]
+use crate::storage::MutationJournalRow;
 use crate::storage::{
     ConversationRow, GroupMetadataRow, LabyrinthQueueRow, MessageRow, MlsAccountDb,
-    MutationJournalRow, OpenMlsKvProvider, OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
+    OpenMlsKvProvider, OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
 };
 
 const PUSH_CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
@@ -185,8 +188,7 @@ fn sign_i13_receipt_json(
         seq,
         issued_at_ms: 1_700_000_000_000,
     };
-    let signed =
-        labyrinth_protocol::receipt::sign_sequencer_receipt(key, kid, &payload).unwrap();
+    let signed = labyrinth_protocol::receipt::sign_sequencer_receipt(key, kid, &payload).unwrap();
     json!({
         "conversationId": conversation_id,
         "generation": generation,
@@ -212,6 +214,12 @@ impl PlatformTransport for TailTransport {
                 headers: Vec::new(),
                 body: serde_json::to_vec(&json!({
                     "id": plc_did,
+                    "verificationMethod": [{
+                        "id": format!("{plc_did}#atproto"),
+                        "type": "Multikey",
+                        "controller": plc_did,
+                        "publicKeyMultibase": self.sequencer_multibase,
+                    }],
                     "service": [{
                         "id": "#atproto_pds",
                         "type": "AtprotoPersonalDataServer",
@@ -222,7 +230,9 @@ impl PlatformTransport for TailTransport {
             });
         }
         if request.url.ends_with("/.well-known/did.json")
-            || request.url.contains("/xrpc/com.atproto.identity.resolveDid")
+            || request
+                .url
+                .contains("/xrpc/com.atproto.identity.resolveDid")
         {
             return Ok(PlatformHttpResponse {
                 status: 200,
@@ -239,11 +249,11 @@ impl PlatformTransport for TailTransport {
                 .unwrap(),
             });
         }
-        if request
-            .url
-            .contains("/xrpc/com.atproto.repo.listRecords")
-        {
-            if request.url.contains("collection=blue.catbird.chat.deviceRevocation") {
+        if request.url.contains("/xrpc/com.atproto.repo.listRecords") {
+            if request
+                .url
+                .contains("collection=blue.catbird.chat.deviceRevocation")
+            {
                 return Ok(PlatformHttpResponse {
                     status: 200,
                     headers: Vec::new(),
@@ -251,14 +261,31 @@ impl PlatformTransport for TailTransport {
                 });
             }
             let records = if let Some(pk) = self.enrolled_device_pub.lock().unwrap().clone() {
+                let did = "did:plc:tailuseraaaaaaaaaaaaaaaa";
+                let device = "11111111-1111-4111-8111-111111111111";
+                let path = format!("blue.catbird.chat.device/{device}");
+                let value = json!({
+                    "$type": "blue.catbird.chat.device",
+                    "deviceId": device,
+                    "algorithm": "Ed25519",
+                    "mlsSignaturePublicKey": { "$bytes": STANDARD.encode(pk) },
+                });
+                let (cid, dag) =
+                    crate::repo_proof::encode_atproto_json_record_dagcbor(&value).unwrap();
+                let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+                    &p256::SecretKey::from_slice(&self.sequencer_key.to_bytes()).unwrap(),
+                    format!("{did}#atproto"),
+                );
+                let (_, car) = crate::repo_proof::build_repo_proof_car_v1(
+                    did,
+                    "3lb2zzzzzzzzz",
+                    &[(path.clone(), dag)],
+                    &signing_key,
+                )
+                .unwrap();
                 json!([{
-                    "uri": "at://did:plc:tailuseraaaaaaaaaaaaaaaa/blue.catbird.chat.device/11111111-1111-4111-8111-111111111111",
-                    "value": {
-                        "$type": "blue.catbird.chat.device",
-                        "deviceId": "11111111-1111-4111-8111-111111111111",
-                        "algorithm": "Ed25519",
-                        "mlsSignaturePublicKey": { "$bytes": STANDARD.encode(pk) },
-                    }
+                    "uri": format!("at://{did}/{path}"), "cid": cid.to_string(), "value": value,
+                    "proof": STANDARD.encode(car),
                 }])
             } else {
                 json!([])
@@ -281,8 +308,7 @@ impl PlatformTransport for TailTransport {
                     body: br#"{"error":"ServiceUnavailable"}"#.to_vec(),
                 });
             }
-            let req_val: Value =
-                serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let req_val: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
             let body = &req_val["signedRequest"]["body"];
             let strict = decode_strict_json(&serde_json::to_vec(body).unwrap()).unwrap();
             let transcript = SigningTranscript::build_for(
@@ -495,7 +521,12 @@ fn import_conversation_history_skips_existing_replaces_gap_and_validates_convers
     // Mismatched conversation_id is rejected atomically.
     let mismatch = client.import_conversation_history(
         cid,
-        vec![mk_msg("m-bad", 3, "wrong", "b1234567-89ab-4cde-8123-456789abcdef")],
+        vec![mk_msg(
+            "m-bad",
+            3,
+            "wrong",
+            "b1234567-89ab-4cde-8123-456789abcdef",
+        )],
     );
     assert!(mismatch.is_err());
 
@@ -518,7 +549,10 @@ fn import_conversation_history_skips_existing_replaces_gap_and_validates_convers
             let existing = tx.get_message("m-existing")?.unwrap();
             assert_eq!(existing.plaintext_json, r#"{"text":"original-real"}"#);
             let recovered = tx.get_message("m-gap")?.unwrap();
-            assert_eq!(recovered.plaintext_json, r#"{"text":"recovered-from-archive"}"#);
+            assert_eq!(
+                recovered.plaintext_json,
+                r#"{"text":"recovered-from-archive"}"#
+            );
             let gap_key = chat_wire::undecryptable_evidence_key(cid, "m-gap");
             assert!(tx.get_labyrinth_state(&gap_key)?.is_none());
             let fresh = tx.get_message("m-new")?.unwrap();
@@ -572,17 +606,24 @@ fn import_cannot_replace_a_retained_archive_row_through_a_gap() {
         .unwrap();
     let mut forged = verified.clone();
     forged.plaintext_json = r#"{"text":"forged"}"#.into();
-    assert!(client.import_conversation_history(cid, vec![forged]).is_err());
+    assert!(client
+        .import_conversation_history(cid, vec![forged])
+        .is_err());
     assert_eq!(
-        client.db.read_tx(|tx| tx.get_message(&verified.message_id)).unwrap(),
+        client
+            .db
+            .read_tx(|tx| tx.get_message(&verified.message_id))
+            .unwrap(),
         Some(verified.clone())
     );
     assert!(client
         .db
-        .read_tx(|tx| tx.get_labyrinth_state(&chat_wire::undecryptable_evidence_key(
-            cid,
-            &verified.message_id,
-        )))
+        .read_tx(
+            |tx| tx.get_labyrinth_state(&chat_wire::undecryptable_evidence_key(
+                cid,
+                &verified.message_id,
+            ))
+        )
         .unwrap()
         .is_some());
 }
@@ -655,9 +696,10 @@ fn ffi_pending_group_creation_status_retry_and_cancel_wrappers_preserve_outcomes
         .is_none());
 }
 
+#[cfg(feature = "labyrinth")]
 #[tokio::test]
-async fn recover_pending_labyrinth_rotations_rolls_forward_multiple_entries_and_returns_exact_count()
-{
+async fn recover_pending_labyrinth_rotations_rolls_forward_multiple_entries_and_returns_exact_count(
+) {
     struct RecordingRotationTransport {
         swaps: Mutex<Vec<(Option<String>, u64, Vec<u8>)>>,
         publishes: Mutex<Vec<(u64, [u8; 32])>>,
@@ -693,8 +735,8 @@ async fn recover_pending_labyrinth_rotations_rolls_forward_multiple_entries_and_
     }
 
     let tmp = TempDir::new().unwrap();
-    let db = MlsAccountDb::open_native(tmp.path().join("rot.db"), &[0x44; 32], OpenMode::App)
-        .unwrap();
+    let db =
+        MlsAccountDb::open_native(tmp.path().join("rot.db"), &[0x44; 32], OpenMode::App).unwrap();
     let transport = RecordingRotationTransport {
         swaps: Mutex::new(Vec::new()),
         publishes: Mutex::new(Vec::new()),
@@ -763,8 +805,8 @@ async fn recover_pending_labyrinth_rotations_rolls_forward_multiple_entries_and_
 #[test]
 fn handle_account_deleted_event_purges_exact_sender_messages_and_queue_entries() {
     let tmp = TempDir::new().unwrap();
-    let db = MlsAccountDb::open_native(tmp.path().join("del.db"), &[0x45; 32], OpenMode::App)
-        .unwrap();
+    let db =
+        MlsAccountDb::open_native(tmp.path().join("del.db"), &[0x45; 32], OpenMode::App).unwrap();
     let cid = "a1234567-89ab-4cde-8123-456789abcdef";
 
     assert!(handle_account_deleted_event(&db, cid, "   ").is_err());
@@ -842,9 +884,10 @@ fn mls_context_validates_schema_and_commits_discard_and_spend_application_sends(
     .unwrap();
 
     let cid = "a1234567-89ab-4cde-8123-456789abcdef".to_string();
-    let reserve_op = |msg_id: &str, counter: u64, ct_tag: u8| {
+    let other_cid = "b1234567-89ab-4cde-8123-456789abcdef";
+    let reserve_op = |conversation_id: &str, msg_id: &str, counter: u64, ct_tag: u8| {
         let reserved = ReservedApplicationSend {
-            conversation_id: cid.clone(),
+            conversation_id: conversation_id.to_owned(),
             message_id: msg_id.to_string(),
             ciphertext_sha256: [ct_tag; 32],
             body: json!({ "sendCounter": counter }),
@@ -853,7 +896,7 @@ fn mls_context_validates_schema_and_commits_discard_and_spend_application_sends(
         serde_json::to_string(&reserved).unwrap()
     };
 
-    // Seed two reserved application sends directly into the underlying account DB.
+    // Both conversations have outstanding sends with the same two message IDs.
     let db_key_32: [u8; 32] = Sha256::digest(enc_key.as_bytes()).into();
     {
         let raw_db = MlsAccountDb::open_native(&db_path, &db_key_32, OpenMode::App).unwrap();
@@ -862,21 +905,52 @@ fn mls_context_validates_schema_and_commits_discard_and_spend_application_sends(
                 tx.put_pending_op(
                     "orchestrator_application_send",
                     "msg-discard-1",
-                    &reserve_op("msg-discard-1", 5, 0xA1),
+                    &reserve_op(&cid, "msg-discard-1", 5, 0xA1),
                     1_700_000_000_000,
                 )?;
                 tx.put_pending_op(
                     "orchestrator_application_send",
                     "msg-spend-2",
-                    &reserve_op("msg-spend-2", 6, 0xA2),
+                    &reserve_op(&cid, "msg-spend-2", 6, 0xA2),
                     1_700_000_000_001,
                 )?;
+                for (id, tag) in [("msg-discard-1", 0xB1), ("msg-spend-2", 0xB2)] {
+                    tx.put_pending_op(
+                        "orchestrator_application_send",
+                        id,
+                        &reserve_op(other_cid, id, 2, tag),
+                        1_700_000_000_002,
+                    )?;
+                }
                 Ok(())
             })
             .unwrap();
         let _ = raw_db.prepare_for_background();
     }
 
+    // A retry returns only this conversation's exact stored send. Bare-ID
+    // rejection is ambiguous and must leave both reservations in place.
+    for (conversation_id, tag) in [(cid.as_str(), 0xA1), (other_cid, 0xB1)] {
+        let retried = ctx
+            .reserve_application_send(
+                vec![],
+                0,
+                conversation_id,
+                "msg-discard-1",
+                vec![],
+                vec![1],
+                &|_, _| panic!("an existing reservation must be reused"),
+            )
+            .unwrap();
+        assert_eq!(retried.ciphertext_sha256, [tag; 32]);
+    }
+    assert!(ctx.discard_application_send("msg-discard-1", true).is_err());
+    ctx.discard_application_send_in_conversation(other_cid, "msg-discard-1", false)
+        .unwrap();
+    assert!(ctx
+        .reserved_application_send(other_cid, &[0xB1; 32])
+        .unwrap()
+        .is_none());
     // 1. `<MLSContext as MlsCryptoContext>::discard_application_send(..., true)` burns counter 5
     //    and deletes `msg-discard-1`.
     <MLSContext as MlsCryptoContext>::discard_application_send(&ctx, "msg-discard-1", true)
@@ -909,6 +983,10 @@ fn mls_context_validates_schema_and_commits_discard_and_spend_application_sends(
         .reserved_application_send(&cid, &[0xA2; 32])
         .unwrap()
         .is_none());
+    assert!(ctx
+        .reserved_application_send(other_cid, &[0xB2; 32])
+        .unwrap()
+        .is_some());
     {
         let raw_db = MlsAccountDb::open_native(&db_path, &db_key_32, OpenMode::App).unwrap();
         raw_db
@@ -975,10 +1053,14 @@ fn push_inline_cutoff_and_entry_kind_matching_boundaries() {
     ]));
     assert!(!should_inline_push_ciphertext(&vec![
         0u8;
-        INLINE_CIPHERTEXT_MAX_BYTES + 1
+        INLINE_CIPHERTEXT_MAX_BYTES
+            + 1
     ]));
 
-    assert!(fetched_entry_kind_matches_for_test("commitEntry", "commitEntry"));
+    assert!(fetched_entry_kind_matches_for_test(
+        "commitEntry",
+        "commitEntry"
+    ));
     assert!(fetched_entry_kind_matches_for_test(
         "commitEntry",
         "blue.catbird.chat.defs#commitEntry"
@@ -1067,7 +1149,24 @@ fn set_commit_aad<P: OpenMlsProvider>(
     group.set_aad(aad);
 }
 
-fn setup_push_unit_fixture(authorize_bob_in_alice_db: bool, two_bob_devices: bool) -> PushUnitFixture {
+fn seed_verified_directory_marker(
+    tx: &crate::storage::SqlTx<'_>,
+    did: &str,
+) -> Result<(), MLSError> {
+    let raw = tx
+        .get_account_meta(&format!("authorized_device_keys:{did}"))?
+        .expect("seeded directory");
+    tx.put_account_meta(
+        &crate::client::verified_device_directory_key(did),
+        &crate::client::verified_device_directory_digest(&raw),
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+fn setup_push_unit_fixture(
+    authorize_bob_in_alice_db: bool,
+    two_bob_devices: bool,
+) -> PushUnitFixture {
     let temp_dir = TempDir::new().unwrap();
     let alice_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".to_string();
     let bob_did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".to_string();
@@ -1213,6 +1312,11 @@ fn setup_push_unit_fixture(authorize_bob_in_alice_db: bool, two_bob_devices: boo
                     now_ms,
                 )?;
                 tx.put_account_meta(
+                    "did_doc_meta:did:web:ds.example",
+                    &serde_json::json!({"source": "strict-v1", "fetchedAtMs": chrono::Utc::now().timestamp_millis()}).to_string(),
+                    now_ms,
+                )?;
+                tx.put_account_meta(
                     &format!("authorized_device_keys:{alice_did}"),
                     &serde_json::to_string(&vec![AuthorizedPeerDeviceKey {
                         did: alice_did.clone(),
@@ -1222,6 +1326,7 @@ fn setup_push_unit_fixture(authorize_bob_in_alice_db: bool, two_bob_devices: boo
                     .unwrap(),
                     now_ms,
                 )?;
+                seed_verified_directory_marker(tx, alice_did.as_ref())?;
                 if authorize_bob_in_alice_db {
                     let mut keys = vec![AuthorizedPeerDeviceKey {
                         did: bob_did.clone(),
@@ -1240,6 +1345,7 @@ fn setup_push_unit_fixture(authorize_bob_in_alice_db: bool, two_bob_devices: boo
                         &serde_json::to_string(&keys).unwrap(),
                         now_ms,
                     )?;
+                    seed_verified_directory_marker(tx, bob_did.as_ref())?;
                 }
                 tx.upsert_conversation(&ConversationRow {
                     conversation_id: conversation_id.clone(),
@@ -1281,9 +1387,10 @@ fn setup_push_unit_fixture(authorize_bob_in_alice_db: bool, two_bob_devices: boo
         .write_tx(|tx| {
             let provider =
                 OpenMlsKvProvider::new(OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn())))?;
-            let MlsMessageBodyIn::Welcome(welcome) = MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
-                .unwrap()
-                .extract()
+            let MlsMessageBodyIn::Welcome(welcome) =
+                MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
+                    .unwrap()
+                    .extract()
             else {
                 panic!("expected welcome");
             };
@@ -1350,21 +1457,25 @@ fn encrypt_bob_push_app_msg(
                 MlsGroup::load(provider.storage(), &GroupId::from_slice(&fixture.group_id))
                     .unwrap()
                     .unwrap();
-            let cid_b64 =
-                STANDARD.encode(uuid::Uuid::parse_str(&fixture.conversation_id).unwrap().as_bytes());
+            let cid_b64 = STANDARD.encode(
+                uuid::Uuid::parse_str(&fixture.conversation_id)
+                    .unwrap()
+                    .as_bytes(),
+            );
             let mid_b64 = STANDARD.encode(uuid::Uuid::parse_str(message_id).unwrap().as_bytes());
             let mut prior = push_coords(&group, &provider, &fixture.conversation_id, 7);
             prior["conversationId"] = json!(cid_b64);
-            let aad = crate::orchestrator::canonical_transport::canonical_application_aad_bytes(&json!({
-                "protocolVersion": "1",
-                "conversationId": cid_b64,
-                "generation": 0,
-                "messageId": mid_b64,
-                "prior": prior,
-                "archiveCommitment": { "$bytes": STANDARD.encode(commitment) },
-                "originalSenderAttestation": attestation.to_aad_json(),
-            }))
-            .unwrap();
+            let aad =
+                crate::orchestrator::canonical_transport::canonical_application_aad_bytes(&json!({
+                    "protocolVersion": "1",
+                    "conversationId": cid_b64,
+                    "generation": 0,
+                    "messageId": mid_b64,
+                    "prior": prior,
+                    "archiveCommitment": { "$bytes": STANDARD.encode(commitment) },
+                    "originalSenderAttestation": attestation.to_aad_json(),
+                }))
+                .unwrap();
             let inner = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
                 frame_nonce,
                 canonical_payload_bytes: payload_json.as_bytes().to_vec(),
@@ -1421,10 +1532,31 @@ fn push_application_receipt_and_commit_control_verification_guards() {
             // Valid non-empty and empty entry.sender_did both verify.
             let (_, _, s_did, s_dev) =
                 verify_push_application_receipt_for_test(tx, &base_entry, &convo)?;
-            assert_eq!((s_did.as_str(), s_dev.as_str()), (fixture.bob_did.as_str(), BOB_DEV_1));
+            assert_eq!(
+                (s_did.as_str(), s_dev.as_str()),
+                (fixture.bob_did.as_str(), BOB_DEV_1)
+            );
             let mut empty_sender = base_entry.clone();
             empty_sender.sender_did.clear();
             assert!(verify_push_application_receipt_for_test(tx, &empty_sender, &convo).is_ok());
+
+            let meta_key = "did_doc_meta:did:web:ds.example";
+            let fresh = tx.get_account_meta(meta_key)?.unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            for invalid in [
+                None,
+                Some(json!({"source":"unverified","fetchedAtMs":now})),
+                Some(json!({"source":"strict-v1","fetchedAtMs":now - 8 * 86_400_000})),
+                Some(json!({"source":"strict-v1","fetchedAtMs":now + 86_400_000})),
+            ] {
+                if let Some(meta) = invalid {
+                    tx.put_account_meta(meta_key, &meta.to_string(), now)?;
+                } else {
+                    tx.delete_account_meta(meta_key)?;
+                }
+                assert!(verify_push_application_receipt_for_test(tx, &base_entry, &convo).is_err());
+            }
+            tx.put_account_meta(meta_key, &fresh, now)?;
 
             // Wrong conversation generation -> Err.
             let mut wrong_gen = convo.clone();
@@ -1452,9 +1584,19 @@ fn push_application_receipt_and_commit_control_verification_guards() {
                     .unwrap()
                     .unwrap();
             let prior = push_coords(&group, &provider, &fixture.conversation_id, 7);
-            set_commit_aad(&mut group, &provider, &fixture.conversation_id, transition_id, 7);
+            set_commit_aad(
+                &mut group,
+                &provider,
+                &fixture.conversation_id,
+                transition_id,
+                7,
+            );
             let bundle = group
-                .self_update(&provider, &fixture.bob_signer_1, LeafNodeParameters::default())
+                .self_update(
+                    &provider,
+                    &fixture.bob_signer_1,
+                    LeafNodeParameters::default(),
+                )
                 .unwrap();
             group.merge_pending_commit(&provider).unwrap();
             let next = push_coords(&group, &provider, &fixture.conversation_id, 8);
@@ -1609,13 +1751,26 @@ fn push_application_receipt_and_commit_control_verification_guards() {
             let convo = tx.get_conversation(&fixture.conversation_id)?.unwrap();
             let provider =
                 OpenMlsKvProvider::new(OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn())))?;
-            let group =
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&fixture.group_id))
-                    .unwrap()
-                    .unwrap();
+            let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&fixture.group_id))
+                .unwrap()
+                .unwrap();
 
             // Valid Bob#dev-1 Commit control verifies with actor_is_own == false.
             let valid_entry = sign_commit_entry(&|_| {}, &fixture.bob_ed_key_1);
+            let meta_key = "did_doc_meta:did:web:ds.example";
+            let fresh = tx.get_account_meta(meta_key)?.unwrap();
+            tx.delete_account_meta(meta_key)?;
+            assert!(verify_push_commit_control_for_test(
+                tx,
+                &valid_entry,
+                &convo,
+                &group,
+                &provider,
+                Some(&fixture.alice_did),
+                &auth_map,
+            )
+            .is_err());
+            tx.put_account_meta(meta_key, &fresh, chrono::Utc::now().timestamp_millis())?;
             let (kind, ver_body, ver_next, actor_is_own) = verify_push_commit_control_for_test(
                 tx,
                 &valid_entry,
@@ -1760,9 +1915,10 @@ fn push_application_receipt_and_commit_control_verification_guards() {
                 kv_batch,
                 removed_participant_did: None,
             };
-            let clone_commit_pending = |p: &chat_wire::PendingCommitTransition| -> chat_wire::PendingCommitTransition {
-                serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap()
-            };
+            let clone_commit_pending =
+                |p: &chat_wire::PendingCommitTransition| -> chat_wire::PendingCommitTransition {
+                    serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap()
+                };
             let own_entry = FetchedPushEntry {
                 entry_id: own_tid.into(),
                 seq: 2,
@@ -1921,7 +2077,6 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
 
     struct LivePushTransport {
         bundle: PushFetchBundle,
-        bob_key: AuthorizedPeerDeviceKey,
         fail_with: Option<String>,
     }
     impl PushFetchTransport for LivePushTransport {
@@ -1938,50 +2093,19 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
         }
         fn get_authorized_device_keys(
             &self,
-            did: String,
+            _: String,
             _: Option<String>,
         ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
-            if did == self.bob_key.did {
-                Ok(vec![self.bob_key.clone()])
-            } else {
-                Ok(Vec::new())
-            }
+            panic!("push authorization must use the repository-proven directory")
         }
     }
 
-    let fixture = setup_push_unit_fixture(false, false);
+    let fixture = setup_push_unit_fixture(true, false);
     let inline_mid = "b0b00000-0000-4000-8000-000000000010";
     let live_mid = "b0b00000-0000-4000-8000-000000000011";
     let (inline_ct, _) = encrypt_bob_push_app_msg(&fixture, inline_mid, "Inline preview text");
     let (live_ct, live_commitment) =
         encrypt_bob_push_app_msg(&fixture, live_mid, "Verified live push text");
-
-    // Seed Bob's key ONLY after testing `get_authorized_device_keys` caching:
-    // First seed Bob's key for offline inline preview, then clear it before live fetch so
-    // `get_authorized_device_keys` is exercised on both Bob (non-empty) and an unknown DID (empty).
-    {
-        let alice_db = MlsAccountDb::open_native(
-            &fixture.alice_db_path,
-            &fixture.alice_db_key,
-            OpenMode::App,
-        )
-        .unwrap();
-        alice_db
-            .write_tx(|tx| {
-                tx.put_account_meta(
-                    &format!("authorized_device_keys:{}", fixture.bob_did),
-                    &serde_json::to_string(&vec![AuthorizedPeerDeviceKey {
-                        did: fixture.bob_did.clone(),
-                        device_id: BOB_DEV_1.into(),
-                        signature_public_key: fixture.bob_signer_1.public().to_vec(),
-                    }])
-                    .unwrap(),
-                    1_700_000_000_000,
-                )
-            })
-            .unwrap();
-        let _ = alice_db.prepare_for_background();
-    }
 
     let keystore = Arc::new(SimplePushKeystore {
         hash: fixture.alice_hash.clone(),
@@ -2105,11 +2229,22 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
     //    `preview_only` flips to `true` and `get_authorized_device_keys` MUST NOT be called.
     struct FailIfKeysQueried;
     impl PushFetchTransport for FailIfKeysQueried {
-        fn fetch_missing_entries(&self, _: String, _: i64, _: String) -> Result<PushFetchBundle, MLSError> {
+        fn fetch_missing_entries(
+            &self,
+            _: String,
+            _: i64,
+            _: String,
+        ) -> Result<PushFetchBundle, MLSError> {
             Err(MLSError::Internal("offline".into()))
         }
-        fn get_authorized_device_keys(&self, _: String, _: Option<String>) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
-            Err(MLSError::Internal("must not query keys during preview_only fallback".into()))
+        fn get_authorized_device_keys(
+            &self,
+            _: String,
+            _: Option<String>,
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+            Err(MLSError::Internal(
+                "must not query keys during preview_only fallback".into(),
+            ))
         }
     }
     let fallback_inline = process_push_notification(
@@ -2122,24 +2257,6 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
     .unwrap();
     assert!(!fallback_inline.receipt_verified);
     assert_eq!(fallback_inline.body, "Inline preview text");
-
-    // Clear Bob's cached authorized_device_keys in Alice's DB so `get_authorized_device_keys`
-    // is invoked for `fixture.bob_did` (returns key -> cached) AND `"did:plc:unknownuserccccccccccccc"`
-    // (returns empty -> NOT cached!).
-    {
-        let alice_db = MlsAccountDb::open_native(
-            &fixture.alice_db_path,
-            &fixture.alice_db_key,
-            OpenMode::App,
-        )
-        .unwrap();
-        alice_db
-            .write_tx(|tx| {
-                tx.delete_account_meta(&format!("authorized_device_keys:{}", fixture.bob_did))
-            })
-            .unwrap();
-        let _ = alice_db.prepare_for_background();
-    }
 
     let live_entry_id = "f3333333-4444-4555-8666-777777777777";
     let live_receipt = sign_i13_receipt_json(
@@ -2170,9 +2287,7 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
                     signed_request: None,
                     sequencer_receipt: Some(serde_json::to_vec(&live_receipt).unwrap()),
                 },
-                // Include a second entry naming `unknown_did` (with higher seq that stops/ignores
-                // or pre-fetches keys before write_tx) so `get_authorized_device_keys(unknown_did)`
-                // returns `vec![]` and we verify empty keys are NOT written to `account_meta`!
+                // An unrecognized sender hint on a duplicate entry does not seed its directory.
                 FetchedPushEntry {
                     entry_id: "f4444444-4444-4555-8666-777777777777".into(),
                     seq: 2, // duplicate seq <= current_convo.last_seq after first entry advances last_seq to 2!
@@ -2186,11 +2301,6 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
             ],
             metadata_snapshot: None,
             authorized_device_keys: Vec::new(),
-        },
-        bob_key: AuthorizedPeerDeviceKey {
-            did: fixture.bob_did.clone(),
-            device_id: BOB_DEV_1.into(),
-            signature_public_key: fixture.bob_signer_1.public().to_vec(),
         },
         fail_with: None,
     });
@@ -2210,10 +2320,8 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
     let darwin_token = {
         use std::ffi::CString;
         extern "C" {
-            fn notify_register_check(
-                name: *const std::os::raw::c_char,
-                out_token: *mut i32,
-            ) -> u32;
+            fn notify_register_check(name: *const std::os::raw::c_char, out_token: *mut i32)
+                -> u32;
             fn notify_check(token: i32, check: *mut i32) -> u32;
         }
         let c_name = CString::new(crate::push::DARWIN_NSE_DID_COMMIT_NOTIFICATION).unwrap();

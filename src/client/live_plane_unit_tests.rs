@@ -98,6 +98,7 @@ struct PlaneMockState {
     authority_mls_keys: BTreeMap<String, P256SigningKey>,
     authority_dr_keys: BTreeMap<String, P256SigningKey>,
     pds_raw_records: BTreeMap<String, Vec<Value>>,
+    revocations: Vec<Value>,
     exact_get: HashMap<String, VecDeque<Result<PlatformHttpResponse, MLSError>>>,
     route_handlers: Vec<(String, RouteHandler)>,
     seen_urls: Vec<String>,
@@ -271,7 +272,7 @@ impl PlatformTransport for PlaneMockTransport {
                 .url
                 .contains("collection=blue.catbird.chat.deviceRevocation")
         {
-            return http_json(200, &json!({ "records": [] }));
+            return http_json(200, &json!({ "records": st.revocations }));
         }
 
         if req.url.contains("/xrpc/com.atproto.repo.listRecords")
@@ -316,35 +317,39 @@ fn register_pds_device(st: &mut PlaneMockState, did: &str, dev_id: &str, pub_key
         "credentialDid": format!("{did}#{dev_id}"),
         "createdAt": "2026-11-14T00:00:00.000Z",
     });
-    #[allow(unused_mut)]
-    let mut record = json!({
+    let record = json!({
         "uri": format!("at://{did}/blue.catbird.chat.device/{dev_id}"),
         "value": value,
     });
-    #[cfg(feature = "labyrinth")]
-    {
-        let secret = plc_atproto_secret(did);
-        let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-            &secret,
-            format!("{did}#atproto"),
-        );
-        let (record_cid, record_cbor) =
-            crate::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(&record["value"])
-                .unwrap();
-        let (_, car_bytes) = crate::labyrinth::repo_proof::build_repo_proof_car_v1(
-            did,
-            "3lb2zzzzzzzzz",
-            &[(format!("blue.catbird.chat.device/{dev_id}"), record_cbor)],
-            &signing_key,
-        )
-        .unwrap();
-        record["cid"] = json!(record_cid.to_string());
-        record["proof"] = json!(STANDARD.encode(car_bytes));
+    let records = st.pds_raw_records.entry(did.to_string()).or_default();
+    records.push(record);
+    sign_directory_rows(did, records, &[]);
+}
+
+fn sign_directory_rows(did: &str, records: &mut [Value], other: &[(String, Vec<u8>)]) {
+    let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+        &plc_atproto_secret(did),
+        format!("{did}#atproto"),
+    );
+    let mut entries = other.to_vec();
+    for record in records.iter_mut() {
+        let (cid, bytes) =
+            crate::repo_proof::encode_atproto_json_record_dagcbor(&record["value"]).unwrap();
+        record["cid"] = json!(cid.to_string());
+        let path = record["uri"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&format!("at://{did}/"))
+            .unwrap();
+        entries.push((path.to_owned(), bytes));
     }
-    st.pds_raw_records
-        .entry(did.to_string())
-        .or_default()
-        .push(record);
+    let (_, proof) =
+        crate::repo_proof::build_repo_proof_car_v1(did, "3lb2zzzzzzzzz", &entries, &signing_key)
+            .unwrap();
+    let encoded = STANDARD.encode(proof);
+    for record in records {
+        record["proof"] = json!(encoded);
+    }
 }
 
 fn new_plane_client_with_cfg(
@@ -391,6 +396,97 @@ fn new_plane_client(
     transport: Arc<PlaneMockTransport>,
 ) -> (tempfile::TempDir, Arc<CatbirdMlsClient>, SignatureKeyPair) {
     new_plane_client_with_cfg(did, dev_id, DS_URL, SEQUENCER_DID, transport)
+}
+
+#[test]
+fn directory_refresh_requires_signed_sibling_keys_and_remembers_revocations() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let sibling = DEV_B1;
+    let revocation: Value = serde_json::from_slice(
+        &chat_wire::build_pds_device_revocation_create_record_body_at(
+            ALICE_DID,
+            DEV_A1,
+            sibling,
+            "2026-11-14T01:00:00.000Z",
+            &signer,
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let (cid, bytes) =
+        crate::repo_proof::encode_atproto_json_record_dagcbor(&revocation["record"]).unwrap();
+    let path = format!("blue.catbird.chat.deviceRevocation/{sibling}");
+    let signed_devices = {
+        let mut state = state.lock().unwrap();
+        register_pds_device(&mut state, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut state, ALICE_DID, sibling, &[17; 32]);
+        state.pds_raw_records[ALICE_DID].clone()
+    };
+    let lookup = || client.fetch_and_cache_authorized_pds_device_keys(ALICE_DID);
+    assert_eq!(lookup().unwrap().len(), 2);
+    state
+        .lock()
+        .unwrap()
+        .pds_raw_records
+        .get_mut(ALICE_DID)
+        .unwrap()[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("proof");
+    assert!(
+        lookup().is_err(),
+        "unsigned sibling record cannot authorize a key"
+    );
+    {
+        let mut state = state.lock().unwrap();
+        let rows = state.pds_raw_records.get_mut(ALICE_DID).unwrap();
+        *rows = signed_devices.clone();
+        sign_directory_rows(ALICE_DID, rows, &[(path.clone(), bytes)]);
+    }
+    assert!(
+        lookup().is_err(),
+        "signed inventory must match the returned revocations"
+    );
+    state.lock().unwrap().revocations.push(json!({
+        "uri": format!("at://{ALICE_DID}/{path}"),
+        "cid": cid.to_string(),
+        "value": revocation["record"],
+    }));
+    assert_eq!(
+        lookup()
+            .unwrap()
+            .iter()
+            .map(|k| k.device_id.as_str())
+            .collect::<Vec<_>>(),
+        [DEV_A1]
+    );
+    {
+        let mut state = state.lock().unwrap();
+        state.revocations.clear();
+        state
+            .pds_raw_records
+            .insert(ALICE_DID.to_owned(), signed_devices);
+    }
+    // The cut-off follows the retired key, even if the signed directory reuses its bytes
+    // under another device ID.
+    register_pds_device(&mut state.lock().unwrap(), ALICE_DID, DEV_C1, &[17; 32]);
+    let refreshed = lookup().unwrap();
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].device_id, DEV_A1);
+    let cache = client
+        .db
+        .read_tx(|tx| {
+            Ok((
+                tx.get_account_meta(&format!("authorized_device_keys:{ALICE_DID}"))?
+                    .unwrap(),
+                tx.get_account_meta(&verified_device_directory_key(ALICE_DID))?
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(cache.1, verified_device_directory_digest(&cache.0));
 }
 
 fn sign_control_receipt(
@@ -1868,7 +1964,7 @@ fn live_plane_group_creation_journal_presence_and_entry_proof_boundaries() {
         .pending_group_creation_entry_proof(&pending, &base_verified)
         .is_err());
 
-    // Second: PDS holds [DEV_B1 with wrong key, DEV_B1 with bob_signer's key] -> must find #2 and return Foreign!
+    // Second: two distinct enrolled devices. Only DEV_B1 signs the foreign creation.
     // (Simultaneously kills #43, #44, #46, #47, #48, #49, #51, #53, #55, #57, #59!)
     {
         let mut st = state.lock().unwrap();
@@ -1876,7 +1972,7 @@ fn live_plane_group_creation_journal_presence_and_entry_proof_boundaries() {
         register_pds_device(
             &mut st,
             BOB_DID,
-            DEV_B1,
+            DEV_C1,
             wrong_key.verifying_key().as_bytes(),
         );
         register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());

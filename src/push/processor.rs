@@ -6,7 +6,7 @@
 //! - `I4` (`F-02`): Every `ApplicationMessage` sender leaf and every NSE-applied Commit must match
 //!   a DID-rooted authorized ATProto device signature key before persisting. Unverified controls
 //!   remain for foreground sync.
-//! - `I6`: All network fetches (`fetch_missing_entries`, `get_authorized_device_keys`) execute
+//! - `I6`: All network fetches (`fetch_missing_entries`) execute
 //!   strictly **outside** `BEGIN IMMEDIATE`.
 //! - `I7`: `MlsAccountDb::write_tx` reconciles `PRAGMA data_version` inside `BEGIN IMMEDIATE`.
 //! - `I10`: Never refreshes OAuth; if `fetch_required`/gap needs network and cached `chat-dpop`
@@ -15,7 +15,7 @@
 //! - `I12`: Rejects inline ciphertext payloads exceeding `INLINE_CIPHERTEXT_MAX_BYTES` (`2200` B).
 //! - `I13`: Verifies `PrivateMessageAadEnvelope` `archive_commitment` in constant time when present.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ use crate::keychain::KeychainAccess;
 use crate::metadata::{decrypt_metadata_snapshot, derive_metadata_key_from_group};
 use crate::storage::{
     ConversationRow, GroupMetadataRow, KvWriteBatch, KvWriteOverlay, MessageRow, MlsAccountDb,
-    OpenMlsKvStorage, OpenMode, RusqliteKvBackend, SqlTx,
+    OpenMlsKvStorage, OpenMode, RusqliteKvBackend, SqlReadTx, SqlTx,
 };
 
 use super::{
@@ -108,6 +108,7 @@ pub struct FetchedMetadataSnapshot {
 pub struct PushFetchBundle {
     pub entries: Vec<FetchedPushEntry>,
     pub metadata_snapshot: Option<FetchedMetadataSnapshot>,
+    /// Legacy transport hints. Device authorization uses repository-proven directory rows.
     pub authorized_device_keys: Vec<AuthorizedPeerDeviceKey>,
 }
 
@@ -157,7 +158,7 @@ pub trait PushFetchTransport: Send + Sync {
         chat_dpop_token: String,
     ) -> Result<PushFetchBundle, MLSError>;
 
-    /// Fetch DID-rooted authorized ATProto chat device keys for `did` (`I4` / `F-02`).
+    /// Legacy callback retained for host compatibility. The foreground SDK verifies repository proofs.
     fn get_authorized_device_keys(
         &self,
         did: String,
@@ -184,6 +185,7 @@ impl KeychainAccess for PushKeychainAdapter {
     }
 }
 
+#[cfg(test)]
 fn unix_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -316,28 +318,81 @@ fn authenticated_application_message_id(
     ))
 }
 
+pub(crate) trait DeviceKeyAuthorization {
+    fn authorizes(
+        &self,
+        did: &str,
+        device_id: &str,
+        signature_key: &[u8],
+    ) -> Result<bool, MLSError>;
+}
+
+impl DeviceKeyAuthorization for HashMap<String, Vec<AuthorizedPeerDeviceKey>> {
+    fn authorizes(
+        &self,
+        did: &str,
+        device_id: &str,
+        signature_key: &[u8],
+    ) -> Result<bool, MLSError> {
+        let Some(keys) = self.get(did) else {
+            return Err(MLSError::insufficient_permissions(format!(
+                "I4/F-02: no verified ATProto device keys found for sender DID `{did}`"
+            )));
+        };
+        Ok(keys.iter().any(|key| {
+            key.did == did
+                && key.signature_public_key == signature_key
+                && (device_id.is_empty() || key.device_id.is_empty() || key.device_id == device_id)
+        }))
+    }
+}
+
+/// Read only the exact sender's directory inside the transaction that applies the MLS entry.
+/// Only the foreground repository verifier can establish the digest for this row.
+impl DeviceKeyAuthorization for SqlTx<'_> {
+    fn authorizes(
+        &self,
+        did: &str,
+        device_id: &str,
+        signature_key: &[u8],
+    ) -> Result<bool, MLSError> {
+        let Some(raw) = self.get_account_meta(&format!("authorized_device_keys:{did}"))? else {
+            return Ok(false);
+        };
+        let proof = self.get_account_meta(&crate::client::verified_device_directory_key(did))?;
+        if device_id.is_empty()
+            || proof != Some(crate::client::verified_device_directory_digest(&raw))
+        {
+            return Ok(false);
+        }
+        let keys: Vec<AuthorizedPeerDeviceKey> = serde_json::from_str(&raw)?;
+        let matches = keys.iter().any(|key| {
+            key.did == did
+                && key.device_id == device_id
+                && key.signature_public_key == signature_key
+        });
+        let revoked_device =
+            crate::client::deletion_authority::verified_device_revocation_key(did, device_id);
+        let retired_key = format!(
+            "native.verified_archive_key_cutoff:{did}:{}",
+            hex::encode(signature_key)
+        );
+        Ok(matches
+            && self.get_account_meta(&revoked_device)?.is_none()
+            && self.get_account_meta(&retired_key)?.is_none())
+    }
+}
+
 pub(crate) fn verify_leaf_binding_i4(
     identity_bytes: &[u8],
     signature_key: &[u8],
     owner_did: Option<&str>,
-    authorized_map: &HashMap<String, Vec<AuthorizedPeerDeviceKey>>,
+    authorized_map: &impl DeviceKeyAuthorization,
 ) -> Result<(String, String), MLSError> {
     let (root_did, device_id) = root_did_from_credential_bytes(identity_bytes)?;
     let _ = owner_did;
 
-    let Some(keys_for_did) = authorized_map.get(&root_did) else {
-        return Err(MLSError::insufficient_permissions(format!(
-            "I4/F-02: no verified ATProto device keys found for sender DID `{root_did}`"
-        )));
-    };
-
-    let matched = keys_for_did.iter().any(|k| {
-        k.did == root_did
-            && k.signature_public_key.as_slice() == signature_key
-            && (device_id.is_empty() || k.device_id.is_empty() || k.device_id == device_id)
-    });
-
-    if !matched {
+    if !authorized_map.authorizes(&root_did, &device_id, signature_key)? {
         return Err(MLSError::insufficient_permissions(format!(
             "I4/F-02: unverified MLS leaf signature key for `{root_did}#{device_id}`"
         )));
@@ -350,7 +405,7 @@ pub(crate) fn verify_staged_commit_i4(
     sender: &Sender,
     staged: &StagedCommit,
     owner_did: Option<&str>,
-    authorized_map: &HashMap<String, Vec<AuthorizedPeerDeviceKey>>,
+    authorized_map: &impl DeviceKeyAuthorization,
 ) -> Result<(), MLSError> {
     if let Sender::Member(leaf_idx) = sender {
         let sender_member = group
@@ -431,6 +486,7 @@ struct VerifiedPushCommit {
     body: Value,
     next: Value,
     actor_is_own: bool,
+    sequenced_at_ms: i64,
 }
 
 const FOREGROUND_SYNC_REQUIRED: &str = "NseForegroundSyncRequired";
@@ -446,10 +502,24 @@ struct VerifiedPushApplicationReceipt {
     sender_device_id: String,
 }
 
+fn cached_receipt_key(
+    tx: &SqlTx<'_>,
+    sequencer_did: &str,
+    receipt: &Value,
+    now_ms: i64,
+) -> Result<Vec<u8>, MLSError> {
+    let kid = chat_wire::sequencer_receipt_kid(sequencer_did, receipt)?;
+    let document =
+        crate::client::did_resolution::fresh_cached_did_document_in_tx(tx, sequencer_did, now_ms)?
+            .ok_or_else(foreground_sync_required)?;
+    chat_wire::decode_p256_sec1_from_did_doc(&document, sequencer_did, kid)
+}
+
 fn verify_push_application_receipt(
     tx: &SqlTx<'_>,
     entry: &FetchedPushEntry,
     conversation: &ConversationRow,
+    now_ms: i64,
 ) -> Result<VerifiedPushApplicationReceipt, MLSError> {
     let receipt: Value =
         serde_json::from_slice(entry.sequencer_receipt.as_deref().ok_or_else(|| {
@@ -458,15 +528,7 @@ fn verify_push_application_receipt(
         .map_err(|error| {
             MLSError::Cryptography(format!("push application sequencerReceipt JSON: {error}"))
         })?;
-    let kid = chat_wire::sequencer_receipt_kid(&conversation.sequencer_did, &receipt)?;
-    let did_document = tx
-        .get_account_meta(&format!("did_doc:{}", conversation.sequencer_did))?
-        .ok_or_else(|| MLSError::Cryptography("push sequencer key is not stored locally".into()))?;
-    let key = chat_wire::decode_p256_sec1_from_did_doc(
-        did_document.as_bytes(),
-        &conversation.sequencer_did,
-        kid,
-    )?;
+    let key = cached_receipt_key(tx, &conversation.sequencer_did, &receipt, now_ms)?;
     let verified = chat_wire::verify_pruned_application_receipt(
         &receipt,
         &key,
@@ -523,7 +585,8 @@ fn verify_push_commit_control<P: OpenMlsProvider>(
     group: &MlsGroup,
     provider: &P,
     owner_did: Option<&str>,
-    authorized_keys: &HashMap<String, Vec<AuthorizedPeerDeviceKey>>,
+    authorized_keys: &impl DeviceKeyAuthorization,
+    now_ms: i64,
 ) -> Result<VerifiedPushCommit, MLSError> {
     let signed_request: Value = serde_json::from_slice(
         entry
@@ -621,15 +684,7 @@ fn verify_push_commit_control<P: OpenMlsProvider>(
             MLSError::Cryptography("push control missing sequencerReceipt".into())
         })?)
         .map_err(|e| MLSError::Cryptography(format!("push control sequencerReceipt JSON: {e}")))?;
-    let kid = chat_wire::sequencer_receipt_kid(&conversation.sequencer_did, &receipt)?;
-    let did_document = tx
-        .get_account_meta(&format!("did_doc:{}", conversation.sequencer_did))?
-        .ok_or_else(|| MLSError::Cryptography("push sequencer key is not stored locally".into()))?;
-    let receipt_key = chat_wire::decode_p256_sec1_from_did_doc(
-        did_document.as_bytes(),
-        &conversation.sequencer_did,
-        kid,
-    )?;
+    let receipt_key = cached_receipt_key(tx, &conversation.sequencer_did, &receipt, now_ms)?;
     verify_control_entry_receipt_with_key(
         &conversation.sequencer_did,
         &conversation.conversation_id,
@@ -646,7 +701,11 @@ fn verify_push_commit_control<P: OpenMlsProvider>(
         own.credential().serialized_content() == actor_member.credential.serialized_content()
             && own.signature_key().as_slice() == actor_member.signature_key.as_slice()
     });
+    let sequenced_at_ms = receipt["issuedAtMs"].as_i64().ok_or_else(|| {
+        MLSError::Cryptography("verified push control receipt has no issue time".into())
+    })?;
     Ok(VerifiedPushCommit {
+        sequenced_at_ms,
         kind,
         body,
         next,
@@ -663,7 +722,7 @@ fn stage_verified_push_commit(
     entry: &FetchedPushEntry,
     verified: &VerifiedPushCommit,
     owner_did: Option<&str>,
-    authorized_keys: &HashMap<String, Vec<AuthorizedPeerDeviceKey>>,
+    authorized_keys: &impl DeviceKeyAuthorization,
 ) -> Result<(KvWriteBatch, bool, u64), MLSError> {
     let overlay = KvWriteOverlay::new(RusqliteKvBackend(tx.conn()));
     let storage = OpenMlsKvStorage::with_keychain(&overlay, keychain);
@@ -722,6 +781,21 @@ fn stage_verified_push_commit(
             ),
         })?;
         chat_wire::require_coordinate_names_group(&verified.next, &group, &provider)?;
+        // The journal authenticates our earlier proposal. Recheck every device binding it
+        // installs against today's authorization before applying the journal to durable storage.
+        let prior_members: HashMap<_, _> = current_group.members().map(|m| (m.index, m)).collect();
+        for member in group.members() {
+            if !prior_members.get(&member.index).is_some_and(|old| {
+                old.credential == member.credential && old.signature_key == member.signature_key
+            }) {
+                verify_leaf_binding_i4(
+                    member.credential.serialized_content(),
+                    &member.signature_key,
+                    owner_did,
+                    authorized_keys,
+                )?;
+            }
+        }
         return Ok((pending.kv_batch, false, group.epoch().as_u64()));
     }
     let mut group = MlsGroup::load(
@@ -780,6 +854,16 @@ fn stage_verified_push_commit(
         owner_did,
         authorized_keys,
     )?;
+    chat_wire::peer_membership::verify_staged_membership(
+        tx,
+        &conversation.conversation_id,
+        verified.kind,
+        &verified.body,
+        &group,
+        &staged,
+        &provider,
+        verified.sequenced_at_ms,
+    )?;
     let removed_self = staged.self_removed();
     group
         .merge_staged_commit(&provider, *staged)
@@ -832,6 +916,105 @@ fn is_verified_sibling_sender(
         Some(own_id) => !own_id.eq_ignore_ascii_case(verified_device_id.trim()),
         None => true,
     }
+}
+
+fn sender_display_name(tx: &SqlReadTx<'_>, sender_did: &str) -> Result<Option<String>, MLSError> {
+    tx.conn()
+        .query_row(
+            "SELECT display_name FROM participant_profiles WHERE did = ?1",
+            [sender_did],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(|error| MLSError::Internal(format!("query sender profile: {error}")))
+}
+
+fn cached_push_preview(
+    tx: &SqlReadTx<'_>,
+    wake: &PushWakePayload,
+    supplied_message_id: Option<&str>,
+    group_title: Option<&str>,
+    owner_did: Option<&str>,
+    own_device_id: Option<&str>,
+    account_did_hash: &str,
+) -> Result<Option<NotificationPreview>, MLSError> {
+    let row: Option<(String, String, String, String, i64, i64)> = tx
+        .conn()
+        .query_row(
+            "SELECT message_id, sender_did, sender_device_id, plaintext_json, epoch, seq
+         FROM messages WHERE conversation_id = ?1 AND (seq = ?2 OR message_id = ?3)
+         ORDER BY (message_id = ?3) DESC, (seq = ?2) DESC LIMIT 1",
+            rusqlite::params![wake.conversation_id, wake.entry_seq, supplied_message_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| MLSError::Internal(format!("query cached push message: {error}")))?;
+    let Some((message_id, sender_did, device, plaintext, epoch, seq)) = row else {
+        return Ok(None);
+    };
+    if seq != wake.entry_seq {
+        return Err(MLSError::Cryptography(
+            "push wake seq differs from the cached message".into(),
+        ));
+    }
+    if supplied_message_id.is_some_and(|supplied| supplied != message_id) {
+        return Err(MLSError::Cryptography(
+            "push wake messageId differs from authenticated MLS AAD".into(),
+        ));
+    }
+    if supplied_message_id.is_none() {
+        let ambiguous: bool = tx.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = ?1 AND seq = ?2 AND message_id != ?3)",
+            rusqlite::params![wake.conversation_id, seq, message_id],
+            |row| row.get(0),
+        ).map_err(|e| MLSError::Internal(format!("check cached push identities: {e}")))?;
+        if ambiguous {
+            return Ok(Some(build_generic_fallback_preview(
+                wake,
+                group_title.map(str::to_owned),
+            )));
+        }
+    }
+    let (body, _) = parse_canonical_message_body(plaintext.as_bytes())?;
+    Ok(Some(NotificationPreview {
+        receipt_verified: has_persisted_verified_receipt(
+            tx.conn(),
+            &wake.conversation_id,
+            &message_id,
+            seq,
+            &sender_did,
+            &device,
+            &plaintext,
+        )?,
+        is_own_sibling_sender: is_verified_sibling_sender(
+            owner_did,
+            own_device_id,
+            account_did_hash,
+            &sender_did,
+            &device,
+        ),
+        sender_display_name: sender_display_name(tx, &sender_did)?,
+        sender_did,
+        message_id,
+        conversation_id: wake.conversation_id.clone(),
+        group_title: group_title.map(str::to_owned),
+        body,
+        epoch,
+        seq,
+        from_cache: true,
+        fallback_generic: false,
+        darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
+    }))
 }
 
 fn build_generic_fallback_preview(
@@ -938,9 +1121,6 @@ pub fn process_push_notification_with_hooks(
         cached_title: Option<String>,
         owner_did: Option<String>,
         own_device_id: Option<String>,
-        authorized_keys: HashMap<String, Vec<AuthorizedPeerDeviceKey>>,
-        authorized_key_versions: HashMap<String, (String, i64)>,
-        sender_display_name: Option<String>,
     }
 
     let preflight = db.read_tx(|tx| {
@@ -953,139 +1133,21 @@ pub fn process_push_notification_with_hooks(
             .and_then(|m| m.title.clone())
             .or_else(|| convo.as_ref().and_then(|c| c.title.clone()));
 
-        let existing_msg: Option<(String, String, String, String, i64, i64)> = tx
-            .conn()
-            .query_row(
-                "SELECT message_id, sender_did, sender_device_id, plaintext_json, epoch, seq \
-                 FROM messages WHERE conversation_id = ?1 AND seq = ?2;",
-                rusqlite::params![wake.conversation_id, wake.entry_seq],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| MLSError::Internal(format!("query cached push message: {e}")))?;
-
-        if let (Some(supplied), Some((canonical, ..))) =
-            (supplied_message_id, existing_msg.as_ref())
-        {
-            if supplied != canonical.as_str() {
-                return Err(MLSError::Cryptography(
-                    "push wake messageId differs from authenticated MLS AAD".into(),
-                ));
-            }
-        }
-
-        if let Some((message_id, sender_did, sender_device_id, plaintext_json, epoch, seq)) =
-            existing_msg
-        {
-            let (body, _) = parse_canonical_message_body(plaintext_json.as_bytes())?;
-            let display_name: Option<String> = tx
-                .conn()
-                .query_row(
-                    "SELECT display_name FROM participant_profiles WHERE did = ?1;",
-                    [&sender_did],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| MLSError::Internal(format!("query sender profile: {e}")))?
-                .flatten();
-            let is_own_sibling_sender = is_verified_sibling_sender(
-                owner_did.as_deref(),
-                own_device_id.as_deref(),
-                account_did_hash,
-                &sender_did,
-                &sender_device_id,
-            );
-            let receipt_verified =
-                has_persisted_verified_receipt(tx.conn(), &wake.conversation_id, &message_id, seq)?;
-
-            return Ok(PreflightState {
-                cached_preview: Some(NotificationPreview {
-                    message_id,
-                    conversation_id: wake.conversation_id.clone(),
-                    sender_did,
-                    sender_display_name: display_name,
-                    group_title: cached_title,
-                    body,
-                    epoch,
-                    seq,
-                    from_cache: true,
-                    fallback_generic: false,
-                    receipt_verified,
-                    darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
-                    is_own_sibling_sender,
-                }),
-                convo: None,
-                cached_title: None,
-                owner_did,
-                own_device_id,
-                authorized_keys: HashMap::new(),
-                authorized_key_versions: HashMap::new(),
-                sender_display_name: None,
-            });
-        }
-
-        let mut authorized_keys = HashMap::new();
-        let mut authorized_key_versions = HashMap::new();
-        {
-            let mut stmt = tx
-                .conn()
-                .prepare(
-                    "SELECT key, value_json, updated_at_ms FROM account_meta \
-                     WHERE key LIKE 'authorized_device_keys:%';",
-                )
-                .map_err(|e| MLSError::Internal(format!("prepare authorized_device_keys: {e}")))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(|e| MLSError::Internal(format!("query authorized_device_keys: {e}")))?;
-            for row in rows {
-                let (k, v, updated_at_ms) = row.map_err(|e| MLSError::Internal(e.to_string()))?;
-                if let Some(did) = k.strip_prefix("authorized_device_keys:") {
-                    authorized_key_versions.insert(did.to_string(), (v.clone(), updated_at_ms));
-                    if let Ok(parsed) = serde_json::from_str::<Vec<AuthorizedPeerDeviceKey>>(&v) {
-                        authorized_keys.insert(did.to_string(), parsed);
-                    }
-                }
-            }
-        }
-
-        let sender_display_name = if let Some(ref s_did) = wake.sender_did {
-            tx.conn()
-                .query_row(
-                    "SELECT display_name FROM participant_profiles WHERE did = ?1;",
-                    [s_did],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| MLSError::Internal(format!("query sender display_name: {e}")))?
-                .flatten()
-        } else {
-            None
-        };
-
+        let cached_preview = cached_push_preview(
+            tx,
+            wake,
+            supplied_message_id,
+            cached_title.as_deref(),
+            owner_did.as_deref(),
+            own_device_id.as_deref(),
+            account_did_hash,
+        )?;
         Ok(PreflightState {
-            cached_preview: None,
+            cached_preview,
             convo,
             cached_title,
             owner_did,
             own_device_id,
-            authorized_keys,
-            authorized_key_versions,
-            sender_display_name,
         })
     })?;
 
@@ -1162,38 +1224,6 @@ pub fn process_push_notification_with_hooks(
         let _ = db.prepare_for_background();
         return Ok(build_generic_fallback_preview(wake, preflight.cached_title));
     };
-    let mut authorized_keys = preflight.authorized_keys;
-    let authorized_key_versions = preflight.authorized_key_versions;
-    let mut dirty_authorized_keys = HashSet::new();
-    for key in &fetch_bundle.authorized_device_keys {
-        dirty_authorized_keys.insert(key.did.clone());
-        authorized_keys
-            .entry(key.did.clone())
-            .or_default()
-            .push(key.clone());
-    }
-    if let Some((net, token)) = network.filter(|_| !preview_only) {
-        let mut candidate_dids: HashSet<String> = HashSet::new();
-        if let Some(sender) = &wake.sender_did {
-            candidate_dids.insert(sender.clone());
-        }
-        for entry in &fetch_bundle.entries {
-            if !entry.sender_did.is_empty() {
-                candidate_dids.insert(entry.sender_did.clone());
-            }
-        }
-        for did in candidate_dids {
-            if let std::collections::hash_map::Entry::Vacant(entry) = authorized_keys.entry(did) {
-                let fetched_keys =
-                    net.get_authorized_device_keys(entry.key().clone(), Some(token.clone()))?;
-                if !fetched_keys.is_empty() {
-                    dirty_authorized_keys.insert(entry.key().clone());
-                    entry.insert(fetched_keys);
-                }
-            }
-        }
-    }
-
     // -------------------------------------------------------------------------
     // Phase 3: Atomic BEGIN IMMEDIATE write transaction (I7, I4, I13).
     // -------------------------------------------------------------------------
@@ -1201,26 +1231,6 @@ pub fn process_push_notification_with_hooks(
     let preview_res = db.write_tx(|tx| {
         let result = (|| {
         // Re-check inside BEGIN IMMEDIATE in case the foreground app already inserted this message.
-        let concurrent_msg: Option<(String, String, String, String, i64, i64)> = tx
-            .conn()
-            .query_row(
-                "SELECT conversation_id, sender_did, sender_device_id, plaintext_json, epoch, seq FROM messages \
-                 WHERE message_id = ?1;",
-                [&wake.message_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| MLSError::Internal(format!("recheck message in write_tx: {e}")))?;
-
         let mut current_convo = tx
             .get_conversation(&wake.conversation_id)?
             .ok_or_else(|| MLSError::GroupNotFound {
@@ -1232,94 +1242,14 @@ pub fn process_push_notification_with_hooks(
             .and_then(|m| m.title)
             .or_else(|| current_convo.title.clone());
 
-        if let Some((
-            conversation_id,
-            sender_did,
-            sender_device_id,
-            plaintext_json,
-            epoch,
-            seq,
-        )) = concurrent_msg
-        {
-            // The wake's ids are unauthenticated: a cached row answers only the exact entry.
-            if conversation_id != wake.conversation_id || seq != wake.entry_seq {
-                return Err(MLSError::Cryptography(
-                    "push wake differs from the cached message's conversation or seq".into(),
-                ));
-            }
-            let (body, _) = parse_canonical_message_body(plaintext_json.as_bytes())?;
-            let is_own_sibling_sender = is_verified_sibling_sender(
-                preflight.owner_did.as_deref(),
-                preflight.own_device_id.as_deref(),
-                account_did_hash,
-                &sender_did,
-                &sender_device_id,
-            );
-            let receipt_verified = has_persisted_verified_receipt(
-                tx.conn(),
-                &wake.conversation_id,
-                &wake.message_id,
-                seq,
-            )?;
-            return Ok(NotificationPreview {
-                message_id: wake.message_id.clone(),
-                conversation_id: wake.conversation_id.clone(),
-                sender_did,
-                sender_display_name: preflight.sender_display_name.clone(),
-                group_title: resolved_title,
-                body,
-                epoch,
-                seq,
-                from_cache: true,
-                fallback_generic: false,
-                receipt_verified,
-                darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
-                is_own_sibling_sender,
-            });
+        if let Some(cached) = cached_push_preview(
+            tx, wake, supplied_message_id, resolved_title.as_deref(), preflight.owner_did.as_deref(),
+            preflight.own_device_id.as_deref(), account_did_hash,
+        )? {
+            return Ok(cached);
         }
 
         let now_ms = hooks.now_ms();
-
-        // Write only fetched rows, and only if the row still matches preflight. A foreground
-        // invalidation or replacement wins the race; the NSE must never resurrect its stale copy.
-        for did in &dirty_authorized_keys {
-            let Some(keys) = authorized_keys.get(did) else {
-                continue;
-            };
-            let json = serde_json::to_string(keys)
-                .map_err(|e| MLSError::Internal(format!("serialize authorized keys: {e}")))?;
-            let key = format!("authorized_device_keys:{did}");
-            match authorized_key_versions.get(did) {
-                Some((expected_json, expected_updated_at_ms)) => {
-                    tx.conn()
-                        .execute(
-                            "UPDATE account_meta SET value_json = ?1, updated_at_ms = ?2 \
-                             WHERE key = ?3 AND value_json = ?4 AND updated_at_ms = ?5",
-                            rusqlite::params![
-                                json,
-                                now_ms,
-                                key,
-                                expected_json,
-                                expected_updated_at_ms
-                            ],
-                        )
-                        .map_err(|e| {
-                            MLSError::Internal(format!("CAS authorized device keys: {e}"))
-                        })?;
-                }
-                None => {
-                    tx.conn()
-                        .execute(
-                            "INSERT OR IGNORE INTO account_meta(key, value_json, updated_at_ms) \
-                             VALUES(?1, ?2, ?3)",
-                            rusqlite::params![key, json, now_ms],
-                        )
-                        .map_err(|e| {
-                            MLSError::Internal(format!("insert authorized device keys: {e}"))
-                        })?;
-                }
-            }
-        }
 
         let storage = OpenMlsKvStorage::with_keychain(
             RusqliteKvBackend(tx.conn()),
@@ -1355,7 +1285,7 @@ pub fn process_push_notification_with_hooks(
                 crate::chat_v2::wire::APPLICATION_ENTRY_KIND,
             );
             let verified_application_receipt = if is_application && !preview_only {
-                match verify_push_application_receipt(tx, &entry, &current_convo) {
+                match verify_push_application_receipt(tx, &entry, &current_convo, now_ms) {
                     Ok(receipt) => Some(receipt),
                     Err(_) => return Err(foreground_sync_required()),
                 }
@@ -1370,7 +1300,8 @@ pub fn process_push_notification_with_hooks(
                     &group,
                     &provider,
                     preflight.owner_did.as_deref(),
-                    &authorized_keys,
+                    tx,
+                    now_ms,
                 ) {
                     Ok(verified) => verified,
                     Err(_) => {
@@ -1391,7 +1322,7 @@ pub fn process_push_notification_with_hooks(
                     &entry,
                     &verified,
                     preflight.owner_did.as_deref(),
-                    &authorized_keys,
+                    tx,
                 ) {
                     Ok(staged) => staged,
                     Err(_) => {
@@ -1532,12 +1463,13 @@ pub fn process_push_notification_with_hooks(
                         }
                     };
 
-                    let (verified_sender_did, verified_device_id) = verify_leaf_binding_i4(
-                        sender_member.credential.serialized_content(),
-                        &sender_member.signature_key,
-                        preflight.owner_did.as_deref(),
-                        &authorized_keys,
-                    )?;
+                    let (verified_sender_did, verified_device_id) = match verify_leaf_binding_i4(
+                        sender_member.credential.serialized_content(), &sender_member.signature_key,
+                        preflight.owner_did.as_deref(), tx,
+                    ) {
+                        Err(MLSError::InsufficientPermissions { .. }) => return Err(foreground_sync_required()),
+                        result => result?,
+                    };
 
                     if !entry.sender_did.is_empty() && entry.sender_did != verified_sender_did {
                         return Err(MLSError::insufficient_permissions(format!(
@@ -1773,8 +1705,8 @@ pub fn process_push_notification_with_hooks(
 
                     tx.conn()
                         .execute(
-                            "UPDATE messages SET archive_commitment = ?1 WHERE message_id = ?2;",
-                            rusqlite::params![commitment.as_slice(), message_id],
+                            "UPDATE messages SET archive_commitment = ?1 WHERE conversation_id = ?2 AND message_id = ?3;",
+                            rusqlite::params![commitment.as_slice(), wake.conversation_id, message_id],
                         )
                         .map_err(|e| {
                             MLSError::Internal(format!("persist archive_commitment: {e}"))
@@ -1917,8 +1849,8 @@ pub fn process_push_notification_with_hooks(
         Ok(NotificationPreview {
             message_id,
             conversation_id: wake.conversation_id.clone(),
+            sender_display_name: sender_display_name(tx, &sender_did)?,
             sender_did,
-            sender_display_name: preflight.sender_display_name.clone(),
             group_title: resolved_title,
             body,
             epoch: msg_epoch,
@@ -1961,6 +1893,9 @@ fn has_persisted_verified_receipt(
     conversation_id: &str,
     message_id: &str,
     seq: i64,
+    sender_did: &str,
+    device_id: &str,
+    plaintext: &str,
 ) -> Result<bool, MLSError> {
     let push_key = format!("push.verified_receipt:{conversation_id}:{message_id}");
     let has_push_marker: bool = conn
@@ -1983,48 +1918,52 @@ fn has_persisted_verified_receipt(
         )
         .optional()
         .map_err(|e| MLSError::Internal(format!("query native.message receipt: {e}")))?;
-    if let Some(bytes) = native_bytes {
-        if serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| v["sequencer_receipt_json"].as_str().map(|s| !s.is_empty()))
-            == Some(true)
+    let matches_message = |bytes: &[u8]| -> Option<bool> {
+        let evidence: Value = serde_json::from_slice(bytes).ok()?;
+        if evidence["message_id"].as_str()? != message_id
+            || evidence["conversation_id"].as_str()? != conversation_id
         {
-            return Ok(true);
+            return Some(false);
         }
+        let receipt: chat_wire::StoredArchivedReceipt =
+            serde_json::from_str(evidence["sequencer_receipt_json"].as_str()?).ok()?;
+        let commitment: [u8; 32] = receipt.archive_commitment.try_into().ok()?;
+        let nonce: [u8; 32] = STANDARD
+            .decode(evidence["frame_nonce_b64"].as_str()?)
+            .ok()?
+            .try_into()
+            .ok()?;
+        let frame = evidence["labyrinth_frame_json"].as_str()?;
+        if evidence["plaintext_json"].as_str().unwrap_or(frame) != plaintext {
+            return Some(false);
+        }
+        let attestation = receipt.original_sender_attestation?;
+        Some(
+            receipt.conversation_id == conversation_id
+                && i64::try_from(receipt.seq).ok() == Some(seq)
+                && attestation.sender_did == sender_did
+                && attestation.sender_device_id == device_id
+                && labyrinth_protocol::receipt::compute_archive_commitment(
+                    &nonce,
+                    frame.as_bytes(),
+                ) == commitment
+                && attestation
+                    .verify(conversation_id, message_id, &commitment)
+                    .is_ok(),
+        )
+    };
+    if native_bytes.as_deref().and_then(matches_message) == Some(true) {
+        return Ok(true);
     }
 
-    if seq >= 1 {
-        let has_seq_rcpt: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sequencer_receipts WHERE conversation_id = ?1 AND seq = ?2);",
-                rusqlite::params![conversation_id, seq],
-                |row| row.get(0),
-            )
-            .map_err(|e| MLSError::Internal(format!("query sequencer_receipts: {e}")))?;
-        if has_seq_rcpt {
-            return Ok(true);
-        }
-
-        let queue_bytes: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT payload_bytes FROM labyrinth_queue WHERE conversation_id = ?1 AND seq = ?2 LIMIT 1;",
-                rusqlite::params![conversation_id, seq],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| MLSError::Internal(format!("query labyrinth_queue receipt: {e}")))?;
-        if let Some(bytes) = queue_bytes {
-            if serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| v["sequencer_receipt_json"].as_str().map(|s| !s.is_empty()))
-                == Some(true)
-            {
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(false)
+    // A sequence number is not an authenticated message identity. Historical sequencer
+    // rows and an unrelated queue item at the same sequence cannot qualify this preview.
+    let queue_bytes: Option<Vec<u8>> = conn.query_row(
+        "SELECT payload_bytes FROM labyrinth_queue WHERE conversation_id = ?1 AND item_id = ?2 AND seq = ?3",
+        rusqlite::params![conversation_id, message_id, seq],
+        |row| row.get(0),
+    ).optional().map_err(|e| MLSError::Internal(format!("query message archive receipt: {e}")))?;
+    Ok(queue_bytes.as_deref().and_then(matches_message) == Some(true))
 }
 
 #[cfg(test)]
@@ -2040,7 +1979,8 @@ pub(crate) mod test_exports {
         entry: &FetchedPushEntry,
         conversation: &ConversationRow,
     ) -> Result<(Value, Vec<u8>, String, String), MLSError> {
-        let verified = super::verify_push_application_receipt(tx, entry, conversation)?;
+        let verified =
+            super::verify_push_application_receipt(tx, entry, conversation, unix_now_ms())?;
         Ok((
             verified.receipt,
             verified.key,
@@ -2067,6 +2007,7 @@ pub(crate) mod test_exports {
             provider,
             owner_did,
             authorized_keys,
+            unix_now_ms(),
         )?;
         Ok((
             verified.kind,
@@ -2091,6 +2032,7 @@ pub(crate) mod test_exports {
         authorized_keys: &HashMap<String, Vec<AuthorizedPeerDeviceKey>>,
     ) -> Result<(KvWriteBatch, bool, u64), MLSError> {
         let verified = super::VerifiedPushCommit {
+            sequenced_at_ms: 0,
             kind,
             body,
             next,

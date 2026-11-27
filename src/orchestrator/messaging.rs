@@ -46,11 +46,6 @@ fn is_refusal(error: &OrchestratorError, code: &str) -> bool {
         .is_some_and(|value| value["error"].as_str() == Some(code))
 }
 
-/// Bound duplicate-proof reads so an attacker-controlled server ID cannot
-/// force an unbounded conversation-history allocation on the exceptional
-/// replay path. A matching row outside this recent window fails closed.
-const INBOUND_DEDUP_PROOF_LOOKBACK: u32 = 1_024;
-
 /// Validate a delivery-service cursor before following it during the bounded
 /// pre-send commit catch-up loop.
 ///
@@ -108,69 +103,22 @@ where
     C: CredentialStore + 'static,
     M: MlsCryptoContext + 'static,
 {
-    /// Prove that a globally indexed server message ID belongs to this stable
-    /// conversation. `message_exists` alone is insufficient because an
-    /// attacker-controlled DS can reuse an ID from another conversation.
+    /// Check the conversation's stored position, allowing both historical spellings
+    /// of a UUID. Live duplicate checks require an epoch or sequence as evidence.
     pub(crate) async fn durable_message_exists_in_conversation(
         &self,
         conversation_id: &str,
         message_id: &str,
+        require_live: bool,
     ) -> Result<bool> {
-        if self.storage().message_exists(message_id).await? {
-            let messages = self
+        let alternate = alternate_uuid_representation(message_id);
+        for id in std::iter::once(message_id).chain(alternate.as_deref()) {
+            if let Some((epoch, seq)) = self
                 .storage()
-                .get_messages(conversation_id, INBOUND_DEDUP_PROOF_LOOKBACK, None)
-                .await?;
-            if messages.iter().any(|message| message.id == message_id) {
-                return Ok(true);
-            }
-        }
-        if let Some(alternate_id) = alternate_uuid_representation(message_id) {
-            if self.storage().message_exists(&alternate_id).await? {
-                let messages = self
-                    .storage()
-                    .get_messages(conversation_id, INBOUND_DEDUP_PROOF_LOOKBACK, None)
-                    .await?;
-                if messages.iter().any(|message| message.id == alternate_id) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    /// Prove that an authenticated live MLS message (`epoch > 0 || sequence_number > 0`)
-    /// already exists for `message_id` in this conversation. Unverified restored
-    /// history placeholders (`epoch == 0 && sequence_number == 0`) must never
-    /// short-circuit live OpenMLS decryption.
-    async fn authenticated_durable_message_exists_in_conversation(
-        &self,
-        conversation_id: &str,
-        message_id: &str,
-    ) -> Result<bool> {
-        let is_authenticated = |m: &Message| m.epoch > 0 || m.sequence_number > 0;
-        if self.storage().message_exists(message_id).await? {
-            let messages = self
-                .storage()
-                .get_messages(conversation_id, INBOUND_DEDUP_PROOF_LOOKBACK, None)
-                .await?;
-            if messages
-                .iter()
-                .any(|message| message.id == message_id && is_authenticated(message))
+                .message_position_in_conversation(conversation_id, id)
+                .await?
             {
-                return Ok(true);
-            }
-        }
-        if let Some(alternate_id) = alternate_uuid_representation(message_id) {
-            if self.storage().message_exists(&alternate_id).await? {
-                let messages = self
-                    .storage()
-                    .get_messages(conversation_id, INBOUND_DEDUP_PROOF_LOOKBACK, None)
-                    .await?;
-                if messages
-                    .iter()
-                    .any(|message| message.id == alternate_id && is_authenticated(message))
-                {
+                if !require_live || epoch > 0 || seq > 0 {
                     return Ok(true);
                 }
             }
@@ -1015,13 +963,16 @@ where
         self.pending_messages()
             .lock()
             .await
-            .insert(message_id.clone());
+            .insert(super::storage::pending_send_key(
+                &resolved.conversation_id,
+                &message_id,
+            ));
 
         // Persist pending message for dedup across app restarts
         self.validate_send_actor(&actor).await?;
         if let Err(e) = self
             .storage()
-            .store_pending_message(conversation_id, &message_id)
+            .store_conversation_pending_message(&resolved.conversation_id, &message_id)
             .await
         {
             tracing::warn!(
@@ -1040,10 +991,13 @@ where
                 self.pending_messages()
                     .lock()
                     .await
-                    .insert(resp.message_id.clone());
+                    .insert(super::storage::pending_send_key(
+                        &resolved.conversation_id,
+                        &resp.message_id,
+                    ));
                 if let Err(e) = self
                     .storage()
-                    .store_pending_message(conversation_id, &resp.message_id)
+                    .store_conversation_pending_message(&resolved.conversation_id, &resp.message_id)
                     .await
                 {
                     tracing::warn!(
@@ -1057,7 +1011,7 @@ where
 
         let mut message = Message {
             id: message_id,
-            conversation_id: conversation_id.to_string(),
+            conversation_id: resolved.conversation_id.clone(),
             sender_did: user_did,
             text: display_text,
             timestamp: Utc::now(),
@@ -1210,10 +1164,7 @@ where
         // authenticated live row (`epoch > 0 || sequence_number > 0`) exists.
         if let Some(ref msg_id) = envelope.server_message_id {
             if self
-                .authenticated_durable_message_exists_in_conversation(
-                    &resolved.conversation_id,
-                    msg_id,
-                )
+                .durable_message_exists_in_conversation(&resolved.conversation_id, msg_id, true)
                 .await?
             {
                 tracing::debug!(message_id = %msg_id, "Duplicate message, skipping");
@@ -1387,7 +1338,7 @@ where
                         })?;
                     let message = Message {
                         id: reserved.message_id.clone(),
-                        conversation_id: envelope.conversation_id.clone(),
+                        conversation_id: resolved.conversation_id.clone(),
                         sender_did: user_did.clone(),
                         text: payload.display_text(),
                         timestamp: envelope.timestamp,
@@ -1520,6 +1471,7 @@ where
                             .durable_message_exists_in_conversation(
                                 &resolved.conversation_id,
                                 server_id,
+                                false,
                             )
                             .await?
                         {
@@ -1527,34 +1479,30 @@ where
                         } else {
                             // 2. Pending message evidence (in-memory fast path and durable outbox)
                             let alternate = alternate_uuid_representation(server_id);
-                            let mut pending = self.pending_messages().lock().await;
-                            let in_memory_pending = pending.remove(server_id)
-                                || alternate.as_ref().is_some_and(|alt| pending.remove(alt));
-                            drop(pending);
-                            let in_storage_pending = if in_memory_pending {
-                                let _ = self.storage().remove_pending_message(server_id).await;
-                                if let Some(alt) = &alternate {
-                                    let _ = self.storage().remove_pending_message(alt).await;
+                            let aliases = std::iter::once(server_id).chain(alternate.as_deref());
+                            let mut found_pending = false;
+                            {
+                                let mut pending = self.pending_messages().lock().await;
+                                for id in aliases.clone() {
+                                    found_pending |=
+                                        pending.remove(&super::storage::pending_send_key(
+                                            &resolved.conversation_id,
+                                            id,
+                                        ));
                                 }
-                                true
-                            } else {
-                                let direct = self
+                            }
+                            for id in aliases {
+                                found_pending |= self
                                     .storage()
-                                    .remove_pending_message(server_id)
+                                    .take_conversation_pending_message(
+                                        &resolved.conversation_id,
+                                        id,
+                                    )
                                     .await
                                     .unwrap_or(false);
-                                let alt = match &alternate {
-                                    Some(alt) => self
-                                        .storage()
-                                        .remove_pending_message(alt)
-                                        .await
-                                        .unwrap_or(false),
-                                    None => false,
-                                };
-                                direct || alt
-                            };
+                            }
 
-                            if in_storage_pending {
+                            if found_pending {
                                 true
                             } else {
                                 // 3. Match the actual public MLS framing against
@@ -2074,8 +2022,18 @@ where
         // acknowledging an unproven echo.
         if is_own {
             if let Some(message_id) = envelope.server_message_id.as_deref() {
-                if self.storage().remove_pending_message(message_id).await? {
-                    self.pending_messages().lock().await.remove(message_id);
+                if self
+                    .storage()
+                    .take_conversation_pending_message(&resolved.conversation_id, message_id)
+                    .await?
+                {
+                    self.pending_messages()
+                        .lock()
+                        .await
+                        .remove(&super::storage::pending_send_key(
+                            &resolved.conversation_id,
+                            message_id,
+                        ));
                     tracing::debug!(
                         message_id,
                         "Received own message back from server with durable outbox evidence"
@@ -2191,7 +2149,7 @@ where
 
         let message = Message {
             id: message_id,
-            conversation_id: envelope.conversation_id.clone(),
+            conversation_id: resolved.conversation_id.clone(),
             sender_did,
             text: plaintext,
             timestamp: envelope.timestamp,
@@ -2699,10 +2657,10 @@ where
             // accepted watermark; `StaleCoordinates` proves no such thing.
             if is_refusal(&error, "StaleSend") {
                 self.mls_context()
-                    .discard_application_send(message_id, true)?;
+                    .discard_application_send_in_conversation(convo_id, message_id, true)?;
             } else if is_refusal(&error, "StaleCoordinates") {
                 self.mls_context()
-                    .discard_application_send(message_id, false)?;
+                    .discard_application_send_in_conversation(convo_id, message_id, false)?;
             }
             return Err(error);
         }

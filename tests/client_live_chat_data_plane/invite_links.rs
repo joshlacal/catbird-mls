@@ -89,7 +89,7 @@ fn assert_delayed_invite_answer_keeps_synced_state(endpoint: &'static str) {
             pds_endpoint: PDS_URL.into(),
         },
         Arc::new(MemKeyStore::new()),
-        transport.clone(),
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
         None,
     )
     .unwrap();
@@ -744,7 +744,7 @@ fn pending_approval_device_refused_o13_and_join_request_realtime_event_dispatch(
             pds_endpoint: PDS_URL.to_string(),
         },
         Arc::new(MemKeyStore::new()),
-        ds.for_account(ALICE_DID),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(ALICE_DID)),
         Some(observer.clone()),
     )
     .expect("open alice with observer");

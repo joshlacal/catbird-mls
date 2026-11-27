@@ -215,7 +215,7 @@ impl PlumbingWorld {
                 pds_endpoint: PDS_URL.to_owned(),
             },
             keystore,
-            transport,
+            catbird_mls::client::traits::in_memory_public_reads(transport),
             None,
             hooks_with_clock(clock),
         )

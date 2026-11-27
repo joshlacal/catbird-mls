@@ -152,8 +152,8 @@ fn opening_covered(
         return Ok(result);
     }
     if let Some(row) = tx
-        .get_message(mid)?
-        .filter(|row| row.conversation_id == cid && row.sender_did == did)
+        .get_conversation_message(cid, mid)?
+        .filter(|row| row.sender_did == did)
     {
         // Legacy sibling imports only kept their receive time, which can follow the deletion.
         return Ok(blocked(row.seq, None, &row.sender_device_id));
@@ -327,8 +327,9 @@ pub(crate) fn purge_covered_messages(
                     rusqlite::params![message_id, cid],
                 )
                 .map_err(|e| MLSError::Internal(format!("purge deleted sender message: {e}")))?;
-            tx.delete_pending_op(
+            tx.delete_message_pending_op(
                 crate::push::processor::NATIVE_ARCHIVE_RECEIPT_OP,
+                cid,
                 &message_id,
             )?;
             delete_state(tx, &chat_wire::unavailable_message_key(cid, &message_id))?;
@@ -401,7 +402,7 @@ pub(crate) fn purge_covered_messages(
             .and_then(stored_receipt_issued_at_ms)
             .or(payload["created_at_ms"].as_i64());
         if marker.covers(seq, issued) {
-            tx.dequeue_labyrinth_item(&item_id)?;
+            tx.dequeue_conversation_item(cid, &item_id)?;
         }
     }
     Ok(purged)
