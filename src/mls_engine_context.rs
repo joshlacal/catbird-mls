@@ -6581,16 +6581,23 @@ impl MLSContext {
             .map_err(|_| MLSError::ContextNotInitialized)?;
         let inner = guard.as_mut().ok_or(MLSError::ContextClosed)?;
         let db = Arc::clone(inner.account_db());
-        if let Some(raw) =
-            db.read_tx(|tx| tx.get_pending_op(ORCHESTRATOR_APPLICATION_SEND_OP, message_id))?
-        {
+        let existing = |tx: &crate::storage::SqlReadTx<'_>| {
+            let Some(raw) = tx.get_message_pending_op(
+                ORCHESTRATOR_APPLICATION_SEND_OP,
+                conversation_id,
+                message_id,
+            )?
+            else {
+                return Ok(None);
+            };
             let reserved: ReservedApplicationSend =
                 serde_json::from_str(&raw).map_err(|_| MLSError::SerializationError)?;
             if reserved.conversation_id != conversation_id || reserved.message_id != message_id {
-                return Err(MLSError::invalid_input(
-                    "message_id already reserved for a different send",
-                ));
+                return Err(MLSError::invalid_input("reserved send identity mismatch"));
             }
+            Ok(Some(reserved))
+        };
+        if let Some(reserved) = db.read_tx(existing)? {
             return Ok(reserved);
         }
         let gid = GroupId::from_slice(&group_id);
@@ -6601,6 +6608,9 @@ impl MLSContext {
                 ));
             }
             db.write_tx(|tx| {
+                if let Some(reserved) = existing(tx)? {
+                    return Ok(reserved);
+                }
                 let counter_key = crate::client::chat_wire::send_counter_key(conversation_id);
                 let send_counter = crate::client::chat_wire::next_send_counter(
                     tx.get_account_meta(&counter_key)?.as_deref(),
@@ -6615,6 +6625,10 @@ impl MLSContext {
                     .tls_serialize_detached()
                     .map_err(|_| MLSError::SerializationError)?;
                 let reserved = complete(send_counter, &ciphertext)?;
+                if reserved.conversation_id != conversation_id || reserved.message_id != message_id
+                {
+                    return Err(MLSError::invalid_input("reserved send identity mismatch"));
+                }
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 tx.put_pending_op(
                     ORCHESTRATOR_APPLICATION_SEND_OP,
@@ -6633,18 +6647,41 @@ impl MLSContext {
         message_id: &str,
         stale_send: bool,
     ) -> Result<(), MLSError> {
+        self.discard_application_send_scoped(None, message_id, stale_send)
+    }
+
+    fn discard_application_send_scoped(
+        &self,
+        conversation_id: Option<&str>,
+        message_id: &str,
+        stale_send: bool,
+    ) -> Result<(), MLSError> {
         self.account_db()?.write_tx(|tx| {
+            let stored_cid;
+            let cid = match conversation_id {
+                Some(cid) => cid,
+                None => {
+                    let (count, candidate): (i64, Option<String>) = tx.conn().query_row(
+                        "SELECT count(*), min(message_conversation) FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2",
+                        [ORCHESTRATOR_APPLICATION_SEND_OP, message_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).map_err(|e| MLSError::Internal(format!("resolve send reservation: {e}")))?;
+                    if count > 1 {
+                        return Err(MLSError::invalid_input("send reservation requires conversation ID"));
+                    }
+                    let Some(cid) = candidate else { return Ok(()) };
+                    stored_cid = cid;
+                    &stored_cid
+                }
+            };
             if stale_send {
-                if let Some(raw) =
-                    tx.get_pending_op(ORCHESTRATOR_APPLICATION_SEND_OP, message_id)?
-                {
+                if let Some(raw) = tx.get_message_pending_op(ORCHESTRATOR_APPLICATION_SEND_OP, cid, message_id)? {
                     let reserved: ReservedApplicationSend =
                         serde_json::from_str(&raw).map_err(|_| MLSError::SerializationError)?;
                     let send_counter = reserved.body["sendCounter"]
                         .as_u64()
                         .ok_or(MLSError::SerializationError)?;
-                    let counter_key =
-                        crate::client::chat_wire::send_counter_key(&reserved.conversation_id);
+                    let counter_key = crate::client::chat_wire::send_counter_key(cid);
                     let confirmed = crate::client::chat_wire::confirmed_send_counter(
                         tx.get_account_meta(&counter_key)?.as_deref(),
                         send_counter,
@@ -6656,7 +6693,7 @@ impl MLSContext {
                     )?;
                 }
             }
-            tx.delete_pending_op(ORCHESTRATOR_APPLICATION_SEND_OP, message_id)
+            tx.delete_message_pending_op(ORCHESTRATOR_APPLICATION_SEND_OP, cid, message_id)
                 .map(drop)
         })
     }
@@ -6669,9 +6706,20 @@ impl MLSContext {
     ) -> Result<(), MLSError> {
         let (key_hex, payload_json) = crate::mls_context::own_echo_proof_row(proof)?;
         self.account_db()?.write_tx(|tx| {
-            if let Some(raw) = tx.get_pending_op(ORCHESTRATOR_APPLICATION_SEND_OP, message_id)? {
+            if let Some(raw) = tx.get_message_pending_op(
+                ORCHESTRATOR_APPLICATION_SEND_OP,
+                &proof.conversation_id,
+                message_id,
+            )? {
                 let reserved: ReservedApplicationSend =
                     serde_json::from_str(&raw).map_err(|_| MLSError::SerializationError)?;
+                if reserved.message_id != message_id
+                    || reserved.ciphertext_sha256 != proof.ciphertext_sha256
+                {
+                    return Err(MLSError::invalid_input(
+                        "send proof does not match reservation",
+                    ));
+                }
                 let send_counter = reserved.body["sendCounter"]
                     .as_u64()
                     .ok_or(MLSError::SerializationError)?;
@@ -6693,8 +6741,12 @@ impl MLSContext {
                 &payload_json,
                 chrono::Utc::now().timestamp_millis(),
             )?;
-            tx.delete_pending_op(ORCHESTRATOR_APPLICATION_SEND_OP, message_id)
-                .map(drop)
+            tx.delete_message_pending_op(
+                ORCHESTRATOR_APPLICATION_SEND_OP,
+                &proof.conversation_id,
+                message_id,
+            )
+            .map(drop)
         })
     }
 
@@ -8811,6 +8863,15 @@ impl MlsCryptoContext for MLSContext {
 
     fn discard_application_send(&self, message_id: &str, stale_send: bool) -> Result<(), MLSError> {
         MLSContext::discard_application_send(self, message_id, stale_send)
+    }
+
+    fn discard_application_send_in_conversation(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        stale_send: bool,
+    ) -> Result<(), MLSError> {
+        self.discard_application_send_scoped(Some(conversation_id), message_id, stale_send)
     }
 
     fn spend_application_send(

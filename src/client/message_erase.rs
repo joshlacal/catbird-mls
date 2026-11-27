@@ -315,9 +315,7 @@ pub(crate) fn erase_message_content(
     kind: EraseKind<'_>,
     now_ms: i64,
 ) -> Result<ErasedMessage, MLSError> {
-    let row = tx
-        .get_message(message_id)?
-        .filter(|row| row.conversation_id == conversation_id);
+    let row = tx.get_conversation_message(conversation_id, message_id)?;
     let covered: Option<String> = sender
         .map(str::to_owned)
         .or_else(|| row.as_ref().map(|row| row.sender_did.clone()));
@@ -366,17 +364,11 @@ pub(crate) fn erase_message_content(
             ] {
                 delete_state(tx, &key)?;
             }
-            tx.conn()
-                .execute(
-                    "DELETE FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2 \
-                     AND coalesce(json_extract(payload_json, '$.conversation_id'), ?3) = ?3",
-                    rusqlite::params![
-                        crate::push::processor::NATIVE_ARCHIVE_RECEIPT_OP,
-                        message_id,
-                        conversation_id
-                    ],
-                )
-                .map_err(|e| MLSError::Internal(format!("erase pending archive receipt: {e}")))?;
+            tx.delete_message_pending_op(
+                crate::push::processor::NATIVE_ARCHIVE_RECEIPT_OP,
+                conversation_id,
+                message_id,
+            )?;
         }
         // Scoped to this conversation: an erase never reaches another conversation's work.
         let queued: Option<Vec<u8>> = tx

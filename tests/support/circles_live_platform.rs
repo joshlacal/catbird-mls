@@ -100,7 +100,7 @@ impl LiveWorld {
                 pds_endpoint: PDS_URL.to_owned(),
             },
             Arc::new(MemKeyStore::default()),
-            transport,
+            catbird_mls::client::traits::in_memory_public_reads(transport),
             None,
             hooks,
         )

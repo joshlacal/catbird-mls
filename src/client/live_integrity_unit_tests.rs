@@ -651,9 +651,7 @@ fn deletion_write(signer: &SignatureKeyPair, device: &str, op: &str, signed_at: 
     }))
     .unwrap();
     let signature = signer
-        .sign(&crate::labyrinth::write_auth::WriteBody::signing_input(
-            &body,
-        ))
+        .sign(&[authority::WRITE_DOMAIN, &body].concat())
         .unwrap();
     json!({
         "writeBody": { "$bytes": STANDARD.encode(&body) },

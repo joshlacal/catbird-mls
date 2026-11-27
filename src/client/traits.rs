@@ -94,7 +94,7 @@ pub trait PlatformKeyStore: Send + Sync {
 
 /// Platform network transport trait (`Spec §6.3`, `D1`, `Gate 7`).
 #[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
-pub trait PlatformTransport: Send + Sync {
+pub trait PlatformTransport: Send + Sync + std::any::Any {
     /// Execute an HTTP request against the user's home `mls-ds` or ATProto PDS,
     /// preserving `Atproto-Space-Mac` and `Atproto-Space-Credential` headers.
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError>;
@@ -115,3 +115,9 @@ pub trait PlatformTransport: Send + Sync {
 pub trait PlatformChangeObserver: Send + Sync {
     fn on_change(&self, event: PlatformChangeEvent);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "public_read.rs"]
+mod public_read;
+#[cfg(not(target_arch = "wasm32"))]
+pub use public_read::in_memory_public_reads;

@@ -9,6 +9,9 @@
 //! Or via environment variables:
 //!   BOT_DID=did:plc:echobot DS_URL=http://localhost:3001 cargo run --features echo-bot --bin echo-bot
 
+#[path = "echo_bot/database_key.rs"]
+mod database_key;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -58,6 +61,10 @@ struct Args {
     /// Persistent directory for MLS and recovery state
     #[arg(long, env = "BOT_STATE_DIR")]
     state_dir: Option<PathBuf>,
+
+    /// Rotate the public-DID key of a trusted existing database to a private per-installation key.
+    #[arg(long)]
+    migrate_legacy_db_key: bool,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1005,7 +1012,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let keychain = Box::new(InMemoryKeychain::new());
     let mls_context = MLSContext::new(
         db_path.to_string_lossy().to_string(),
-        format!("echo-bot-key-{}", args.bot_did),
+        database_key::database_key(&db_path, &args.bot_did, args.migrate_legacy_db_key)?,
         keychain,
     )
     .map_err(|e| format!("Failed to create MLSContext: {e}"))?;
@@ -1103,7 +1110,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                                 info!(
                                     convo = %convo_id,
                                     sender = %msg.sender_did,
-                                    text = %msg.text,
+                                    message_id = %msg.id,
                                     "Received message"
                                 );
 
@@ -1115,7 +1122,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                                     Ok(sent) => {
                                         info!(
                                             convo = %convo_id,
-                                            echo = %sent.text,
+                                            message_id = %sent.id,
                                             "Echoed message"
                                         );
                                     }

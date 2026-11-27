@@ -33,7 +33,8 @@ use super::queries::{
     RequestRow, RoutingCacheRow,
 };
 use super::schema::{
-    LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION, UNIFIED_SCHEMA_DDL, UNIFIED_SCHEMA_TABLES,
+    LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION, NATIVE_MESSAGE_TABLES_DDL,
+    UNIFIED_SCHEMA_DDL, UNIFIED_SCHEMA_TABLES,
 };
 
 const SQLCIPHER_SALT_HKDF_INFO: &[u8] = b"catbird-mls-sqlcipher-salt-v1";
@@ -139,6 +140,12 @@ pub(crate) fn configure_apple_fullfsync(conn: &Connection) -> Result<(), rusqlit
     Ok(())
 }
 
+fn initialize_native_schema(conn: &Connection) -> Result<(), MLSError> {
+    conn.execute_batch(NATIVE_MESSAGE_TABLES_DDL)
+        .and_then(|()| conn.execute_batch(UNIFIED_SCHEMA_DDL))
+        .map_err(|e| map_rusqlite_err("initialize native schema", &e))
+}
+
 fn enforce_local_state_format(
     conn: &mut Connection,
     existing_unified_tables: usize,
@@ -157,9 +164,7 @@ fn enforce_local_state_format(
             let transaction = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| map_rusqlite_err("storage format BEGIN", &error))?;
-            transaction
-                .execute_batch(UNIFIED_SCHEMA_DDL)
-                .map_err(|error| map_rusqlite_err("UNIFIED_SCHEMA_DDL", &error))?;
+            initialize_native_schema(&transaction)?;
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO account_meta(key, value_json, updated_at_ms) \
@@ -203,6 +208,9 @@ fn enforce_local_state_format(
     } else {
         0
     };
+    if found == 1 {
+        return migrate_conversation_message_identity(conn);
+    }
     if found != LOCAL_STATE_FORMAT_VERSION {
         return Err(MLSError::LocalStateFormatUnsupported {
             found,
@@ -210,6 +218,88 @@ fn enforce_local_state_format(
         });
     }
     Ok(())
+}
+
+/// Rebuild the three version-1 identity constraints together. The foreground app and push
+/// extension can open concurrently, so recheck the version after acquiring the writer lock.
+fn migrate_conversation_message_identity(conn: &mut Connection) -> Result<(), MLSError> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_rusqlite_err("message identity migration BEGIN", &e))?;
+    let version: String = tx
+        .query_row(
+            "SELECT value_json FROM account_meta WHERE key = ?1",
+            [LOCAL_STATE_FORMAT_KEY],
+            |row| row.get(0),
+        )
+        .map_err(|e| map_rusqlite_err("message identity migration version", &e))?;
+    if version == LOCAL_STATE_FORMAT_VERSION.to_string() {
+        return Ok(());
+    }
+    if version != "1" {
+        return Err(MLSError::LocalStateFormatUnsupported {
+            found: version.parse().unwrap_or(0),
+            required: LOCAL_STATE_FORMAT_VERSION,
+        });
+    }
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_messages_convo_seq;
+         DROP INDEX IF EXISTS idx_pending_ops_kind;
+         DROP INDEX IF EXISTS idx_labyrinth_queue_convo_seq;
+         ALTER TABLE messages RENAME TO messages_v1;
+         ALTER TABLE pending_ops RENAME TO pending_ops_v1;
+         ALTER TABLE labyrinth_queue RENAME TO labyrinth_queue_v1;",
+    )
+    .map_err(|e| map_rusqlite_err("prepare message identity migration", &e))?;
+    initialize_native_schema(&tx)?;
+    tx.execute_batch(
+        "INSERT INTO messages (
+             message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id,
+             plaintext_json, archive_commitment, receipt_json, created_at_ms, is_own)
+         SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id,
+             plaintext_json, archive_commitment, receipt_json, created_at_ms, is_own FROM messages_v1;
+         INSERT INTO pending_ops (op_kind, op_key, payload_json, created_at_ms)
+         SELECT op_kind, op_key, payload_json, created_at_ms FROM pending_ops_v1;
+         INSERT INTO labyrinth_queue (item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms)
+         SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms FROM labyrinth_queue_v1;
+         DROP TABLE messages_v1;
+         DROP TABLE pending_ops_v1;
+         DROP TABLE labyrinth_queue_v1;",
+    ).map_err(|e| map_rusqlite_err("copy conversation-scoped message data", &e))?;
+    // Legacy orchestrator calls accepted an MLS group ID as a conversation alias.
+    // Its v1 message writer stored the caller's spelling, with no group blob when
+    // no conversation row existed at that spelling. Move only those envelopes
+    // whose own conversation metadata establishes one unambiguous destination.
+    tx.execute_batch(
+        "WITH aliases AS (
+             SELECT conversation_id, group_id,
+                    json_extract(state_json, '$.group_id_str') AS alias
+             FROM conversations
+             WHERE CASE WHEN json_valid(state_json) THEN
+                       json_extract(state_json, '$.view.conversation_id') = conversation_id AND
+                       json_extract(state_json, '$.view.group_id') = json_extract(state_json, '$.group_id_str')
+                   END
+         ), unambiguous AS (
+             SELECT alias, min(conversation_id) AS conversation_id, group_id
+             FROM aliases GROUP BY alias HAVING count(*) = 1
+         )
+         UPDATE messages AS m SET conversation_id = a.conversation_id, group_id = a.group_id
+         FROM unambiguous AS a
+         WHERE m.conversation_id = a.alias AND length(m.group_id) = 0 AND m.sender_device_id = ''
+           AND CASE WHEN json_valid(m.plaintext_json)
+                    THEN json_type(m.plaintext_json, '$.timestamp_rfc3339') = 'text' END
+           AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id = a.alias);",
+    ).map_err(|e| map_rusqlite_err("normalize legacy message conversation aliases", &e))?;
+    tx.execute(
+        "UPDATE account_meta SET value_json = ?1 WHERE key = ?2",
+        rusqlite::params![
+            LOCAL_STATE_FORMAT_VERSION.to_string(),
+            LOCAL_STATE_FORMAT_KEY
+        ],
+    )
+    .map_err(|e| map_rusqlite_err("record message identity migration", &e))?;
+    tx.commit()
+        .map_err(|e| map_rusqlite_err("message identity migration COMMIT", &e))
 }
 
 /// Rewrites stored alpha-form Space URIs (`at://{did}/space/...`) to `at:space/{did}/...`
@@ -244,7 +334,9 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
             )
             .map_err(|e| map_rusqlite_err("space uri rewrite conversations", &e))?;
         let mapped = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|e| map_rusqlite_err("space uri rewrite conversations", &e))?;
         mapped
             .collect::<Result<Vec<_>, _>>()
@@ -261,53 +353,51 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
     }
 
     // pending_ops: the queued archive's `$.archive.space_uri`, nothing else in the payload.
-    let rows: Vec<(String, String, String)> = {
+    let rows: Vec<(i64, String)> = {
         let mut stmt = tx
             .prepare(
-                "SELECT op_kind, op_key, uri FROM (\
-                 SELECT op_kind, op_key, CASE WHEN json_valid(payload_json) \
+                "SELECT row_id, uri FROM (\
+                 SELECT rowid AS row_id, CASE WHEN json_valid(payload_json) \
                  THEN json_extract(payload_json, '$.archive.space_uri') END AS uri \
                  FROM pending_ops) WHERE uri LIKE 'at://%/space/%'",
             )
             .map_err(|e| map_rusqlite_err("space uri rewrite pending_ops", &e))?;
         let mapped = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|e| map_rusqlite_err("space uri rewrite pending_ops", &e))?;
         mapped
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| map_rusqlite_err("space uri rewrite pending_ops", &e))?
     };
-    for (op_kind, op_key, uri) in rows {
+    for (row_id, uri) in rows {
         if let Some(new_uri) = from_legacy_space_uri(&uri) {
             tx.execute(
                 "UPDATE pending_ops SET payload_json = \
-                 json_set(payload_json, '$.archive.space_uri', ?3) \
-                 WHERE op_kind = ?1 AND op_key = ?2",
-                rusqlite::params![op_kind, op_key, new_uri],
+                 json_set(payload_json, '$.archive.space_uri', ?2) \
+                 WHERE rowid = ?1",
+                rusqlite::params![row_id, new_uri],
             )
             .map_err(|e| map_rusqlite_err("space uri rewrite pending_ops", &e))?;
         }
     }
 
     // labyrinth_queue: the outbox envelope's top-level `space_uri` only.
-    let rows: Vec<(String, Vec<u8>)> = {
+    let rows: Vec<(i64, Vec<u8>)> = {
         let mut stmt = tx
-            .prepare("SELECT item_id, payload_bytes FROM labyrinth_queue")
+            .prepare("SELECT rowid, payload_bytes FROM labyrinth_queue")
             .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
         let mapped = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
             .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
         mapped
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?
     };
-    for (item_id, payload) in rows {
+    for (row_id, payload) in rows {
         let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
             continue;
         };
@@ -322,8 +412,8 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
         let encoded = serde_json::to_vec(&value)
             .map_err(|e| MLSError::Internal(format!("space uri rewrite labyrinth_queue: {e}")))?;
         tx.execute(
-            "UPDATE labyrinth_queue SET payload_bytes = ?2 WHERE item_id = ?1",
-            rusqlite::params![item_id, encoded],
+            "UPDATE labyrinth_queue SET payload_bytes = ?2 WHERE rowid = ?1",
+            rusqlite::params![row_id, encoded],
         )
         .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
     }
@@ -348,7 +438,9 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
                 .prepare(select)
                 .map_err(|e| map_rusqlite_err("space uri rewrite pins", &e))?;
             let mapped = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
                 .map_err(|e| map_rusqlite_err("space uri rewrite pins", &e))?;
             mapped
                 .collect::<Result<Vec<_>, _>>()
@@ -381,7 +473,9 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
             )
             .map_err(|e| map_rusqlite_err("space uri rewrite c33 openings", &e))?;
         let mapped = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|e| map_rusqlite_err("space uri rewrite c33 openings", &e))?;
         mapped
             .collect::<Result<Vec<_>, _>>()
@@ -558,8 +652,7 @@ impl MlsAccountDb {
             key_spec.as_str()
         ))
         .map_err(|e| map_rusqlite_err("open_in_memory_for_test SQLCipher init", &e))?;
-        conn.execute_batch(UNIFIED_SCHEMA_DDL)
-            .map_err(|e| map_rusqlite_err("open_in_memory_for_test UNIFIED_SCHEMA_DDL", &e))?;
+        initialize_native_schema(&conn)?;
         let initial_dv: i64 = conn
             .query_row("PRAGMA data_version;", [], |row| row.get(0))
             .map_err(|e| map_rusqlite_err("open_in_memory_for_test data_version", &e))?;
@@ -1443,13 +1536,30 @@ impl<'a> SqlReadTx<'a> {
         }
     }
 
+    /// Compatibility lookup for callers that only hold a message ID. A colliding ID has no
+    /// unambiguous result. Conversation-bound operations use `get_conversation_message`.
     pub fn get_message(&self, message_id: &str) -> Result<Option<MessageRow>, MLSError> {
+        let cid: Option<String> = self.conn.query_row(
+            "SELECT conversation_id FROM messages WHERE message_id = ?1 GROUP BY message_id HAVING count(*) = 1",
+            [message_id], |row| row.get(0),
+        ).optional().map_err(|e| map_rusqlite_err("resolve unique message ID", &e))?;
+        match cid {
+            Some(cid) => self.get_conversation_message(&cid, message_id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_conversation_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<MessageRow>, MLSError> {
         self.conn
             .query_row(
                 "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
                         sender_device_id, plaintext_json, created_at_ms, is_own \
-                 FROM messages WHERE message_id = ?1",
-                [message_id],
+                 FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
+                [conversation_id, message_id],
                 |row| {
                     Ok(MessageRow {
                         message_id: row.get(0)?,
@@ -1628,12 +1738,24 @@ impl<'a> SqlReadTx<'a> {
     pub fn get_pending_op(&self, op_kind: &str, op_key: &str) -> Result<Option<String>, MLSError> {
         self.conn
             .query_row(
-                "SELECT payload_json FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2",
+                "SELECT payload_json FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2 GROUP BY op_kind, op_key HAVING count(*) = 1",
                 rusqlite::params![op_kind, op_key],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| map_rusqlite_err("get_pending_op", &e))
+    }
+
+    pub fn get_message_pending_op(
+        &self,
+        kind: &str,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<String>, MLSError> {
+        self.conn.query_row(
+            "SELECT payload_json FROM pending_ops WHERE op_kind = ?1 AND message_conversation = ?2 AND op_key = ?3",
+            [kind, conversation_id, message_id], |row| row.get(0),
+        ).optional().map_err(|e| map_rusqlite_err("get_message_pending_op", &e))
     }
 
     pub fn list_mutation_journal_pending(&self) -> Result<Vec<MutationJournalRow>, MLSError> {
@@ -2091,7 +2213,7 @@ impl<'a> SqlTx<'a> {
             ),
             None => self.read.conn.execute(
                 "INSERT INTO pending_ops (op_kind, op_key, payload_json, created_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(op_kind, op_key) DO NOTHING",
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(op_kind, op_key, message_conversation) DO NOTHING",
                 rusqlite::params![op_kind, op_key, payload_json, created_at_ms],
             ),
         }
@@ -2120,10 +2242,23 @@ impl<'a> SqlTx<'a> {
         self.read
             .conn
             .execute(
-                "DELETE FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2",
+                "DELETE FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2 AND
+                 (SELECT count(*) FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2) = 1",
                 rusqlite::params![op_kind, op_key],
             )
             .map_err(|e| map_rusqlite_err("delete_pending_op", &e))
+    }
+
+    pub fn delete_message_pending_op(
+        &self,
+        kind: &str,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<usize, MLSError> {
+        self.read.conn.execute(
+            "DELETE FROM pending_ops WHERE op_kind = ?1 AND message_conversation = ?2 AND op_key = ?3",
+            [kind, conversation_id, message_id],
+        ).map_err(|e| map_rusqlite_err("delete_message_pending_op", &e))
     }
 
     pub fn upsert_mutation_journal(&self, row: &MutationJournalRow) -> Result<(), MLSError> {
@@ -2217,8 +2352,27 @@ impl<'a> SqlTx<'a> {
     pub fn dequeue_labyrinth_item(&self, item_id: &str) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute("DELETE FROM labyrinth_queue WHERE item_id = ?1", [item_id])
+            .execute(
+                "DELETE FROM labyrinth_queue WHERE item_id = ?1 AND
+                  (SELECT count(*) FROM labyrinth_queue WHERE item_id = ?1) = 1",
+                [item_id],
+            )
             .map_err(|e| map_rusqlite_err("dequeue_labyrinth_item", &e))?;
+        Ok(())
+    }
+
+    pub fn dequeue_conversation_item(
+        &self,
+        conversation_id: &str,
+        item_id: &str,
+    ) -> Result<(), MLSError> {
+        self.read
+            .conn
+            .execute(
+                "DELETE FROM labyrinth_queue WHERE conversation_id = ?1 AND item_id = ?2",
+                [conversation_id, item_id],
+            )
+            .map_err(|e| map_rusqlite_err("dequeue_conversation_item", &e))?;
         Ok(())
     }
 

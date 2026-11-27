@@ -1,13 +1,13 @@
 //! Unified 15-table per-account SQLite schema (`Spec §6.1`).
 //!
-//! Shared identically across native SQLCipher 4 (`rusqlite`) and browser WASM
+//! Shared table set for native SQLCipher 4 (`rusqlite`) and browser WASM
 //! `sqlite3mc` (`sqlite-wasm-rs`). Consolidates all OpenMLS state into `openmls_kv`
 //! alongside app-facing tables in one Rust-owned database per account.
 
 /// `account_meta` key gating the encrypted client database as one indivisible format.
 pub const LOCAL_STATE_FORMAT_KEY: &str = "local_state_format_version";
-/// First storage format carrying every Round 4 invariant. Version 0 means the pre-gate schema.
-pub const LOCAL_STATE_FORMAT_VERSION: u32 = 1;
+/// Native format 2 scopes message rows and their outbox and receipt work to each conversation.
+pub const LOCAL_STATE_FORMAT_VERSION: u32 = 2;
 
 /// Canonical 15 tables in every per-account Catbird MLS database (`Spec §6.1`).
 pub const UNIFIED_SCHEMA_TABLES: &[&str; 15] = &[
@@ -28,7 +28,8 @@ pub const UNIFIED_SCHEMA_TABLES: &[&str; 15] = &[
     "labyrinth_queue",
 ];
 
-/// Idempotent schema DDL executed when initializing a per-account database.
+/// Public base schema consumed directly by the web storage backend. Its raw SQL also
+/// relies on these version-1 keys. Native opens install their versioned overrides first.
 pub const UNIFIED_SCHEMA_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS openmls_kv (
     version INTEGER NOT NULL,
@@ -196,4 +197,51 @@ CREATE TABLE IF NOT EXISTS labyrinth_queue (
 
 CREATE INDEX IF NOT EXISTS idx_labyrinth_queue_convo_seq
     ON labyrinth_queue (conversation_id, seq ASC);
+"#;
+
+/// The native driver owns migration and scopes every read or mutation of these tables.
+/// The shared DDL subsequently fills in the remaining tables and their indexes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const NATIVE_MESSAGE_TABLES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    group_id BLOB NOT NULL,
+    epoch INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    sender_did TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    plaintext_json TEXT NOT NULL,
+    archive_commitment BLOB,
+    receipt_json TEXT,
+    created_at_ms INTEGER NOT NULL,
+    is_own INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, conversation_id)
+);
+
+CREATE TABLE IF NOT EXISTS pending_ops (
+    op_kind TEXT NOT NULL,
+    op_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    message_conversation TEXT GENERATED ALWAYS AS (CASE
+        WHEN op_kind = 'pending_message' THEN payload_json
+        WHEN op_kind = 'application_send' AND json_valid(payload_json)
+            THEN COALESCE(json_extract(payload_json, '$.archive.conversation_id'), '')
+        WHEN op_kind IN ('native_archive_receipt', 'native_delete_for_me', 'orchestrator_application_send') AND json_valid(payload_json)
+            THEN COALESCE(json_extract(payload_json, '$.conversation_id'), '')
+        ELSE ''
+    END) VIRTUAL,
+    UNIQUE (op_kind, op_key, message_conversation)
+);
+
+CREATE TABLE IF NOT EXISTS labyrinth_queue (
+    item_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    group_id_hex TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    payload_bytes BLOB NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (item_id, conversation_id)
+);
 "#;

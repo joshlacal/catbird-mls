@@ -1936,7 +1936,7 @@ impl CatbirdMlsClient {
                 if !committed_ids.is_empty() && !self.is_handle_closed() {
                     self.db.write_tx(|tx| {
                         for id in &committed_ids {
-                            tx.dequeue_labyrinth_item(id)?;
+                            tx.dequeue_conversation_item(&convo_id, id)?;
                         }
                         Ok(())
                     })?;
@@ -2236,7 +2236,7 @@ impl CatbirdMlsClient {
         self.db.write_tx(|tx| {
             for (item_id, message_id) in &queued_message_ids {
                 if completed_message_ids.contains(message_id) {
-                    tx.dequeue_labyrinth_item(item_id)?;
+                    tx.dequeue_conversation_item(conversation_id, item_id)?;
                 }
             }
             tx.put_labyrinth_state(
@@ -2468,7 +2468,7 @@ impl CatbirdMlsClient {
             let mut count = 0u32;
 
             for (ts_ms, msg_id, sender_did, plaintext_json) in &recovered_items {
-                if tx.get_message(msg_id)?.is_some() {
+                if tx.get_conversation_message(conversation_id, msg_id)?.is_some() {
                     continue;
                 }
                 next_seq = next_seq.saturating_add(1);

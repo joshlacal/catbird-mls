@@ -4,6 +4,7 @@
 
 use std::future::Future;
 
+#[cfg(feature = "labyrinth")]
 use labyrinth::attachment::AttachmentCiphertextMeta;
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,7 @@ pub struct LeaveRearchiveReport {
 /// (committing `blue.catbird.labyrinth.attachmentManifest` via `com.atproto.space.applyWrites`
 /// so the blob is never orphaned or `404` for recipients) **strictly before** invoking
 /// `send_mls_message`. If any promotion fails, `send_mls_message` is never called.
+#[cfg(feature = "labyrinth")]
 pub async fn send_message_with_promoted_attachments<PromoteFn, PromoteFut, SendFn, SendFut, Out>(
     staged_attachments: Vec<StagedAttachmentInput>,
     mut promote_to_space: PromoteFn,

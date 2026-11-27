@@ -190,6 +190,179 @@ fn i8_sqlcipher_96hex_plaintext_header_cold_reopen_never_bricks() {
     );
 }
 
+/// A format-1 database contains single-key messages/outbox rows and unscoped pending kinds.
+fn open_v1_message_fixture(path: &std::path::Path, key: &[u8; 32]) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let key_spec = derive_sqlcipher_96hex_key_spec(key);
+    conn.execute_batch(&format!(
+        r#"PRAGMA key = "{key_spec}";
+           PRAGMA cipher_plaintext_header_size = 32;
+           PRAGMA journal_mode = WAL;"#,
+    ))
+    .unwrap();
+    // The unchanged public base schema is also the native version-1 layout.
+    conn.execute_batch(UNIFIED_SCHEMA_DDL).unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO account_meta VALUES ('local_state_format_version', '1', 0);
+           INSERT INTO messages VALUES ('message', 'first', X'01', 2, 3, 'alice', 'phone', 'original', X'AA', 'receipt', 4, 0);
+           INSERT INTO labyrinth_queue VALUES ('message', 'first', '01', 3, X'AB', 4);
+           INSERT INTO pending_ops VALUES ('application_send', 'message', '{"archive":{"conversation_id":"first"}}', 4);
+           INSERT INTO pending_ops VALUES ('native_archive_receipt', 'message', '{"conversation_id":"first","seq":3}', 4);
+           INSERT INTO pending_ops VALUES ('orchestrator_application_send', 'message', '{"conversation_id":"first","message_id":"message"}', 4);
+           INSERT INTO pending_ops VALUES ('native_delete_for_me', 'message', '{"conversation_id":"first"}', 4);
+           INSERT INTO pending_ops VALUES ('pending_message', 'message', 'first', 4);
+           INSERT INTO pending_ops VALUES ('unrelated', 'message', 'opaque, non-JSON data', 4);"#,
+    ).unwrap();
+    conn
+}
+
+#[test]
+fn legacy_group_alias_moves_only_when_its_conversation_is_unambiguous() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aliases.db");
+    let key = [0x53; 32];
+    let conn = open_v1_message_fixture(&path, &key);
+    for (cid, group) in [
+        ("room", "group"),
+        ("one", "shared"),
+        ("two", "shared"),
+        ("another", "canonical"),
+        ("canonical", "other"),
+    ] {
+        let envelope = serde_json::json!({"group_id_str":group,
+            "view":{"group_id":group,"conversation_id":cid}})
+        .to_string();
+        conn.execute(
+            "INSERT INTO conversations(conversation_id,group_id,state_json) VALUES (?1,?2,?3)",
+            rusqlite::params![cid, group.as_bytes(), envelope],
+        )
+        .unwrap();
+    }
+    for alias in ["group", "shared", "canonical"] {
+        conn.execute(r#"INSERT INTO messages VALUES (?1,?1,X'',2,3,'did','','{"timestamp_rfc3339":"2026-01-01T00:00:00Z"}',NULL,NULL,4,1)"#, [alias]).unwrap();
+    }
+    drop(conn);
+    let db = MlsAccountDb::open_native(&path, &key, OpenMode::App).unwrap();
+    db.write_tx(|tx| {
+        assert!(tx.get_conversation_message("group", "group")?.is_none());
+        assert_eq!(
+            tx.get_conversation_message("room", "group")?
+                .unwrap()
+                .group_id,
+            b"group"
+        );
+        assert!(tx.get_conversation_message("shared", "shared")?.is_some());
+        assert!(tx
+            .get_conversation_message("canonical", "canonical")?
+            .is_some());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn version_one_migrates_messages_outbox_and_pending_work_without_crossing_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("messages.db");
+    let key = [0x41; 32];
+    drop(open_v1_message_fixture(&path, &key));
+    let db = MlsAccountDb::open_native(&path, &key, OpenMode::PushExtension).unwrap();
+    db.write_tx(|tx| {
+        let original = tx.get_conversation_message("first", "message")?.unwrap();
+        assert_eq!(original.plaintext_json, "original");
+        let mut second = original.clone();
+        second.conversation_id = "second".into();
+        second.plaintext_json = "separate row".into();
+        tx.insert_message(&second)?;
+        assert_eq!(tx.get_conversation_message("first", "message")?, Some(original));
+        assert_eq!(tx.get_conversation_message("second", "message")?, Some(second));
+        assert!(tx.get_message("message")?.is_none());
+        let metadata: (Vec<u8>, String) = tx.conn().query_row(
+            "SELECT archive_commitment, receipt_json FROM messages WHERE conversation_id = 'first' AND message_id = 'message'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(metadata, (vec![0xAA], "receipt".into()));
+
+        let mut queued = tx.list_labyrinth_queue(Some("first"), 5)?.remove(0);
+        assert_eq!(queued.payload_bytes, vec![0xAB]);
+        queued.conversation_id = "second".into();
+        tx.enqueue_labyrinth_item(&queued)?;
+        tx.dequeue_conversation_item("second", "message")?;
+        assert_eq!(tx.list_labyrinth_queue(Some("first"), 5)?.len(), 1);
+        assert!(tx.list_labyrinth_queue(Some("second"), 5)?.is_empty());
+
+        for (kind, payload) in [
+            ("application_send", r#"{"archive":{"conversation_id":"second"}}"#),
+            ("native_archive_receipt", r#"{"conversation_id":"second","seq":7}"#),
+            ("orchestrator_application_send", r#"{"conversation_id":"second","message_id":"message"}"#),
+            ("native_delete_for_me", r#"{"conversation_id":"second"}"#),
+            ("pending_message", "second"),
+        ] {
+            let initial = tx.get_message_pending_op(kind, "first", "message")?.unwrap();
+            tx.put_pending_op(kind, "message", payload, 10)?;
+            assert!(tx.get_pending_op(kind, "message")?.is_none());
+            assert_eq!(tx.delete_pending_op(kind, "message")?, 0);
+            assert_eq!(tx.delete_message_pending_op(kind, "second", "message")?, 1);
+            assert_eq!(tx.get_message_pending_op(kind, "first", "message")?, Some(initial));
+        }
+        assert_eq!(tx.get_pending_op("unrelated", "message")?.as_deref(), Some("opaque, non-JSON data"));
+        Ok(())
+    }).unwrap();
+    drop(db);
+    let reopened = MlsAccountDb::open_native(&path, &key, OpenMode::App).unwrap();
+    assert_eq!(
+        reopened
+            .read_tx(|tx| tx.list_messages("first", None, 5))
+            .unwrap()[0]
+            .plaintext_json,
+        "original"
+    );
+    assert_eq!(
+        reopened
+            .read_tx(|tx| tx.list_messages("second", None, 5))
+            .unwrap()[0]
+            .plaintext_json,
+        "separate row"
+    );
+}
+
+#[test]
+fn failed_message_identity_migration_preserves_version_and_original_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollback.db");
+    let key = [0x42; 32];
+    let conn = open_v1_message_fixture(&path, &key);
+    // Force an error after the new tables were populated, at the version-boundary write.
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_upgrade BEFORE UPDATE ON account_meta
+        WHEN OLD.key = 'local_state_format_version' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .unwrap();
+    assert!(MlsAccountDb::open_native(&path, &key, OpenMode::App).is_err());
+    assert_eq!(
+        conn.query_row(
+            "SELECT value_json FROM account_meta WHERE key = 'local_state_format_version'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "1"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM messages WHERE plaintext_json = 'original'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('messages_v1','pending_ops_v1','labyrinth_queue_v1')", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
+    conn.execute_batch("DROP TRIGGER refuse_upgrade").unwrap();
+    drop(conn);
+    assert!(MlsAccountDb::open_native(&path, &key, OpenMode::App).is_ok());
+}
+
 #[test]
 fn pre_round4_database_is_refused_before_open_can_mutate_it() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -216,7 +389,7 @@ fn pre_round4_database_is_refused_before_open_can_mutate_it() {
     };
     assert_eq!(
         format!("{error:?}"),
-        "LocalStateFormatUnsupported { found: 0, required: 1 }"
+        "LocalStateFormatUnsupported { found: 0, required: 2 }"
     );
 
     // The failed open cannot upgrade or otherwise partially mutate the old database.

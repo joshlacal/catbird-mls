@@ -67,8 +67,8 @@ fn serve_policy(ds: &SharedMockDs, cid: &str, signed_request: Value) -> i64 {
 type Signing<'a> = (&'a SignatureKeyPair, &'a str, &'a str);
 
 /// A recovery fulfillment built outside any client: `committer` creates a fresh conversation's
-/// group and commits the add of a reserved KeyPackage of Bob's `bob_device` (and of `fulfiller`'s,
-/// when that is another device), the Welcome's GroupInfo carrying `attestation(cid)`; `fulfiller`
+/// group, enrolling a different fulfiller in a preceding epoch. The recovery Commit adds only
+/// Bob's reserved KeyPackage. Its Welcome's GroupInfo carries `attestation(cid)`; `fulfiller`
 /// signs the fulfillment, built on `template` (a real one). mls-ds then holds the conversation,
 /// that fulfillment at seq 1 and Bob's Welcome. Returns the conversation ID.
 fn serve_fulfillment(
@@ -116,7 +116,6 @@ fn serve_fulfillment(
             "lifecycle": "active",
         })
     };
-    let prior = coordinate(&group, 1);
     let reserved = ds
         .inner
         .lock()
@@ -132,22 +131,40 @@ fn serve_fulfillment(
     else {
         panic!("bob's reserved KeyPackage");
     };
-    let mut adds = vec![bob_package
-        .validate(provider.crypto(), ProtocolVersion::Mls10)
-        .unwrap()];
     if (fulfiller.1, fulfiller.2) != (committer.1, committer.2) {
-        adds.push(
-            KeyPackage::builder()
-                .leaf_node_capabilities(capabilities)
-                .build(SUITE, &provider, fulfiller.0, leaf(fulfiller))
-                .unwrap()
-                .key_package()
-                .clone(),
-        );
+        let existing_fulfiller = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities)
+            .build(SUITE, &provider, fulfiller.0, leaf(fulfiller))
+            .unwrap();
+        group
+            .add_members(
+                &provider,
+                committer.0,
+                &[existing_fulfiller.key_package().clone()],
+            )
+            .unwrap();
+        group.merge_pending_commit(&provider).unwrap();
     }
+    let prior = coordinate(&group, 1);
+    let (request, transition, welcome_id) = (new_id(), new_id(), new_id());
+    let convo_uuid = uuid::Uuid::parse_str(&cid).unwrap();
+    let aad = json!({
+        "protocolVersion": "1", "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
+        "generation": 0, "transitionId": STANDARD.encode(uuid::Uuid::parse_str(&transition).unwrap().as_bytes()),
+        "prior": chat_wire::build_aad_prior_coordinate(
+            &convo_uuid, group.group_id().as_slice(), 0, 1, group.epoch().as_u64() as i64,
+            &chat_wire::json_bytes(&prior["groupContextHash"]).unwrap(),
+            &chat_wire::json_bytes(&prior["confirmationTag"]).unwrap(),
+        ),
+    });
+    group.set_aad(
+        catbird_mls::orchestrator::canonical_transport::canonical_commit_aad_bytes(&aad).unwrap(),
+    );
     let mut builder = group
         .commit_builder()
-        .propose_adds(adds)
+        .propose_adds([bob_package
+            .validate(provider.crypto(), ProtocolVersion::Mls10)
+            .unwrap()])
         .load_psks(provider.storage())
         .unwrap();
     if let Some(extension) = attestation(&cid) {
@@ -160,6 +177,7 @@ fn serve_fulfillment(
         .unwrap()
         .stage_commit(&provider)
         .unwrap();
+    let commit = bundle.commit().tls_serialize_detached().unwrap();
     let welcome = bundle
         .to_welcome_msg()
         .unwrap()
@@ -200,9 +218,11 @@ fn serve_fulfillment(
     )
     .unwrap();
 
-    let (request, transition, welcome_id) = (new_id(), new_id(), new_id());
     let reference = &reserved["keyPackageRef"];
     let mut body = template.clone();
+    body["aad"] = aad;
+    body["commit"]["bytes"] = json!({ "$bytes": STANDARD.encode(&commit) });
+    body["commit"]["sha256"] = json!(STANDARD.encode(Sha256::digest(&commit)));
     body["transitionId"] = json!(transition);
     body["idempotencyKey"] = json!(transition);
     body["recoveryRequestId"] = json!(request);

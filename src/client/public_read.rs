@@ -1,0 +1,219 @@
+//! Anonymous native HTTP for federation. No account cookies, proxy or transport callback
+//! participate in a public fetch. The validated addresses are the connector's only answers.
+
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use super::{PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
+use crate::MLSError;
+
+fn invalid_response(reason: &str) -> MLSError {
+    MLSError::Cryptography(format!("public repository GET: {reason}"))
+}
+
+fn network_error(reason: impl std::fmt::Display) -> MLSError {
+    MLSError::Internal(format!("public repository GET: {reason}"))
+}
+
+/// This resolver supplies the socket addresses to the connector. There is no second lookup
+/// or fallback resolver between the policy check and the TCP connection.
+struct PublicDns;
+
+fn approved_addresses(
+    host: &str,
+    addresses: Vec<SocketAddr>,
+) -> Result<reqwest::dns::Addrs, petrel::net::policy::PolicyError> {
+    let ips: Vec<_> = addresses.iter().map(SocketAddr::ip).collect();
+    petrel::net::policy::validate_resolved_addresses(host, &ips)?;
+    Ok(Box::new(addresses.into_iter()))
+}
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str();
+            let fqdn = format!("{host}.");
+            let addresses = tokio::net::lookup_host((fqdn.as_str(), 0)).await?.collect();
+            Ok(approved_addresses(host, addresses)?)
+        })
+    }
+}
+
+async fn native_get(url: reqwest::Url, limit: usize) -> Result<PlatformHttpResponse, MLSError> {
+    // One exchange. Preserve the hostname for SNI and certificate checks.
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .dns_resolver(Arc::new(PublicDns))
+        .build()
+        .map_err(network_error)?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .send()
+        .await
+        .map_err(network_error)?;
+    read_public_response(response, limit).await
+}
+
+async fn read_public_response(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<PlatformHttpResponse, MLSError> {
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Ok(PlatformHttpResponse {
+            status,
+            headers: vec![],
+            body: vec![],
+        });
+    }
+    if response
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
+        .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(invalid_response("unexpected content encoding"));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(invalid_response("response exceeds byte limit"));
+    }
+    let mut body = Vec::new();
+    while let Some(bytes) = response.chunk().await.map_err(network_error)? {
+        if bytes.len() > limit - body.len() {
+            return Err(invalid_response("response exceeds byte limit"));
+        }
+        body.extend_from_slice(&bytes);
+    }
+    Ok(PlatformHttpResponse {
+        status,
+        headers: vec![],
+        body,
+    })
+}
+
+impl dyn PlatformTransport + '_ {
+    pub(crate) fn get_public(
+        &self,
+        url: &str,
+        limit: usize,
+    ) -> Result<PlatformHttpResponse, MLSError> {
+        let parsed = reqwest::Url::parse(url).map_err(network_error)?;
+        if parsed.scheme() != "https"
+            || parsed.port_or_known_default().is_none_or(|port| port == 0)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+            || !super::super::did_url::public_dns_host(parsed.host_str().unwrap_or_default())
+        {
+            return Err(invalid_response("invalid public HTTPS destination"));
+        }
+        if let Some(fixture) = (self as &dyn std::any::Any).downcast_ref::<InMemoryPublicReads>() {
+            return fixture_get(fixture.0.as_ref(), url, limit);
+        }
+        // Unit tests use in-process callbacks. Integration fixtures explicitly install
+        // their in-memory reader when linking the ordinary SDK build.
+        if cfg!(test) {
+            return fixture_get(self, url, limit);
+        }
+        crate::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), native_get(parsed, limit))
+                .await
+                .map_err(network_error)?
+        })
+    }
+}
+
+fn fixture_get(
+    transport: &dyn PlatformTransport,
+    url: &str,
+    limit: usize,
+) -> Result<PlatformHttpResponse, MLSError> {
+    let response = transport.execute_http(PlatformHttpRequest {
+        method: "GET".into(),
+        url: url.into(),
+        headers: vec![],
+        body: None,
+    })?;
+    if response.body.len() > limit {
+        return Err(invalid_response("response exceeds byte limit"));
+    }
+    Ok(response)
+}
+
+/// Route public reads through an explicitly supplied in-memory Rust test backend.
+/// This simulation adapter is never selected by a URL, build profile or foreign callback.
+#[doc(hidden)]
+pub fn in_memory_public_reads(transport: Arc<dyn PlatformTransport>) -> Arc<dyn PlatformTransport> {
+    Arc::new(InMemoryPublicReads(transport))
+}
+struct InMemoryPublicReads(Arc<dyn PlatformTransport>);
+impl PlatformTransport for InMemoryPublicReads {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        self.0.execute_http(request)
+    }
+    fn connect_realtime_stream(
+        &self,
+        home_ds_endpoint: String,
+        cursor_seq: Option<i64>,
+    ) -> Result<(), MLSError> {
+        self.0.connect_realtime_stream(home_ds_endpoint, cursor_seq)
+    }
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        self.0.disconnect_realtime_stream()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn bounded_response_and_redirect_handling() {
+        fn reply(status: u16, encoding: Option<&str>) -> reqwest::Response {
+            let mut response = http::Response::builder().status(status);
+            if let Some(encoding) = encoding {
+                response = response.header("content-encoding", encoding);
+            }
+            response.body("test").unwrap().into()
+        }
+        assert_eq!(
+            read_public_response(reply(200, None), 4)
+                .await
+                .unwrap()
+                .body,
+            b"test"
+        );
+        assert!(read_public_response(reply(200, None), 3).await.is_err());
+        assert!(read_public_response(reply(200, Some("gzip")), 10)
+            .await
+            .is_err());
+        let redirect = read_public_response(reply(302, None), 0).await.unwrap();
+        assert_eq!(redirect.status, 302);
+        assert!(redirect.body.is_empty());
+    }
+
+    #[test]
+    fn only_complete_public_address_sets_reach_the_connector() {
+        let approved: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:10.0.0.1]:443".parse().unwrap();
+        assert!(approved_addresses("peer.example.org", vec![]).is_err());
+        assert!(approved_addresses("peer.example.org", vec![approved, local]).is_err());
+        assert!(approved_addresses("peer.example.org", vec![mapped]).is_err());
+        assert_eq!(
+            approved_addresses("peer.example.org", vec![approved])
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [approved]
+        );
+    }
+}

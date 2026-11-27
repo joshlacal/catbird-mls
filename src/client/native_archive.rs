@@ -116,6 +116,20 @@ struct NativeArchiveGateway {
 
 #[cfg(feature = "labyrinth")]
 impl NativeArchiveGateway {
+    fn public_get(&self, base: &str, path: &str, limit: usize) -> Result<PlatformHttpResponse, String> {
+        if !self.db.is_open() {
+            return Err("native_archive_context_closed".into());
+        }
+        let base = super::did_url::public_pds_endpoint(base)
+            .ok_or("invalid public PDS endpoint")?;
+        let response = self.transport.get_public(&format!("{base}{path}"), limit)
+            .map_err(|error| error.to_string())?;
+        if !self.db.is_open() {
+            return Err("native_archive_context_closed".into());
+        }
+        Ok(response)
+    }
+
     fn execute(
         &self,
         base: &str,
@@ -387,7 +401,7 @@ impl NativeArchiveGateway {
                 .pds_endpoint()
                 .map_err(|e| labyrinth::Error::Backend(e.to_string()))?;
             let car_resp = self
-                .execute(pds, "GET".into(), path, vec![], None)
+                .public_get(pds, &path, crate::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES)
                 .map_err(labyrinth::Error::Backend)?;
             if car_resp.status >= 400 {
                 return Err(labyrinth::Error::BadSignature);
@@ -745,11 +759,11 @@ impl NativeLocalAuthority {
         pds_endpoint: &str,
         did: &str,
         collection: &str,
-        allow_not_found: bool,
     ) -> crate::orchestrator::error::Result<Option<Vec<serde_json::Value>>> {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
         let mut all_records = Vec::new();
+        let mut total_bytes = 0;
         for page_idx in 0..super::chat_wire::MAX_PDS_LIST_RECORDS_PAGES {
             let mut path = format!(
                 "/xrpc/com.atproto.repo.listRecords?repo={}&collection={}&limit={}",
@@ -765,16 +779,13 @@ impl NativeLocalAuthority {
             }
             let resp = self
                 .gateway
-                .execute(pds_endpoint, "GET".into(), path, vec![], None)
+                .public_get(pds_endpoint, &path, super::chat_wire::MAX_PDS_LIST_PAGE_BYTES)
                 .map_err(crate::orchestrator::error::OrchestratorError::Credential)?;
             if page_idx == 0 && Self::is_pds_repo_tombstone_response(resp.status, &resp.body) {
                 self.tombstoned_pds_dids
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(did.to_owned());
-                return Ok(None);
-            }
-            if page_idx == 0 && allow_not_found && resp.status == 404 {
                 return Ok(None);
             }
             if resp.status >= 400 {
@@ -785,6 +796,7 @@ impl NativeLocalAuthority {
                     ),
                 ));
             }
+            super::chat_wire::account_pds_page_bytes(&mut total_bytes, resp.body.len()).map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
             let (page_records, next_cursor) =
                 super::chat_wire::parse_pds_list_records_page(did, collection, &resp.body)
                     .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
@@ -822,455 +834,79 @@ impl NativeLocalAuthority {
         Ok(Some(all_records))
     }
 
-    fn verify_record_car_proof_and_pin_rev(
-        &self,
-        pds_endpoint: &str,
-        did: &str,
-        collection: &str,
-        rkey: &str,
-        record_entry: &serde_json::Value,
-        atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
-    ) -> crate::orchestrator::error::Result<()> {
-        let expected_uri = format!("at://{did}/{collection}/{rkey}");
-        let expected_cid = record_entry["cid"]
-            .as_str()
-            .filter(|c| !c.is_empty())
-            .ok_or_else(|| {
-                crate::orchestrator::error::OrchestratorError::Credential(format!(
-                    "missing CID on `{expected_uri}`"
-                ))
-            })?;
-        let record_val = record_entry.get("value").ok_or_else(|| {
-            crate::orchestrator::error::OrchestratorError::Credential(format!(
-                "missing value on `{expected_uri}`"
-            ))
-        })?;
-        let inline_proof = record_entry.get("proof").and_then(|p| {
-            p.as_str()
-                .or_else(|| p.get("$bytes").and_then(serde_json::Value::as_str))
-        });
-        let max_car_bytes = if matches!(
-            collection,
-            super::deletion_authority::DEVICE_RECORD_COLLECTION
-                | super::deletion_authority::DEVICE_REVOCATION_COLLECTION
-        ) {
-            super::deletion_authority::MAX_REVOCATION_PROOF_BYTES
-        } else {
-            crate::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES
-        };
-        let car_bytes = if let Some(b64) = inline_proof {
-            if b64.len() > max_car_bytes.saturating_mul(2) {
-                return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                    format!(
-                        "inline CAR proof exceeds {max_car_bytes}-byte ceiling on `{expected_uri}`"
-                    ),
-                ));
-            }
-            BASE64_STANDARD.decode(b64).map_err(|e| {
-                crate::orchestrator::error::OrchestratorError::Credential(format!(
-                    "inline CAR proof decode on `{expected_uri}`: {e}"
-                ))
-            })?
-        } else {
-            let proof_path = format!(
-                "/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
-                super::chat_wire::urlencode_form_component(did),
-                super::chat_wire::urlencode_form_component(collection),
-                super::chat_wire::urlencode_form_component(rkey),
-            );
-            let proof_resp = self
-                .gateway
-                .execute(pds_endpoint, "GET".into(), proof_path, vec![], None)
-                .map_err(crate::orchestrator::error::OrchestratorError::Credential)?;
-            if proof_resp.status >= 400 {
-                return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                    format!(
-                        "CARv1 sync.getRecord(`{expected_uri}`) failed with HTTP {}",
-                        proof_resp.status
-                    ),
-                ));
-            }
-            proof_resp.body
-        };
-        if car_bytes.is_empty() || car_bytes.len() > max_car_bytes {
-            return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                format!(
-                    "CARv1 proof on `{expected_uri}` has invalid length {} (limit {max_car_bytes})",
-                    car_bytes.len()
-                ),
-            ));
-        }
-        let (_, commit_rev) = crate::labyrinth::repo_proof::verify_car_record_json_match_with_rev(
-            &car_bytes,
-            did,
-            collection,
-            rkey,
-            Some(expected_cid),
-            record_val,
-            atproto_key,
-        )
-        .map_err(|e| {
-            crate::orchestrator::error::OrchestratorError::Credential(format!(
-                "CARv1 repo proof failed for `{expected_uri}`: {e}"
-            ))
-        })?;
-        crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(
-            &self.db,
-            did,
-            &commit_rev,
-            self.hooks.now_ms(),
-        )
-        .map_err(|e| {
-            crate::orchestrator::error::OrchestratorError::Credential(format!(
-                "repository commit rev floor check failed for `{expected_uri}`: {e}"
-            ))
-        })?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn load_cached_peer_device_keys(
-        &self,
-        did: &str,
-    ) -> crate::orchestrator::error::Result<Option<(Vec<[u8; 32]>, Vec<[u8; 32]>)>> {
-        let cached = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&format!("authorized_device_keys:{did}")))
-            .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
-        let Some(raw) = cached else {
-            return Ok(None);
-        };
-        let items: Vec<AuthorizedPeerDeviceKey> = serde_json::from_str(&raw).map_err(|e| {
-            crate::orchestrator::error::OrchestratorError::Credential(format!(
-                "decode cached authorized_device_keys: {e}"
-            ))
-        })?;
-        let mut keys = Vec::with_capacity(items.len());
-        for item in items {
-            if let Ok(key) = <[u8; 32]>::try_from(item.signature_public_key.as_slice()) {
-                keys.push(key);
-            }
-        }
-        Ok(Some((keys, Vec::new())))
-    }
-
     async fn fetch_verified_pds_chat_devices_with_times(
         &self,
         did: &str,
     ) -> crate::orchestrator::error::Result<Option<(Vec<[u8; 32]>, Vec<([u8; 32], u64)>)>> {
         use crate::labyrinth::LabyrinthGateway as _;
+        use crate::orchestrator::error::OrchestratorError;
 
-        let revocation_created_at_ms = |val: &serde_json::Value| -> u64 {
-            val.get("createdAt")
-                .and_then(|v| v.as_str())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map_or(1, |dt| {
-                    u64::try_from(dt.timestamp_millis().max(1)).unwrap_or(1)
-                })
-        };
-
-        if did == self.account_did {
-            let doc_bytes = self
-                .gateway
-                .resolve_did_document(did)
-                .await
-                .map_err(crate::orchestrator::error::OrchestratorError::Credential)?
-                .ok_or_else(|| {
-                    crate::orchestrator::error::OrchestratorError::Credential(format!(
-                        "DID document not found for own account `{did}`"
-                    ))
-                })?;
-            let parsed_doc =
-                atproto_spaces::did_resolver::DidDocument::parse_json(did, &doc_bytes).ok();
-            let atproto_key = parsed_doc.as_ref().and_then(|d| d.atproto_key.clone());
-            #[cfg(not(test))]
-            if atproto_key.is_none() {
-                return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                    format!("missing #atproto repository signing key in DID document for `{did}`"),
-                ));
-            }
-            let allow_test_fallback = cfg!(test) && atproto_key.is_none();
-            let pds_endpoint = super::chat_wire::extract_pds_endpoint_from_did_doc(&doc_bytes, did)
-                .ok_or_else(|| {
-                    crate::orchestrator::error::OrchestratorError::Credential(format!(
-                        "no #atproto_pds service in the DID document of own account `{did}`"
-                    ))
-                })?;
-
-            let raw_devices = match self.paginate_pds_collection(
-                &pds_endpoint,
-                did,
-                "blue.catbird.chat.device",
-                allow_test_fallback,
-            ) {
-                Ok(Some(records)) => records,
-                Ok(None) => return Ok(None),
-                Err(_) if allow_test_fallback => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let entries = super::chat_wire::parse_pds_device_entries(did, &raw_devices);
-            if entries.is_empty() {
-                return Ok(None);
-            }
-            if let Some(ref atproto_key) = atproto_key {
-                for (device_id, _, record_entry) in &entries {
-                    self.verify_record_car_proof_and_pin_rev(
-                        &pds_endpoint,
-                        did,
-                        "blue.catbird.chat.device",
-                        device_id,
-                        record_entry,
-                        atproto_key,
-                    )?;
-                }
-            }
-            let mut enrolled_map = std::collections::BTreeMap::new();
-            for (device_id, pk, _) in &entries {
-                enrolled_map.insert(device_id.clone(), pk.clone());
-            }
-            let raw_revocations = self
-                .paginate_pds_collection(
-                    &pds_endpoint,
-                    did,
-                    "blue.catbird.chat.deviceRevocation",
-                    true,
-                )?
-                .unwrap_or_default();
-            let rev_prefix = format!("at://{did}/blue.catbird.chat.deviceRevocation/");
-            let mut revoked_times = std::collections::BTreeMap::<String, u64>::new();
-            for rev_entry in &raw_revocations {
-                let Some(uri) = rev_entry.get("uri").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                let Some(rkey) = uri
-                    .strip_prefix(&rev_prefix)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.contains('/'))
-                else {
-                    continue;
-                };
-                let Some(record_val) = rev_entry.get("value") else {
-                    return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                        format!("missing value on `{uri}`"),
-                    ));
-                };
-                if let Some(ref atproto_key) = atproto_key {
-                    self.verify_record_car_proof_and_pin_rev(
-                        &pds_endpoint,
-                        did,
-                        "blue.catbird.chat.deviceRevocation",
-                        rkey,
-                        rev_entry,
-                        atproto_key,
-                    )?;
-                }
-                let target_id = super::chat_wire::verify_pds_device_revocation_record(
-                    did,
-                    rkey,
-                    record_val,
-                    &enrolled_map,
-                )
-                .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
-                let raw_ms = revocation_created_at_ms(record_val);
-                let at_ms = if super::deletion_authority::is_valid_self_deletion_revocation_record(
-                    record_val, &target_id,
-                ) {
-                    super::deletion_authority::self_deletion_archive_revocation_bound_ms(raw_ms)
-                } else {
-                    raw_ms
-                };
-                revoked_times
-                    .entry(target_id)
-                    .and_modify(|prev| *prev = (*prev).min(at_ms))
-                    .or_insert(at_ms);
-            }
-            let mut active = Vec::new();
-            let mut revoked = Vec::new();
-            for (device_id, pk, _) in entries {
-                if let Ok(key) = <[u8; 32]>::try_from(pk.as_slice()) {
-                    if let Some(&at_ms) = revoked_times.get(&device_id) {
-                        revoked.push((key, at_ms));
-                    } else {
-                        active.push(key);
-                    }
-                }
-            }
-            return Ok(Some((active, revoked)));
-        }
-
-        let doc_opt = self
+        let document = self
             .gateway
             .resolve_did_document(did)
             .await
-            .map_err(crate::orchestrator::error::OrchestratorError::Credential)?;
-        let Some(doc_bytes) = doc_opt else {
-            #[cfg(test)]
-            {
-                return Ok(self
-                    .load_cached_peer_device_keys(did)?
-                    .map(|(active, revoked)| {
-                        (active, revoked.into_iter().map(|k| (k, 1)).collect())
-                    }));
-            }
-            #[cfg(not(test))]
-            {
-                return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                    format!("DID document not found for peer `{did}`"),
-                ));
-            }
-        };
-        let parsed_doc =
-            atproto_spaces::did_resolver::DidDocument::parse_json(did, &doc_bytes).ok();
-        let atproto_key = parsed_doc.as_ref().and_then(|d| d.atproto_key.clone());
-        #[cfg(not(test))]
-        if atproto_key.is_none() {
-            return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                format!("missing #atproto repository signing key in DID document for `{did}`"),
-            ));
-        }
-        // Another account's records come only from the PDS its own DID document names.
-        let pds_endpoint = super::chat_wire::extract_pds_endpoint_from_did_doc(&doc_bytes, did)
+            .map_err(OrchestratorError::Credential)?
             .ok_or_else(|| {
-                crate::orchestrator::error::OrchestratorError::Credential(format!(
-                    "no #atproto_pds service in the DID document of peer `{did}`"
+                OrchestratorError::Credential(format!("DID document unavailable for `{did}`"))
+            })?;
+        let signing_key = atproto_spaces::did_resolver::DidDocument::parse_json(did, &document)
+            .map_err(|error| OrchestratorError::Credential(error.to_string()))?
+            .atproto_key
+            .ok_or_else(|| {
+                OrchestratorError::Credential(format!(
+                    "missing #atproto repository signing key for `{did}`"
                 ))
             })?;
-
-        let allow_test_fallback = cfg!(test) && atproto_key.is_none();
-        let raw_devices = match self.paginate_pds_collection(
-            &pds_endpoint,
+        let endpoint = super::chat_wire::extract_pds_endpoint_from_did_doc(&document, did)
+            .ok_or_else(|| {
+                OrchestratorError::Credential(format!("missing repository endpoint for `{did}`"))
+            })?;
+        let Some(devices) = self.paginate_pds_collection(
+            &endpoint,
             did,
-            "blue.catbird.chat.device",
-            allow_test_fallback,
-        )? {
-            Some(records) => records,
-            None => {
-                if self.is_pds_repo_tombstoned_sync(did)
-                    || self.verified_deleted_ms_sync(did)?.is_some()
-                {
-                    return Ok(None);
-                }
-                #[cfg(test)]
-                {
-                    return Ok(self
-                        .load_cached_peer_device_keys(did)?
-                        .map(|(active, revoked)| {
-                            (active, revoked.into_iter().map(|k| (k, 1)).collect())
-                        }));
-                }
-                #[cfg(not(test))]
-                {
-                    return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                        format!("peer PDS chat.device listRecords({did}) returned 404"),
-                    ));
-                }
-            }
+            super::deletion_authority::DEVICE_RECORD_COLLECTION,
+        )?
+        else {
+            // Only a terminal repository response reaches here. The caller applies the
+            // independent erasure cutoff, or quarantines the keys as historical only.
+            return Ok(None);
         };
-        let entries = super::chat_wire::parse_pds_device_entries(did, &raw_devices);
-        if entries.is_empty() {
-            if self.is_pds_repo_tombstoned_sync(did)
-                || self.verified_deleted_ms_sync(did)?.is_some()
-            {
-                return Ok(None);
-            }
-            return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                format!("peer PDS holds zero valid chat.device records for `{did}`"),
-            ));
+        if devices.is_empty() && self.verified_deleted_ms_sync(did)?.is_some() {
+            return Ok(None);
         }
-        if let Some(ref atproto_key) = atproto_key {
-            for (device_id, _, record_entry) in &entries {
-                self.verify_record_car_proof_and_pin_rev(
-                    &pds_endpoint,
-                    did,
-                    "blue.catbird.chat.device",
-                    device_id,
-                    record_entry,
-                    atproto_key,
-                )?;
-            }
-        }
-        let mut enrolled_map = std::collections::BTreeMap::new();
-        for (device_id, pk, _) in &entries {
-            enrolled_map.insert(device_id.clone(), pk.clone());
-        }
-        let raw_revocations = self
+        let revocations = self
             .paginate_pds_collection(
-                &pds_endpoint,
+                &endpoint,
                 did,
-                "blue.catbird.chat.deviceRevocation",
-                allow_test_fallback,
+                super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
             )?
-            .unwrap_or_default();
-        let rev_prefix = format!("at://{did}/blue.catbird.chat.deviceRevocation/");
-        let mut revoked_times = std::collections::BTreeMap::<String, u64>::new();
-        for rev_entry in &raw_revocations {
-            let Some(uri) = rev_entry.get("uri").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let Some(rkey) = uri
-                .strip_prefix(&rev_prefix)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('/'))
-            else {
-                continue;
-            };
-            let Some(record_val) = rev_entry.get("value") else {
-                return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                    format!("missing value on `{uri}`"),
-                ));
-            };
-            if let Some(ref atproto_key) = atproto_key {
-                self.verify_record_car_proof_and_pin_rev(
-                    &pds_endpoint,
-                    did,
-                    "blue.catbird.chat.deviceRevocation",
-                    rkey,
-                    rev_entry,
-                    atproto_key,
-                )?;
-            }
-            let target_id = super::chat_wire::verify_pds_device_revocation_record(
-                did,
-                rkey,
-                record_val,
-                &enrolled_map,
-            )
-            .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
-            let raw_ms = revocation_created_at_ms(record_val);
-            let at_ms = if super::deletion_authority::is_valid_self_deletion_revocation_record(
-                record_val, &target_id,
-            ) {
-                super::deletion_authority::self_deletion_archive_revocation_bound_ms(raw_ms)
-            } else {
-                raw_ms
-            };
-            revoked_times
-                .entry(target_id)
-                .and_modify(|prev| *prev = (*prev).min(at_ms))
-                .or_insert(at_ms);
-        }
-        let mut active = Vec::new();
-        let mut revoked = Vec::new();
-        for (device_id, pk, _) in entries {
-            if let Ok(key) = <[u8; 32]>::try_from(pk.as_slice()) {
-                if let Some(&at_ms) = revoked_times.get(&device_id) {
-                    revoked.push((key, at_ms));
-                } else {
-                    active.push(key);
-                }
-            }
-        }
-        Ok(Some((active, revoked)))
-    }
-
-    async fn fetch_verified_pds_chat_devices(
-        &self,
-        did: &str,
-    ) -> crate::orchestrator::error::Result<Option<(Vec<[u8; 32]>, Vec<[u8; 32]>)>> {
-        Ok(self
-            .fetch_verified_pds_chat_devices_with_times(did)
-            .await?
-            .map(|(active, revoked)| (active, revoked.into_iter().map(|(k, _)| k).collect())))
+            .ok_or_else(|| {
+                OrchestratorError::Credential(
+                    "device directory changed while reading revocations".into(),
+                )
+            })?;
+        let (active, retired) = CatbirdMlsClient::verify_device_directory_records(
+            &self.db,
+            self.gateway.transport.as_ref(),
+            self.hooks.now_ms(),
+            did,
+            &endpoint,
+            &signing_key,
+            &devices,
+            &revocations,
+        )
+        .map_err(OrchestratorError::Mls)?;
+        let keys = active
+            .into_iter()
+            .map(|device| {
+                device.signature_public_key.try_into().map_err(|_| {
+                    OrchestratorError::Credential(
+                        "verified device does not have a 32-byte Ed25519 key".into(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some((keys, retired)))
     }
 }
 
@@ -1330,18 +966,7 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
         &self,
         did: &str,
     ) -> crate::orchestrator::error::Result<Option<Vec<[u8; 32]>>> {
-        if did == self.account_did {
-            return Ok(None);
-        }
-        let Some((active, revoked)) = self.fetch_verified_pds_chat_devices(did).await? else {
-            return Ok(None);
-        };
-        if active.is_empty() && revoked.is_empty() {
-            return Err(crate::orchestrator::error::OrchestratorError::Credential(
-                format!("peer PDS holds zero valid chat.device records for `{did}`"),
-            ));
-        }
-        Ok(Some(active))
+        Ok(self.chat_device_authorization(did).await?.0)
     }
 
     async fn revoked_chat_device_keys(
@@ -1349,21 +974,68 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
         did: &str,
     ) -> crate::orchestrator::error::Result<Vec<[u8; 32]>> {
         Ok(self
-            .fetch_verified_pds_chat_devices(did)
+            .chat_device_authorization(did)
             .await?
-            .map(|(_, revoked)| revoked)
-            .unwrap_or_default())
+            .1
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
     }
 
     async fn revoked_chat_device_keys_with_times(
         &self,
         did: &str,
     ) -> crate::orchestrator::error::Result<Vec<([u8; 32], u64)>> {
-        Ok(self
-            .fetch_verified_pds_chat_devices_with_times(did)
-            .await?
-            .map(|(_, revoked)| revoked)
-            .unwrap_or_default())
+        Ok(self.chat_device_authorization(did).await?.1)
+    }
+
+    async fn chat_device_authorization(
+        &self,
+        did: &str,
+    ) -> crate::orchestrator::error::Result<(Option<Vec<[u8; 32]>>, Vec<([u8; 32], u64)>)> {
+        let (mut allowed, revoked) =
+            match self.fetch_verified_pds_chat_devices_with_times(did).await? {
+                Some((active, revoked)) => (Some(active), revoked),
+                None => (None, Vec::new()),
+            };
+        // A terminal repository cannot supply enrollments anymore. Retain the historical
+        // cutoff of every previously proven transport key independently of the list response.
+        let prefix = format!("native.verified_archive_key_cutoff:{did}:");
+        let stored = self
+            .db
+            .read_tx(|tx| tx.list_account_meta_prefix(&prefix))
+            .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
+        let mut cutoffs = std::collections::BTreeMap::new();
+        for (name, value) in stored {
+            let Some(suffix) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if suffix.contains(':') {
+                continue; // another did:web with this path prefix
+            }
+            let mut key = [0; 32];
+            hex::decode_to_slice(suffix, &mut key).map_err(|_| {
+                crate::orchestrator::error::OrchestratorError::Credential(
+                    "invalid stored revoked archive key".into(),
+                )
+            })?;
+            let at_ms: u64 = value.parse().map_err(|_| {
+                crate::orchestrator::error::OrchestratorError::Credential(
+                    "invalid stored archive revocation time".into(),
+                )
+            })?;
+            cutoffs.insert(key, at_ms);
+        }
+        for (key, at_ms) in revoked {
+            cutoffs
+                .entry(key)
+                .and_modify(|previous| *previous = (*previous).min(at_ms))
+                .or_insert(at_ms);
+        }
+        if let Some(active) = &mut allowed {
+            active.retain(|key| !cutoffs.contains_key(key));
+        }
+        Ok((allowed, cutoffs.into_iter().collect()))
     }
 
     async fn shared_group_leaf_keys(
@@ -1479,9 +1151,6 @@ type RestoreCopy = (
     super::chat_wire::StoredArchivedReceipt,
 );
 
-/// Verified archive copies as restorable rows, grouped by message id with equal rows merged.
-/// Labyrinth never returns a witness copy that contradicts an accepted one (ruling 3); what can
-/// still differ under one id are two members' own copies.
 #[cfg(feature = "labyrinth")]
 /// Drops every restore copy that an erase marker covers: its own id is erased for its sender,
 /// or it edits a message erased for that sender. A marker bound to one sender never drops
@@ -1495,7 +1164,19 @@ fn retain_unerased_copies(
     for (key, group) in copies {
         let mut group_kept = Vec::with_capacity(group.len());
         for copy in group {
-            let row = &copy.0;
+            let (row, _, receipt) = copy;
+            // Live sync can commit a sender erasure after archive verification. Check it
+            // against the signed issue time in the transaction that will persist this copy.
+            if super::deletion_authority::suppress_local_frame(
+                tx,
+                conversation_id,
+                &row.sender_did,
+                &row.sender_device_id,
+                row.seq,
+                Some(receipt.issued_at_ms),
+            )? {
+                continue;
+            }
             if !is_frame_erased(
                 tx,
                 conversation_id,
@@ -1513,6 +1194,10 @@ fn retain_unerased_copies(
     Ok(kept)
 }
 
+/// Verified archive copies as restorable rows, grouped by message id with equal rows merged.
+/// Labyrinth never returns a witness copy that contradicts an accepted one (ruling 3); what can
+/// still differ under one id are two members' own copies.
+#[cfg(feature = "labyrinth")]
 fn native_restore_copies(
     conversation_id: &str,
     self_did: &str,
@@ -1753,7 +1438,9 @@ fn bound_unavailable_placeholder(
     };
     let unavailable: super::chat_wire::UnavailableEntryEvidence = serde_json::from_slice(&raw)
         .map_err(|_| MLSError::Cryptography("invalid unavailable-entry evidence".into()))?;
-    let Some(placeholder) = tx.get_message(&unavailable.message_id)? else {
+    let Some(placeholder) =
+        tx.get_conversation_message(conversation_id, &unavailable.message_id)?
+    else {
         return Ok(None);
     };
     if unavailable_placeholder_matches_restore_copy(
@@ -2853,7 +2540,9 @@ impl CatbirdMlsClient {
                         "owner archive conversation mismatch".into(),
                     ));
                 }
-                let Some(message) = tx.get_message(&item.message_id)? else {
+                let Some(message) =
+                    tx.get_conversation_message(conversation_id, &item.message_id)?
+                else {
                     continue;
                 };
                 if is_frame_erased(
@@ -3103,7 +2792,7 @@ impl CatbirdMlsClient {
                         }
                         self.db.write_tx(|tx| {
                             for row in &queued {
-                                tx.dequeue_labyrinth_item(&row.item_id)?;
+                                tx.dequeue_conversation_item(&cid, &row.item_id)?;
                             }
                             Ok(())
                         })?;
@@ -3164,7 +2853,7 @@ impl CatbirdMlsClient {
         }
         let message = self
             .db
-            .read_tx(|tx| tx.get_message(message_id))?
+            .read_tx(|tx| tx.get_conversation_message(conversation_id, message_id))?
             .ok_or_else(|| MLSError::invalid_input("message not found"))?;
         if message.conversation_id != conversation_id
             || !message.is_own
@@ -3269,7 +2958,7 @@ impl CatbirdMlsClient {
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         let message = self
             .db
-            .read_tx(|tx| tx.get_message(message_id))?
+            .read_tx(|tx| tx.get_conversation_message(conversation_id, message_id))?
             .filter(|row| row.conversation_id == conversation_id);
         let Some(message) = message else {
             // Erased earlier: the row and the marker went in one transaction.
@@ -3415,7 +3104,11 @@ impl CatbirdMlsClient {
                     });
                 marker.published = true;
                 tx.put_labyrinth_state(&key, &marker.to_bytes()?, now_ms)?;
-                tx.delete_pending_op(NATIVE_DELETE_FOR_ME_OP, &item.message_id)?;
+                tx.delete_message_pending_op(
+                    NATIVE_DELETE_FOR_ME_OP,
+                    &item.conversation_id,
+                    &item.message_id,
+                )?;
                 Ok(())
             })?;
             published += 1;
@@ -3516,7 +3209,7 @@ impl CatbirdMlsClient {
             let mut items = std::collections::BTreeMap::new();
             let mut skipped = std::collections::BTreeSet::new();
             for id in ids {
-                if let Some(row) = tx.get_message(&id)? {
+                if let Some(row) = tx.get_conversation_message(conversation_id, &id)? {
                     if is_frame_erased(
                         tx,
                         conversation_id,
@@ -3609,7 +3302,7 @@ impl CatbirdMlsClient {
             let skipped_evidence_ids = skipped.into_iter().collect::<Vec<_>>();
             self.db.write_tx(|tx| {
                 for id in queued_ids.intersection(&completed) {
-                    tx.dequeue_labyrinth_item(id)?;
+                    tx.dequeue_conversation_item(conversation_id, id)?;
                 }
                 tx.put_labyrinth_state(
                     &format!("native.rescue-report:{conversation_id}"),
@@ -3962,12 +3655,7 @@ impl CatbirdMlsClient {
             super::chat_wire::urlencode_form_component(collection),
             super::chat_wire::urlencode_form_component(rkey),
         );
-        let resp = self.transport.execute_http(PlatformHttpRequest {
-            method: "GET".to_owned(),
-            url,
-            headers: Vec::new(),
-            body: None,
-        })?;
+        let resp = self.transport.get_public(&url, super::deletion_authority::MAX_REVOCATION_PROOF_BYTES)?;
         if resp.status >= 400 {
             return Err(MLSError::Cryptography(format!(
                 "CARv1 sync.getRecord(at://{did}/{collection}/{rkey}) failed with HTTP {}",
@@ -3995,6 +3683,7 @@ impl CatbirdMlsClient {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
         let mut all_records = Vec::new();
+        let mut total_bytes = 0;
         // A server may return fewer records than requested. Each page must make progress,
         // and the signed tree bounds the total number of values that can legitimately arrive.
         let max_pages = expected_records.saturating_add(1);
@@ -4015,12 +3704,7 @@ impl CatbirdMlsClient {
             }
             let resp = self
                 .transport
-                .execute_http(PlatformHttpRequest {
-                    method: "GET".to_owned(),
-                    url,
-                    headers: Vec::new(),
-                    body: None,
-                })
+                .get_public(&url, super::chat_wire::MAX_PDS_LIST_PAGE_BYTES)
                 .map_err(|_| {
                     MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into())
                 })?;
@@ -4037,6 +3721,7 @@ impl CatbirdMlsClient {
                     "ArchiveDeletionInventoryUnavailable".into(),
                 ));
             }
+            super::chat_wire::account_pds_page_bytes(&mut total_bytes, resp.body.len())?;
             let (page_records, next_cursor) = super::chat_wire::parse_pds_list_records_page(
                 did,
                 super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
@@ -4101,15 +3786,7 @@ impl CatbirdMlsClient {
                 url.push_str(&super::chat_wire::urlencode_form_component(cid));
             }
             self.transport
-                .execute_http(PlatformHttpRequest {
-                    method: "GET".into(),
-                    url,
-                    headers: vec![super::PlatformHttpHeader {
-                        name: "cache-control".into(),
-                        value: "no-cache".into(),
-                    }],
-                    body: None,
-                })
+                .get_public(&url, crate::labyrinth::repo_proof::MAX_CAR_ARCHIVE_BYTES)
                 .map_err(|_| unavailable())
         };
         let head = fetch_sync("getLatestCommit", None)?;
@@ -4500,7 +4177,7 @@ impl CatbirdMlsClient {
             let mut skipped = 0usize;
             for group in copies.values() {
                 let message_id = &group[0].0.message_id;
-                let local = tx.get_message(message_id)?;
+                let local = tx.get_conversation_message(conversation_id, message_id)?;
                 // A placeholder under the original message id is the ordinary undecryptable
                 // case. A pruned entry has no message id on the wire, so its unavailable
                 // placeholder is keyed by entry id; replace that distinct row only when the
@@ -5144,7 +4821,7 @@ impl CatbirdMlsClient {
             let mut chosen_by_id = std::collections::BTreeMap::new();
             for group in copies.values() {
                 let message_id = &group[0].0.message_id;
-                let local = tx.get_message(message_id)?;
+                let local = tx.get_conversation_message(conversation_id, message_id)?;
                 let raw_evidence = tx.get_labyrinth_state(&format!(
                     "native.message:{conversation_id}:{message_id}"
                 ))?;
@@ -5238,7 +4915,7 @@ impl CatbirdMlsClient {
                     {
                         continue;
                     }
-                    if let Some(row) = tx.get_message(&id)? {
+                    if let Some(row) = tx.get_conversation_message(conversation_id, &id)? {
                         if is_frame_erased(
                             tx,
                             conversation_id,
@@ -5249,7 +4926,7 @@ impl CatbirdMlsClient {
                             continue;
                         }
                     }
-                    if let Some(row) = tx.get_message(&id)? {
+                    if let Some(row) = tx.get_conversation_message(conversation_id, &id)? {
                         if is_stored_unavailable_placeholder(tx, conversation_id, &row)? {
                             continue;
                         }
@@ -6145,7 +5822,7 @@ impl CatbirdMlsClient {
         // must have a CAR proof under the account DID's #atproto key; a bare PDS list is not
         // authoritative enough to decide whether a device is unrecognized.
         let mut pds_by_device: std::collections::BTreeMap<String, Vec<u8>> = self
-            .fetch_and_cache_authorized_pds_device_keys_checked(&self.normalized_did, true)?
+            .fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)?
             .into_iter()
             .map(|record| (record.device_id, record.signature_public_key))
             .collect();
@@ -7175,11 +6852,18 @@ mod native_restore_tests {
             ["a1", "a2", "b1"]
         );
 
+        // The archive was loaded before sync applied the deletion.
+        let already_loaded = block_on_sync(bob.load_thread(CONVERSATION, TimeRange::ALL)).unwrap();
+        let copies = native_restore_copies(CONVERSATION, BOB, already_loaded.messages).unwrap();
         let deleted_at = i64::try_from(w.net.append_chat_entry(CONVERSATION)).unwrap();
         db.write_tx(|tx| {
             super::super::live_sync::record_account_deletion(tx, CONVERSATION, ALICE, deleted_at, 1)
         })
         .unwrap();
+        let kept = db
+            .write_tx(|tx| super::retain_unerased_copies(tx, CONVERSATION, &copies))
+            .unwrap();
+        assert_eq!(kept.keys().map(String::as_str).collect::<Vec<_>>(), ["b1"]);
         let a3 = w.sequence(ALICE, "a3", "after the deletion");
         archive(&mut alice, "a3", &a3, 200);
         assert_eq!(

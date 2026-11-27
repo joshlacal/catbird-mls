@@ -2,6 +2,9 @@
 //! `I6` autocommit transaction probe, and `buggify!` fault-injection seams
 //! for the Catbird MLS Hydrostatic Pressure Tank (`catbird-sim`).
 
+#[cfg(all(feature = "sim", not(target_arch = "wasm32")))]
+pub use crate::repo_proof::{build_repo_proof_car_v1, encode_atproto_json_record_dagcbor};
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

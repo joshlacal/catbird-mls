@@ -7,18 +7,17 @@
 //! Trust anchors, never taken from the record being opened:
 //! - a key record's sender epoch must chain to the owner's latest epoch as
 //!   the directory verifies it ([`LabyrinthSession::verify_peer_epoch_chain`]);
-//! - a post's author epoch must verify and be attested by one of the author's
-//!   chat devices that was not yet revoked at the post's (AAD-bound)
-//!   `createdAt` (`[CB-18]`/`[CB-27]`, [`LabyrinthSession::check_peer_epoch_attested`]
-//!   with `VouchAt::SenderClaim`).
+//! - a post's author epoch must be attested by a current chat device, or this
+//!   reader must have verified the exact record while its attester was current
+//!   and before the directory's recorded revocation time.
 //!
 //! The `CatbirdMlsClient` methods open a session per call and delegate to the
 //! `*_for_session` functions, which tests drive directly.
 
 use labyrinth::mailbox::EpochPublic;
 use labyrinth::records::{EpochPublicDef, MailboxKeysRecord};
-use labyrinth::store::VouchAt;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::circles::error::CircleError;
@@ -527,19 +526,27 @@ pub async fn open_circle_post_for_session(
             "author epoch head does not match the record's authorEpochHead".into(),
         ));
     }
-    // `createdAt` is bound into the AAD, so a server cannot shift it.
-    let created_ms = labyrinth::records::ms_from_datetime(&header.created_at)
+    labyrinth::records::ms_from_datetime(&header.created_at)
         .map_err(|e| CircleError::Malformed(format!("createdAt: {e}")))?;
+    let payload = post::open_post(&sealed, &header, &key, &epoch.keys.sig)?;
+    check_record_payload_consistency(&record, &payload)?;
+    // Fingerprint every wire field, including extensions, independently of
+    // JSON whitespace and object key order. Keep the typed parse above so
+    // duplicate protocol fields still fail decoding.
+    let mut wire: Value = parse_json("circle post record", &req.record_json)?;
+    wire.sort_all_objects();
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &wire)
+        .map_err(|_| malformed("could not fingerprint Circle post"))?;
+    let record_digest = digest.finalize().into();
     match session
-        .check_peer_epoch_attested(&req.author_did, &epoch, VouchAt::SenderClaim(created_ms))
+        .check_circle_post_attested(&req.author_did, &epoch, &req.post_uri, record_digest)
         .await?
     {
         PeerEpochTrust::Verified => {}
         PeerEpochTrust::Untrusted(reason) => return Err(untrusted(reason)),
     }
 
-    let payload = post::open_post(&sealed, &header, &key, &epoch.keys.sig)?;
-    check_record_payload_consistency(&record, &payload)?;
     to_json(&payload)
 }
 

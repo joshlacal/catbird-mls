@@ -226,10 +226,8 @@ fn target_no_backup(
             }
         }
     }
-    if let Some(row) = tx.get_message(target_id)? {
-        if row.conversation_id == conversation_id {
-            return Ok(frame_no_backup(&row.plaintext_json));
-        }
+    if let Some(row) = tx.get_conversation_message(conversation_id, target_id)? {
+        return Ok(frame_no_backup(&row.plaintext_json));
     }
     // A reaction or edit whose target is unavailable cannot prove backup is permitted.
     Ok(true)

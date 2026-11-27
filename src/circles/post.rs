@@ -64,8 +64,7 @@ pub fn validate_post_uri(post_uri: &str, author_did: &str) -> Result<(), CircleE
     }
 }
 
-/// `createdAt` must be an RFC 3339 datetime (it is bound into the AAD and
-/// readers parse it to check the author's device was not yet revoked).
+/// `createdAt` is an author-supplied RFC 3339 datetime bound into the AAD.
 fn validate_created_at(created_at: &str) -> Result<(), CircleError> {
     ::labyrinth::records::ms_from_datetime(created_at)
         .map(|_| ())
