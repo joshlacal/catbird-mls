@@ -55,6 +55,54 @@ pub use transport::{
     XrpcTransportError,
 };
 
+/// Owner records are local proof that this account held authenticated conversation material.
+/// Their verified I13 receipts can bootstrap a Space pin but never replace its authority. The
+/// receipt signature covers the sequencer and MLS group, not the generation the Space name
+/// uses: every owner copy from the newest signed group must name one generation, and the pin
+/// keeps that signed group. The authority signs its group into a denial, so a denial for a
+/// Space named by a wrong generation never matches the pin.
+pub fn owner_history_pin<'a>(
+    conversation_id: &str,
+    history: &'a [labyrinth::client::LoadedMessage],
+) -> Result<&'a labyrinth::message::ArchivedReceipt, crate::MLSError> {
+    use crate::MLSError;
+
+    let mut authority: Option<&str> = None;
+    let mut newest: Option<&labyrinth::message::ArchivedReceipt> = None;
+    for message in history {
+        let receipt = message.archived_receipt.as_ref().ok_or_else(|| {
+            MLSError::Cryptography("owner archive frame missing sequencer receipt".into())
+        })?;
+        let payload = &receipt.signed.payload;
+        if message.thread_id != conversation_id
+            || payload.conversation_id != conversation_id
+            || authority.is_some_and(|did| did != payload.sequencer_did.as_str())
+        {
+            return Err(MLSError::Cryptography(
+                "owner archive receipt conflicts with conversation coordinates".into(),
+            ));
+        }
+        authority = Some(&payload.sequencer_did);
+        if newest.is_none_or(|current| payload.seq > current.signed.payload.seq) {
+            newest = Some(receipt);
+        }
+    }
+    let Some(newest) = newest else {
+        return Err(MLSError::InvalidState("ArchiveRemovalUnproven".into()));
+    };
+    let group_id = &newest.signed.payload.group_id;
+    if history
+        .iter()
+        .filter_map(|message| message.archived_receipt.as_ref())
+        .any(|receipt| {
+            receipt.signed.payload.group_id == *group_id && receipt.generation != newest.generation
+        })
+    {
+        return Err(MLSError::InvalidState("ArchiveRemovalUnproven".into()));
+    }
+    Ok(newest)
+}
+
 /// One `blue.catbird.labyrinth.*` XRPC request ready for the platform gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabyrinthRequest {

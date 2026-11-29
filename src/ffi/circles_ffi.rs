@@ -556,7 +556,7 @@ impl CatbirdMlsClient {
         circle_key: Vec<u8>,
     ) -> Result<CircleKeyWrapResult, CircleFfiError> {
         self.circles_run(async {
-            let mut session = self.circles_open_session().await?;
+            let mut session = self.open_archive_session().await?;
             wrap_circle_key_for_session(&mut session, req, circle_key).await
         })?
     }
@@ -573,7 +573,7 @@ impl CatbirdMlsClient {
         // Refuse a bogus owner before opening the session (no network at all).
         keys::require_owner_is_space_authority(&space_uri, &owner_did)?;
         self.circles_run(async {
-            let mut session = self.circles_open_session().await?;
+            let mut session = self.open_archive_session().await?;
             open_circle_key_for_session(&mut session, &record_json, &space_uri, &owner_did).await
         })?
     }
@@ -581,7 +581,7 @@ impl CatbirdMlsClient {
     /// [`seal_circle_post_for_session`] on this account's Labyrinth session.
     pub fn circle_post_seal(&self, req: CirclePostSealRequest) -> Result<String, CircleFfiError> {
         self.circles_run(async {
-            let mut session = self.circles_open_session().await?;
+            let mut session = self.open_archive_session().await?;
             seal_circle_post_for_session(&mut session, req).await
         })?
     }
@@ -590,7 +590,7 @@ impl CatbirdMlsClient {
     /// `req.record_json` must be the raw canonical record JSON as fetched.
     pub fn circle_post_open(&self, req: CirclePostOpenRequest) -> Result<String, CircleFfiError> {
         self.circles_run(async {
-            let mut session = self.circles_open_session().await?;
+            let mut session = self.open_archive_session().await?;
             open_circle_post_for_session(&mut session, req).await
         })?
     }

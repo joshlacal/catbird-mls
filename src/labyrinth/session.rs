@@ -1165,15 +1165,23 @@ impl SessionDeps {
 
     /// Opens the saved session, or initializes the account's Space mailbox (`D4` auto-enrollment).
     pub async fn enable(self) -> Result<LabyrinthSession> {
+        self.try_enable().await?.ok_or_else(|| {
+            OrchestratorError::InvalidInput(
+                "labyrinth: this account already has history; restore it with a passkey, another device, or a recovery code".into(),
+            )
+        })
+    }
+
+    /// Opens or creates the archive. An existing archive without local keys requires
+    /// recovery (`Ok(None)`). An unavailable directory or mailbox is an error.
+    pub async fn try_enable(self) -> Result<Option<LabyrinthSession>> {
         if let Some(s) = self.clone().open().await? {
-            return Ok(s);
+            return Ok(Some(s));
         }
         // Before the first read: a mailbox that does not exist cannot even be found empty.
         self.ensure_mailbox_space().await?;
         if self.recovery_presence().await?.requires_recovery() {
-            return Err(OrchestratorError::InvalidInput(
-                "labyrinth: this account already has history; restore it with a passkey, another device, or a recovery code".into(),
-            ));
+            return Ok(None);
         }
         let placement = self.probe_placement().await?;
         let fault = SignerFault::default();
@@ -1192,7 +1200,7 @@ impl SessionDeps {
             s.note_directory_publication(&failed);
         }
         s.save()?;
-        Ok(s)
+        Ok(Some(s))
     }
 
     /// Enrolls this device from a 40-char recovery code (`Gate 3` atomic enrollment).

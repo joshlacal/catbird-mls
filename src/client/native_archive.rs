@@ -1609,105 +1609,6 @@ fn select_restore_copy<'a>(
 }
 
 #[cfg(feature = "labyrinth")]
-fn unavailable_placeholder_matches_restore_copy(
-    conversation_id: &str,
-    placeholder: &MessageRow,
-    unavailable: &super::chat_wire::UnavailableEntryEvidence,
-    copy: &RestoreCopy,
-) -> Result<bool, MLSError> {
-    let (row, _, receipt) = copy;
-    let Some(seq) = u64::try_from(unavailable.seq).ok() else {
-        return Ok(false);
-    };
-    let Some(epoch) = u64::try_from(unavailable.epoch).ok() else {
-        return Ok(false);
-    };
-    let Some(generation) = u64::try_from(unavailable.generation).ok() else {
-        return Ok(false);
-    };
-    if unavailable.version != 1
-        || unavailable.reason != super::chat_wire::PAYLOAD_PRUNED_REASON
-        || unavailable.conversation_id != conversation_id
-        || unavailable.message_id != unavailable.entry_id
-        || unavailable.entry_id != receipt.entry_id
-        || seq != receipt.seq
-        || epoch != receipt.epoch
-        || generation != receipt.generation
-        || row.conversation_id != conversation_id
-        || row.group_id != receipt.group_id
-        || row.seq != unavailable.seq
-        || row.epoch != unavailable.epoch
-        || row.sender_did != unavailable.sender_did
-        || row.sender_device_id != unavailable.sender_device_id
-        || receipt.conversation_id != conversation_id
-        || receipt.sender_device_did_url
-            != format!(
-                "{}#{}",
-                unavailable.sender_did, unavailable.sender_device_id
-            )
-        || unavailable.placeholder_row(&receipt.group_id, placeholder.is_own)? != *placeholder
-    {
-        return Ok(false);
-    }
-
-    let wire = &unavailable.receipt;
-    if wire.get("sequencerDid").and_then(serde_json::Value::as_str)
-        != Some(receipt.sequencer_did.as_str())
-        || wire
-            .get("conversationId")
-            .and_then(serde_json::Value::as_str)
-            != Some(receipt.conversation_id.as_str())
-        || wire.get("generation").and_then(serde_json::Value::as_u64) != Some(receipt.generation)
-        || super::chat_wire::json_bytes(
-            wire.get("groupId").ok_or_else(|| {
-                MLSError::Cryptography("unavailable receipt missing groupId".into())
-            })?,
-        )? != receipt.group_id
-        || wire.get("epoch").and_then(serde_json::Value::as_u64) != Some(receipt.epoch)
-        || wire.get("seq").and_then(serde_json::Value::as_u64) != Some(receipt.seq)
-        || wire.get("entryId").and_then(serde_json::Value::as_str)
-            != Some(receipt.entry_id.as_str())
-        || wire.get("senderDid").and_then(serde_json::Value::as_str)
-            != Some(unavailable.sender_did.as_str())
-        || wire
-            .get("senderDeviceId")
-            .and_then(serde_json::Value::as_str)
-            != Some(unavailable.sender_device_id.as_str())
-        || super::chat_wire::json_bytes(wire.get("archiveCommitment").ok_or_else(|| {
-            MLSError::Cryptography("unavailable receipt missing archiveCommitment".into())
-        })?)?
-            != receipt.archive_commitment
-        || wire.get("issuedAtMs").and_then(serde_json::Value::as_i64) != Some(receipt.issued_at_ms)
-        || wire.get("kid").and_then(serde_json::Value::as_str) != Some(receipt.key_id.as_str())
-        || super::chat_wire::json_bytes(wire.get("signature").ok_or_else(|| {
-            MLSError::Cryptography("unavailable receipt missing signature".into())
-        })?)?
-            != receipt.signature
-    {
-        return Ok(false);
-    }
-
-    let commitment: [u8; 32] = receipt
-        .archive_commitment
-        .as_slice()
-        .try_into()
-        .map_err(|_| MLSError::Cryptography("archive commitment must be 32 bytes".into()))?;
-    let attestation = receipt
-        .original_sender_attestation
-        .as_ref()
-        .ok_or_else(|| {
-            MLSError::Cryptography("archive copy missing original sender attestation".into())
-        })?;
-    if attestation.sender_did != row.sender_did
-        || attestation.sender_device_id != row.sender_device_id
-    {
-        return Ok(false);
-    }
-    attestation.verify(conversation_id, &row.message_id, &commitment)?;
-    Ok(true)
-}
-
-#[cfg(feature = "labyrinth")]
 fn bound_unavailable_placeholder(
     tx: &crate::storage::SqlTx<'_>,
     conversation_id: &str,
@@ -1725,11 +1626,12 @@ fn bound_unavailable_placeholder(
     let Some(placeholder) = tx.get_message(&unavailable.message_id)? else {
         return Ok(None);
     };
-    if unavailable_placeholder_matches_restore_copy(
+    if super::chat_wire::unavailable_placeholder_matches_restore_copy(
         conversation_id,
         &placeholder,
         &unavailable,
-        copy,
+        &copy.0,
+        &copy.2,
     )? {
         Ok(Some((placeholder, evidence_key)))
     } else {
@@ -1904,8 +1806,8 @@ impl CatbirdMlsClient {
         Ok(self.native_archive_run(future))
     }
 
-    /// This account's enrolled Labyrinth session, for `circles_run`.
-    pub(crate) async fn circles_open_session(
+    /// Open this account's existing archive while the caller holds the archive lifecycle lock.
+    pub(crate) async fn open_archive_session(
         &self,
     ) -> Result<crate::labyrinth::LabyrinthSession, MLSError> {
         self.native_archive_deps()?
@@ -2074,6 +1976,39 @@ impl CatbirdMlsClient {
         });
         self.finish_pending_approval_after_archive_promotion(activation_refresh_due);
         Ok(status)
+    }
+
+    /// Prepare this device's verified archive, returning `None` when it must be unlocked.
+    pub fn prepare_labyrinth_archive(&self) -> Result<Option<LabyrinthBackupStatus>, MLSError> {
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            self.native_archive_deps()?
+                .try_enable()
+                .await
+                .map_err(native_archive_error)?
+                .as_ref()
+                .map(|session| self.save_native_archive_status(session, false))
+                .transpose()
+        })
+    }
+
+    /// Discover conversations from the archive, including left conversations. A partial
+    /// directory listing carries the unavailable sequencers in `ThreadList::incomplete`.
+    pub fn list_archived_threads(&self) -> Result<labyrinth::client::ThreadList, MLSError> {
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            self.open_archive_session()
+                .await?
+                .list_threads()
+                .await
+                .map_err(native_archive_error)
+        })
     }
 
     pub fn labyrinth_recovery_presence(&self) -> Result<LabyrinthRecoveryPresence, MLSError> {
@@ -2748,57 +2683,18 @@ impl CatbirdMlsClient {
         )
     }
 
-    /// Owner records are local proof that this account held authenticated conversation material.
-    /// Their verified I13 receipts can bootstrap a Space pin but never replace its authority. The
-    /// receipt signature covers the sequencer and MLS group, not the generation the Space name
-    /// uses: every owner copy from the newest signed group must name one generation, and the pin
-    /// keeps that signed group. The authority signs its group into a denial, so a denial for a
-    /// Space named by a wrong generation never matches the pin.
     fn pin_native_conversation_from_owner_history(
         &self,
         conversation_id: &str,
         history: &[labyrinth::client::LoadedMessage],
     ) -> Result<(), MLSError> {
-        let mut authority: Option<&str> = None;
-        let mut newest: Option<&labyrinth::message::ArchivedReceipt> = None;
-        for message in history {
-            let receipt = message.archived_receipt.as_ref().ok_or_else(|| {
-                MLSError::Cryptography("owner archive frame missing sequencer receipt".into())
-            })?;
-            let payload = &receipt.signed.payload;
-            if message.thread_id != conversation_id
-                || payload.conversation_id != conversation_id
-                || authority.is_some_and(|did| did != payload.sequencer_did.as_str())
-            {
-                return Err(MLSError::Cryptography(
-                    "owner archive receipt conflicts with conversation coordinates".into(),
-                ));
-            }
-            authority = Some(&payload.sequencer_did);
-            if newest.is_none_or(|current| payload.seq > current.signed.payload.seq) {
-                newest = Some(receipt);
-            }
-        }
-        let Some(newest) = newest else {
-            return Err(MLSError::InvalidState("ArchiveRemovalUnproven".into()));
-        };
-        let group_id = &newest.signed.payload.group_id;
-        if history
-            .iter()
-            .filter_map(|message| message.archived_receipt.as_ref())
-            .any(|receipt| {
-                receipt.signed.payload.group_id == *group_id
-                    && receipt.generation != newest.generation
-            })
-        {
-            return Err(MLSError::InvalidState("ArchiveRemovalUnproven".into()));
-        }
+        let newest = crate::labyrinth::owner_history_pin(conversation_id, history)?;
         self.pin_native_conversation_coordinates(
             conversation_id,
             &newest.signed.payload.sequencer_did,
             newest.generation,
             None,
-            group_id,
+            &newest.signed.payload.group_id,
         )
     }
 
@@ -5709,16 +5605,9 @@ impl CatbirdMlsClient {
                         &signer,
                     )
                     .ok();
-                let other_active = own_devices_opt
-                    .as_ref()
-                    .map(|resp| {
-                        Self::extract_own_device_views(resp).into_iter().any(|d| {
-                            d["deviceId"].as_str() != Some(own_device_id.as_str())
-                                && matches!(d["status"].as_str(), Some("active"))
-                        })
-                    })
-                    .unwrap_or(false);
-                if !other_active {
+                if let Some(inventory) = own_devices_opt.as_ref().filter(|inventory| {
+                    super::chat_wire::is_only_active_device(inventory, &own_device_id)
+                }) {
                     if let Ok(convs) = self.list_conversations(None, 500) {
                         for conv in convs {
                             let _ = self.leave_conversation(&conv.conversation_id);
@@ -5726,14 +5615,11 @@ impl CatbirdMlsClient {
                     }
                     let mut enrolled_map = std::collections::BTreeMap::new();
                     enrolled_map.insert(own_device_id.clone(), signer.public().to_vec());
-                    if let Some(ref resp) = own_devices_opt {
-                        for item in Self::extract_own_device_views(resp) {
-                            if let Some(dev_id) = item["deviceId"].as_str() {
-                                let pk =
-                                    Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
-                                if pk.len() == 32 {
-                                    enrolled_map.insert(dev_id.to_owned(), pk);
-                                }
+                    for item in Self::extract_own_device_views(inventory) {
+                        if let Some(dev_id) = item["deviceId"].as_str() {
+                            let pk = Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
+                            if pk.len() == 32 {
+                                enrolled_map.insert(dev_id.to_owned(), pk);
                             }
                         }
                     }
@@ -6461,8 +6347,9 @@ impl CatbirdMlsClient {
 mod native_restore_tests {
     use super::{
         block_on_sync, native_restore_copies, parse_mailbox_keys_record, select_restore_copy,
-        unavailable_placeholder_matches_restore_copy, MessageRow,
+        MessageRow,
     };
+    use crate::client::chat_wire::unavailable_placeholder_matches_restore_copy;
     use base64::Engine as _;
     use labyrinth::client::{Backends, Clock, Labyrinth};
     use labyrinth::message::{ArchivedReceipt, OriginalSenderArchiveAttestation};
@@ -6718,7 +6605,8 @@ mod native_restore_tests {
             CONVERSATION,
             &placeholder,
             &unavailable,
-            copy,
+            &copy.0,
+            &copy.2,
         )
         .expect("match"));
 
@@ -6728,7 +6616,8 @@ mod native_restore_tests {
             CONVERSATION,
             &placeholder,
             &wrong_coordinate,
-            copy,
+            &copy.0,
+            &copy.2,
         )
         .expect("mismatch"));
     }
