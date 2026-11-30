@@ -83,8 +83,7 @@ pub(crate) struct MetadataCarryForward {
 }
 
 fn canonical_metadata_coordinates_from_wire(coordinate: &Value) -> Result<Value, MLSError> {
-    let refused =
-        |what: &str| MLSError::Cryptography(format!("metadata carry-forward: {what}"));
+    let refused = |what: &str| MLSError::Cryptography(format!("metadata carry-forward: {what}"));
     let conversation_id = uuid::Uuid::from_slice(&chat_wire::json_bytes(
         coordinate
             .get("conversationId")
@@ -1250,8 +1249,8 @@ impl CatbirdMlsClient {
                                 .get_account_meta(&key)?
                                 .and_then(|raw| raw.parse::<i64>().ok());
                             let existing_self_op = tx.get_account_meta(&self_op_key)?;
-                            let earliest = old_earliest
-                                .map_or(revoked_at_ms, |old| old.min(revoked_at_ms));
+                            let earliest =
+                                old_earliest.map_or(revoked_at_ms, |old| old.min(revoked_at_ms));
                             tx.put_account_meta(&key, &earliest.to_string(), now_ms)?;
                             if let Some(op) = self_op_id {
                                 let should_store = old_earliest.is_none()
@@ -5191,14 +5190,13 @@ impl CatbirdMlsClient {
                         GenericCommitOp::SelfUpdate => {}
                     }
 
-                    let metadata_carry = self
-                        .metadata_snapshot_plaintext_for_carry_forward(
-                            tx,
-                            conversation_id,
-                            &convo.group_id,
-                            &mut group,
-                            &provider,
-                        )?;
+                    let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
+                        tx,
+                        conversation_id,
+                        &convo.group_id,
+                        &mut group,
+                        &provider,
+                    )?;
 
                     let aad_prior = chat_wire::build_aad_prior_coordinate(
                         convo_uuid,
@@ -5760,10 +5758,7 @@ impl CatbirdMlsClient {
             .and_then(Value::as_str)
             .ok_or_else(|| refused("missing authenticated origin"))?
             .to_string();
-        if !snapshot
-            .get("authorProof")
-            .is_some_and(Value::is_object)
-        {
+        if !snapshot.get("authorProof").is_some_and(Value::is_object) {
             return Err(refused("missing authenticated origin"));
         }
         let scheme = match tx.get_request(&origin_transition_id)? {
@@ -5782,9 +5777,7 @@ impl CatbirdMlsClient {
                 .get("nonce")
                 .ok_or_else(|| refused("missing nonce"))?,
         )?;
-        let nonce: [u8; 12] = nonce_vec
-            .try_into()
-            .map_err(|_| refused("invalid nonce"))?;
+        let nonce: [u8; 12] = nonce_vec.try_into().map_err(|_| refused("invalid nonce"))?;
         let ciphertext = chat_wire::json_bytes(
             snapshot
                 .get("ciphertext")
@@ -6025,8 +6018,7 @@ impl CatbirdMlsClient {
                     if hash.len() != 32 {
                         return Err(refused("invalid avatar ciphertext digest"));
                     }
-                    avatar_binding
-                        .insert("ciphertextSha256".into(), json!(STANDARD.encode(hash)));
+                    avatar_binding.insert("ciphertextSha256".into(), json!(STANDARD.encode(hash)));
                 }
             }
             Ok(immutable)
@@ -6070,9 +6062,7 @@ impl CatbirdMlsClient {
                 .get("nonce")
                 .ok_or_else(|| refused("missing nonce"))?,
         )?;
-        let nonce: [u8; 12] = nonce_vec
-            .try_into()
-            .map_err(|_| refused("invalid nonce"))?;
+        let nonce: [u8; 12] = nonce_vec.try_into().map_err(|_| refused("invalid nonce"))?;
         if nonce == prior_nonce {
             return Err(refused("nonce repeated across epochs"));
         }
@@ -6304,9 +6294,8 @@ impl CatbirdMlsClient {
                         None
                     }
                 };
-                snap_opt.map(|(tid, snap)| {
-                    (dev_id, signer, auth_gen, tid, snap, overlay.into_batch())
-                })
+                snap_opt
+                    .map(|(tid, snap)| (dev_id, signer, auth_gen, tid, snap, overlay.into_batch()))
             } else {
                 None
             };
@@ -7405,21 +7394,16 @@ impl CatbirdMlsClient {
             let Some(convo) = tx.get_conversation(conversation_id)? else {
                 return Err(MLSError::group_not_found(conversation_id));
             };
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let Some(group) =
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                    .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+            let Some(roster) = self.load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
             else {
                 return Err(MLSError::group_not_found(conversation_id));
             };
-            let dids = active_member_dids(&group)?;
-            if dids.is_empty() {
+            if roster.active_dids.is_empty() {
                 return Err(MLSError::Cryptography(
                     "MLS group has no authenticated members".into(),
                 ));
             }
-            Ok(dids)
+            Ok(roster.active_dids)
         })
     }
 
@@ -7936,14 +7920,13 @@ impl CatbirdMlsClient {
                 if target_leaves.is_empty() {
                     return Ok(None);
                 }
-                let metadata_carry = self
-                    .metadata_snapshot_plaintext_for_carry_forward(
-                        tx,
-                        conversation_id,
-                        &convo.group_id,
-                        &mut group,
-                        &provider,
-                    )?;
+                let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
+                    tx,
+                    conversation_id,
+                    &convo.group_id,
+                    &mut group,
+                    &provider,
+                )?;
 
                 let aad_prior = chat_wire::build_aad_prior_coordinate(
                     convo_uuid,

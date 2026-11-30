@@ -310,21 +310,12 @@ impl CatbirdMlsClient {
             let convo = tx.get_conversation(cid)?.ok_or_else(|| {
                 MLSError::Cryptography("control entry has no local conversation".into())
             })?;
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                .map_err(|e| MLSError::Internal(format!("load control authority: {e:?}")))?
+            let roster = self
+                .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
                 .ok_or_else(|| {
                     MLSError::Cryptography("control entry has no active MLS group".into())
                 })?;
-            group
-                .members()
-                .map(|member| {
-                    let (did, device) =
-                        root_did_from_credential_bytes(member.credential.serialized_content())?;
-                    Ok((did, device, member.signature_key))
-                })
-                .collect()
+            Ok(roster.leaves)
         })
     }
 
@@ -1344,10 +1335,9 @@ impl CatbirdMlsClient {
         let mut page_cursor: Option<String> = None;
         let mut inventory_session_id: Option<String> = None;
         let mut first_page = true;
-        let mut pagination =
-            crate::orchestrator::pagination::PaginationGuard::for_conversations(
-                "live conversation inventory",
-            );
+        let mut pagination = crate::orchestrator::pagination::PaginationGuard::for_conversations(
+            "live conversation inventory",
+        );
         let mut inventory_items = Vec::new();
         loop {
             let mut params = vec![
@@ -1726,13 +1716,9 @@ impl CatbirdMlsClient {
             return Ok(false);
         }
         self.db.read_tx(|tx| {
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            Ok(
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&row.group_id))
-                    .map_err(|e| MLSError::Internal(format!("load conversation group: {e:?}")))?
-                    .is_none(),
-            )
+            Ok(self
+                .load_cached_group_roster(tx, &row.group_id, row.epoch)?
+                .is_none())
         })
     }
 
@@ -2261,8 +2247,10 @@ impl CatbirdMlsClient {
                         expected_member_dids: group
                             .members()
                             .map(|member| {
-                                root_did_from_credential_bytes(member.credential.serialized_content())
-                                    .map(|(did, _)| did)
+                                root_did_from_credential_bytes(
+                                    member.credential.serialized_content(),
+                                )
+                                .map(|(did, _)| did)
                             })
                             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
                             .into_iter()
@@ -2967,21 +2955,17 @@ impl CatbirdMlsClient {
             let Some(convo) = tx.get_conversation(cid)? else {
                 return Ok(Vec::new());
             };
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let Some(group) =
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                    .map_err(|e| MLSError::Internal(format!("load recovery group: {e:?}")))?
-                    .filter(MlsGroup::is_active)
+            let Some(roster) = self
+                .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
+                .filter(|r| r.is_active)
             else {
                 return Ok(Vec::new());
             };
-            group
-                .members()
-                .map(|member| {
-                    root_did_from_credential_bytes(member.credential.serialized_content())
-                })
-                .collect()
+            Ok(roster
+                .leaves
+                .into_iter()
+                .map(|(did, device, _)| (did, device))
+                .collect())
         })?;
         if !leaves
             .iter()
@@ -3285,14 +3269,13 @@ impl CatbirdMlsClient {
                     }));
                 }
 
-                let metadata_carry = self
-                    .metadata_snapshot_plaintext_for_carry_forward(
-                        tx,
-                        cid,
-                        &convo.group_id,
-                        &mut group,
-                        &provider,
-                    )?;
+                let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
+                    tx,
+                    cid,
+                    &convo.group_id,
+                    &mut group,
+                    &provider,
+                )?;
 
                 let aad_prior = chat_wire::build_aad_prior_coordinate(
                     &convo_uuid,
@@ -3335,9 +3318,7 @@ impl CatbirdMlsClient {
                     .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?;
                 builder = builder
                     .create_group_info_with_extensions([attestation])
-                    .map_err(|e| {
-                        MLSError::Cryptography(format!("recovery attestation: {e:?}"))
-                    })?;
+                    .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
                 let bundle = builder
                     .build(provider.rand(), provider.crypto(), signer, |_| true)
                     .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
@@ -3966,9 +3947,7 @@ impl CatbirdMlsClient {
             let page_entries = resp
                 .as_object_mut()
                 .and_then(|object| object.remove("entries"))
-                .ok_or_else(|| {
-                    MLSError::Cryptography("entry page is missing entries".into())
-                })?;
+                .ok_or_else(|| MLSError::Cryptography("entry page is missing entries".into()))?;
             let Value::Array(page_entries) = page_entries else {
                 return Err(MLSError::Cryptography(
                     "entry page has malformed entries".into(),
@@ -4338,6 +4317,7 @@ impl CatbirdMlsClient {
                         return Ok(());
                     };
                     if let Some(snap) = snap_opt {
+                        self.clear_cached_groups();
                         let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                         let provider = self.hooks.openmls_provider(storage);
                         if let Some(mut group) =
@@ -5008,10 +4988,7 @@ impl CatbirdMlsClient {
                             if let (Some(snap), Some(carry)) = (snap_opt, metadata_carry) {
                                 let (m_epoch, m_ver, meta) = self
                                     .decrypt_verified_metadata_carry_for_epoch(
-                                        carry,
-                                        snap,
-                                        &mut group,
-                                        &provider,
+                                        carry, snap, &mut group, &provider,
                                     )?;
                                 super::archive_policy::accept_snapshot(
                                     tx,
@@ -5622,7 +5599,6 @@ impl CatbirdMlsClient {
                 // Set only when OpenMLS can never open this current-epoch entry for this device.
                 let mut undecryptable = None;
                 let decrypt_result = self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
                     let mut c = tx
                         .get_conversation(cid)?
                         .ok_or_else(|| MLSError::group_not_found(cid))?;
@@ -5643,11 +5619,6 @@ impl CatbirdMlsClient {
                     }
                     let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                     let provider = self.hooks.openmls_provider(storage);
-                    // No group, no roster to authenticate against: never store, advance or ACK.
-                    let mut group =
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
-                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
-                            .ok_or_else(|| MLSError::group_not_found(cid))?;
                     let msg_in = MlsMessageIn::tls_deserialize_exact(&ct_bytes).map_err(|e| {
                         MLSError::Cryptography(format!("deserialize app msg: {e:?}"))
                     })?;
@@ -5655,63 +5626,125 @@ impl CatbirdMlsClient {
                         .try_into_protocol_message()
                         .map_err(|e| MLSError::Cryptography(format!("app protocol msg: {e:?}")))?;
                     let msg_epoch = proto.epoch().as_u64() as i64;
-                    let current_epoch = proto.epoch() == group.epoch();
-                    let eligible_for_gap = current_epoch
-                        && entry_seq > c.last_seq
-                        && tx.get_message(msg_id)?.is_none();
-                    let processed = group.process_message(&provider, proto).map_err(|e| {
-                        if eligible_for_gap {
-                            undecryptable = chat_wire::permanent_decrypt_failure(&e)
-                                .map(|reason| (reason, msg_epoch));
-                        }
-                        MLSError::Cryptography(format!("decrypt app msg: {e:?}"))
-                    })?;
-                    let sender_cred = processed.credential().clone();
-                    let aad_bytes = processed.aad().to_vec();
-                    let signed_aad =
-                        canonical_application_aad_bytes(body.get("aad").ok_or_else(|| {
-                            MLSError::Cryptography("signed application body missing MLS AAD".into())
-                        })?)
-                        .map_err(|error| {
-                            MLSError::Cryptography(format!(
-                                "invalid signed application AAD: {error}"
-                            ))
-                        })?;
-                    if signed_aad != aad_bytes {
-                        return Err(MLSError::Cryptography(
-                            "decrypted MLS AAD differs from signed outer application AAD".into(),
-                        ));
-                    }
+                    let already_missing_msg = tx.get_message(msg_id)?.is_none();
+                    // No group, no roster to authenticate against: never store, advance or ACK.
+                    let (
+                        processed,
+                        aad_bytes,
+                        sender_did_owned,
+                        sender_dev_id_owned,
+                        member_sig_key,
+                        expected_member_dids,
+                    ) = self
+                        .with_cached_group(
+                            &c.group_id,
+                            || {
+                                MlsGroup::load(
+                                    provider.storage(),
+                                    &GroupId::from_slice(&c.group_id),
+                                )
+                                .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))
+                            },
+                            |group| {
+                                let current_epoch = proto.epoch() == group.epoch();
+                                let eligible_for_gap =
+                                    current_epoch && entry_seq > c.last_seq && already_missing_msg;
+                                let processed =
+                                    group.process_message(&provider, proto).map_err(|e| {
+                                        if eligible_for_gap {
+                                            undecryptable = chat_wire::permanent_decrypt_failure(&e)
+                                                .map(|reason| (reason, msg_epoch));
+                                        }
+                                        MLSError::Cryptography(format!("decrypt app msg: {e:?}"))
+                                    })?;
+                                let sender_cred = processed.credential().clone();
+                                let aad_bytes = processed.aad().to_vec();
+                                let signed_aad = canonical_application_aad_bytes(
+                                    body.get("aad").ok_or_else(|| {
+                                        MLSError::Cryptography(
+                                            "signed application body missing MLS AAD".into(),
+                                        )
+                                    })?,
+                                )
+                                .map_err(|error| {
+                                    MLSError::Cryptography(format!(
+                                        "invalid signed application AAD: {error}"
+                                    ))
+                                })?;
+                                if signed_aad != aad_bytes {
+                                    return Err(MLSError::Cryptography(
+                                        "decrypted MLS AAD differs from signed outer application AAD"
+                                            .into(),
+                                    ));
+                                }
 
-                    // Verify sender leaf binding against PDS `blue.catbird.chat.device` (`I4`)!
-                    let sender_id_str = std::str::from_utf8(sender_cred.serialized_content())
-                        .map_err(|_| MLSError::Cryptography("non-UTF8 credential".to_string()))?;
-                    let (sender_did, sender_dev_id) = sender_id_str
-                        .split_once('#')
-                        .ok_or_else(|| MLSError::Cryptography("unscoped credential".to_string()))?;
-                    if body["actorDid"].as_str() != Some(sender_did)
-                        || body["actorDeviceId"].as_str() != Some(sender_dev_id)
-                    {
-                        return Err(MLSError::Cryptography(
-                            "verified outer sender differs from decrypted MLS sender".into(),
-                        ));
-                    }
-                    let member = group
-                        .members()
-                        .find(|m| {
-                            m.credential.serialized_content() == sender_cred.serialized_content()
-                        })
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "I4: applicationMessage sender leaf not in group roster"
-                                    .to_string(),
-                            )
-                        })?;
-                    chat_wire::verify_leaf_slice_i4(
-                        member.credential.serialized_content(),
-                        member.signature_key.as_slice(),
-                        &flat_auth_keys,
-                    )?;
+                                // Verify sender leaf binding against PDS `blue.catbird.chat.device` (`I4`)!
+                                let (s_did_owned, s_dev_owned) = {
+                                    let sender_id_str =
+                                        std::str::from_utf8(sender_cred.serialized_content())
+                                            .map_err(|_| {
+                                                MLSError::Cryptography(
+                                                    "non-UTF8 credential".to_string(),
+                                                )
+                                            })?;
+                                    let (s_did, s_dev) =
+                                        sender_id_str.split_once('#').ok_or_else(|| {
+                                            MLSError::Cryptography(
+                                                "unscoped credential".to_string(),
+                                            )
+                                        })?;
+                                    if body["actorDid"].as_str() != Some(s_did)
+                                        || body["actorDeviceId"].as_str() != Some(s_dev)
+                                    {
+                                        return Err(MLSError::Cryptography(
+                                            "verified outer sender differs from decrypted MLS sender"
+                                                .into(),
+                                        ));
+                                    }
+                                    (s_did.to_owned(), s_dev.to_owned())
+                                };
+                                let member = group
+                                    .members()
+                                    .find(|m| {
+                                        m.credential.serialized_content()
+                                            == sender_cred.serialized_content()
+                                    })
+                                    .ok_or_else(|| {
+                                        MLSError::Cryptography(
+                                            "I4: applicationMessage sender leaf not in group roster"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                chat_wire::verify_leaf_slice_i4(
+                                    member.credential.serialized_content(),
+                                    member.signature_key.as_slice(),
+                                    &flat_auth_keys,
+                                )?;
+                                let member_sig_key = member.signature_key.clone();
+                                let expected_member_dids: Vec<String> = group
+                                    .members()
+                                    .map(|m| {
+                                        root_did_from_credential_bytes(
+                                            m.credential.serialized_content(),
+                                        )
+                                        .map(|(did, _)| did)
+                                    })
+                                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?
+                                    .into_iter()
+                                    .collect();
+                                Ok((
+                                    processed,
+                                    aad_bytes,
+                                    s_did_owned,
+                                    s_dev_owned,
+                                    member_sig_key,
+                                    expected_member_dids,
+                                ))
+                            },
+                        )?
+                        .ok_or_else(|| MLSError::group_not_found(cid))?;
+                    let sender_did = sender_did_owned.as_str();
+                    let sender_dev_id = sender_dev_id_owned.as_str();
 
                     let ProcessedMessageContent::ApplicationMessage(app_msg) =
                         processed.into_content()
@@ -5746,7 +5779,7 @@ impl CatbirdMlsClient {
                         || original_sender_attestation
                             .sender_transport_public_key
                             .as_slice()
-                            != member.signature_key.as_slice()
+                            != member_sig_key.as_slice()
                     {
                         return Err(MLSError::Cryptography(
                             "original sender attestation differs from decrypted MLS sender leaf"
@@ -5818,17 +5851,7 @@ impl CatbirdMlsClient {
                         conversation_id: cid.to_owned(),
                         group_id_hex: hex::encode(&c.group_id),
                         epoch: msg_epoch,
-                        expected_member_dids: group
-                            .members()
-                            .map(|member| {
-                                root_did_from_credential_bytes(
-                                    member.credential.serialized_content(),
-                                )
-                                .map(|(did, _)| did)
-                            })
-                            .collect::<Result<std::collections::BTreeSet<_>, _>>()?
-                            .into_iter()
-                            .collect(),
+                        expected_member_dids,
                         seq: entry_seq,
                         sender_did: sender_did.to_owned(),
                         sender_device_id: sender_dev_id.to_owned(),
@@ -5985,14 +6008,13 @@ impl CatbirdMlsClient {
             else {
                 return Ok(None);
             };
-            let metadata_carry = self
-                .metadata_snapshot_plaintext_for_carry_forward(
-                    tx,
-                    cid,
-                    &convo.group_id,
-                    &mut old_group,
-                    &provider,
-                )?;
+            let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
+                tx,
+                cid,
+                &convo.group_id,
+                &mut old_group,
+                &provider,
+            )?;
 
             let group_info_bytes = old_group
                 .export_group_info(provider.crypto(), signer, true)
@@ -6036,6 +6058,7 @@ impl CatbirdMlsClient {
                 Some(&[]),
                 Some(&[CredentialType::Basic]),
             );
+            self.clear_cached_groups();
             let (mut group, bundle) = MlsGroup::external_commit_builder()
                 .with_config(build_join_config())
                 .with_aad(commit_aad_bytes)

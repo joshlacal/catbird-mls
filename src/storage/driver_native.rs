@@ -244,7 +244,9 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
             )
             .map_err(|e| map_rusqlite_err("space uri rewrite conversations", &e))?;
         let mapped = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|e| map_rusqlite_err("space uri rewrite conversations", &e))?;
         mapped
             .collect::<Result<Vec<_>, _>>()
@@ -301,7 +303,9 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
             .prepare("SELECT item_id, payload_bytes FROM labyrinth_queue")
             .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
         let mapped = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
             .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
         mapped
             .collect::<Result<Vec<_>, _>>()
@@ -348,7 +352,9 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
                 .prepare(select)
                 .map_err(|e| map_rusqlite_err("space uri rewrite pins", &e))?;
             let mapped = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
                 .map_err(|e| map_rusqlite_err("space uri rewrite pins", &e))?;
             mapped
                 .collect::<Result<Vec<_>, _>>()
@@ -381,7 +387,9 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
             )
             .map_err(|e| map_rusqlite_err("space uri rewrite c33 openings", &e))?;
         let mapped = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|e| map_rusqlite_err("space uri rewrite c33 openings", &e))?;
         mapped
             .collect::<Result<Vec<_>, _>>()
@@ -446,12 +454,14 @@ fn open_configured_connection(
 
     match mode {
         OpenMode::App => {
+            conn.set_prepared_statement_cache_capacity(64);
             conn.execute_batch("PRAGMA synchronous = FULL;")
                 .map_err(|e| map_rusqlite_err("App pragmas", &e))?;
             conn.busy_timeout(APP_BUSY_TIMEOUT)
                 .map_err(|e| map_rusqlite_err("App busy_timeout", &e))?;
         }
         OpenMode::PushExtension => {
+            conn.set_prepared_statement_cache_capacity(32);
             conn.execute_batch(
                 "PRAGMA cache_size = -512;\n\
                  PRAGMA mmap_size = 0;\n\
@@ -550,6 +560,7 @@ impl MlsAccountDb {
         let db_key_32 = [0x42u8; 32];
         let conn = Connection::open_in_memory()
             .map_err(|e| map_rusqlite_err("Connection::open_in_memory", &e))?;
+        conn.set_prepared_statement_cache_capacity(64);
         let key_spec = Zeroizing::new(derive_sqlcipher_96hex_key_spec(&db_key_32));
         conn.execute_batch(&format!(
             "PRAGMA cipher_memory_security = OFF;\n\
@@ -686,7 +697,8 @@ impl MlsAccountDb {
             .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.state"))?;
         let conn = guard.conn.as_ref().ok_or(MLSError::ContextClosed)?;
 
-        conn.execute_batch("BEGIN DEFERRED;")
+        conn.prepare_cached("BEGIN DEFERRED;")
+            .and_then(|mut s| s.execute([]))
             .map_err(|e| map_rusqlite_err("read_tx BEGIN DEFERRED", &e))?;
         self.conn_in_tx
             .store(!conn.is_autocommit(), Ordering::SeqCst);
@@ -709,7 +721,8 @@ impl MlsAccountDb {
         };
         let rx = SqlReadTx { conn, keychain };
         let out = f(&rx)?;
-        conn.execute_batch("COMMIT;")
+        conn.prepare_cached("COMMIT;")
+            .and_then(|mut s| s.execute([]))
             .map_err(|e| map_rusqlite_err("read_tx COMMIT", &e))?;
         self.conn_in_tx
             .store(!conn.is_autocommit(), Ordering::SeqCst);
@@ -737,12 +750,16 @@ impl MlsAccountDb {
 
         let current_dv = {
             let conn = guard.conn.as_ref().ok_or(MLSError::ContextClosed)?;
-            conn.execute_batch("BEGIN IMMEDIATE;")
+            conn.prepare_cached("BEGIN IMMEDIATE;")
+                .and_then(|mut s| s.execute([]))
                 .map_err(|e| map_rusqlite_err("write_tx BEGIN IMMEDIATE", &e))?;
             self.conn_in_tx
                 .store(!conn.is_autocommit(), Ordering::SeqCst);
             self.write_tx_active.store(true, Ordering::SeqCst);
-            match conn.query_row("PRAGMA data_version;", [], |r| r.get::<_, i64>(0)) {
+            match conn
+                .prepare_cached("PRAGMA data_version;")
+                .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+            {
                 Ok(dv) => dv,
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK;");
@@ -800,7 +817,10 @@ impl MlsAccountDb {
             Ok(val) => {
                 let post_dv = {
                     let conn = guard.conn.as_ref().ok_or(MLSError::ContextClosed)?;
-                    if let Err(e) = conn.execute_batch("COMMIT;") {
+                    if let Err(e) = conn
+                        .prepare_cached("COMMIT;")
+                        .and_then(|mut s| s.execute([]))
+                    {
                         let _ = conn.execute_batch("ROLLBACK;");
                         self.conn_in_tx
                             .store(!conn.is_autocommit(), Ordering::SeqCst);
@@ -812,7 +832,8 @@ impl MlsAccountDb {
                     self.conn_in_tx
                         .store(!conn.is_autocommit(), Ordering::SeqCst);
                     self.write_tx_active.store(false, Ordering::SeqCst);
-                    conn.query_row("PRAGMA data_version;", [], |r| r.get::<_, i64>(0))
+                    conn.prepare_cached("PRAGMA data_version;")
+                        .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
                         .unwrap_or(current_dv)
                 };
                 guard.last_reconciled_data_version = post_dv;
@@ -987,14 +1008,17 @@ impl KvBackend for RusqliteKvBackend<'_> {
         scope: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, OpenMlsKvError> {
-        self.0
-            .query_row(
+        let mut stmt = self
+            .0
+            .prepare_cached(
                 "SELECT value_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2 AND key_bytes = ?3",
-                rusqlite::params![i64::from(version), scope, key],
-                |row| row.get(0),
             )
-            .optional()
-            .map_err(|e| OpenMlsKvError::Sql(e.to_string()))
+            .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
+        stmt.query_row(rusqlite::params![i64::from(version), scope, key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|e| OpenMlsKvError::Sql(e.to_string()))
     }
 
     fn kv_put(
@@ -1004,21 +1028,25 @@ impl KvBackend for RusqliteKvBackend<'_> {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), OpenMlsKvError> {
-        self.0
-            .execute(
+        let mut stmt = self
+            .0
+            .prepare_cached(
                 "INSERT OR REPLACE INTO openmls_kv (version, scope, key_bytes, value_bytes) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![i64::from(version), scope, key, value],
             )
+            .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
+        stmt.execute(rusqlite::params![i64::from(version), scope, key, value])
             .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
         Ok(())
     }
 
     fn kv_delete(&self, version: u16, scope: &str, key: &[u8]) -> Result<(), OpenMlsKvError> {
-        self.0
-            .execute(
+        let mut stmt = self
+            .0
+            .prepare_cached(
                 "DELETE FROM openmls_kv WHERE version = ?1 AND scope = ?2 AND key_bytes = ?3",
-                rusqlite::params![i64::from(version), scope, key],
             )
+            .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
+        stmt.execute(rusqlite::params![i64::from(version), scope, key])
             .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
         Ok(())
     }
@@ -1030,7 +1058,7 @@ impl KvBackend for RusqliteKvBackend<'_> {
     ) -> Result<Vec<Vec<u8>>, OpenMlsKvError> {
         let mut stmt = self
             .0
-            .prepare("SELECT key_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2")
+            .prepare_cached("SELECT key_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2")
             .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
         let rows = stmt
             .query_map(rusqlite::params![i64::from(version), scope], |row| {
@@ -1048,7 +1076,7 @@ impl KvBackend for RusqliteKvBackend<'_> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OpenMlsKvError> {
         let mut stmt = self
             .0
-            .prepare(
+            .prepare_cached(
                 "SELECT key_bytes, value_bytes FROM openmls_kv WHERE version = ?1 AND scope = ?2",
             )
             .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
@@ -1062,8 +1090,11 @@ impl KvBackend for RusqliteKvBackend<'_> {
     }
 
     fn kv_count_all(&self) -> Result<usize, OpenMlsKvError> {
-        self.0
-            .query_row("SELECT COUNT(*) FROM openmls_kv", [], |row| row.get(0))
+        let mut stmt = self
+            .0
+            .prepare_cached("SELECT COUNT(*) FROM openmls_kv")
+            .map_err(|e| OpenMlsKvError::Sql(e.to_string()))?;
+        stmt.query_row([], |row| row.get(0))
             .map_err(|e| OpenMlsKvError::Sql(e.to_string()))
     }
 }
@@ -1192,18 +1223,15 @@ impl<'a> SqlReadTx<'a> {
 
     pub fn count_openmls_kv_rows(&self) -> Result<usize, MLSError> {
         self.conn
-            .query_row("SELECT COUNT(*) FROM openmls_kv", [], |row| row.get(0))
+            .prepare_cached("SELECT COUNT(*) FROM openmls_kv")
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
             .map_err(|e| map_rusqlite_err("count_openmls_kv_rows", &e))
     }
 
     pub fn get_account_meta(&self, key: &str) -> Result<Option<String>, MLSError> {
         self.conn
-            .query_row(
-                "SELECT value_json FROM account_meta WHERE key = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()
+            .prepare_cached("SELECT value_json FROM account_meta WHERE key = ?1")
+            .and_then(|mut stmt| stmt.query_row([key], |row| row.get(0)).optional())
             .map_err(|e| map_rusqlite_err("get_account_meta", &e))
     }
 
@@ -1214,7 +1242,9 @@ impl<'a> SqlReadTx<'a> {
         let pattern = format!("{prefix}%");
         let mut stmt = self
             .conn
-            .prepare("SELECT key, value_json FROM account_meta WHERE key LIKE ?1 ORDER BY key ASC")
+            .prepare_cached(
+                "SELECT key, value_json FROM account_meta WHERE key LIKE ?1 ORDER BY key ASC",
+            )
             .map_err(|e| map_rusqlite_err("list_account_meta_prefix.prepare", &e))?;
         let rows = stmt
             .query_map([pattern], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -1228,12 +1258,13 @@ impl<'a> SqlReadTx<'a> {
         conversation_id: &str,
     ) -> Result<Option<ConversationRow>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, \
                         space_uri, title, unread_count, updated_at_ms \
                  FROM conversations WHERE conversation_id = ?1",
-                [conversation_id],
-                |row| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([conversation_id], |row| {
                     Ok(ConversationRow {
                         conversation_id: row.get(0)?,
                         group_id: row.get(1)?,
@@ -1246,9 +1277,9 @@ impl<'a> SqlReadTx<'a> {
                         unread_count: row.get(8)?,
                         updated_at_ms: row.get(9)?,
                     })
-                },
-            )
-            .optional()
+                })
+                .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_conversation", &e))
     }
 
@@ -1257,12 +1288,13 @@ impl<'a> SqlReadTx<'a> {
         group_id: &[u8],
     ) -> Result<Option<ConversationRow>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, \
                         space_uri, title, unread_count, updated_at_ms \
                  FROM conversations WHERE group_id = ?1 LIMIT 1",
-                [group_id],
-                |row| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([group_id], |row| {
                     Ok(ConversationRow {
                         conversation_id: row.get(0)?,
                         group_id: row.get(1)?,
@@ -1275,9 +1307,9 @@ impl<'a> SqlReadTx<'a> {
                         unread_count: row.get(8)?,
                         updated_at_ms: row.get(9)?,
                     })
-                },
-            )
-            .optional()
+                })
+                .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_conversation_by_group_id", &e))
     }
 
@@ -1300,7 +1332,7 @@ impl<'a> SqlReadTx<'a> {
         };
         let mut stmt = self
             .conn
-            .prepare(sql)
+            .prepare_cached(sql)
             .map_err(|e| map_rusqlite_err("list_conversations.prepare", &e))?;
         let map_row = |row: &rusqlite::Row<'_>| {
             Ok(ConversationRow {
@@ -1349,7 +1381,7 @@ impl<'a> SqlReadTx<'a> {
         };
         let mut stmt = self
             .conn
-            .prepare(sql)
+            .prepare_cached(sql)
             .map_err(|e| map_rusqlite_err("list_conversations_page.prepare", &e))?;
         let map_row = |row: &rusqlite::Row<'_>| {
             Ok(ConversationRow {
@@ -1378,6 +1410,27 @@ impl<'a> SqlReadTx<'a> {
             .map_err(|e| map_rusqlite_err("list_conversations_page.collect", &e))
     }
 
+    fn has_conversation_erase_markers(&self, conversation_id: &str) -> Result<bool, MLSError> {
+        let unsent_lo = format!("native.unsent:{conversation_id}:");
+        let unsent_hi = format!("native.unsent:{conversation_id};");
+        let deleted_lo = format!("native.deleted:{conversation_id}:");
+        let deleted_hi = format!("native.deleted:{conversation_id};");
+        self.conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM labyrinth_state \
+                 WHERE (state_key >= ?1 AND state_key < ?2) \
+                    OR (state_key >= ?3 AND state_key < ?4))",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    rusqlite::params![unsent_lo, unsent_hi, deleted_lo, deleted_hi],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .map(|exists| exists != 0)
+            .map_err(|e| map_rusqlite_err("has_conversation_erase_markers", &e))
+    }
+
     pub fn list_messages(
         &self,
         conversation_id: &str,
@@ -1399,24 +1452,32 @@ impl<'a> SqlReadTx<'a> {
                 is_own: row.get::<_, i64>(9)? != 0,
             })
         };
-        let order_clause = if crate::planted::is_planted_bug_active(
+        let p6 = crate::planted::is_planted_bug_active(
             crate::planted::PlantedBug::P6OrderTimelineByEpochSeq,
-        ) {
-            "epoch DESC, seq DESC"
-        } else {
-            "seq DESC"
-        };
+        );
+        let has_erase = self.has_conversation_erase_markers(conversation_id)?;
         if let Some(before) = before_seq {
-            let sql = format!(
-                "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
-                        sender_device_id, plaintext_json, created_at_ms, is_own \
-                 FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
-                 AND {ERASED_ROW_FILTER} \
-                 ORDER BY {order_clause} LIMIT ?3"
-            );
+            let sql = match (has_erase, p6) {
+                (false, false) => LIST_MESSAGES_BEFORE_FAST_SEQ,
+                (false, true) => LIST_MESSAGES_BEFORE_FAST_EPOCH_SEQ,
+                (true, false) => &format!(
+                    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+                            sender_device_id, plaintext_json, created_at_ms, is_own \
+                     FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
+                     AND {ERASED_ROW_FILTER} \
+                     ORDER BY seq DESC LIMIT ?3"
+                ),
+                (true, true) => &format!(
+                    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+                            sender_device_id, plaintext_json, created_at_ms, is_own \
+                     FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
+                     AND {ERASED_ROW_FILTER} \
+                     ORDER BY epoch DESC, seq DESC LIMIT ?3"
+                ),
+            };
             let mut stmt = self
                 .conn
-                .prepare(&sql)
+                .prepare_cached(sql)
                 .map_err(|e| map_rusqlite_err("list_messages.prepare", &e))?;
             let rows = stmt
                 .query_map(rusqlite::params![conversation_id, before, cap], map_row)
@@ -1424,16 +1485,27 @@ impl<'a> SqlReadTx<'a> {
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| map_rusqlite_err("list_messages.collect", &e))
         } else {
-            let sql = format!(
-                "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
-                        sender_device_id, plaintext_json, created_at_ms, is_own \
-                 FROM messages WHERE conversation_id = ?1 \
-                 AND {ERASED_ROW_FILTER} \
-                 ORDER BY {order_clause} LIMIT ?2"
-            );
+            let sql = match (has_erase, p6) {
+                (false, false) => LIST_MESSAGES_FAST_SEQ,
+                (false, true) => LIST_MESSAGES_FAST_EPOCH_SEQ,
+                (true, false) => &format!(
+                    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+                            sender_device_id, plaintext_json, created_at_ms, is_own \
+                     FROM messages WHERE conversation_id = ?1 \
+                     AND {ERASED_ROW_FILTER} \
+                     ORDER BY seq DESC LIMIT ?2"
+                ),
+                (true, true) => &format!(
+                    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+                            sender_device_id, plaintext_json, created_at_ms, is_own \
+                     FROM messages WHERE conversation_id = ?1 \
+                     AND {ERASED_ROW_FILTER} \
+                     ORDER BY epoch DESC, seq DESC LIMIT ?2"
+                ),
+            };
             let mut stmt = self
                 .conn
-                .prepare(&sql)
+                .prepare_cached(sql)
                 .map_err(|e| map_rusqlite_err("list_messages.prepare", &e))?;
             let rows = stmt
                 .query_map(rusqlite::params![conversation_id, cap], map_row)
@@ -1445,12 +1517,13 @@ impl<'a> SqlReadTx<'a> {
 
     pub fn get_message(&self, message_id: &str) -> Result<Option<MessageRow>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
                         sender_device_id, plaintext_json, created_at_ms, is_own \
                  FROM messages WHERE message_id = ?1",
-                [message_id],
-                |row| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([message_id], |row| {
                     Ok(MessageRow {
                         message_id: row.get(0)?,
                         conversation_id: row.get(1)?,
@@ -1463,20 +1536,21 @@ impl<'a> SqlReadTx<'a> {
                         created_at_ms: row.get(8)?,
                         is_own: row.get::<_, i64>(9)? != 0,
                     })
-                },
-            )
-            .optional()
+                })
+                .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_message", &e))
     }
 
     pub fn get_request(&self, request_id: &str) -> Result<Option<RequestRow>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT request_id, conversation_id, sender_did, recipient_did, consent, \
                         first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                  FROM requests WHERE request_id = ?1",
-                [request_id],
-                |row| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([request_id], |row| {
                     Ok(RequestRow {
                         request_id: row.get(0)?,
                         conversation_id: row.get(1)?,
@@ -1489,9 +1563,9 @@ impl<'a> SqlReadTx<'a> {
                         expires_at_ms: row.get(8)?,
                         updated_at_ms: row.get(9)?,
                     })
-                },
-            )
-            .optional()
+                })
+                .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_request", &e))
     }
 
@@ -1539,7 +1613,7 @@ impl<'a> SqlReadTx<'a> {
                 );
                 let mut stmt = self
                     .conn
-                    .prepare(&sql)
+                    .prepare_cached(&sql)
                     .map_err(|e| map_rusqlite_err("list_requests.prepare", &e))?;
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(states.iter()), map_row)
@@ -1549,7 +1623,7 @@ impl<'a> SqlReadTx<'a> {
             } else {
                 let mut stmt = self
                     .conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT request_id, conversation_id, sender_did, recipient_did, consent, \
                                 first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                          FROM requests WHERE consent = ?1 ORDER BY updated_at_ms DESC, request_id ASC",
@@ -1564,7 +1638,7 @@ impl<'a> SqlReadTx<'a> {
         } else {
             let mut stmt = self
                 .conn
-                .prepare(
+                .prepare_cached(
                     "SELECT request_id, conversation_id, sender_did, recipient_did, consent, \
                             first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms \
                      FROM requests ORDER BY updated_at_ms DESC, request_id ASC",
@@ -1583,13 +1657,14 @@ impl<'a> SqlReadTx<'a> {
         conversation_id: &str,
     ) -> Result<Option<GroupMetadataRow>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT conversation_id, metadata_version, epoch, title, description, \
                         avatar_setter_did, avatar_blob_cid, avatar_sym_key, avatar_sha256, \
                         avatar_mime_type, metadata_json, updated_at_ms \
                  FROM group_metadata_cache WHERE conversation_id = ?1",
-                [conversation_id],
-                |row| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([conversation_id], |row| {
                     Ok(GroupMetadataRow {
                         conversation_id: row.get(0)?,
                         metadata_version: row.get(1)?,
@@ -1604,9 +1679,9 @@ impl<'a> SqlReadTx<'a> {
                         metadata_json: row.get(10)?,
                         updated_at_ms: row.get(11)?,
                     })
-                },
-            )
-            .optional()
+                })
+                .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_group_metadata", &e))
     }
 
@@ -1616,30 +1691,34 @@ impl<'a> SqlReadTx<'a> {
         epoch: u64,
     ) -> Result<Option<Vec<u8>>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT secret_bytes FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch = ?2",
-                rusqlite::params![group_id_hex, epoch as i64],
-                |row| row.get(0),
             )
-            .optional()
+            .and_then(|mut stmt| {
+                stmt.query_row(rusqlite::params![group_id_hex, epoch as i64], |row| {
+                    row.get(0)
+                })
+                .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_epoch_secret", &e))
     }
 
     pub fn get_pending_op(&self, op_kind: &str, op_key: &str) -> Result<Option<String>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT payload_json FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2",
-                rusqlite::params![op_kind, op_key],
-                |row| row.get(0),
             )
-            .optional()
+            .and_then(|mut stmt| {
+                stmt.query_row(rusqlite::params![op_kind, op_key], |row| row.get(0))
+                    .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_pending_op", &e))
     }
 
     pub fn list_mutation_journal_pending(&self) -> Result<Vec<MutationJournalRow>, MLSError> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT journal_id, op_type, epoch_seq, state_json, status, created_at_ms, updated_at_ms \
                  FROM mutation_journal WHERE status != 'completed' ORDER BY created_at_ms ASC",
             )
@@ -1663,11 +1742,12 @@ impl<'a> SqlReadTx<'a> {
 
     pub fn get_routing_cache(&self, did: &str) -> Result<Option<RoutingCacheRow>, MLSError> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT did, home_ds_did, home_ds_endpoint, pds_endpoint, resolved_at_ms \
                  FROM routing_cache WHERE did = ?1",
-                [did],
-                |row| {
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([did], |row| {
                     Ok(RoutingCacheRow {
                         did: row.get(0)?,
                         home_ds_did: row.get(1)?,
@@ -1675,20 +1755,16 @@ impl<'a> SqlReadTx<'a> {
                         pds_endpoint: row.get(3)?,
                         resolved_at_ms: row.get(4)?,
                     })
-                },
-            )
-            .optional()
+                })
+                .optional()
+            })
             .map_err(|e| map_rusqlite_err("get_routing_cache", &e))
     }
 
     pub fn get_labyrinth_state(&self, state_key: &str) -> Result<Option<Vec<u8>>, MLSError> {
         self.conn
-            .query_row(
-                "SELECT value_bytes FROM labyrinth_state WHERE state_key = ?1",
-                [state_key],
-                |row| row.get(0),
-            )
-            .optional()
+            .prepare_cached("SELECT value_bytes FROM labyrinth_state WHERE state_key = ?1")
+            .and_then(|mut stmt| stmt.query_row([state_key], |row| row.get(0)).optional())
             .map_err(|e| map_rusqlite_err("get_labyrinth_state", &e))
     }
 
@@ -1711,7 +1787,7 @@ impl<'a> SqlReadTx<'a> {
         if let Some(cid) = conversation_id {
             let mut stmt = self
                 .conn
-                .prepare(
+                .prepare_cached(
                     "SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
                      FROM labyrinth_queue WHERE conversation_id = ?1 ORDER BY seq ASC, item_id ASC LIMIT ?2",
                 )
@@ -1724,7 +1800,7 @@ impl<'a> SqlReadTx<'a> {
         } else {
             let mut stmt = self
                 .conn
-                .prepare(
+                .prepare_cached(
                     "SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
                      FROM labyrinth_queue ORDER BY created_at_ms ASC, seq ASC, item_id ASC LIMIT ?1",
                 )
@@ -1742,7 +1818,7 @@ impl<'a> SqlReadTx<'a> {
     pub fn list_labyrinth_queue_conversations(&self) -> Result<Vec<String>, MLSError> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT conversation_id FROM labyrinth_queue \
                  GROUP BY conversation_id \
                  ORDER BY MIN(created_at_ms) ASC, conversation_id ASC",
@@ -1791,10 +1867,10 @@ impl<'a> SqlTx<'a> {
     ) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO account_meta (key, value_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                rusqlite::params![key, value_json, updated_at_ms],
             )
+            .and_then(|mut stmt| stmt.execute(rusqlite::params![key, value_json, updated_at_ms]))
             .map_err(|e| map_rusqlite_err("put_account_meta", &e))?;
         Ok(())
     }
@@ -1802,7 +1878,8 @@ impl<'a> SqlTx<'a> {
     pub fn delete_account_meta(&self, key: &str) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute("DELETE FROM account_meta WHERE key = ?1", [key])
+            .prepare_cached("DELETE FROM account_meta WHERE key = ?1")
+            .and_then(|mut stmt| stmt.execute([key]))
             .map_err(|e| map_rusqlite_err("delete_account_meta", &e))?;
         Ok(())
     }
@@ -1810,7 +1887,7 @@ impl<'a> SqlTx<'a> {
     pub fn upsert_conversation(&self, row: &ConversationRow) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT INTO conversations (\
                     conversation_id, group_id, generation, epoch, last_seq, \
                     sequencer_did, space_uri, title, unread_count, updated_at_ms\
@@ -1825,7 +1902,9 @@ impl<'a> SqlTx<'a> {
                     title = COALESCE(excluded.title, conversations.title), \
                     unread_count = excluded.unread_count, \
                     updated_at_ms = excluded.updated_at_ms",
-                rusqlite::params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
                     row.conversation_id,
                     row.group_id,
                     row.generation,
@@ -1836,8 +1915,8 @@ impl<'a> SqlTx<'a> {
                     row.title,
                     row.unread_count,
                     row.updated_at_ms,
-                ],
-            )
+                ])
+            })
             .map_err(|e| map_rusqlite_err("upsert_conversation", &e))?;
         Ok(())
     }
@@ -1845,10 +1924,8 @@ impl<'a> SqlTx<'a> {
     pub fn delete_conversation(&self, conversation_id: &str) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
-                "DELETE FROM conversations WHERE conversation_id = ?1",
-                [conversation_id],
-            )
+            .prepare_cached("DELETE FROM conversations WHERE conversation_id = ?1")
+            .and_then(|mut stmt| stmt.execute([conversation_id]))
             .map_err(|e| map_rusqlite_err("delete_conversation", &e))?;
         Ok(())
     }
@@ -1865,13 +1942,15 @@ impl<'a> SqlTx<'a> {
     ) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO messages (\
                     message_id, conversation_id, group_id, epoch, seq, \
                     sender_did, sender_device_id, plaintext_json, \
                     archive_commitment, receipt_json, created_at_ms, is_own\
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                rusqlite::params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
                     row.message_id,
                     row.conversation_id,
                     row.group_id,
@@ -1884,8 +1963,8 @@ impl<'a> SqlTx<'a> {
                     receipt_json,
                     row.created_at_ms,
                     i64::from(row.is_own),
-                ],
-            )
+                ])
+            })
             .map_err(|e| map_rusqlite_err("insert_message", &e))?;
         Ok(())
     }
@@ -1899,15 +1978,16 @@ impl<'a> SqlTx<'a> {
         if let Some(cid) = conversation_id {
             self.read
                 .conn
-                .execute(
+                .prepare_cached(
                     "DELETE FROM messages WHERE conversation_id = ?1 AND sender_did = ?2",
-                    rusqlite::params![cid, sender_did],
                 )
+                .and_then(|mut stmt| stmt.execute(rusqlite::params![cid, sender_did]))
                 .map_err(|e| map_rusqlite_err("purge_messages_from_sender(convo)", &e))
         } else {
             self.read
                 .conn
-                .execute("DELETE FROM messages WHERE sender_did = ?1", [sender_did])
+                .prepare_cached("DELETE FROM messages WHERE sender_did = ?1")
+                .and_then(|mut stmt| stmt.execute([sender_did]))
                 .map_err(|e| map_rusqlite_err("purge_messages_from_sender(all)", &e))
         }
     }
@@ -1915,12 +1995,14 @@ impl<'a> SqlTx<'a> {
     pub fn upsert_request(&self, row: &RequestRow) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO requests (\
                     request_id, conversation_id, sender_did, recipient_did, consent, \
                     first_message_id, first_message_archived, payload_json, expires_at_ms, updated_at_ms\
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                rusqlite::params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
                     row.request_id,
                     row.conversation_id,
                     row.sender_did,
@@ -1931,8 +2013,8 @@ impl<'a> SqlTx<'a> {
                     row.payload_json,
                     row.expires_at_ms,
                     row.updated_at_ms,
-                ],
-            )
+                ])
+            })
             .map_err(|e| map_rusqlite_err("upsert_request", &e))?;
         Ok(())
     }
@@ -1944,10 +2026,10 @@ impl<'a> SqlTx<'a> {
     ) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "UPDATE requests SET first_message_archived = 1, updated_at_ms = ?2 WHERE request_id = ?1",
-                rusqlite::params![request_id, updated_at_ms],
             )
+            .and_then(|mut stmt| stmt.execute(rusqlite::params![request_id, updated_at_ms]))
             .map_err(|e| map_rusqlite_err("mark_request_first_message_archived", &e))?;
         Ok(())
     }
@@ -1955,13 +2037,15 @@ impl<'a> SqlTx<'a> {
     pub fn upsert_group_metadata(&self, row: &GroupMetadataRow) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO group_metadata_cache (\
                     conversation_id, metadata_version, epoch, title, description, \
                     avatar_setter_did, avatar_blob_cid, avatar_sym_key, avatar_sha256, \
                     avatar_mime_type, metadata_json, updated_at_ms\
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                rusqlite::params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
                     row.conversation_id,
                     row.metadata_version,
                     row.epoch,
@@ -1974,8 +2058,8 @@ impl<'a> SqlTx<'a> {
                     row.avatar_mime_type,
                     row.metadata_json,
                     row.updated_at_ms,
-                ],
-            )
+                ])
+            })
             .map_err(|e| map_rusqlite_err("upsert_group_metadata", &e))?;
         Ok(())
     }
@@ -1989,11 +2073,18 @@ impl<'a> SqlTx<'a> {
     ) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO epoch_secrets (group_id_hex, epoch, secret_bytes, created_at_ms) \
                  VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![group_id_hex, epoch as i64, secret_bytes, created_at_ms],
             )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    group_id_hex,
+                    epoch as i64,
+                    secret_bytes,
+                    created_at_ms
+                ])
+            })
             .map_err(|e| map_rusqlite_err("put_epoch_secret", &e))?;
         Ok(())
     }
@@ -2002,10 +2093,8 @@ impl<'a> SqlTx<'a> {
         let changed = self
             .read
             .conn
-            .execute(
-                "DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch = ?2",
-                rusqlite::params![group_id_hex, epoch as i64],
-            )
+            .prepare_cached("DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch = ?2")
+            .and_then(|mut stmt| stmt.execute(rusqlite::params![group_id_hex, epoch as i64]))
             .map_err(|e| map_rusqlite_err("delete_epoch_secret", &e))?;
         Ok(changed > 0)
     }
@@ -2018,10 +2107,8 @@ impl<'a> SqlTx<'a> {
         let deleted = self
             .read
             .conn
-            .execute(
-                "DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch < ?2",
-                rusqlite::params![group_id_hex, cutoff_epoch as i64],
-            )
+            .prepare_cached("DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch < ?2")
+            .and_then(|mut stmt| stmt.execute(rusqlite::params![group_id_hex, cutoff_epoch as i64]))
             .map_err(|e| map_rusqlite_err("delete_epoch_secrets_before", &e))?;
         Ok(deleted as u32)
     }
@@ -2036,12 +2123,20 @@ impl<'a> SqlTx<'a> {
     ) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO sequencer_receipts \
                  (conversation_id, epoch, seq, entry_id, receipt_json) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![conversation_id, epoch, seq, entry_id, receipt_json],
             )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    conversation_id,
+                    epoch,
+                    seq,
+                    entry_id,
+                    receipt_json
+                ])
+            })
             .map_err(|e| map_rusqlite_err("put_sequencer_receipt", &e))?;
         Ok(())
     }
@@ -2049,10 +2144,8 @@ impl<'a> SqlTx<'a> {
     pub fn clear_sequencer_receipts(&self, conversation_id: &str) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
-                "DELETE FROM sequencer_receipts WHERE conversation_id = ?1",
-                [conversation_id],
-            )
+            .prepare_cached("DELETE FROM sequencer_receipts WHERE conversation_id = ?1")
+            .and_then(|mut stmt| stmt.execute([conversation_id]))
             .map_err(|e| map_rusqlite_err("clear_sequencer_receipts", &e))?;
         Ok(())
     }
@@ -2066,11 +2159,18 @@ impl<'a> SqlTx<'a> {
     ) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO pending_ops (op_kind, op_key, payload_json, created_at_ms) \
                  VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![op_kind, op_key, payload_json, created_at_ms],
             )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    op_kind,
+                    op_key,
+                    payload_json,
+                    created_at_ms
+                ])
+            })
             .map_err(|e| map_rusqlite_err("put_pending_op", &e))?;
         Ok(())
     }
@@ -2084,16 +2184,37 @@ impl<'a> SqlTx<'a> {
         created_at_ms: i64,
     ) -> Result<bool, MLSError> {
         let changed = match expected_payload {
-            Some(expected) => self.read.conn.execute(
-                "UPDATE pending_ops SET payload_json = ?1, created_at_ms = ?2 \
-                 WHERE op_kind = ?3 AND op_key = ?4 AND payload_json = ?5",
-                rusqlite::params![payload_json, created_at_ms, op_kind, op_key, expected],
-            ),
-            None => self.read.conn.execute(
-                "INSERT INTO pending_ops (op_kind, op_key, payload_json, created_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(op_kind, op_key) DO NOTHING",
-                rusqlite::params![op_kind, op_key, payload_json, created_at_ms],
-            ),
+            Some(expected) => self
+                .read
+                .conn
+                .prepare_cached(
+                    "UPDATE pending_ops SET payload_json = ?1, created_at_ms = ?2 \
+                     WHERE op_kind = ?3 AND op_key = ?4 AND payload_json = ?5",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(rusqlite::params![
+                        payload_json,
+                        created_at_ms,
+                        op_kind,
+                        op_key,
+                        expected
+                    ])
+                }),
+            None => self
+                .read
+                .conn
+                .prepare_cached(
+                    "INSERT INTO pending_ops (op_kind, op_key, payload_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT(op_kind, op_key) DO NOTHING",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(rusqlite::params![
+                        op_kind,
+                        op_key,
+                        payload_json,
+                        created_at_ms
+                    ])
+                }),
         }
         .map_err(|e| map_rusqlite_err("compare_exchange_pending_op", &e))?;
         Ok(changed == 1)
@@ -2107,11 +2228,11 @@ impl<'a> SqlTx<'a> {
     ) -> Result<bool, MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "DELETE FROM pending_ops \
                  WHERE op_kind = ?1 AND op_key = ?2 AND payload_json = ?3",
-                rusqlite::params![op_kind, op_key, expected_payload],
             )
+            .and_then(|mut stmt| stmt.execute(rusqlite::params![op_kind, op_key, expected_payload]))
             .map(|changed| changed == 1)
             .map_err(|e| map_rusqlite_err("delete_pending_op_if_payload", &e))
     }
@@ -2119,21 +2240,21 @@ impl<'a> SqlTx<'a> {
     pub fn delete_pending_op(&self, op_kind: &str, op_key: &str) -> Result<usize, MLSError> {
         self.read
             .conn
-            .execute(
-                "DELETE FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2",
-                rusqlite::params![op_kind, op_key],
-            )
+            .prepare_cached("DELETE FROM pending_ops WHERE op_kind = ?1 AND op_key = ?2")
+            .and_then(|mut stmt| stmt.execute(rusqlite::params![op_kind, op_key]))
             .map_err(|e| map_rusqlite_err("delete_pending_op", &e))
     }
 
     pub fn upsert_mutation_journal(&self, row: &MutationJournalRow) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO mutation_journal \
                  (journal_id, op_type, epoch_seq, state_json, status, created_at_ms, updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
                     row.journal_id,
                     row.op_type,
                     row.epoch_seq as i64,
@@ -2141,8 +2262,8 @@ impl<'a> SqlTx<'a> {
                     row.status,
                     row.created_at_ms,
                     row.updated_at_ms,
-                ],
-            )
+                ])
+            })
             .map_err(|e| map_rusqlite_err("upsert_mutation_journal", &e))?;
         Ok(())
     }
@@ -2150,10 +2271,8 @@ impl<'a> SqlTx<'a> {
     pub fn delete_mutation_journal(&self, journal_id: &str) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
-                "DELETE FROM mutation_journal WHERE journal_id = ?1",
-                [journal_id],
-            )
+            .prepare_cached("DELETE FROM mutation_journal WHERE journal_id = ?1")
+            .and_then(|mut stmt| stmt.execute([journal_id]))
             .map_err(|e| map_rusqlite_err("delete_mutation_journal", &e))?;
         Ok(())
     }
@@ -2161,18 +2280,20 @@ impl<'a> SqlTx<'a> {
     pub fn upsert_routing_cache(&self, row: &RoutingCacheRow) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO routing_cache \
                  (did, home_ds_did, home_ds_endpoint, pds_endpoint, resolved_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
                     row.did,
                     row.home_ds_did,
                     row.home_ds_endpoint,
                     row.pds_endpoint,
                     row.resolved_at_ms,
-                ],
-            )
+                ])
+            })
             .map_err(|e| map_rusqlite_err("upsert_routing_cache", &e))?;
         Ok(())
     }
@@ -2185,11 +2306,13 @@ impl<'a> SqlTx<'a> {
     ) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO labyrinth_state (state_key, value_bytes, updated_at_ms) \
                  VALUES (?1, ?2, ?3)",
-                rusqlite::params![state_key, value_bytes, updated_at_ms],
             )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![state_key, value_bytes, updated_at_ms])
+            })
             .map_err(|e| map_rusqlite_err("put_labyrinth_state", &e))?;
         Ok(())
     }
@@ -2197,19 +2320,21 @@ impl<'a> SqlTx<'a> {
     pub fn enqueue_labyrinth_item(&self, row: &LabyrinthQueueRow) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "INSERT OR REPLACE INTO labyrinth_queue \
                  (item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
                     row.item_id,
                     row.conversation_id,
                     row.group_id_hex,
                     row.seq,
                     row.payload_bytes,
                     row.created_at_ms,
-                ],
-            )
+                ])
+            })
             .map_err(|e| map_rusqlite_err("enqueue_labyrinth_item", &e))?;
         Ok(())
     }
@@ -2217,7 +2342,8 @@ impl<'a> SqlTx<'a> {
     pub fn dequeue_labyrinth_item(&self, item_id: &str) -> Result<(), MLSError> {
         self.read
             .conn
-            .execute("DELETE FROM labyrinth_queue WHERE item_id = ?1", [item_id])
+            .prepare_cached("DELETE FROM labyrinth_queue WHERE item_id = ?1")
+            .and_then(|mut stmt| stmt.execute([item_id]))
             .map_err(|e| map_rusqlite_err("dequeue_labyrinth_item", &e))?;
         Ok(())
     }
@@ -2229,11 +2355,11 @@ impl<'a> SqlTx<'a> {
     ) -> Result<usize, MLSError> {
         self.read
             .conn
-            .execute(
+            .prepare_cached(
                 "DELETE FROM labyrinth_queue WHERE conversation_id = ?1 \
                  AND json_extract(CAST(payload_bytes AS TEXT), '$.sender_did') = ?2",
-                rusqlite::params![conversation_id, sender_did],
             )
+            .and_then(|mut stmt| stmt.execute(rusqlite::params![conversation_id, sender_did]))
             .map_err(|e| map_rusqlite_err("purge_labyrinth_queue_from_sender", &e))
     }
 }
@@ -2249,11 +2375,18 @@ impl EpochSecretStorage for MlsAccountDb {
     ) -> bool {
         let now = unix_now_ms();
         self.with_raw_conn(|conn| {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT OR REPLACE INTO epoch_secrets (group_id_hex, epoch, secret_bytes, created_at_ms) \
                  VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![conversation_id, epoch as i64, secret_data, now],
             )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    conversation_id,
+                    epoch as i64,
+                    secret_data,
+                    now
+                ])
+            })
             .map_err(|e| map_rusqlite_err("EpochSecretStorage::store", &e))?;
             Ok(())
         })
@@ -2264,12 +2397,15 @@ impl EpochSecretStorage for MlsAccountDb {
         let mut out = None;
         let _ = self.with_raw_conn(|conn| {
             out = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT secret_bytes FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch = ?2",
-                    rusqlite::params![conversation_id, epoch as i64],
-                    |row| row.get(0),
                 )
-                .optional()
+                .and_then(|mut stmt| {
+                    stmt.query_row(rusqlite::params![conversation_id, epoch as i64], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+                })
                 .map_err(|e| map_rusqlite_err("EpochSecretStorage::get", &e))?;
             Ok(())
         });
@@ -2278,11 +2414,9 @@ impl EpochSecretStorage for MlsAccountDb {
 
     async fn delete_epoch_secret(&self, conversation_id: String, epoch: u64) -> bool {
         self.with_raw_conn(|conn| {
-            conn.execute(
-                "DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch = ?2",
-                rusqlite::params![conversation_id, epoch as i64],
-            )
-            .map_err(|e| map_rusqlite_err("EpochSecretStorage::delete", &e))?;
+            conn.prepare_cached("DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch = ?2")
+                .and_then(|mut stmt| stmt.execute(rusqlite::params![conversation_id, epoch as i64]))
+                .map_err(|e| map_rusqlite_err("EpochSecretStorage::delete", &e))?;
             Ok(())
         })
         .is_ok()
@@ -2292,10 +2426,10 @@ impl EpochSecretStorage for MlsAccountDb {
         let mut deleted = 0u32;
         let _ = self.with_raw_conn(|conn| {
             let count = conn
-                .execute(
-                    "DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch < ?2",
-                    rusqlite::params![conversation_id, cutoff_epoch as i64],
-                )
+                .prepare_cached("DELETE FROM epoch_secrets WHERE group_id_hex = ?1 AND epoch < ?2")
+                .and_then(|mut stmt| {
+                    stmt.execute(rusqlite::params![conversation_id, cutoff_epoch as i64])
+                })
                 .map_err(|e| map_rusqlite_err("EpochSecretStorage::delete_before", &e))?;
             deleted = count as u32;
             Ok(())
@@ -2303,6 +2437,30 @@ impl EpochSecretStorage for MlsAccountDb {
         deleted
     }
 }
+
+const LIST_MESSAGES_FAST_SEQ: &str =
+    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+            sender_device_id, plaintext_json, created_at_ms, is_own \
+     FROM messages WHERE conversation_id = ?1 \
+     ORDER BY seq DESC LIMIT ?2";
+
+const LIST_MESSAGES_FAST_EPOCH_SEQ: &str =
+    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+            sender_device_id, plaintext_json, created_at_ms, is_own \
+     FROM messages WHERE conversation_id = ?1 \
+     ORDER BY epoch DESC, seq DESC LIMIT ?2";
+
+const LIST_MESSAGES_BEFORE_FAST_SEQ: &str =
+    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+            sender_device_id, plaintext_json, created_at_ms, is_own \
+     FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
+     ORDER BY seq DESC LIMIT ?3";
+
+const LIST_MESSAGES_BEFORE_FAST_EPOCH_SEQ: &str =
+    "SELECT message_id, conversation_id, group_id, epoch, seq, sender_did, \
+            sender_device_id, plaintext_json, created_at_ms, is_own \
+     FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
+     ORDER BY epoch DESC, seq DESC LIMIT ?3";
 
 /// A display row is hidden when an erase marker (`client::message_erase`) covers its sender.
 /// Markers are JSON: an unsent marker lists `senders` (empty: every sender) and a

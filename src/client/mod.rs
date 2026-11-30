@@ -597,6 +597,14 @@ pub(crate) mod native_client {
         }
     }
 
+    #[derive(Clone, Debug)]
+    pub(crate) struct CachedGroupRoster {
+        pub group_state_bytes: Vec<u8>,
+        pub is_active: bool,
+        pub active_dids: Vec<String>,
+        pub leaves: Vec<(String, String, Vec<u8>)>,
+    }
+
     /// Unified per-account MLS + Labyrinth SDK client (`Spec §6.3`).
     #[derive(uniffi::Object)]
     pub struct CatbirdMlsClient {
@@ -612,8 +620,11 @@ pub(crate) mod native_client {
         #[cfg(feature = "sim")]
         pub(crate) sim_reopened: bool,
         cached_group_titles: Arc<Mutex<std::collections::HashMap<String, String>>>,
-        /// Hot sender `MlsGroup` state; own MLS mutations and external `I7` commits evict it.
+        /// Hot `MlsGroup` state for send + receive; own control mutations, rollback, and external `I7` commits evict it.
         cached_groups: Arc<Mutex<std::collections::HashMap<Vec<u8>, MlsGroup>>>,
+        /// Epoch-scoped `(group_id, epoch)` leaf/member cache validated against `SCOPE_GROUP_STATE`.
+        cached_group_rosters:
+            Arc<Mutex<std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>>>,
         outbox_flush_lock: Mutex<()>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
@@ -731,14 +742,19 @@ pub(crate) mod native_client {
 
             let cached_group_titles = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_groups = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let cached_group_rosters = Arc::new(Mutex::new(std::collections::HashMap::new()));
             {
                 let titles_ref = Arc::clone(&cached_group_titles);
                 let groups_ref = Arc::clone(&cached_groups);
+                let rosters_ref = Arc::clone(&cached_group_rosters);
                 db.register_cache_eviction_hook(Arc::new(move || {
                     if let Ok(mut guard) = titles_ref.lock() {
                         guard.clear();
                     }
                     if let Ok(mut guard) = groups_ref.lock() {
+                        guard.clear();
+                    }
+                    if let Ok(mut guard) = rosters_ref.lock() {
                         guard.clear();
                     }
                 }));
@@ -792,6 +808,7 @@ pub(crate) mod native_client {
                 sim_reopened,
                 cached_group_titles,
                 cached_groups,
+                cached_group_rosters,
                 outbox_flush_lock: Mutex::new(()),
                 pending_otc_offer_digits: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
@@ -821,9 +838,10 @@ pub(crate) mod native_client {
             }
         }
 
-        /// Execute a sender operation against the hot group after `write_tx` checked `I7`.
-        /// The enclosing transaction rolls back and evicts this cache on any failure.
-        pub(crate) fn with_cached_sender_group<R>(
+        /// Execute a send or receive operation against the hot in-memory `MlsGroup` after
+        /// `write_tx` checked `I7`. Any error evicts `group_id` so rolled-back SQLite ratchet
+        /// mutations never leave stale in-memory state.
+        pub(crate) fn with_cached_group<R>(
             &self,
             group_id: &[u8],
             load: impl FnOnce() -> Result<Option<MlsGroup>, MLSError>,
@@ -839,15 +857,104 @@ pub(crate) mod native_client {
                 };
                 groups.insert(group_id.to_vec(), group);
             }
-            operation(groups.get_mut(group_id).expect("group just loaded")).map(Some)
+            let res = operation(groups.get_mut(group_id).expect("group just loaded"));
+            if res.is_err() {
+                groups.remove(group_id);
+            }
+            res.map(Some)
+        }
+
+        pub(crate) fn with_cached_sender_group<R>(
+            &self,
+            group_id: &[u8],
+            load: impl FnOnce() -> Result<Option<MlsGroup>, MLSError>,
+            operation: impl FnOnce(&mut MlsGroup) -> Result<R, MLSError>,
+        ) -> Result<Option<R>, MLSError> {
+            self.with_cached_group(group_id, load, operation)
+        }
+
+        pub(crate) fn evict_cached_group(&self, group_id: &[u8]) {
+            if let Ok(mut groups) = self.cached_groups.lock() {
+                groups.remove(group_id);
+            }
+            if let Ok(mut rosters) = self.cached_group_rosters.lock() {
+                rosters.retain(|(gid, _), _| gid.as_slice() != group_id);
+            }
         }
 
         /// Own writes do not advance SQLite `data_version`; accepted control operations
-        /// and received messages invalidate the sender cache before mutating MLS storage.
+        /// invalidate cached group state whenever MLS group epochs/rosters mutate.
         pub(crate) fn clear_cached_groups(&self) {
             if let Ok(mut groups) = self.cached_groups.lock() {
                 groups.clear();
             }
+            if let Ok(mut rosters) = self.cached_group_rosters.lock() {
+                rosters.clear();
+            }
+        }
+
+        /// Load `(is_active, active_dids, leaves)` for `(group_id, epoch)` inside an active
+        /// SQLite snapshot (`tx`), validating `SCOPE_GROUP_STATE` via a single cached PK probe
+        /// and serving the parsed X-Wing `TreeSync` roster from memory on cache hit.
+        pub(crate) fn load_cached_group_roster(
+            &self,
+            tx: &crate::storage::SqlReadTx<'_>,
+            group_id: &[u8],
+            epoch: i64,
+        ) -> Result<Option<CachedGroupRoster>, MLSError> {
+            let mls_gid = openmls::group::GroupId::from_slice(group_id);
+            let gid_key = serde_json::to_vec(&mls_gid)
+                .map_err(|e| MLSError::Internal(format!("serialize group_id key: {e}")))?;
+            let Some(state_bytes) = crate::storage::KvBackend::kv_get(
+                &crate::storage::RusqliteKvBackend(tx.conn()),
+                openmls_traits::storage::CURRENT_VERSION,
+                crate::storage::SCOPE_GROUP_STATE,
+                &gid_key,
+            )
+            .map_err(|e| MLSError::Internal(format!("probe group_state: {e}")))?
+            else {
+                return Ok(None);
+            };
+
+            let cache_key = (group_id.to_vec(), epoch);
+            if let Ok(guard) = self.cached_group_rosters.lock() {
+                if let Some(existing) = guard.get(&cache_key) {
+                    if existing.group_state_bytes == state_bytes {
+                        return Ok(Some(existing.clone()));
+                    }
+                }
+            }
+
+            let storage =
+                crate::storage::OpenMlsKvStorage::new(crate::storage::RusqliteKvBackend(tx.conn()));
+            let provider = self.hooks.openmls_provider(storage);
+            let Some(group) = MlsGroup::load(provider.storage(), &mls_gid)
+                .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+            else {
+                return Ok(None);
+            };
+            let is_active = group.is_active();
+            let mut active_set = std::collections::BTreeSet::new();
+            let mut leaves = Vec::new();
+            for member in group.members() {
+                let (did, device) = crate::push::root_did_from_credential_bytes(
+                    member.credential.serialized_content(),
+                )?;
+                active_set.insert(did.clone());
+                leaves.push((did, device, member.signature_key));
+            }
+            let roster = CachedGroupRoster {
+                group_state_bytes: state_bytes,
+                is_active,
+                active_dids: active_set.into_iter().collect(),
+                leaves,
+            };
+            if group.epoch().as_u64() as i64 == epoch {
+                if let Ok(mut guard) = self.cached_group_rosters.lock() {
+                    guard.insert(cache_key, roster.clone());
+                }
+            }
+            Ok(Some(roster))
         }
 
         pub fn account_did(&self) -> &str {
@@ -1074,9 +1181,7 @@ pub(crate) mod native_client {
             if let Ok(mut guard) = self.cached_group_titles.lock() {
                 guard.clear();
             }
-            if let Ok(mut guard) = self.cached_groups.lock() {
-                guard.clear();
-            }
+            self.clear_cached_groups();
             let _ = self.sync();
             self.notify(PlatformChangeEvent::ConversationsUpdated);
             Ok(())
@@ -1279,9 +1384,7 @@ pub(crate) mod native_client {
                 &wake,
                 &self.hooks,
             )?;
-            if let Ok(mut guard) = self.cached_groups.lock() {
-                guard.clear();
-            }
+            self.clear_cached_groups();
             self.notify(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conv_id,
             });
@@ -1443,6 +1546,7 @@ pub(crate) mod native_client {
                     )
                     .build();
 
+                self.clear_cached_groups();
                 let mut group = MlsGroup::new_with_group_id(
                     &provider,
                     &signer,
