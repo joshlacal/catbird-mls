@@ -123,6 +123,8 @@ struct MockDsState {
     last_sequenced: Option<(String, u64, Value, Value)>,
     get_conversation_state_calls: usize,
     acknowledge_entries_calls: usize,
+    extended_query_error: Option<(u16, &'static str)>,
+    entry_query_signatures: Vec<String>,
     last_get_entries_include_state: bool,
     last_get_entries_deletions_after: Option<String>,
     account_deletions: Vec<Value>,
@@ -165,6 +167,8 @@ impl SharedMockDs {
                 last_sequenced: None,
                 get_conversation_state_calls: 0,
                 acknowledge_entries_calls: 0,
+                extended_query_error: None,
+                entry_query_signatures: Vec::new(),
                 last_get_entries_include_state: false,
                 last_get_entries_deletions_after: None,
                 account_deletions: Vec::new(),
@@ -819,6 +823,19 @@ impl SharedMockDs {
             let include_state = q.get("includeState").map(String::as_str) == Some("true");
             g.last_get_entries_include_state = include_state;
             g.last_get_entries_deletions_after = q.get("deletionsAfter").cloned();
+            if let Some((status, code)) = g.extended_query_error {
+                let signature = req
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("catbird-chat-read-signature"))
+                    .expect("getEntries must carry a device-signed read proof")
+                    .value
+                    .clone();
+                g.entry_query_signatures.push(signature);
+                if q.contains_key("includeState") || q.contains_key("deletionsAfter") {
+                    return xrpc_error(status, code, "request refused");
+                }
+            }
             let limit = q
                 .get("limit")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -1452,6 +1469,49 @@ fn wp2_include_state_eliminates_get_conversation_state_and_falls_back_when_omitt
         before_state_calls + 1,
         "omitted conversationState must cleanly fall back to getConversationState"
     );
+}
+
+#[test]
+fn wp2_strict_legacy_service_receives_a_fresh_signed_read_and_paged_state() {
+    let (_tmp, ds, alice, bob, cid) = setup_two_party_room();
+    alice
+        .send_message(
+            cid,
+            "55555555-5555-4555-8555-555555555505",
+            "legacy message",
+        )
+        .unwrap();
+    for (status, code) in [(403, "NotAuthorized"), (500, "InvalidRequest")] {
+        ds.inner.lock().unwrap().extended_query_error = Some((status, code));
+        assert!(bob.sync_conversation(cid).is_err());
+        let mut g = ds.inner.lock().unwrap();
+        assert_eq!(
+            g.entry_query_signatures.len(),
+            1,
+            "refused request must not be retried"
+        );
+        g.entry_query_signatures.clear();
+    }
+    {
+        let mut g = ds.inner.lock().unwrap();
+        g.extended_query_error = Some((400, "InvalidRequest"));
+        g.account_deletions = (1..=105)
+            .map(|i| {
+                json!({
+                    "$type": "blue.catbird.chat.defs#accountDeletedEntry",
+                    "conversationId": cid,
+                    "seq": 10_000 + i,
+                })
+            })
+            .collect();
+    }
+    assert_eq!(bob.sync_conversation(cid).unwrap(), 1);
+    let g = ds.inner.lock().unwrap();
+    assert_eq!(g.entry_query_signatures.len(), 2);
+    assert_ne!(g.entry_query_signatures[0], g.entry_query_signatures[1]);
+    assert!(!g.last_get_entries_include_state);
+    assert!(g.last_get_entries_deletions_after.is_none());
+    assert_eq!(g.last_state_deletions_after.as_deref(), Some("10100"));
 }
 
 #[test]

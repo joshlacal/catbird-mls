@@ -41,7 +41,7 @@ env:
   # Petrel Rust (AT Protocol types) and its Catbird overlay.
   PETREL_REV: 0e6e0af40d13d0e5961434b94b120fba45bb3251
   PETREL_CATBIRD_REV: 517014dc51bab44dc5e6db959269205ca1bf8612
-  LABYRINTH_REV: 060d9e59249ef6f4f4b3b2cf50bf2eed2154f4f7
+  LABYRINTH_REV: c1885b97e26b6309ed33a8de3481c8a88d983c9c
 
 jobs:
   build-site:

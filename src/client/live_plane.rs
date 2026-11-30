@@ -784,6 +784,19 @@ impl CatbirdMlsClient {
         device_id: &str,
         signer: &SignatureKeyPair,
     ) -> Result<Value, MLSError> {
+        self.try_signed_chat_query(nsid, params, device_id, signer)?
+            .ok_or_else(|| MLSError::InvalidState("InvalidRequest".into()))
+    }
+
+    /// Only an HTTP 400 with the XRPC code InvalidRequest can negotiate an older
+    /// query shape. Keep transport, authorization and all other failures intact.
+    pub(super) fn try_signed_chat_query(
+        &self,
+        nsid: &str,
+        params: &[(&str, &str)],
+        device_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<Option<Value>, MLSError> {
         let canonical_query = chat_wire::canonical_query_string(params);
         let headers = chat_wire::build_chat_read_headers(
             nsid,
@@ -805,7 +818,13 @@ impl CatbirdMlsClient {
             body: None,
         })?;
         if resp.status >= 400 {
-            return Err(chat_response_error(format_args!("GET {url}"), &resp));
+            let error = chat_response_error(format_args!("GET {url}"), &resp);
+            if resp.status == 400
+                && matches!(&error, MLSError::InvalidState(code) if code == "InvalidRequest")
+            {
+                return Ok(None);
+            }
+            return Err(error);
         }
         if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(MLSError::Internal(format!(
@@ -814,6 +833,7 @@ impl CatbirdMlsClient {
             )));
         }
         serde_json::from_slice(&resp.body)
+            .map(Some)
             .map_err(|e| MLSError::Internal(format!("parse {nsid} JSON: {e}")))
     }
 
@@ -4594,8 +4614,19 @@ impl CatbirdMlsClient {
             // Graceful fallback if talking to an older strict server that rejects unknown field `acknowledge`.
             if attached_ack
                 && response.status == 400
-                && std::str::from_utf8(&response.body)
-                    .is_ok_and(|s| s.contains("acknowledge") && s.contains("unknown field"))
+                && serde_json::from_slice::<Value>(&response.body).is_ok_and(|body| {
+                    body["error"] == "InvalidRequest"
+                        && body["message"].as_str().is_some_and(|message| {
+                            message
+                                .split_once("unknown field ")
+                                .is_some_and(|(_, field)| {
+                                    field
+                                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                        .find(|part| !part.is_empty())
+                                        == Some("acknowledge")
+                                })
+                        })
+                })
             {
                 response = self
                     .post_json_raw(&url, base_body)
