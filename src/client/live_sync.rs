@@ -4140,6 +4140,7 @@ impl CatbirdMlsClient {
             cursor_seq = cursor_seq.min(seq.saturating_sub(1));
         }
         let deletions_after_str = deletions_after.max(0).to_string();
+        let mut request_inline_state = true;
         let mut pagination =
             crate::orchestrator::pagination::PaginationGuard::for_messages("live entry sync");
         loop {
@@ -4148,17 +4149,29 @@ impl CatbirdMlsClient {
                 ("actorDeviceId", canonical_dev_id),
                 ("afterSeq", after_seq_str.as_str()),
                 ("conversationId", cid),
+                ("limit", "100"),
                 ("deletionsAfter", deletions_after_str.as_str()),
                 ("includeState", "true"),
-                ("limit", "100"),
             ];
-            let mut resp = match self.query_signed_chat_ds(
+            let params = if request_inline_state {
+                &query_params[..]
+            } else {
+                &query_params[..4]
+            };
+            let mut resp = match self.try_signed_chat_query(
                 "blue.catbird.chat.getEntries",
-                &query_params,
+                params,
                 canonical_dev_id,
                 signer,
             ) {
-                Ok(resp) => resp,
+                Ok(Some(resp)) => resp,
+                Ok(None) if request_inline_state => {
+                    // The previous service rejects unknown query fields before reading entries.
+                    // Rebuild the read proof for the minimal URL at the same position.
+                    request_inline_state = false;
+                    continue;
+                }
+                Ok(None) => return Err(MLSError::InvalidState("InvalidRequest".into())),
                 Err(MLSError::InvalidState(code)) if code == "ConversationNotFound" => {
                     if sorted_entries.is_empty() {
                         break;
@@ -4218,6 +4231,30 @@ impl CatbirdMlsClient {
                 break;
             }
             cursor_seq = page_max_seq;
+        }
+        if !request_inline_state {
+            *latest_state = match self.query_signed_chat_ds(
+                "blue.catbird.chat.getConversationState",
+                &[
+                    ("actorDeviceId", canonical_dev_id),
+                    ("conversationId", cid),
+                    ("deletionsAfter", &deletions_after_str),
+                ],
+                canonical_dev_id,
+                signer,
+            ) {
+                Ok(state) => Some(state),
+                // Entry history and current state have separate entitlements.
+                Err(MLSError::InvalidState(code))
+                    if matches!(
+                        code.as_str(),
+                        "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
         }
         if sorted_entries.is_empty() {
             return Ok(());
