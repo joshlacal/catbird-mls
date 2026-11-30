@@ -513,7 +513,7 @@ pub(crate) mod native_client {
         MessageRow, MlsAccountDb, MutationJournalRow, OpenMlsKvStorage, OpenMode, RequestRow,
         RusqliteKvBackend,
     };
-    use crate::sync::reconcile::persist_entries_then_acknowledge;
+    use crate::sync::reconcile::persist_entries_then_acknowledge_sync;
 
     use super::{
         account_db_path, account_did_hash_hex, normalize_account_did, personal_mailbox_space_uri,
@@ -597,6 +597,20 @@ pub(crate) mod native_client {
         }
     }
 
+    impl crate::keychain::SyncKeychainAccess for ClientKeychainBridge {
+        fn read_sync(&self, key: String) -> Result<Option<Vec<u8>>, MLSError> {
+            self.keystore.load_signature_keypair(key)
+        }
+
+        fn write_sync(&self, key: String, value: Vec<u8>) -> Result<(), MLSError> {
+            self.keystore.store_signature_keypair(key, value)
+        }
+
+        fn delete_sync(&self, _key: String) -> Result<(), MLSError> {
+            Ok(())
+        }
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct CachedGroupRoster {
         pub group_state_bytes: Vec<u8>,
@@ -625,6 +639,8 @@ pub(crate) mod native_client {
         /// Epoch-scoped `(group_id, epoch)` leaf/member cache validated against `SCOPE_GROUP_STATE`.
         cached_group_rosters:
             Arc<Mutex<std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>>>,
+        /// Cached deserialized `enrolled_signer_json -> Arc<SignatureKeyPair>`.
+        cached_enrolled_signer: Arc<Mutex<Option<(String, Arc<SignatureKeyPair>)>>>,
         outbox_flush_lock: Mutex<()>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
@@ -733,20 +749,23 @@ pub(crate) mod native_client {
             db.write_tx(|tx| {
                 super::live_sync::live_integrity::migrate_opening_deletions(tx, hooks.now_ms())
             })?;
-            let keychain_bridge: Arc<dyn KeychainAccess> = Arc::new(ClientKeychainBridge {
-                keystore: Arc::clone(&keystore),
-            });
-            db.set_keychain(keychain_bridge);
+            let keychain_bridge: Arc<dyn crate::keychain::SyncKeychainAccess> =
+                Arc::new(ClientKeychainBridge {
+                    keystore: Arc::clone(&keystore),
+                });
+            db.set_sync_keychain(keychain_bridge);
             #[cfg(feature = "sim")]
             let sim_reopened = db.read_tx(|tx| Ok(tx.get_account_meta("owner_did")?.is_some()))?;
 
             let cached_group_titles = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_groups = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_group_rosters = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let cached_enrolled_signer = Arc::new(Mutex::new(None));
             {
                 let titles_ref = Arc::clone(&cached_group_titles);
                 let groups_ref = Arc::clone(&cached_groups);
                 let rosters_ref = Arc::clone(&cached_group_rosters);
+                let signer_ref = Arc::clone(&cached_enrolled_signer);
                 db.register_cache_eviction_hook(Arc::new(move || {
                     if let Ok(mut guard) = titles_ref.lock() {
                         guard.clear();
@@ -756,6 +775,9 @@ pub(crate) mod native_client {
                     }
                     if let Ok(mut guard) = rosters_ref.lock() {
                         guard.clear();
+                    }
+                    if let Ok(mut guard) = signer_ref.lock() {
+                        *guard = None;
                     }
                 }));
             }
@@ -809,6 +831,7 @@ pub(crate) mod native_client {
                 cached_group_titles,
                 cached_groups,
                 cached_group_rosters,
+                cached_enrolled_signer,
                 outbox_flush_lock: Mutex::new(()),
                 pending_otc_offer_digits: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
@@ -836,6 +859,26 @@ pub(crate) mod native_client {
                     guard.insert(conversation_id.to_string(), t.clone());
                 }
             }
+        }
+
+        pub(crate) fn parse_or_cache_enrolled_signer(
+            &self,
+            signer_json: &str,
+        ) -> Result<Arc<SignatureKeyPair>, MLSError> {
+            if let Ok(guard) = self.cached_enrolled_signer.lock() {
+                if let Some((ref cached_raw, ref cached_kp)) = *guard {
+                    if cached_raw == signer_json {
+                        return Ok(Arc::clone(cached_kp));
+                    }
+                }
+            }
+            let kp: SignatureKeyPair = serde_json::from_str(signer_json)
+                .map_err(|e| MLSError::Internal(format!("deserialize signer: {e}")))?;
+            let arc_kp = Arc::new(kp);
+            if let Ok(mut guard) = self.cached_enrolled_signer.lock() {
+                *guard = Some((signer_json.to_owned(), Arc::clone(&arc_kp)));
+            }
+            Ok(arc_kp)
         }
 
         /// Execute a send or receive operation against the hot in-memory `MlsGroup` after
@@ -1917,9 +1960,7 @@ pub(crate) mod native_client {
                 .db
                 .read_tx(|tx| tx.get_account_meta("enrolled_signer_json"))?
             {
-                let signer: SignatureKeyPair = serde_json::from_str(&signer_json).map_err(|e| {
-                    MLSError::Internal(format!("deserialize enrolled_signer_json: {e}"))
-                })?;
+                let signer = self.parse_or_cache_enrolled_signer(&signer_json)?;
                 let pub_key: [u8; 32] = signer.public().try_into().map_err(|_| {
                     MLSError::Cryptography("enrolled signer public key is not 32 bytes".to_string())
                 })?;
@@ -2045,24 +2086,42 @@ pub(crate) mod native_client {
                 .map(|uuid| uuid.hyphenated().to_string())
                 .unwrap_or_else(|_| trimmed.to_string());
             let read_through_seq = read_through_seq.max(0);
+            let current_unread: Option<i64> = self.db.read_tx(|tx| {
+                tx.conn()
+                    .prepare_cached(
+                        "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
+                    )
+                    .and_then(|mut s| {
+                        s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
+                            .optional()
+                    })
+                    .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))
+            })?;
+            let Some(unread) = current_unread else {
+                return Ok(0);
+            };
+            if unread <= 0 {
+                return Ok(0);
+            }
             self.db.write_tx(|tx| {
                 tx.conn()
-                    .execute(
+                    .prepare_cached(
                         "UPDATE conversations SET unread_count = MIN(unread_count, ( \
                             SELECT COUNT(*) FROM messages \
                             WHERE messages.conversation_id = ?1 AND messages.is_own = 0 AND messages.seq > ?2 \
                          )) WHERE conversation_id = ?1;",
-                        rusqlite::params![conv_id_db, read_through_seq],
                     )
+                    .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))
                     .map_err(|e| MLSError::Internal(format!("mark conversation read: {e}")))?;
                 let remaining: Option<i64> = tx
                     .conn()
-                    .query_row(
+                    .prepare_cached(
                         "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
-                        rusqlite::params![conv_id_db],
-                        |row| row.get(0),
                     )
-                    .optional()
+                    .and_then(|mut s| {
+                        s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
+                            .optional()
+                    })
                     .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
                 Ok(remaining.unwrap_or(0))
             })
@@ -2105,8 +2164,35 @@ pub(crate) mod native_client {
             let canonical_device_id = device_uuid.hyphenated().to_string();
             let canonical_conv_id = conv_uuid.hyphenated().to_string();
             let (pub_key, sign_fn) = self.load_device_ed25519_signer()?;
-            let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(pub_key));
 
+            // Fast read-only short-circuit when `up_to_seq` cannot advance `acked_seq`,
+            // avoiding both `BEGIN IMMEDIATE` and any HTTP / CBOR work.
+            let needs_ack = self.db.read_tx(|tx| {
+                let row_opt: Option<(i64, i64)> = tx
+                    .conn()
+                    .prepare_cached(
+                        "SELECT last_seq, acked_seq FROM conversations WHERE conversation_id = ?1;",
+                    )
+                    .and_then(|mut s| {
+                        s.query_row(rusqlite::params![&canonical_conv_id], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .optional()
+                    })
+                    .map_err(|e| {
+                        MLSError::Internal(format!("query conversation ack bounds: {e}"))
+                    })?;
+                let Some((last_seq, current_acked_seq)) = row_opt else {
+                    return Ok(false);
+                };
+                let safe_seq = up_to_seq.min(last_seq);
+                Ok(safe_seq >= 1 && safe_seq > current_acked_seq)
+            })?;
+            if !needs_ack {
+                return Ok(());
+            }
+
+            let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(pub_key));
             let conv_id_db = canonical_conv_id.clone();
             let normalized_did = self.normalized_did.clone();
             let ack_meta = Arc::new(Mutex::new((0_i64, 1_i64)));
@@ -2114,17 +2200,20 @@ pub(crate) mod native_client {
             let transport = Arc::clone(&self.transport);
             let hooks = self.hooks.clone();
 
-            crate::async_runtime::block_on(persist_entries_then_acknowledge(
+            persist_entries_then_acknowledge_sync(
                 &self.db,
                 move |tx| {
                     let row_opt: Option<(i64, i64, i64)> = tx
                         .conn()
-                        .query_row(
+                        .prepare_cached(
                             "SELECT last_seq, acked_seq, generation FROM conversations WHERE conversation_id = ?1;",
-                            rusqlite::params![conv_id_db],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
-                        .optional()
+                        .and_then(|mut s| {
+                            s.query_row(rusqlite::params![&conv_id_db], |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                            })
+                            .optional()
+                        })
                         .map_err(|e| {
                             MLSError::Internal(format!("query conversation ack bounds: {e}"))
                         })?;
@@ -2138,7 +2227,7 @@ pub(crate) mod native_client {
                     {
                         let mut stmt = tx
                             .conn()
-                            .prepare(
+                            .prepare_cached(
                                 "SELECT payload_json FROM pending_ops WHERE op_kind = 'native_archive_receipt';",
                             )
                             .map_err(|e| {
@@ -2168,7 +2257,7 @@ pub(crate) mod native_client {
                         let prefix = format!("native.undecryptable:{conv_id_db}:");
                         let mut stmt = tx
                             .conn()
-                            .prepare(
+                            .prepare_cached(
                                 "SELECT state_key, value_bytes FROM labyrinth_state \
                                  WHERE state_key >= ?1 AND state_key < ?2;",
                             )
@@ -2214,11 +2303,10 @@ pub(crate) mod native_client {
                     if backup_active {
                         let min_unflushed: Option<i64> = tx
                             .conn()
-                            .query_row(
+                            .prepare_cached(
                                 "SELECT MIN(seq) FROM labyrinth_queue WHERE conversation_id = ?1 AND seq >= 1;",
-                                rusqlite::params![conv_id_db],
-                                |row| row.get(0),
                             )
+                            .and_then(|mut s| s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0)))
                             .map_err(|e| {
                                 MLSError::Internal(format!(
                                     "query labyrinth_queue ack clamp: {e}"
@@ -2234,10 +2322,10 @@ pub(crate) mod native_client {
                     }
 
                     tx.conn()
-                        .execute(
+                        .prepare_cached(
                             "UPDATE conversations SET acked_seq = MAX(acked_seq, ?1) WHERE conversation_id = ?2;",
-                            rusqlite::params![safe_seq, conv_id_db],
                         )
+                        .and_then(|mut s| s.execute(rusqlite::params![safe_seq, &conv_id_db]))
                         .map_err(|e| MLSError::Internal(format!("update acked_seq: {e}")))?;
                     let auth_gen = tx
                         .get_account_meta("auth_generation")?
@@ -2249,12 +2337,10 @@ pub(crate) mod native_client {
                     }
                     Ok(vec![safe_seq])
                 },
-                move |seqs| async move {
+                move |seqs| {
                     let effective_seq = seqs.into_iter().max().unwrap_or(up_to_seq);
-                    let (generation, auth_generation) = ack_meta
-                        .lock()
-                        .map(|g| *g)
-                        .unwrap_or((1, 1));
+                    let (generation, auth_generation) =
+                        ack_meta.lock().map(|g| *g).unwrap_or((1, 1));
                     let signed_at = hooks.now_rfc3339_millis();
                     let transcript_payload = AckTranscriptPayload {
                         key_id: &key_id,
@@ -2303,7 +2389,7 @@ pub(crate) mod native_client {
                     }
                     Ok(())
                 },
-            ))
+            )
             .map(|_| ())
         }
 

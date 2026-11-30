@@ -521,6 +521,7 @@ pub struct MlsAccountDb {
     state: Mutex<AccountDbConnState>,
     eviction_hooks: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     keychain: Mutex<Option<Arc<dyn KeychainAccess>>>,
+    sync_keychain: Mutex<Option<Arc<dyn crate::keychain::SyncKeychainAccess>>>,
 }
 
 /// Alias used by deterministic simulation (`catbird-sim`) and `I6` autocommit probes.
@@ -549,6 +550,7 @@ impl MlsAccountDb {
             }),
             eviction_hooks: Mutex::new(Vec::new()),
             keychain: Mutex::new(None),
+            sync_keychain: Mutex::new(None),
         })
     }
 
@@ -588,6 +590,7 @@ impl MlsAccountDb {
             }),
             eviction_hooks: Mutex::new(Vec::new()),
             keychain: Mutex::new(None),
+            sync_keychain: Mutex::new(None),
         })
     }
 
@@ -596,10 +599,30 @@ impl MlsAccountDb {
         if let Ok(mut guard) = self.keychain.lock() {
             *guard = Some(keychain);
         }
+        if let Ok(mut guard) = self.sync_keychain.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn set_sync_keychain(
+        &self,
+        sync_keychain: Arc<dyn crate::keychain::SyncKeychainAccess>,
+    ) {
+        let async_kc: Arc<dyn KeychainAccess> = sync_keychain.clone();
+        if let Ok(mut guard) = self.keychain.lock() {
+            *guard = Some(async_kc);
+        }
+        if let Ok(mut guard) = self.sync_keychain.lock() {
+            *guard = Some(sync_keychain);
+        }
     }
 
     pub fn keychain(&self) -> Option<Arc<dyn KeychainAccess>> {
         self.keychain.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn sync_keychain(&self) -> Option<Arc<dyn crate::keychain::SyncKeychainAccess>> {
+        self.sync_keychain.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn path(&self) -> &Path {
@@ -691,6 +714,7 @@ impl MlsAccountDb {
             return Err(MLSError::ContextClosed);
         }
         let keychain = self.keychain();
+        let sync_keychain = self.sync_keychain();
         let guard = self
             .state
             .lock()
@@ -719,7 +743,11 @@ impl MlsAccountDb {
             conn,
             conn_in_tx: &self.conn_in_tx,
         };
-        let rx = SqlReadTx { conn, keychain };
+        let rx = SqlReadTx {
+            conn,
+            keychain,
+            sync_keychain,
+        };
         let out = f(&rx)?;
         conn.prepare_cached("COMMIT;")
             .and_then(|mut s| s.execute([]))
@@ -740,6 +768,7 @@ impl MlsAccountDb {
             return Err(MLSError::ContextClosed);
         }
         let keychain = self.keychain();
+        let sync_keychain = self.sync_keychain();
         let mut guard = self
             .state
             .lock()
@@ -806,7 +835,11 @@ impl MlsAccountDb {
                 disarmed: false,
             };
             let tx = SqlTx {
-                read: SqlReadTx { conn, keychain },
+                read: SqlReadTx {
+                    conn,
+                    keychain,
+                    sync_keychain,
+                },
             };
             let res = f(&tx);
             unwind_guard.disarmed = true;
@@ -1200,6 +1233,7 @@ impl KvBackend for SharedAccountDbKvBackend {
 pub struct SqlReadTx<'a> {
     conn: &'a Connection,
     keychain: Option<Arc<dyn KeychainAccess>>,
+    sync_keychain: Option<Arc<dyn crate::keychain::SyncKeychainAccess>>,
 }
 
 impl<'a> SqlReadTx<'a> {
@@ -1853,6 +1887,9 @@ impl<'a> SqlTx<'a> {
 
     pub fn openmls_storage(&self) -> OpenMlsKvStorage<RusqliteKvBackend<'a>> {
         let backend = RusqliteKvBackend(self.read.conn);
+        if let Some(sync_kc) = &self.read.sync_keychain {
+            return OpenMlsKvStorage::with_sync_keychain(backend, Arc::clone(sync_kc));
+        }
         match &self.read.keychain {
             Some(kc) => OpenMlsKvStorage::with_keychain(backend, Arc::clone(kc)),
             None => OpenMlsKvStorage::new(backend),

@@ -862,6 +862,18 @@ impl CatbirdMlsClient {
         sequencer_did: &str,
         kid_hint: &str,
     ) -> Result<Option<Vec<u8>>, MLSError> {
+        super::did_resolution::validate_did_target(sequencer_did)?;
+        if let Some(cached_doc) = super::did_resolution::fresh_cached_did_document(
+            &self.db,
+            sequencer_did,
+            self.hooks.now_ms(),
+        )? {
+            if let Ok(key) =
+                chat_wire::decode_p256_sec1_from_did_doc(&cached_doc, sequencer_did, kid_hint)
+            {
+                return Ok(Some(key));
+            }
+        }
         if let Some(doc_bytes) = self.resolve_did_document(sequencer_did)? {
             let key =
                 chat_wire::decode_p256_sec1_from_did_doc(&doc_bytes, sequencer_did, kid_hint)?;
@@ -1296,8 +1308,15 @@ impl CatbirdMlsClient {
         let now_ms = self.hooks.now_ms();
         let encoded =
             serde_json::to_string(&authorized).map_err(|e| MLSError::Internal(e.to_string()))?;
-        self.db
-            .write_tx(|tx| tx.put_account_meta(&cache_key, &encoded, now_ms))?;
+        let unchanged = self
+            .db
+            .read_tx(|tx| tx.get_account_meta(&cache_key))?
+            .as_deref()
+            == Some(encoded.as_str());
+        if !unchanged {
+            self.db
+                .write_tx(|tx| tx.put_account_meta(&cache_key, &encoded, now_ms))?;
+        }
         Ok(authorized)
     }
 
@@ -4341,46 +4360,57 @@ impl CatbirdMlsClient {
         Ok(refreshed)
     }
 
+    pub(crate) fn load_or_build_conversation_coords_in_tx(
+        &self,
+        tx: &crate::storage::SqlReadTx<'_>,
+        conversation_id: &str,
+    ) -> Result<Value, MLSError> {
+        let cid = conversation_id.trim();
+        if tx
+            .get_account_meta(&format!("conversation_closed:{cid}"))?
+            .is_some_and(|v| v == "true")
+        {
+            return Err(MLSError::InvalidState("conversation is closed".to_string()));
+        }
+        if let Some(raw) = tx.get_account_meta(&format!("conversation_coords:{conversation_id}"))? {
+            let parsed: Value =
+                serde_json::from_str(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
+            if parsed.get("lifecycle").and_then(Value::as_str) == Some("superseded") {
+                return Err(MLSError::InvalidState("conversation is closed".to_string()));
+            }
+            return chat_wire::canonicalize_wire_coordinate(&parsed, Some(conversation_id));
+        }
+        let convo =
+            tx.get_conversation(conversation_id)?
+                .ok_or_else(|| MLSError::GroupNotFound {
+                    message: format!("conversation {conversation_id} not found"),
+                })?;
+        let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+        let provider = self.hooks.openmls_provider(storage);
+        let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+            .ok_or_else(|| MLSError::GroupNotFound {
+                message: format!("MlsGroup missing for {conversation_id}"),
+            })?;
+        let (gch, ctag) = chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
+        Ok(json!({
+            "conversationId": conversation_id,
+            "generation": convo.generation,
+            "stateVersion": 0,
+            "groupId": { "$bytes": STANDARD.encode(&convo.group_id) },
+            "epoch": group.epoch().as_u64(),
+            "groupContextHash": { "$bytes": STANDARD.encode(gch) },
+            "confirmationTag": { "$bytes": STANDARD.encode(&ctag) },
+            "lifecycle": "active",
+        }))
+    }
+
     pub(crate) fn load_or_build_conversation_coords(
         &self,
         conversation_id: &str,
     ) -> Result<Value, MLSError> {
-        if self.is_conversation_closed(conversation_id)? {
-            return Err(MLSError::InvalidState("conversation is closed".to_string()));
-        }
-        if let Some(raw) = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&format!("conversation_coords:{conversation_id}")))?
-        {
-            let parsed: Value =
-                serde_json::from_str(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-            return chat_wire::canonicalize_wire_coordinate(&parsed, Some(conversation_id));
-        }
-        self.db.read_tx(|tx| {
-            let convo =
-                tx.get_conversation(conversation_id)?
-                    .ok_or_else(|| MLSError::GroupNotFound {
-                        message: format!("conversation {conversation_id} not found"),
-                    })?;
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
-                .ok_or_else(|| MLSError::GroupNotFound {
-                    message: format!("MlsGroup missing for {conversation_id}"),
-                })?;
-            let (gch, ctag) = chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
-            Ok(json!({
-                "conversationId": conversation_id,
-                "generation": convo.generation,
-                "stateVersion": 0,
-                "groupId": { "$bytes": STANDARD.encode(&convo.group_id) },
-                "epoch": group.epoch().as_u64(),
-                "groupContextHash": { "$bytes": STANDARD.encode(gch) },
-                "confirmationTag": { "$bytes": STANDARD.encode(&ctag) },
-                "lifecycle": "active",
-            }))
-        })
+        self.db
+            .read_tx(|tx| self.load_or_build_conversation_coords_in_tx(tx, conversation_id))
     }
 
     pub(crate) fn send_message_live(
@@ -4400,11 +4430,6 @@ impl CatbirdMlsClient {
         // foreground-sync before reserving sender state; ordinary sends make no preflight request.
         // An existing send journal keeps its exact-ciphertext retry semantics until a definitive
         // stale-coordinate refusal.
-        let has_pending_send = self.db.read_tx(|tx| {
-            Ok(tx
-                .get_pending_op("application_send", &canonical_msg_id)?
-                .is_some())
-        })?;
         let catch_up_controls = || -> Result<(), MLSError> {
             let convo = self
                 .db
@@ -4423,40 +4448,14 @@ impl CatbirdMlsClient {
             }
             Ok(())
         };
-        if !has_pending_send {
-            // Reject a corrupt local coordinate before any foreground network read. This first
-            // write boundary also performs I7 cache eviction after an NSE application write.
-            let coordinate = self.load_or_build_conversation_coords(&canonical_convo_id)?;
-            let has_deferred_control = self.db.write_tx(|tx| {
-                let convo = tx
-                    .get_conversation(&canonical_convo_id)?
-                    .ok_or_else(|| MLSError::group_not_found(&canonical_convo_id))?;
-                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-                let provider = self.hooks.openmls_provider(storage);
-                self.with_cached_sender_group(
-                    &convo.group_id,
-                    || {
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                            .map_err(|error| MLSError::Internal(format!("load group: {error:?}")))
-                    },
-                    |group| require_send_coordinate(&convo, &coordinate, group, &provider),
-                )?
-                .ok_or_else(|| MLSError::group_not_found(&canonical_convo_id))?;
-                Ok(tx
-                    .get_pending_op(NSE_DEFERRED_CONTROL_OP, &canonical_convo_id)?
-                    .is_some())
-            })?;
-            if has_deferred_control {
-                catch_up_controls()?;
-            }
-        }
-        let reserve = || {
-            self.reserve_application_send(
+        let reserve = |check_deferred_control: bool| {
+            self.try_reserve_application_send(
                 convo_uuid,
                 msg_uuid,
                 &canonical_dev_id,
                 &display_json,
                 &frame_json,
+                check_deferred_control,
             )
         };
         // A definitive refusal retires these exact bytes. `StaleCoordinates` first catches up
@@ -4524,7 +4523,13 @@ impl CatbirdMlsClient {
                 )
             })
         };
-        let (mut signer, mut auth_generation, mut pending, mut send_retry) = reserve()?;
+        let (mut signer, mut auth_generation, mut pending, mut send_retry) = match reserve(true)? {
+            Some(reserved) => reserved,
+            None => {
+                catch_up_controls()?;
+                reserve(false)?.expect("deferred-control check disabled after catch-up")
+            }
+        };
         let resp_val = match submit(&signer, auth_generation, &pending) {
             // A concurrent control or a journal older than the NSE marker reached the DS first.
             // Its semantic refusal proves these bytes were not sequenced, so catch up and retry
@@ -4532,7 +4537,8 @@ impl CatbirdMlsClient {
             Err((error, _)) if error.is_stale_coordinates() => {
                 discard_refused(&pending, false)?;
                 catch_up_controls()?;
-                (signer, auth_generation, pending, send_retry) = reserve()?;
+                (signer, auth_generation, pending, send_retry) =
+                    reserve(false)?.expect("deferred-control check disabled");
                 match submit(&signer, auth_generation, &pending) {
                     Err((error, _)) if chat_wire::is_stale_send(&error) => {
                         discard_refused(&pending, true)?;
@@ -4551,7 +4557,8 @@ impl CatbirdMlsClient {
             // advance the confirmed watermark, then try this message id once as a fresh frame.
             Err((error, _)) if chat_wire::is_stale_send(&error) => {
                 discard_refused(&pending, true)?;
-                (signer, auth_generation, pending, send_retry) = reserve()?;
+                (signer, auth_generation, pending, send_retry) =
+                    reserve(false)?.expect("deferred-control check disabled");
                 match submit(&signer, auth_generation, &pending) {
                     Err((error, _)) if chat_wire::is_stale_send(&error) => {
                         discard_refused(&pending, true)?;
@@ -4616,10 +4623,6 @@ impl CatbirdMlsClient {
         Ok(final_row)
     }
 
-    /// Reserve the sender generation, candidate `sendCounter` and immutable recovery material
-    /// atomically before HTTP. A timeout can still publish the ciphertext; rolling the ratchet
-    /// back would reuse its key. An existing journal for the message id is returned unchanged.
-    /// The accepted-counter watermark advances only after a verified response or own echo.
     fn reserve_application_send(
         &self,
         convo_uuid: uuid::Uuid,
@@ -4627,48 +4630,67 @@ impl CatbirdMlsClient {
         canonical_dev_id: &str,
         display_json: &str,
         frame_json: &str,
-    ) -> Result<(SignatureKeyPair, i64, PendingApplicationSend, bool), MLSError> {
+    ) -> Result<
+        (
+            std::sync::Arc<SignatureKeyPair>,
+            i64,
+            PendingApplicationSend,
+            bool,
+        ),
+        MLSError,
+    > {
+        self.try_reserve_application_send(
+            convo_uuid,
+            msg_uuid,
+            canonical_dev_id,
+            display_json,
+            frame_json,
+            false,
+        )
+        .map(|opt| opt.expect("deferred-control check disabled"))
+    }
+
+    /// Reserve the sender generation, candidate `sendCounter` and immutable recovery material
+    /// atomically before HTTP. Returns `Ok(None)` when `check_deferred_control` sees a pending
+    /// NSE-deferred control op (after validating local coordinates and `I7` cache eviction) so
+    /// the caller can foreground-sync outside `write_tx` (`I6`) before reserving sender state.
+    fn try_reserve_application_send(
+        &self,
+        convo_uuid: uuid::Uuid,
+        msg_uuid: uuid::Uuid,
+        canonical_dev_id: &str,
+        display_json: &str,
+        frame_json: &str,
+        check_deferred_control: bool,
+    ) -> Result<
+        Option<(
+            std::sync::Arc<SignatureKeyPair>,
+            i64,
+            PendingApplicationSend,
+            bool,
+        )>,
+        MLSError,
+    > {
         let frame_nonce = self.hooks.random_array::<32>();
         let now_ms = self.hooks.now_ms();
 
         let canonical_convo_id = convo_uuid.hyphenated().to_string();
         let canonical_msg_id = msg_uuid.hyphenated().to_string();
 
-        let prior_coords = self.load_or_build_conversation_coords(&canonical_convo_id)?;
-        let generation = prior_coords
-            .get("generation")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let state_version = prior_coords
-            .get("stateVersion")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let epoch_u64 = prior_coords
-            .get("epoch")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let gch = chat_wire::json_bytes(&prior_coords["groupContextHash"])?;
-        let ctag = chat_wire::json_bytes(&prior_coords["confirmationTag"])?;
-
         self.db.write_tx(|tx| {
-            let convo = tx.get_conversation(&canonical_convo_id)?.ok_or_else(|| {
-                MLSError::GroupNotFound {
-                    message: format!("conversation {canonical_convo_id} not found"),
-                }
-            })?;
-            let signer_json = tx
-                .get_account_meta("enrolled_signer_json")?
-                .ok_or_else(|| {
-                    MLSError::InvalidState("device signer not initialized".to_string())
-                })?;
-            let signer: SignatureKeyPair = serde_json::from_str(&signer_json)
-                .map_err(|e| MLSError::Internal(format!("deserialize signer: {e}")))?;
-            let auth_gen = tx
-                .get_account_meta("auth_generation")?
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(1)
-                .max(1);
+            // Existing journal retry takes precedence over `NSE_DEFERRED_CONTROL_OP` preflight.
             if let Some(raw) = tx.get_pending_op("application_send", &canonical_msg_id)? {
+                let _convo = tx.get_conversation(&canonical_convo_id)?.ok_or_else(|| {
+                    MLSError::GroupNotFound {
+                        message: format!("conversation {canonical_convo_id} not found"),
+                    }
+                })?;
+                let signer_json =
+                    tx.get_account_meta("enrolled_signer_json")?
+                        .ok_or_else(|| {
+                            MLSError::InvalidState("device signer not initialized".to_string())
+                        })?;
+                let signer = self.parse_or_cache_enrolled_signer(&signer_json)?;
                 let pending: PendingApplicationSend = serde_json::from_str(&raw)
                     .map_err(|e| MLSError::Internal(format!("parse pending send: {e}")))?;
                 if pending.archive.conversation_id != canonical_convo_id
@@ -4682,8 +4704,62 @@ impl CatbirdMlsClient {
                 let auth_gen = pending.body["authGeneration"].as_i64().ok_or_else(|| {
                     MLSError::Internal("pending send missing authGeneration".into())
                 })?;
-                return Ok((signer, auth_gen, pending, true));
+                return Ok(Some((signer, auth_gen, pending, true)));
             }
+
+            let prior_coords =
+                self.load_or_build_conversation_coords_in_tx(tx, &canonical_convo_id)?;
+            let convo = tx.get_conversation(&canonical_convo_id)?.ok_or_else(|| {
+                MLSError::GroupNotFound {
+                    message: format!("conversation {canonical_convo_id} not found"),
+                }
+            })?;
+            if check_deferred_control {
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                let provider = self.hooks.openmls_provider(storage);
+                self.with_cached_sender_group(
+                    &convo.group_id,
+                    || {
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                            .map_err(|error| MLSError::Internal(format!("load group: {error:?}")))
+                    },
+                    |group| require_send_coordinate(&convo, &prior_coords, group, &provider),
+                )?
+                .ok_or_else(|| MLSError::group_not_found(&canonical_convo_id))?;
+                if tx
+                    .get_pending_op(NSE_DEFERRED_CONTROL_OP, &canonical_convo_id)?
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+
+            let generation = prior_coords
+                .get("generation")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let state_version = prior_coords
+                .get("stateVersion")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let epoch_u64 = prior_coords
+                .get("epoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let gch = chat_wire::json_bytes(&prior_coords["groupContextHash"])?;
+            let ctag = chat_wire::json_bytes(&prior_coords["confirmationTag"])?;
+
+            let signer_json = tx
+                .get_account_meta("enrolled_signer_json")?
+                .ok_or_else(|| {
+                    MLSError::InvalidState("device signer not initialized".to_string())
+                })?;
+            let signer = self.parse_or_cache_enrolled_signer(&signer_json)?;
+            let auth_gen = tx
+                .get_account_meta("auth_generation")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1)
+                .max(1);
             // The candidate after this device's last confirmed send. An uncertain attempt keeps
             // this exact journal; reservation itself must not burn the accepted-send watermark.
             let counter_key = chat_wire::send_counter_key(&canonical_convo_id);
@@ -4713,11 +4789,6 @@ impl CatbirdMlsClient {
                     ))
                 })?,
             };
-            original_sender_attestation.verify(
-                &canonical_convo_id,
-                &canonical_msg_id,
-                &archive_commitment,
-            )?;
             let inner_plaintext = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
                 frame_nonce,
                 canonical_payload_bytes: frame_json.as_bytes().to_vec(),
@@ -4771,11 +4842,13 @@ impl CatbirdMlsClient {
                             .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))
                         },
                         |group| {
-                            require_send_coordinate(&convo, &prior_coords, group, &provider)?;
+                            if !check_deferred_control {
+                                require_send_coordinate(&convo, &prior_coords, group, &provider)?;
+                            }
                             let expected_member_dids = active_member_dids(group)?;
                             group.set_aad(aad_bytes);
                             let mls_out = group
-                                .create_message(&provider, &signer, &inner_plaintext)
+                                .create_message(&provider, &*signer, &inner_plaintext)
                                 .map_err(|e| {
                                     MLSError::Cryptography(format!("create_message: {e:?}"))
                                 });
@@ -4838,7 +4911,7 @@ impl CatbirdMlsClient {
             let payload = serde_json::to_string(&pending)
                 .map_err(|e| MLSError::Internal(format!("serialize pending send: {e}")))?;
             tx.put_pending_op("application_send", &canonical_msg_id, &payload, now_ms)?;
-            Ok((signer, auth_gen, pending, false))
+            Ok(Some((signer, auth_gen, pending, false)))
         })
     }
 

@@ -432,6 +432,8 @@ pub struct OpenMlsKvStorage<B> {
     backend: B,
     #[cfg(not(target_arch = "wasm32"))]
     keychain: Option<Arc<dyn KeychainAccess>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_keychain: Option<Arc<dyn crate::keychain::SyncKeychainAccess>>,
 }
 
 impl<B: KvBackend> OpenMlsKvStorage<B> {
@@ -440,6 +442,8 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
             backend,
             #[cfg(not(target_arch = "wasm32"))]
             keychain: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_keychain: None,
         }
     }
 
@@ -448,6 +452,20 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         Self {
             backend,
             keychain: Some(keychain),
+            sync_keychain: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_sync_keychain(
+        backend: B,
+        sync_keychain: Arc<dyn crate::keychain::SyncKeychainAccess>,
+    ) -> Self {
+        let async_kc: Arc<dyn KeychainAccess> = sync_keychain.clone();
+        Self {
+            backend,
+            keychain: Some(async_kc),
+            sync_keychain: Some(sync_keychain),
         }
     }
 
@@ -763,6 +781,13 @@ impl<B: KvBackend> StorageProvider<CURRENT_VERSION> for OpenMlsKvStorage<B> {
     ) -> Result<(), Self::Error> {
         let pk_bytes = serde_json::to_vec(public_key)?;
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sync_kc) = &self.sync_keychain {
+            let key = format!("sig_key_{}", hex::encode(&pk_bytes));
+            let value = serde_json::to_vec(signature_key_pair)?;
+            sync_kc.write_sync(key, value)?;
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(keychain) = &self.keychain {
             let key = format!("sig_key_{}", hex::encode(&pk_bytes));
             let value = serde_json::to_vec(signature_key_pair)?;
@@ -781,6 +806,14 @@ impl<B: KvBackend> StorageProvider<CURRENT_VERSION> for OpenMlsKvStorage<B> {
     ) -> Result<Option<SignatureKeyPair>, Self::Error> {
         let pk_bytes = serde_json::to_vec(public_key)?;
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sync_kc) = &self.sync_keychain {
+            let key = format!("sig_key_{}", hex::encode(&pk_bytes));
+            return match sync_kc.read_sync(key)? {
+                Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+                None => Ok(None),
+            };
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(keychain) = &self.keychain {
             let key = format!("sig_key_{}", hex::encode(&pk_bytes));
             return match crate::async_runtime::block_on(async { keychain.read(key).await })? {
@@ -798,6 +831,12 @@ impl<B: KvBackend> StorageProvider<CURRENT_VERSION> for OpenMlsKvStorage<B> {
         public_key: &SignaturePublicKey,
     ) -> Result<(), Self::Error> {
         let pk_bytes = serde_json::to_vec(public_key)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sync_kc) = &self.sync_keychain {
+            let key = format!("sig_key_{}", hex::encode(&pk_bytes));
+            sync_kc.delete_sync(key)?;
+            return Ok(());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(keychain) = &self.keychain {
             let key = format!("sig_key_{}", hex::encode(&pk_bytes));
