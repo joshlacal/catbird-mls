@@ -623,13 +623,12 @@ mod tests {
     /// `at://<did>/...` string.
     #[test]
     fn space_authority_comes_from_the_shared_space_uri_parser() {
-        for space in ["at:space/did:plc:owner/blue.catbird.circle.encrypted/3kcircle"] {
-            assert_eq!(
-                require_owner_is_space_authority(space, OWNER),
-                Ok(()),
-                "{space}"
-            );
-        }
+        let space = "at:space/did:plc:owner/blue.catbird.circle.encrypted/3kcircle";
+        assert_eq!(
+            require_owner_is_space_authority(space, OWNER),
+            Ok(()),
+            "{space}"
+        );
         for malformed in [
             "at://did:plc:owner",
             "at:space/did:plc:owner/blue.catbird.circle.encrypted",

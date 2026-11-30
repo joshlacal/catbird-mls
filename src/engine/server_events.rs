@@ -43,16 +43,28 @@ fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
 }
 
 pub(super) fn exact_fields(value: &Value, fields: &[&str]) -> Result<()> {
+    exact_fields_with_optional(value, fields, &[])
+}
+
+fn exact_fields_with_optional(
+    value: &Value,
+    required_fields: &[&str],
+    optional_fields: &[&str],
+) -> Result<()> {
     let object = value
         .as_object()
         .ok_or_else(|| invalid("expected object"))?;
-    if object
-        .keys()
-        .any(|key| key != "$type" && !fields.contains(&key.as_str()))
-    {
+    if object.keys().any(|key| {
+        key != "$type"
+            && !required_fields.contains(&key.as_str())
+            && !optional_fields.contains(&key.as_str())
+    }) {
         return Err(invalid("unexpected event field"));
     }
-    if fields.iter().any(|field| !object.contains_key(*field)) {
+    if required_fields
+        .iter()
+        .any(|field| !object.contains_key(*field))
+    {
         return Err(invalid("missing event field"));
     }
     Ok(())
@@ -78,34 +90,41 @@ impl CanonicalHint {
             CanonicalTimestamp::parse(string(&value, "createdAt")?).map_err(invalid)?;
             value = value["payload"].take();
         }
-        let (kind, fields): (_, &[&str]) = match string(&value, "$type")? {
+        let (kind, fields, optional_fields): (_, &[&str], &[&str]) = match string(&value, "$type")?
+        {
             "blue.catbird.chat.defs#conversationChangedEvent" => {
-                (HintKind::Changed, &["conversationId"])
+                (HintKind::Changed, &["conversationId"], &[])
             }
             "blue.catbird.chat.defs#conversationClosedEvent" => (
                 HintKind::Closed,
                 &["conversationId", "conversationKind", "terminalSeq"],
+                &[],
             ),
-            "blue.catbird.chat.defs#messageAvailableEvent" => {
-                (HintKind::Message, &["conversationId", "seq"])
-            }
+            "blue.catbird.chat.defs#messageAvailableEvent" => (
+                HintKind::Message,
+                &["conversationId", "seq"],
+                &["entry", "sequencerReceipt"],
+            ),
             "blue.catbird.chat.defs#welcomeAvailableEvent" => {
-                (HintKind::Welcome, &["conversationId", "welcomeId"])
+                (HintKind::Welcome, &["conversationId", "welcomeId"], &[])
             }
             "blue.catbird.chat.defs#welcomeDispositionEvent" => {
-                (HintKind::WelcomeDisposition, &["welcomeId", "status"])
+                (HintKind::WelcomeDisposition, &["welcomeId", "status"], &[])
             }
             "blue.catbird.chat.defs#resetRequestedEvent" => (
                 HintKind::ResetRequested,
                 &["conversationId", "resetRequestId"],
+                &[],
             ),
             "blue.catbird.chat.defs#leafRecoveryEvent" => (
                 HintKind::LeafRecovery,
                 &["conversationId", "recoveryRequestId", "status"],
+                &[],
             ),
             "blue.catbird.chat.defs#leaveRequestEvent" => (
                 HintKind::LeaveRequest,
                 &["conversationId", "leaveRequestId", "status"],
+                &[],
             ),
             "blue.catbird.chat.defs#accessEndedEvent" => (
                 HintKind::AccessEnded,
@@ -116,11 +135,19 @@ impl CanonicalHint {
                     "deviceId",
                     "terminalSeq",
                 ],
+                &[],
             ),
-            "blue.catbird.chat.defs#watermarkEvent" => (HintKind::Watermark, &["issuedAt"]),
+            "blue.catbird.chat.defs#watermarkEvent" => (HintKind::Watermark, &["issuedAt"], &[]),
             _ => return Err(invalid("unknown event payload type")),
         };
-        exact_fields(&value, fields)?;
+        exact_fields_with_optional(&value, fields, optional_fields)?;
+        for opt_field in optional_fields {
+            if let Some(opt_val) = value.get(*opt_field) {
+                if !opt_val.is_object() {
+                    return Err(invalid(format!("{opt_field} must be an object")));
+                }
+            }
+        }
         for field in fields {
             match *field {
                 "conversationId"

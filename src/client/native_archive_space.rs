@@ -40,10 +40,16 @@ mod native_archive_space_auth {
     const SPACE_DENIAL_TYP: &str = "catbird-space-denial+jwt";
     const SPACE_DENIAL_REASON: &str = "notActiveMember";
     const SPACE_DENIAL_MAX_LIFETIME_SECS: u64 = 60;
+    /// Reuse a verified PoP Space credential until 30 s before its JWT `exp`.
+    const SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS: u64 = 30;
+    /// In-memory TTL for resolved Space DID documents (preserves D1 PDS routing).
+    const SPACE_DID_DOC_CACHE_TTL_SECS: u64 = 60;
+    const MAX_CACHED_SPACE_CREDENTIALS: usize = 256;
+    const MAX_CACHED_SPACE_DOCUMENTS: usize = 256;
 
     type NegotiatedMacSecret = (String, Zeroizing<[u8; 32]>);
 
-    struct Credential {
+    pub(in crate::client) struct Credential {
         jwt: Zeroizing<String>,
         key: P256SecretKey,
         expires_at: u64,
@@ -54,12 +60,12 @@ mod native_archive_space_auth {
         writer: String,
         personal: bool,
         kem_key: Option<String>,
-        credential: Credential,
+        credential: std::sync::Arc<Credential>,
     }
 
     struct AuthorityKeys<'a> {
         gateway: &'a NativeArchiveGateway,
-        document: DidDocument,
+        document: std::sync::Arc<DidDocument>,
     }
 
     #[async_trait::async_trait(?Send)]
@@ -76,9 +82,10 @@ mod native_archive_space_auth {
             }
             let key = if refresh {
                 self.gateway
-                    .space_document(issuer)
+                    .space_document_fresh(issuer)
                     .map_err(atproto_spaces::SpacesError::DidResolution)?
                     .atproto_key
+                    .clone()
             } else {
                 self.document.atproto_key.clone()
             };
@@ -324,30 +331,92 @@ mod native_archive_space_auth {
             let kem_key = if writer == authority.id {
                 authority_kem.clone()
             } else {
-                self.space_document(&writer)?.atproto_kem_did_key
+                self.space_document(&writer)?.atproto_kem_did_key.clone()
             };
             // Only the Space authority can deny membership: the account PDS for its personal
             // mailbox, over the account's own session; for a conversation Space, its signed denial
             // of this credential request (`verify_space_denial`), which a home DS relays byte for
             // byte whether or not it is that authority. An unsigned refusal, of the credential or
             // of a read after it was granted, proves no removal.
-            let credential = match self.space_credential(&space, personal, authority)? {
-                Ok(credential) => credential,
+            let (cred_res, from_cache) =
+                self.space_credential(&space, personal, std::sync::Arc::clone(&authority), false)?;
+            let credential = match cred_res {
+                Ok(cred) => cred,
                 Err(denied) => return Ok(into_response(denied)),
             };
+            let first_attempt = self.execute_authenticated_space_read(
+                &request.nsid,
+                &request.path,
+                &request.headers,
+                &params,
+                &space,
+                &writer,
+                personal,
+                kem_key.clone(),
+                authority_kem.clone(),
+                credential,
+            );
+            if from_cache {
+                let stale_cached_auth = match &first_attempt {
+                    Ok(resp) => resp.status == 401,
+                    Err(err) => {
+                        err.starts_with(super::NATIVE_UNAUTHENTICATED_DENIAL)
+                            || err.contains("HTTP 401")
+                    }
+                };
+                if stale_cached_auth {
+                    self.evict_cached_space_credential(&space, personal);
+                    let (fresh_res, _) =
+                        self.space_credential(&space, personal, authority, true)?;
+                    let fresh_cred = match fresh_res {
+                        Ok(cred) => cred,
+                        Err(denied) => return Ok(into_response(denied)),
+                    };
+                    let retry = self.execute_authenticated_space_read(
+                        &request.nsid,
+                        &request.path,
+                        &request.headers,
+                        &params,
+                        &space,
+                        &writer,
+                        personal,
+                        kem_key,
+                        authority_kem,
+                        fresh_cred,
+                    )?;
+                    return bounded(retry).map(into_response);
+                }
+            }
+            bounded(first_attempt?).map(into_response)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn execute_authenticated_space_read(
+            &self,
+            nsid: &str,
+            path: &str,
+            headers: &[(String, String)],
+            params: &BTreeMap<String, String>,
+            space: &SpaceUri,
+            writer: &str,
+            personal: bool,
+            kem_key: Option<String>,
+            authority_kem: Option<String>,
+            credential: std::sync::Arc<Credential>,
+        ) -> Result<PlatformHttpResponse, String> {
             let mut context = ReadContext {
-                space,
-                writer,
+                space: space.clone(),
+                writer: writer.to_owned(),
                 personal,
                 kem_key,
                 credential,
             };
             if context.space.space_type == "blue.catbird.labyrinth.conversation"
-                && matches!(request.nsid.as_str(), GET_RECORD | LIST_RECORDS)
+                && matches!(nsid, GET_RECORD | LIST_RECORDS)
             {
                 // Conversation records are listed only from a verified writer inventory. A listing
                 // with none verified yet (unsend, leave, purge of the own repo) verifies it first.
-                if request.nsid == LIST_RECORDS && !self.inventory_verified(&context.space)? {
+                if nsid == LIST_RECORDS && !self.inventory_verified(&context.space)? {
                     self.verify_space_inventory(&mut context, authority_kem)?;
                 }
                 if self.inventory_verified(&context.space)? {
@@ -356,37 +425,32 @@ mod native_archive_space_auth {
                         headers: vec![],
                         body: vec![],
                     };
-                    if request.nsid == GET_RECORD {
-                        self.release_verified_inventory_record(&context, &params, &mut cached)?;
+                    if nsid == GET_RECORD {
+                        self.release_verified_inventory_record(&context, params, &mut cached)?;
                     } else {
-                        self.release_verified_inventory_records(&context, &params, &mut cached)?;
+                        self.release_verified_inventory_records(&context, params, &mut cached)?;
                     }
                     self.space_credential_live(&context)?;
-                    return bounded(cached).map(into_response);
+                    return Ok(cached);
                 }
             }
-            let mac_profile = match request.nsid.as_str() {
+            let mac_profile = match nsid {
                 GET_RECORD | LIST_RECORDS | "com.atproto.space.getBlob" => Some(MacProfile::Record),
                 LIST_WRITERS | LIST_OPS | GET_REPO | "com.atproto.space.getLatestCommit" => {
                     Some(MacProfile::Commit)
                 }
                 _ => None,
             };
-            let (mut response, negotiated) = self.space_read(
-                &context,
-                &request.nsid,
-                &request.path,
-                request.headers,
-                mac_profile,
-            )?;
+            let (mut response, negotiated) =
+                self.space_read(&context, nsid, path, headers.to_vec(), mac_profile)?;
             if !(200..300).contains(&response.status) {
-                return Ok(into_response(response));
+                return Ok(response);
             }
-            match request.nsid.as_str() {
+            match nsid {
                 GET_RECORD => {
                     let (full, value) = verify_record(
                         &context,
-                        &params,
+                        params,
                         &response,
                         negotiated
                             .as_ref()
@@ -399,11 +463,11 @@ mod native_archive_space_auth {
                     }))
                     .map_err(|e| format!("native_space_encode_record: {e}"))?;
                 }
-                LIST_RECORDS => self.verify_listed_records(&context, &params, &mut response)?,
+                LIST_RECORDS => self.verify_listed_records(&context, params, &mut response)?,
                 LIST_WRITERS => self
                     .verify_inventory(
                         &mut context,
-                        &params,
+                        params,
                         &mut response,
                         negotiated
                             .as_ref()
@@ -453,12 +517,12 @@ mod native_archive_space_auth {
                         .map_err(|e| format!("native_space_encode_commit: {e}"))?;
                 }
                 "com.atproto.space.getBlob" => {
-                    verify_blob(required(&params, "cid")?, &response.body)?
+                    verify_blob(required(params, "cid")?, &response.body)?
                 }
                 _ => {}
             }
             self.space_credential_live(&context)?;
-            bounded(response).map(into_response)
+            Ok(response)
         }
 
         fn writer_rev_floors_state_key(&self) -> String {
@@ -611,8 +675,35 @@ mod native_archive_space_auth {
             Ok(())
         }
 
-        pub(super) fn space_document(&self, did: &str) -> Result<DidDocument, String> {
+        pub(super) fn space_document(
+            &self,
+            did: &str,
+        ) -> Result<std::sync::Arc<DidDocument>, String> {
+            self.space_document_cached(did, false)
+        }
+
+        fn space_document_fresh(&self, did: &str) -> Result<std::sync::Arc<DidDocument>, String> {
+            self.space_document_cached(did, true)
+        }
+
+        fn space_document_cached(
+            &self,
+            did: &str,
+            bypass_cache: bool,
+        ) -> Result<std::sync::Arc<DidDocument>, String> {
             let bare = did.split('#').next().unwrap_or(did).trim();
+            let now = self.hooks.now_secs();
+            if !bypass_cache {
+                if let Ok(cache) = self.auth_cache.space_documents.lock() {
+                    if let Some((fetched_at, doc)) = cache.get(bare) {
+                        if now >= *fetched_at
+                            && now.saturating_sub(*fetched_at) < SPACE_DID_DOC_CACHE_TTL_SECS
+                        {
+                            return Ok(std::sync::Arc::clone(doc));
+                        }
+                    }
+                }
+            }
             let response = if bare.starts_with("did:plc:") {
                 let url = crate::labyrinth::transport::did_document_url(bare)?;
                 if !self.db.is_open() {
@@ -643,8 +734,22 @@ mod native_archive_space_auth {
             let bytes =
                 super::super::chat_wire::extract_did_doc_from_resolve_response(&response.body)
                     .map_err(|e| format!("native_space_did_document: {e}"))?;
-            DidDocument::parse_json(bare, &bytes)
-                .map_err(|e| format!("native_space_did_document: {e}"))
+            let parsed = std::sync::Arc::new(
+                DidDocument::parse_json(bare, &bytes)
+                    .map_err(|e| format!("native_space_did_document: {e}"))?,
+            );
+            if let Ok(mut cache) = self.auth_cache.space_documents.lock() {
+                if cache.len() >= MAX_CACHED_SPACE_DOCUMENTS && !cache.contains_key(bare) {
+                    cache.retain(|_, (ts, _)| {
+                        now >= *ts && now.saturating_sub(*ts) < SPACE_DID_DOC_CACHE_TTL_SECS
+                    });
+                    if cache.len() >= MAX_CACHED_SPACE_DOCUMENTS {
+                        cache.pop_first();
+                    }
+                }
+                cache.insert(bare.to_owned(), (now, std::sync::Arc::clone(&parsed)));
+            }
+            Ok(parsed)
         }
 
         fn space_key(&self) -> Result<P256SecretKey, String> {
@@ -659,21 +764,61 @@ mod native_archive_space_auth {
             Err("native_space_invalid_entropy".into())
         }
 
-        /// Exchange a fresh Space credential, replaying a recent server refusal instead of
-        /// asking again. Only HTTP refusals are remembered: a transport failure, a closed
-        /// context or a membership denial is never cached.
+        fn granted_credential_cache_key(&self, space: &SpaceUri, personal: bool) -> String {
+            format!(
+                "{}|{}|{}",
+                self.config.account_did,
+                if personal { "personal" } else { "relay" },
+                space.raw
+            )
+        }
+
+        fn evict_cached_space_credential(&self, space: &SpaceUri, personal: bool) {
+            let key = self.granted_credential_cache_key(space, personal);
+            if let Ok(mut cache) = self.auth_cache.granted_credentials.lock() {
+                cache.remove(&key);
+            }
+        }
+
+        /// Reuse a verified PoP Space credential until `expiresAt - 30s`, or exchange a fresh one
+        /// while replaying a recent server refusal instead of asking again. Only HTTP refusals are
+        /// remembered in `credential_failures`; membership denials are never cached.
         fn space_credential(
             &self,
             space: &SpaceUri,
             personal: bool,
-            authority: DidDocument,
-        ) -> Result<Result<Credential, PlatformHttpResponse>, String> {
+            authority: std::sync::Arc<DidDocument>,
+            bypass_cache: bool,
+        ) -> Result<
+            (
+                Result<std::sync::Arc<Credential>, PlatformHttpResponse>,
+                bool,
+            ),
+            String,
+        > {
             let cache_key = format!(
                 "{}|{}",
                 if personal { "personal" } else { "relay" },
                 space.raw
             );
+            let granted_key = self.granted_credential_cache_key(space, personal);
             let now = self.hooks.now_secs();
+            if !bypass_cache {
+                if let Ok(mut granted) = self.auth_cache.granted_credentials.lock() {
+                    if let Some(existing) = granted.get(&granted_key) {
+                        if existing
+                            .expires_at
+                            .saturating_sub(SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS)
+                            > now
+                        {
+                            return Ok((Ok(std::sync::Arc::clone(existing)), true));
+                        }
+                    }
+                    granted.remove(&granted_key);
+                }
+            } else if let Ok(mut granted) = self.auth_cache.granted_credentials.lock() {
+                granted.remove(&granted_key);
+            }
             {
                 let mut failures = self
                     .credential_failures
@@ -710,19 +855,58 @@ mod native_archive_space_auth {
                         ),
                     );
                 }
-                Ok(_) => {
+                Ok(Ok(cred)) => {
                     failures.remove(&cache_key);
+                    let arc = std::sync::Arc::new(Credential {
+                        jwt: cred.jwt.clone(),
+                        key: cred.key.clone(),
+                        expires_at: cred.expires_at,
+                    });
+                    if arc
+                        .expires_at
+                        .saturating_sub(SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS)
+                        > now
+                    {
+                        if let Ok(mut granted) = self.auth_cache.granted_credentials.lock() {
+                            if granted.len() >= MAX_CACHED_SPACE_CREDENTIALS
+                                && !granted.contains_key(&granted_key)
+                            {
+                                granted.retain(|_, c| {
+                                    c.expires_at
+                                        .saturating_sub(SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS)
+                                        > now
+                                });
+                                if granted.len() >= MAX_CACHED_SPACE_CREDENTIALS {
+                                    granted.pop_first();
+                                }
+                            }
+                            granted.insert(granted_key, std::sync::Arc::clone(&arc));
+                        }
+                    }
+                    drop(failures);
+                    return Ok((Ok(arc), false));
+                }
+                Ok(Err(denied)) => {
+                    failures.remove(&cache_key);
+                    let denied = PlatformHttpResponse {
+                        status: denied.status,
+                        headers: denied.headers.clone(),
+                        body: denied.body.clone(),
+                    };
+                    drop(failures);
+                    return Ok((Err(denied), false));
                 }
                 Err(_) => {}
             }
-            result
+            drop(failures);
+            Err(result.err().expect("handled Ok variants above"))
         }
 
         fn space_credential_uncached(
             &self,
             space: &SpaceUri,
             personal: bool,
-            authority: DidDocument,
+            authority: std::sync::Arc<DidDocument>,
         ) -> Result<Result<Credential, PlatformHttpResponse>, String> {
             let key = self.space_key()?;
             let kid = encode_p256_did_key(&key.public_key());
@@ -940,7 +1124,7 @@ mod native_archive_space_auth {
                     .as_ref()
                     .is_some_and(|key| key.verify_raw(&header.alg, input.as_bytes(), &signature))
             };
-            if verifies(authority) || verifies(&self.space_document(&space.authority)?) {
+            if verifies(authority) || verifies(&*self.space_document_fresh(&space.authority)?) {
                 return Ok(());
             }
             Err("denial signature".into())
@@ -1011,9 +1195,9 @@ mod native_archive_space_auth {
             let space =
                 SpaceUri::parse_hedged(space_str).map_err(|e| format!("native_space_uri: {e}"))?;
             let authority = self.space_document(&space.authority)?;
-            match self.space_credential(&space, false, authority)? {
-                Err(_) => Ok(true),
-                Ok(_) => Ok(false),
+            match self.space_credential(&space, false, authority, true)? {
+                (Err(_), _) => Ok(true),
+                (Ok(_), _) => Ok(false),
             }
         }
 
@@ -1331,7 +1515,7 @@ mod native_archive_space_auth {
                 context.kem_key = if row.did == authority {
                     authority_kem.clone()
                 } else {
-                    self.space_document(&row.did)?.atproto_kem_did_key
+                    self.space_document(&row.did)?.atproto_kem_did_key.clone()
                 };
                 let (records, writer_bytes) = self.verify_inventory_writer(context, row)?;
                 self.observe_writer_rev(&context.space.raw, &row.did, &row.repo_rev)?;
@@ -3090,6 +3274,7 @@ mod native_archive_space_auth {
                 requests: Mutex::new(vec![]),
                 replayed_mac: Mutex::new(None),
             });
+            let auth_cache = Arc::new(super::super::NativeSpaceAuthCache::default());
             let gateway = NativeArchiveGateway {
                 config: CatbirdMlsClientConfig {
                     storage_root: directory.path().display().to_string(),
@@ -3104,7 +3289,8 @@ mod native_archive_space_auth {
                 signer: Arc::new(NativeArchiveSigner(signer)),
                 hooks,
                 verified_inventories: Mutex::new(BTreeMap::new()),
-                credential_failures: Mutex::new(BTreeMap::new()),
+                credential_failures: Arc::clone(&auth_cache.credential_failures),
+                auth_cache,
             };
             (directory, gateway, host)
         }
@@ -3853,6 +4039,83 @@ mod native_archive_space_auth {
                         .unwrap_err();
                 assert_eq!(error, expected, "{fault}");
             }
+        }
+
+        #[test]
+        fn native_space_auth_reuses_credential_until_expiry_margin_and_evicts_on_mid_ttl_kick() {
+            use crate::sim_hooks::{ChaChaSimEntropy, SimClientHooks, SimClock};
+
+            struct AdjustableClock(std::sync::atomic::AtomicI64);
+            impl SimClock for AdjustableClock {
+                fn now_ms(&self) -> i64 {
+                    self.0.load(std::sync::atomic::Ordering::Relaxed)
+                }
+            }
+
+            let (_directory, mut gw, host) = gateway();
+            let clock = Arc::new(AdjustableClock(std::sync::atomic::AtomicI64::new(
+                (NOW * 1000) as i64,
+            )));
+            gw.hooks = SimClientHooks::new(
+                clock.clone(),
+                Arc::new(ChaChaSimEntropy::from_seed(41, b"native-space-auth-cache")),
+            );
+
+            // 5 personal + 5 conversation reads inside TTL perform exactly 1 exchange per Space.
+            for _ in 0..5 {
+                let p = block_on_sync(gw.execute_authenticated_space(request(GET_RECORD, true)))
+                    .unwrap();
+                assert_eq!(p.status, 200);
+                let c = block_on_sync(gw.execute_authenticated_space(request(GET_RECORD, false)))
+                    .unwrap();
+                assert_eq!(c.status, 200);
+            }
+            assert_eq!(
+                count_requests(&host, "com.atproto.space.authorizeSpaceSync"),
+                1
+            );
+            assert_eq!(
+                count_requests(&host, "blue.catbird.chat.relaySpaceCredential"),
+                1
+            );
+
+            // Advance into the 30s expiry safety margin (`exp = NOW + 600`, `now = NOW + 571`):
+            // next read refreshes the credential instead of risking an expired PoP header.
+            clock.0.store(
+                ((NOW + 571) * 1000) as i64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let c =
+                block_on_sync(gw.execute_authenticated_space(request(GET_RECORD, false))).unwrap();
+            assert_eq!(c.status, 200);
+            assert_eq!(
+                count_requests(&host, "blue.catbird.chat.relaySpaceCredential"),
+                2
+            );
+
+            // Mid-TTL kick: warm cache holds a valid credential (`clock = NOW`), then a Space read
+            // is refused (`read_denied` / 401); cache evicts and fresh credential exchange runs.
+            let (_dir2, gateway2, host2) = gateway();
+            pin_group(&gateway2, [7; 32]);
+            let ok =
+                block_on_sync(gateway2.execute_authenticated_space(request(GET_RECORD, false)))
+                    .unwrap();
+            assert_eq!(ok.status, 200);
+            assert_eq!(
+                count_requests(&host2, "blue.catbird.chat.relaySpaceCredential"),
+                1
+            );
+
+            *host2.fault.lock().unwrap() = "read_denied";
+            let err =
+                block_on_sync(gateway2.execute_authenticated_space(request(GET_RECORD, false)))
+                    .unwrap_err();
+            assert!(err.starts_with(super::super::NATIVE_UNAUTHENTICATED_DENIAL));
+            assert_eq!(
+                count_requests(&host2, "blue.catbird.chat.relaySpaceCredential"),
+                2,
+                "mid-TTL 403 read refusal must evict cached credential and re-query authority once"
+            );
         }
     }
 }

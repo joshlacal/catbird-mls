@@ -106,6 +106,13 @@ fn parse_fetched_document(body: &[u8], did: &str) -> Result<(Vec<u8>, Value), ML
     Ok((doc_bytes, doc))
 }
 
+/// Validate that `did` is a supported `did:web:` / `did:plc:` target before consulting caches.
+pub(crate) fn validate_did_target(did: &str) -> Result<(), MLSError> {
+    did_document_url(bare_did(did))
+        .map(drop)
+        .map_err(MLSError::invalid_input)
+}
+
 /// Cached document for `did` if this resolver wrote it no more than
 /// [`DID_DOC_CACHE_TTL_MS`] before `now_ms`.
 pub(crate) fn fresh_cached_did_document(
@@ -196,6 +203,40 @@ fn store_fetched_document(
     now_ms: i64,
 ) -> Result<DidDocObservation, MLSError> {
     let current_atproto_key = atproto_key_multibase(doc, did);
+    let doc_text = std::str::from_utf8(doc_bytes)
+        .map_err(|_| MLSError::Cryptography("DID document is not UTF-8".into()))?;
+
+    // Fast read path: if this exact document was already persisted within the last 2s
+    // with the same `#atproto` key, skip a redundant FULL-synchronous `write_tx`.
+    let already_fresh = db.read_tx(|tx| {
+        let Some(raw_meta) = tx.get_account_meta(&did_doc_meta_key(did))? else {
+            return Ok(None);
+        };
+        let Some(meta) = serde_json::from_str::<DidDocCacheMeta>(&raw_meta)
+            .ok()
+            .filter(|m| m.source == DID_DOC_CACHE_SOURCE)
+        else {
+            return Ok(None);
+        };
+        let age = now_ms.saturating_sub(meta.fetched_at_ms);
+        if !(0..2_000).contains(&age) || meta.atproto_key != current_atproto_key {
+            return Ok(None);
+        }
+        let cached_doc = tx.get_account_meta(&did_doc_cache_key(did))?;
+        if cached_doc.as_deref() == Some(doc_text) {
+            Ok(Some(meta.atproto_key))
+        } else {
+            Ok(None)
+        }
+    })?;
+    if let Some(previous_atproto_key) = already_fresh {
+        return Ok(DidDocObservation {
+            did: did.to_owned(),
+            previous_atproto_key,
+            current_atproto_key,
+        });
+    }
+
     let meta = DidDocCacheMeta {
         source: DID_DOC_CACHE_SOURCE.to_owned(),
         fetched_at_ms: now_ms,
@@ -203,8 +244,6 @@ fn store_fetched_document(
     };
     let meta_json = serde_json::to_string(&meta)
         .map_err(|e| MLSError::Internal(format!("serialize DID document cache meta: {e}")))?;
-    let doc_text = std::str::from_utf8(doc_bytes)
-        .map_err(|_| MLSError::Cryptography("DID document is not UTF-8".into()))?;
     let previous_atproto_key = db.write_tx(|tx| {
         let previous = tx
             .get_account_meta(&did_doc_meta_key(did))?

@@ -532,7 +532,7 @@ mod native {
     ) -> Result<Vec<String>, MLSError> {
         let mut statement = tx
             .conn()
-            .prepare(
+            .prepare_cached(
                 "SELECT message_id FROM messages \
                  WHERE conversation_id = ?1 AND seq = ?2 AND is_own = ?3 ORDER BY message_id",
             )
@@ -544,6 +544,17 @@ mod native {
             .map_err(|e| MLSError::Internal(format!("select messages at seq: {e}")))?;
         rows.collect::<Result<_, _>>()
             .map_err(|e| MLSError::Internal(format!("read messages at seq: {e}")))
+    }
+
+    pub(crate) fn has_own_receipt_mismatch_at_entry(
+        tx: &SqlReadTx<'_>,
+        conversation_id: &str,
+        seq: i64,
+        entry_message_id: Option<&str>,
+    ) -> Result<bool, MLSError> {
+        Ok(message_ids_at_seq(tx, conversation_id, seq, true)?
+            .iter()
+            .any(|own| Some(own.as_str()) != entry_message_id))
     }
 
     fn put_own_receipt_mismatch(
@@ -648,8 +659,8 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{
     advance_send_counter_epoch_chain, check_own_receipt_at_entry, check_own_receipt_slot,
-    check_peer_send_counter, group_leaf_devices, list_own_receipt_mismatches,
-    list_send_counter_evidence, record_peer_send_counter,
+    check_peer_send_counter, group_leaf_devices, has_own_receipt_mismatch_at_entry,
+    list_own_receipt_mismatches, list_send_counter_evidence, record_peer_send_counter,
 };
 
 #[cfg(test)]

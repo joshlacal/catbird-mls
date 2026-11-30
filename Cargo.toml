@@ -28,6 +28,10 @@ name = "generate_mls_chat_crypto_wire"
 path = "examples/generate_mls_chat_crypto_wire.rs"
 required-features = ["test-utils"]
 
+[[bench]]
+name = "mls_chat_perf"
+harness = false
+
 [[test]]
 name = "client_labyrinth_fault_lines"
 required-features = ["sim"]

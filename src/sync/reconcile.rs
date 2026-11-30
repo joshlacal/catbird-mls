@@ -31,6 +31,25 @@ where
     Ok(committed_seqs)
 }
 
+/// Synchronous counterpart to [`persist_entries_then_acknowledge`] for [`CatbirdMlsClient`]
+/// (`PlatformTransport::execute_http` is synchronous, avoiding ephemeral Tokio runtime spawns).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn persist_entries_then_acknowledge_sync<WriteFn, AckFn>(
+    db: &MlsAccountDb,
+    write_step: WriteFn,
+    acknowledge_on_ds: AckFn,
+) -> Result<Vec<i64>, MLSError>
+where
+    WriteFn: FnOnce(&SqlTx<'_>) -> Result<Vec<i64>, MLSError>,
+    AckFn: FnOnce(Vec<i64>) -> Result<(), MLSError>,
+{
+    let committed_seqs = db.write_tx(write_step)?;
+    if !committed_seqs.is_empty() {
+        acknowledge_on_ds(committed_seqs.clone())?;
+    }
+    Ok(committed_seqs)
+}
+
 /// Browser WASM (`sqlite3mc` rollback journal) counterpart to [`persist_entries_then_acknowledge`].
 pub async fn persist_entries_then_acknowledge_wasm<B, WriteFn, AckFn, AckFut>(
     db: &WasmAccountDb<B>,

@@ -680,33 +680,32 @@ fn seed_active_group(
             )
             .map_err(|e| MLSError::Cryptography(format!("derive fixture metadata key: {e}")))?;
             let metadata = crate::metadata::GroupMetadataV1::new("Unit Group", "");
-            let metadata_snapshot =
-                chat_wire::build_encrypted_metadata_snapshot_json_for_metadata(
-                    &metadata_key,
-                    &group_id,
-                    &uuid::Uuid::parse_str(cid)
-                        .map_err(|e| MLSError::Internal(format!("fixture cid: {e}")))?,
-                    generation,
-                    epoch as u64,
-                    &gch,
-                    &ctag,
-                    "77777777-7777-4777-8777-777777777777",
-                    1,
-                    last_seq.max(0) as u64,
-                    &client.normalized_did,
-                    &client.config.device_id,
-                    1,
-                    signer.public(),
-                    &metadata,
-                    [0x5a; 12],
-                )?;
+            let metadata_snapshot = chat_wire::build_encrypted_metadata_snapshot_json_for_metadata(
+                &metadata_key,
+                &group_id,
+                &uuid::Uuid::parse_str(cid)
+                    .map_err(|e| MLSError::Internal(format!("fixture cid: {e}")))?,
+                generation,
+                epoch as u64,
+                &gch,
+                &ctag,
+                "77777777-7777-4777-8777-777777777777",
+                1,
+                last_seq.max(0) as u64,
+                &client.normalized_did,
+                &client.config.device_id,
+                1,
+                signer.public(),
+                &metadata,
+                [0x5a; 12],
+            )?;
             let coords = json!({
                 "conversationId": cid,
                 "generation": generation,
                 "stateVersion": 1,
                 "groupId": { "$bytes": STANDARD.encode(&group_id) },
                 "epoch": epoch,
-                "groupContextHash": { "$bytes": STANDARD.encode(&gch) },
+                "groupContextHash": { "$bytes": STANDARD.encode(gch) },
                 "confirmationTag": { "$bytes": STANDARD.encode(&ctag) },
                 "lifecycle": "active",
             });
@@ -2150,7 +2149,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .unwrap();
     assert_eq!(
         alice
@@ -2207,7 +2212,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .unwrap();
     assert_eq!(
         alice
@@ -2384,7 +2395,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     let err_dev = alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .unwrap_err();
     assert!(!matches!(err_dev, MLSError::ForkDetected { .. }));
     assert!(
@@ -2426,7 +2443,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     let err_key = alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .unwrap_err();
     assert!(!matches!(err_key, MLSError::ForkDetected { .. }));
     assert!(
@@ -2476,7 +2499,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     let err_stale_bob = alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .unwrap_err();
     assert!(
         err_stale_bob.to_string().contains("deserialize app msg"),
@@ -2505,7 +2534,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     let err_stale_sib = alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .unwrap_err();
     assert!(
         err_stale_sib.to_string().contains("deserialize app msg"),
@@ -2539,7 +2574,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     let repeated_page = alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .expect_err("an exclusive page repeating its cursor cannot advance the stream");
     assert!(repeated_page.to_string().contains("no sequence progress"));
 
@@ -2569,7 +2610,13 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
         ..EntryPass::default()
     };
     let err_redeliver = alice
-        .apply_conversation_entries(DEV_A1, &alice_signer, &convo_row, &mut pass, &mut Vec::new())
+        .apply_conversation_entries(
+            DEV_A1,
+            &alice_signer,
+            &convo_row,
+            &mut pass,
+            &mut Vec::new(),
+        )
         .unwrap_err();
     assert!(
         err_redeliver.to_string().contains("deserialize app msg"),

@@ -310,21 +310,12 @@ impl CatbirdMlsClient {
             let convo = tx.get_conversation(cid)?.ok_or_else(|| {
                 MLSError::Cryptography("control entry has no local conversation".into())
             })?;
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                .map_err(|e| MLSError::Internal(format!("load control authority: {e:?}")))?
+            let roster = self
+                .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
                 .ok_or_else(|| {
                     MLSError::Cryptography("control entry has no active MLS group".into())
                 })?;
-            group
-                .members()
-                .map(|member| {
-                    let (did, device) =
-                        root_did_from_credential_bytes(member.credential.serialized_content())?;
-                    Ok((did, device, member.signature_key))
-                })
-                .collect()
+            Ok(roster.leaves)
         })
     }
 
@@ -1283,19 +1274,31 @@ impl CatbirdMlsClient {
         let cid = convo.conversation_id.as_str();
         let mut applied = 0;
         if !self.is_retired(convo)? {
-            applied = self.sync_conversation_entries(canonical_dev_id, signer, convo)?;
+            let (entry_applied, inline_state) =
+                self.sync_conversation_entries_with_state(canonical_dev_id, signer, convo)?;
+            applied = entry_applied;
             // Within its entries only a verified reset moves the row to another group.
             let retired = match self.db.read_tx(|tx| tx.get_conversation(cid))? {
                 Some(row) if row.group_id != convo.group_id => self.is_retired(&row)?,
                 _ => false,
             };
             if !retired {
-                self.complete_participant_removals(cid, canonical_dev_id, signer)?;
-                let applied = applied.saturating_add(self.fulfill_leaf_recovery(
+                let mut state_for_recovery = inline_state;
+                if self.complete_participant_removals_with_state(
+                    cid,
+                    canonical_dev_id,
+                    signer,
+                    state_for_recovery.as_ref(),
+                )? {
+                    // A policy transition mutated server coordinates, invalidating the snapshot.
+                    state_for_recovery = None;
+                }
+                let applied = applied.saturating_add(self.fulfill_leaf_recovery_with_state(
                     cid,
                     canonical_dev_id,
                     signer,
                     auth_generation,
+                    state_for_recovery,
                 )?);
                 self.maybe_auto_self_update(cid)?;
                 return Ok(applied);
@@ -1344,10 +1347,9 @@ impl CatbirdMlsClient {
         let mut page_cursor: Option<String> = None;
         let mut inventory_session_id: Option<String> = None;
         let mut first_page = true;
-        let mut pagination =
-            crate::orchestrator::pagination::PaginationGuard::for_conversations(
-                "live conversation inventory",
-            );
+        let mut pagination = crate::orchestrator::pagination::PaginationGuard::for_conversations(
+            "live conversation inventory",
+        );
         let mut inventory_items = Vec::new();
         loop {
             let mut params = vec![
@@ -1431,9 +1433,10 @@ impl CatbirdMlsClient {
         let mut seen = BTreeSet::new();
         for item in inventory_items {
             let state = match item {
-                Value::Object(mut object) => object
-                    .remove("state")
-                    .unwrap_or_else(|| Value::Object(object)),
+                Value::Object(mut object) => match object.remove("state") {
+                    Some(state) => state,
+                    None => Value::Object(object),
+                },
                 value => value,
             };
             let cid = state
@@ -1496,15 +1499,15 @@ impl CatbirdMlsClient {
             .or_else(|| state.get("kind"))
             .and_then(|v| v.as_str())
             .unwrap_or("group");
-        self.db.write_tx(|tx| {
-            tx.put_account_meta(
-                &format!("conversation_kind:{cid}"),
-                kind,
-                self.hooks.now_ms(),
-            )
-        })?;
+        let kind_key = format!("conversation_kind:{cid}");
+        let (existing_kind, local) = self
+            .db
+            .read_tx(|tx| Ok((tx.get_account_meta(&kind_key)?, tx.get_conversation(cid)?)))?;
+        if existing_kind.as_deref() != Some(kind) {
+            self.db
+                .write_tx(|tx| tx.put_account_meta(&kind_key, kind, self.hooks.now_ms()))?;
+        }
 
-        let local = self.db.read_tx(|tx| tx.get_conversation(cid))?;
         let has_local = local.is_some();
         // Direct rows take their authority from the request entry's own receipt.
         if let (Some(row), Some(authority), "group") =
@@ -1726,13 +1729,9 @@ impl CatbirdMlsClient {
             return Ok(false);
         }
         self.db.read_tx(|tx| {
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            Ok(
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&row.group_id))
-                    .map_err(|e| MLSError::Internal(format!("load conversation group: {e:?}")))?
-                    .is_none(),
-            )
+            Ok(self
+                .load_cached_group_roster(tx, &row.group_id, row.epoch)?
+                .is_none())
         })
     }
 
@@ -2261,8 +2260,10 @@ impl CatbirdMlsClient {
                         expected_member_dids: group
                             .members()
                             .map(|member| {
-                                root_did_from_credential_bytes(member.credential.serialized_content())
-                                    .map(|(did, _)| did)
+                                root_did_from_credential_bytes(
+                                    member.credential.serialized_content(),
+                                )
+                                .map(|(did, _)| did)
                             })
                             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
                             .into_iter()
@@ -2934,6 +2935,18 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
         auth_generation: i64,
     ) -> Result<u32, MLSError> {
+        self.fulfill_leaf_recovery_with_state(cid, canonical_dev_id, signer, auth_generation, None)
+    }
+
+    #[cfg_attr(not(feature = "sim"), allow(clippy::never_loop))]
+    pub(crate) fn fulfill_leaf_recovery_with_state(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_generation: i64,
+        prefetched_state: Option<Value>,
+    ) -> Result<u32, MLSError> {
         let refused = |what: &str| MLSError::Cryptography(format!("leaf recovery: {what}"));
         let authorization_key = chat_wire::leaf_recovery_authorization_key(cid);
         let closed = self.is_conversation_closed(cid)?;
@@ -2967,21 +2980,17 @@ impl CatbirdMlsClient {
             let Some(convo) = tx.get_conversation(cid)? else {
                 return Ok(Vec::new());
             };
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let Some(group) =
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                    .map_err(|e| MLSError::Internal(format!("load recovery group: {e:?}")))?
-                    .filter(MlsGroup::is_active)
+            let Some(roster) = self
+                .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
+                .filter(|r| r.is_active)
             else {
                 return Ok(Vec::new());
             };
-            group
-                .members()
-                .map(|member| {
-                    root_did_from_credential_bytes(member.credential.serialized_content())
-                })
-                .collect()
+            Ok(roster
+                .leaves
+                .into_iter()
+                .map(|(did, device, _)| (did, device))
+                .collect())
         })?;
         if !leaves
             .iter()
@@ -2991,24 +3000,27 @@ impl CatbirdMlsClient {
         }
         let convo_uuid = uuid::Uuid::parse_str(cid)
             .map_err(|e| MLSError::invalid_input(format!("conversation id: {e}")))?;
-        let resp = match self.query_signed_chat_ds(
-            "blue.catbird.chat.getConversationState",
-            &[("actorDeviceId", canonical_dev_id), ("conversationId", cid)],
-            canonical_dev_id,
-            signer,
-        ) {
-            Ok(resp) => resp,
-            // A removed device is no current leaf and owes no fulfillment; its removal (and the
-            // kick rescue) still arrives through `getEntries`.
-            Err(MLSError::InvalidState(code))
-                if matches!(
-                    code.as_str(),
-                    "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
-                ) =>
-            {
-                return Ok(0)
-            }
-            Err(err) => return Err(err),
+        let resp = match prefetched_state {
+            Some(snapshot) => snapshot,
+            None => match self.query_signed_chat_ds(
+                "blue.catbird.chat.getConversationState",
+                &[("actorDeviceId", canonical_dev_id), ("conversationId", cid)],
+                canonical_dev_id,
+                signer,
+            ) {
+                Ok(resp) => resp,
+                // A removed device is no current leaf and owes no fulfillment; its removal (and the
+                // kick rescue) still arrives through `getEntries`.
+                Err(MLSError::InvalidState(code))
+                    if matches!(
+                        code.as_str(),
+                        "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
+                    ) =>
+                {
+                    return Ok(0)
+                }
+                Err(err) => return Err(err),
+            },
         };
         let mut requests: Vec<&Value> = resp["pendingLeafRecoveryRequests"]
             .as_array()
@@ -3285,14 +3297,13 @@ impl CatbirdMlsClient {
                     }));
                 }
 
-                let metadata_carry = self
-                    .metadata_snapshot_plaintext_for_carry_forward(
-                        tx,
-                        cid,
-                        &convo.group_id,
-                        &mut group,
-                        &provider,
-                    )?;
+                let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
+                    tx,
+                    cid,
+                    &convo.group_id,
+                    &mut group,
+                    &provider,
+                )?;
 
                 let aad_prior = chat_wire::build_aad_prior_coordinate(
                     &convo_uuid,
@@ -3335,9 +3346,7 @@ impl CatbirdMlsClient {
                     .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?;
                 builder = builder
                     .create_group_info_with_extensions([attestation])
-                    .map_err(|e| {
-                        MLSError::Cryptography(format!("recovery attestation: {e:?}"))
-                    })?;
+                    .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
                 let bundle = builder
                     .build(provider.rand(), provider.crypto(), signer, |_| true)
                     .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
@@ -3614,24 +3623,35 @@ impl CatbirdMlsClient {
             "pcs_epoch_started_at:{cid}:{}:{}",
             convo.generation, convo.epoch
         );
-        let (started_at, message_count) = self.db.write_tx(|tx| {
-            let started = tx
-                .get_account_meta(&marker)?
-                .and_then(|raw| raw.parse::<i64>().ok());
-            if started.is_none() {
-                tx.put_account_meta(&marker, &now_ms.to_string(), now_ms)?;
+        let read_started_and_count =
+            |tx: &crate::storage::SqlReadTx<'_>| -> Result<(Option<i64>, u64), MLSError> {
+                let started = tx
+                    .get_account_meta(&marker)?
+                    .and_then(|raw| raw.parse::<i64>().ok());
+                let count: i64 = tx
+                    .conn()
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM messages \
+                         WHERE conversation_id = ?1 AND group_id = ?2 AND epoch = ?3",
+                    )
+                    .and_then(|mut s| {
+                        s.query_row(
+                            rusqlite::params![cid, &convo.group_id, convo.epoch],
+                            |row| row.get(0),
+                        )
+                    })
+                    .map_err(|e| map_rusqlite_err("count PCS epoch messages", &e))?;
+                Ok((started, count.max(0) as u64))
+            };
+        let (started_opt, message_count) = self.db.read_tx(read_started_and_count)?;
+        let started_at = match started_opt {
+            Some(ts) => ts,
+            None => {
+                self.db
+                    .write_tx(|tx| tx.put_account_meta(&marker, &now_ms.to_string(), now_ms))?;
+                now_ms
             }
-            let count: i64 = tx
-                .conn()
-                .query_row(
-                    "SELECT COUNT(*) FROM messages \
-                     WHERE conversation_id = ?1 AND group_id = ?2 AND epoch = ?3",
-                    rusqlite::params![cid, &convo.group_id, convo.epoch],
-                    |row| row.get(0),
-                )
-                .map_err(|e| map_rusqlite_err("count PCS epoch messages", &e))?;
-            Ok((started.unwrap_or(now_ms), count.max(0) as u64))
-        })?;
+        };
         let due_to_age = self.hooks.pcs_max_age_ms > 0
             && now_ms.saturating_sub(started_at) > self.hooks.pcs_max_age_ms;
         let due_to_messages =
@@ -3759,17 +3779,29 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
         convo: &ConversationRow,
     ) -> Result<u32, MLSError> {
+        self.sync_conversation_entries_with_state(canonical_dev_id, signer, convo)
+            .map(|(applied, _)| applied)
+    }
+
+    pub(crate) fn sync_conversation_entries_with_state(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        convo: &ConversationRow,
+    ) -> Result<(u32, Option<Value>), MLSError> {
         let mut pass = EntryPass {
             max_seq: convo.last_seq,
             ..EntryPass::default()
         };
         let mut fetched_entries = Vec::new();
-        let outcome = self.apply_conversation_entries(
+        let mut latest_state: Option<Value> = None;
+        let outcome = self.apply_conversation_entries_with_state(
             canonical_dev_id,
             signer,
             convo,
             &mut pass,
             &mut fetched_entries,
+            &mut latest_state,
         );
         if outcome.is_err() {
             // Membership loss or pruning may make the contiguous prefix unavailable. A deletion
@@ -3789,36 +3821,156 @@ impl CatbirdMlsClient {
                     tracing::warn!(cid = %convo.conversation_id, %error, "could not verify or apply independently received account deletion");
                 }
             }
+        } else if let Some(ref mut snapshot) = latest_state {
+            if let Some(first_cursor_val) = snapshot
+                .get("deletionsCursor")
+                .filter(|v| !v.is_null())
+                .cloned()
+            {
+                let mut all_deletions = snapshot
+                    .get_mut("accountDeletions")
+                    .and_then(Value::as_array_mut)
+                    .map(std::mem::take)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "WP-2 conversationState missing accountDeletions for deletionsCursor"
+                                .into(),
+                        )
+                    })?;
+                if all_deletions.len() > 100 {
+                    return Err(MLSError::Cryptography(
+                        "oversized deletion inventory page".into(),
+                    ));
+                }
+                let mut last = 0i64;
+                for entry in &all_deletions {
+                    let seq = entry["seq"]
+                        .as_i64()
+                        .filter(|s| *s > last && *s <= crate::chat_v2::ids::MAX_SAFE_INTEGER)
+                        .ok_or_else(|| {
+                            MLSError::Cryptography("invalid deletion inventory order".into())
+                        })?;
+                    last = seq;
+                }
+                let mut after = first_cursor_val
+                    .as_i64()
+                    .filter(|c| *c == last && *c > 0)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography("invalid deletion inventory cursor".into())
+                    })?;
+                let mut drained = false;
+                for _ in 0..1024 {
+                    let after_s = after.to_string();
+                    let mut state_page = self.query_signed_chat_ds(
+                        "blue.catbird.chat.getConversationState",
+                        &[
+                            ("actorDeviceId", canonical_dev_id),
+                            ("conversationId", &convo.conversation_id),
+                            ("deletionsAfter", after_s.as_str()),
+                        ],
+                        canonical_dev_id,
+                        signer,
+                    )?;
+                    let page = state_page["accountDeletions"]
+                        .as_array_mut()
+                        .ok_or_else(|| {
+                            MLSError::Cryptography("missing deletion inventory page".into())
+                        })?;
+                    if page.len() > 100 {
+                        return Err(MLSError::Cryptography(
+                            "oversized deletion inventory page".into(),
+                        ));
+                    }
+                    let mut page_last = after;
+                    for entry in page.iter() {
+                        let seq = entry["seq"]
+                            .as_i64()
+                            .filter(|s| {
+                                *s > page_last && *s <= crate::chat_v2::ids::MAX_SAFE_INTEGER
+                            })
+                            .ok_or_else(|| {
+                                MLSError::Cryptography("invalid deletion inventory order".into())
+                            })?;
+                        page_last = seq;
+                    }
+                    all_deletions.append(page);
+                    match state_page.get("deletionsCursor").filter(|v| !v.is_null()) {
+                        None => {
+                            drained = true;
+                            break;
+                        }
+                        Some(cursor) if cursor.as_i64() == Some(page_last) && page_last > after => {
+                            after = page_last;
+                        }
+                        _ => {
+                            return Err(MLSError::Cryptography(
+                                "invalid deletion inventory cursor".into(),
+                            ));
+                        }
+                    }
+                }
+                if !drained {
+                    return Err(MLSError::Cryptography(
+                        "deletion inventory pagination budget exhausted".into(),
+                    ));
+                }
+                if let Some(obj) = snapshot.as_object_mut() {
+                    obj.remove("deletionsCursor");
+                    obj.insert("accountDeletions".to_string(), Value::Array(all_deletions));
+                }
+            }
+            if let Some(deletions) = snapshot
+                .get("accountDeletions")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+            {
+                let mut sorted_del: Vec<&Value> = deletions.iter().collect();
+                sorted_del.sort_by_key(|entry| entry["seq"].as_i64());
+                for entry in sorted_del {
+                    if entry["seq"].as_i64().is_some_and(|seq| seq > pass.max_seq) {
+                        if let Err(error) = self.apply_live_account_deletion(convo, entry) {
+                            tracing::warn!(cid = %convo.conversation_id, %error, "could not verify or apply WP-2 snapshot account deletion");
+                        }
+                    }
+                }
+            }
         }
         let finished = self.finish_entry_pass(&convo.conversation_id, &pass);
         outcome.and(finished)?;
 
         // Only a completely successful foreground pass may retire the NSE's reason marker.
         // A missing/invalid receipt leaves both the cursor and marker below the control.
-        self.db.write_tx(|tx| {
-            let Some(raw_seq) =
-                tx.get_pending_op(NSE_DEFERRED_CONTROL_OP, &convo.conversation_id)?
-            else {
-                return Ok(());
-            };
-            let deferred_seq = raw_seq.parse::<i64>().map_err(|error| {
-                MLSError::InvalidState(format!(
-                    "invalid NSE deferred-control marker for {}: {error}",
-                    convo.conversation_id
-                ))
-            })?;
-            if deferred_seq < 1 {
-                return Err(MLSError::InvalidState(format!(
-                    "invalid NSE deferred-control seq {deferred_seq} for {}",
-                    convo.conversation_id
-                )));
-            }
-            if pass.max_seq >= deferred_seq {
-                tx.delete_pending_op(NSE_DEFERRED_CONTROL_OP, &convo.conversation_id)?;
-            }
-            Ok(())
+        let has_deferred_marker = self.db.read_tx(|tx| {
+            Ok(tx
+                .get_pending_op(NSE_DEFERRED_CONTROL_OP, &convo.conversation_id)?
+                .is_some())
         })?;
-        Ok(pass.applied)
+        if has_deferred_marker {
+            self.db.write_tx(|tx| {
+                let Some(raw_seq) =
+                    tx.get_pending_op(NSE_DEFERRED_CONTROL_OP, &convo.conversation_id)?
+                else {
+                    return Ok(());
+                };
+                let deferred_seq = raw_seq.parse::<i64>().map_err(|error| {
+                    MLSError::InvalidState(format!(
+                        "invalid NSE deferred-control marker for {}: {error}",
+                        convo.conversation_id
+                    ))
+                })?;
+                if deferred_seq < 1 {
+                    return Err(MLSError::InvalidState(format!(
+                        "invalid NSE deferred-control seq {deferred_seq} for {}",
+                        convo.conversation_id
+                    )));
+                }
+                if pass.max_seq >= deferred_seq {
+                    tx.delete_pending_op(NSE_DEFERRED_CONTROL_OP, &convo.conversation_id)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok((pass.applied, latest_state))
     }
 
     /// The end of an entry pass, over the entries it applied: the accepted opening's archive, the
@@ -3883,6 +4035,7 @@ impl CatbirdMlsClient {
 
     /// Every entry of `convo` past its cursor, in seq order, each verified before any effect and
     /// recorded in `pass` as it applies. Returns at the first that does not verify or apply.
+    #[cfg(test)]
     fn apply_conversation_entries(
         &self,
         canonical_dev_id: &str,
@@ -3890,6 +4043,26 @@ impl CatbirdMlsClient {
         convo: &ConversationRow,
         pass: &mut EntryPass,
         sorted_entries: &mut Vec<Value>,
+    ) -> Result<(), MLSError> {
+        let mut latest_state = None;
+        self.apply_conversation_entries_with_state(
+            canonical_dev_id,
+            signer,
+            convo,
+            pass,
+            sorted_entries,
+            &mut latest_state,
+        )
+    }
+
+    fn apply_conversation_entries_with_state(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        convo: &ConversationRow,
+        pass: &mut EntryPass,
+        sorted_entries: &mut Vec<Value>,
+        latest_state: &mut Option<Value>,
     ) -> Result<(), MLSError> {
         let cid = convo.conversation_id.as_str();
         if self.is_conversation_closed(cid)? {
@@ -3904,51 +4077,84 @@ impl CatbirdMlsClient {
         }
 
         let mut cursor_seq = convo.last_seq.max(0);
-        let pending_receipts: BTreeMap<i64, (String, Option<String>)> = self.db.read_tx(|tx| {
-            let mut stmt = tx
-                .conn()
-                .prepare(
-                    "SELECT op_key, json_extract(payload_json, '$.seq'), \
-                        json_extract(payload_json, '$.entry_id') FROM pending_ops \
-                 WHERE op_kind = ?1 AND json_extract(payload_json, '$.conversation_id') = ?2",
-                )
-                .map_err(|e| map_rusqlite_err("pending archive receipts.prepare", &e))?;
-            let rows = stmt
-                .query_map(rusqlite::params![NATIVE_ARCHIVE_RECEIPT_OP, cid], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .map_err(|e| map_rusqlite_err("pending archive receipts.query", &e))?;
-            let mut pending = BTreeMap::new();
-            for row in rows {
-                let (message_id, seq, entry_id) =
-                    row.map_err(|e| map_rusqlite_err("pending archive receipts.row", &e))?;
-                if seq < 1 || pending.insert(seq, (message_id, entry_id)).is_some() {
-                    return Err(MLSError::Cryptography(
-                        "ambiguous pending archive receipt sequence".into(),
-                    ));
+        let (pending_receipts, deletions_after): (BTreeMap<i64, (String, Option<String>)>, i64) =
+            self.db.read_tx(|tx| {
+                let mut stmt = tx
+                    .conn()
+                    .prepare_cached(
+                        "SELECT op_key, json_extract(payload_json, '$.seq'), \
+                            json_extract(payload_json, '$.entry_id') FROM pending_ops \
+                     WHERE op_kind = ?1 AND json_extract(payload_json, '$.conversation_id') = ?2",
+                    )
+                    .map_err(|e| map_rusqlite_err("pending archive receipts.prepare", &e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params![NATIVE_ARCHIVE_RECEIPT_OP, cid], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .map_err(|e| map_rusqlite_err("pending archive receipts.query", &e))?;
+                let mut pending = BTreeMap::new();
+                for row in rows {
+                    let (message_id, seq, entry_id) =
+                        row.map_err(|e| map_rusqlite_err("pending archive receipts.row", &e))?;
+                    if seq < 1 || pending.insert(seq, (message_id, entry_id)).is_some() {
+                        return Err(MLSError::Cryptography(
+                            "ambiguous pending archive receipt sequence".into(),
+                        ));
+                    }
                 }
-            }
-            Ok(pending)
-        })?;
+                let del_prefix = format!("native.account_deleted:{cid}:");
+                let del_upper = format!("native.account_deleted:{cid};");
+                let mut del_stmt = tx
+                    .conn()
+                    .prepare_cached(
+                        "SELECT value_bytes FROM labyrinth_state \
+                         WHERE state_key >= ?1 AND state_key < ?2;",
+                    )
+                    .map_err(|e| map_rusqlite_err("account_deleted cursor.prepare", &e))?;
+                let del_rows = del_stmt
+                    .query_map(rusqlite::params![del_prefix, del_upper], |row| {
+                        row.get::<_, Vec<u8>>(0)
+                    })
+                    .map_err(|e| map_rusqlite_err("account_deleted cursor.query", &e))?;
+                let mut max_del_seq = 0i64;
+                for raw in del_rows {
+                    let bytes =
+                        raw.map_err(|e| map_rusqlite_err("account_deleted cursor.row", &e))?;
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(s) = val
+                            .as_i64()
+                            .or_else(|| val.get("seq").and_then(Value::as_i64))
+                            .filter(|s| *s >= 1)
+                        {
+                            max_del_seq = max_del_seq.max(s);
+                        }
+                    }
+                }
+                Ok((pending, max_del_seq))
+            })?;
         if let Some((seq, _)) = pending_receipts.first_key_value() {
             cursor_seq = cursor_seq.min(seq.saturating_sub(1));
         }
+        let deletions_after_str = deletions_after.max(0).to_string();
         let mut pagination =
             crate::orchestrator::pagination::PaginationGuard::for_messages("live entry sync");
         loop {
             let after_seq_str = cursor_seq.to_string();
+            let query_params = [
+                ("actorDeviceId", canonical_dev_id),
+                ("afterSeq", after_seq_str.as_str()),
+                ("conversationId", cid),
+                ("deletionsAfter", deletions_after_str.as_str()),
+                ("includeState", "true"),
+                ("limit", "100"),
+            ];
             let mut resp = match self.query_signed_chat_ds(
                 "blue.catbird.chat.getEntries",
-                &[
-                    ("actorDeviceId", canonical_dev_id),
-                    ("afterSeq", &after_seq_str),
-                    ("conversationId", cid),
-                    ("limit", "100"),
-                ],
+                &query_params,
                 canonical_dev_id,
                 signer,
             ) {
@@ -3963,12 +4169,17 @@ impl CatbirdMlsClient {
                 }
                 Err(err) => return Err(err),
             };
+            if let Some(snapshot) = resp
+                .as_object_mut()
+                .and_then(|object| object.remove("conversationState"))
+                .filter(Value::is_object)
+            {
+                *latest_state = Some(snapshot);
+            }
             let page_entries = resp
                 .as_object_mut()
                 .and_then(|object| object.remove("entries"))
-                .ok_or_else(|| {
-                    MLSError::Cryptography("entry page is missing entries".into())
-                })?;
+                .ok_or_else(|| MLSError::Cryptography("entry page is missing entries".into()))?;
             let Value::Array(page_entries) = page_entries else {
                 return Err(MLSError::Cryptography(
                     "entry page has malformed entries".into(),
@@ -4034,26 +4245,27 @@ impl CatbirdMlsClient {
         for entry in sorted_entries.iter() {
             chat_wire::collect_dids_from_json(entry, &mut candidate_dids);
         }
-        let existing_member_dids: Vec<String> = self.db.read_tx(|tx| {
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let mut found = Vec::new();
-            if let Some(group) =
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                    .map_err(|e| MLSError::Internal(format!("load group members: {e:?}")))?
-            {
-                for m in group.members() {
-                    if let Ok((d, _)) =
-                        root_did_from_credential_bytes(m.credential.serialized_content())
-                    {
-                        found.push(d);
-                    }
-                }
+        let all_unpruned_app_entries = sorted_entries.iter().all(|entry| {
+            let label = entry.get("$type").and_then(Value::as_str);
+            let signed_req = entry.get("signedRequest").unwrap_or(entry);
+            let body = signed_req.get("body").unwrap_or(signed_req);
+            let body_type = body.get("$type").and_then(Value::as_str).unwrap_or("");
+            let is_app = label.map_or(
+                body_type == SignedMutationKind::ApplicationSend.type_id(),
+                |lbl| lbl == crate::chat_v2::wire::APPLICATION_ENTRY_KIND,
+            );
+            is_app && entry.get("payloadPruned").and_then(Value::as_bool) != Some(true)
+        });
+        if !all_unpruned_app_entries {
+            let existing_member_dids: Vec<String> = self.db.read_tx(|tx| {
+                Ok(self
+                    .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
+                    .map(|r| r.active_dids)
+                    .unwrap_or_default())
+            })?;
+            for d in existing_member_dids {
+                candidate_dids.insert(d, ());
             }
-            Ok(found)
-        })?;
-        for d in existing_member_dids {
-            candidate_dids.insert(d, ());
         }
         let mut auth_keys_by_did: BTreeMap<String, Vec<AuthorizedPeerDeviceKey>> = BTreeMap::new();
         for did in candidate_dids.keys() {
@@ -4080,7 +4292,11 @@ impl CatbirdMlsClient {
             "blue.catbird.chat.defs#directRequestAcceptanceEntry";
         const DIRECT_REQUEST_ACCEPTANCE_BODY: &str =
             "blue.catbird.chat.defs#directRequestAcceptanceBody";
+        let mut batch_skip_until = 0usize;
         for (index, entry) in sorted_entries.iter().enumerate() {
+            if index < batch_skip_until {
+                continue;
+            }
             let entry_seq = entry
                 .get("seq")
                 .and_then(|v| v.as_i64())
@@ -4098,6 +4314,34 @@ impl CatbirdMlsClient {
                 body_type == SignedMutationKind::ApplicationSend.type_id(),
                 |label| label == crate::chat_v2::wire::APPLICATION_ENTRY_KIND,
             );
+            if entry_seq > convo.last_seq && entry_seq == expected_next_seq && is_application {
+                let batch_applied = self.try_apply_inbound_application_batch(
+                    cid,
+                    canonical_dev_id,
+                    &convo.sequencer_did,
+                    &sorted_entries[index..],
+                    expected_next_seq,
+                    |seq| pending_receipts.contains_key(&seq),
+                    &flat_auth_keys,
+                )?;
+                if batch_applied > 0 {
+                    let last_applied_seq = expected_next_seq
+                        .checked_add((batch_applied as i64) - 1)
+                        .ok_or_else(|| {
+                            MLSError::Cryptography("conversation sequence exhausted".into())
+                        })?;
+                    expected_next_seq = last_applied_seq.checked_add(1).ok_or_else(|| {
+                        MLSError::Cryptography("conversation sequence exhausted".into())
+                    })?;
+                    pass.max_seq = pass.max_seq.max(last_applied_seq);
+                    pass.applied = pass.applied.saturating_add(batch_applied as u32);
+                    batch_skip_until = index + batch_applied;
+                    self.notify_change(PlatformChangeEvent::MessagesUpdated {
+                        conversation_id: cid.to_string(),
+                    });
+                    continue;
+                }
+            }
             if entry_seq <= convo.last_seq {
                 #[cfg(feature = "sim")]
                 let sim_replay = self.sim_reopened
@@ -4126,15 +4370,25 @@ impl CatbirdMlsClient {
                             .and_then(Value::as_str)
                     })
                     .flatten();
-                self.db.write_tx(|tx| {
-                    super::send_counter::check_own_receipt_at_entry(
+                let has_mismatch = self.db.read_tx(|tx| {
+                    super::send_counter::has_own_receipt_mismatch_at_entry(
                         tx,
                         cid,
                         entry_seq,
                         entry_message_id,
-                        now_ms,
                     )
                 })?;
+                if has_mismatch {
+                    self.db.write_tx(|tx| {
+                        super::send_counter::check_own_receipt_at_entry(
+                            tx,
+                            cid,
+                            entry_seq,
+                            entry_message_id,
+                            now_ms,
+                        )
+                    })?;
+                }
                 expected_next_seq = expected_next_seq.checked_add(1).ok_or_else(|| {
                     MLSError::Cryptography("conversation sequence exhausted".into())
                 })?;
@@ -4338,6 +4592,7 @@ impl CatbirdMlsClient {
                         return Ok(());
                     };
                     if let Some(snap) = snap_opt {
+                        self.clear_cached_groups();
                         let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                         let provider = self.hooks.openmls_provider(storage);
                         if let Some(mut group) =
@@ -5008,10 +5263,7 @@ impl CatbirdMlsClient {
                             if let (Some(snap), Some(carry)) = (snap_opt, metadata_carry) {
                                 let (m_epoch, m_ver, meta) = self
                                     .decrypt_verified_metadata_carry_for_epoch(
-                                        carry,
-                                        snap,
-                                        &mut group,
-                                        &provider,
+                                        carry, snap, &mut group, &provider,
                                     )?;
                                 super::archive_policy::accept_snapshot(
                                     tx,
@@ -5622,7 +5874,6 @@ impl CatbirdMlsClient {
                 // Set only when OpenMLS can never open this current-epoch entry for this device.
                 let mut undecryptable = None;
                 let decrypt_result = self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
                     let mut c = tx
                         .get_conversation(cid)?
                         .ok_or_else(|| MLSError::group_not_found(cid))?;
@@ -5643,11 +5894,6 @@ impl CatbirdMlsClient {
                     }
                     let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                     let provider = self.hooks.openmls_provider(storage);
-                    // No group, no roster to authenticate against: never store, advance or ACK.
-                    let mut group =
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
-                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
-                            .ok_or_else(|| MLSError::group_not_found(cid))?;
                     let msg_in = MlsMessageIn::tls_deserialize_exact(&ct_bytes).map_err(|e| {
                         MLSError::Cryptography(format!("deserialize app msg: {e:?}"))
                     })?;
@@ -5655,63 +5901,125 @@ impl CatbirdMlsClient {
                         .try_into_protocol_message()
                         .map_err(|e| MLSError::Cryptography(format!("app protocol msg: {e:?}")))?;
                     let msg_epoch = proto.epoch().as_u64() as i64;
-                    let current_epoch = proto.epoch() == group.epoch();
-                    let eligible_for_gap = current_epoch
-                        && entry_seq > c.last_seq
-                        && tx.get_message(msg_id)?.is_none();
-                    let processed = group.process_message(&provider, proto).map_err(|e| {
-                        if eligible_for_gap {
-                            undecryptable = chat_wire::permanent_decrypt_failure(&e)
-                                .map(|reason| (reason, msg_epoch));
-                        }
-                        MLSError::Cryptography(format!("decrypt app msg: {e:?}"))
-                    })?;
-                    let sender_cred = processed.credential().clone();
-                    let aad_bytes = processed.aad().to_vec();
-                    let signed_aad =
-                        canonical_application_aad_bytes(body.get("aad").ok_or_else(|| {
-                            MLSError::Cryptography("signed application body missing MLS AAD".into())
-                        })?)
-                        .map_err(|error| {
-                            MLSError::Cryptography(format!(
-                                "invalid signed application AAD: {error}"
-                            ))
-                        })?;
-                    if signed_aad != aad_bytes {
-                        return Err(MLSError::Cryptography(
-                            "decrypted MLS AAD differs from signed outer application AAD".into(),
-                        ));
-                    }
+                    let already_missing_msg = tx.get_message(msg_id)?.is_none();
+                    // No group, no roster to authenticate against: never store, advance or ACK.
+                    let (
+                        processed,
+                        aad_bytes,
+                        sender_did_owned,
+                        sender_dev_id_owned,
+                        member_sig_key,
+                        expected_member_dids,
+                    ) = self
+                        .with_cached_group(
+                            &c.group_id,
+                            || {
+                                MlsGroup::load(
+                                    provider.storage(),
+                                    &GroupId::from_slice(&c.group_id),
+                                )
+                                .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))
+                            },
+                            |group| {
+                                let current_epoch = proto.epoch() == group.epoch();
+                                let eligible_for_gap =
+                                    current_epoch && entry_seq > c.last_seq && already_missing_msg;
+                                let processed =
+                                    group.process_message(&provider, proto).map_err(|e| {
+                                        if eligible_for_gap {
+                                            undecryptable = chat_wire::permanent_decrypt_failure(&e)
+                                                .map(|reason| (reason, msg_epoch));
+                                        }
+                                        MLSError::Cryptography(format!("decrypt app msg: {e:?}"))
+                                    })?;
+                                let sender_cred = processed.credential().clone();
+                                let aad_bytes = processed.aad().to_vec();
+                                let signed_aad = canonical_application_aad_bytes(
+                                    body.get("aad").ok_or_else(|| {
+                                        MLSError::Cryptography(
+                                            "signed application body missing MLS AAD".into(),
+                                        )
+                                    })?,
+                                )
+                                .map_err(|error| {
+                                    MLSError::Cryptography(format!(
+                                        "invalid signed application AAD: {error}"
+                                    ))
+                                })?;
+                                if signed_aad != aad_bytes {
+                                    return Err(MLSError::Cryptography(
+                                        "decrypted MLS AAD differs from signed outer application AAD"
+                                            .into(),
+                                    ));
+                                }
 
-                    // Verify sender leaf binding against PDS `blue.catbird.chat.device` (`I4`)!
-                    let sender_id_str = std::str::from_utf8(sender_cred.serialized_content())
-                        .map_err(|_| MLSError::Cryptography("non-UTF8 credential".to_string()))?;
-                    let (sender_did, sender_dev_id) = sender_id_str
-                        .split_once('#')
-                        .ok_or_else(|| MLSError::Cryptography("unscoped credential".to_string()))?;
-                    if body["actorDid"].as_str() != Some(sender_did)
-                        || body["actorDeviceId"].as_str() != Some(sender_dev_id)
-                    {
-                        return Err(MLSError::Cryptography(
-                            "verified outer sender differs from decrypted MLS sender".into(),
-                        ));
-                    }
-                    let member = group
-                        .members()
-                        .find(|m| {
-                            m.credential.serialized_content() == sender_cred.serialized_content()
-                        })
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "I4: applicationMessage sender leaf not in group roster"
-                                    .to_string(),
-                            )
-                        })?;
-                    chat_wire::verify_leaf_slice_i4(
-                        member.credential.serialized_content(),
-                        member.signature_key.as_slice(),
-                        &flat_auth_keys,
-                    )?;
+                                // Verify sender leaf binding against PDS `blue.catbird.chat.device` (`I4`)!
+                                let (s_did_owned, s_dev_owned) = {
+                                    let sender_id_str =
+                                        std::str::from_utf8(sender_cred.serialized_content())
+                                            .map_err(|_| {
+                                                MLSError::Cryptography(
+                                                    "non-UTF8 credential".to_string(),
+                                                )
+                                            })?;
+                                    let (s_did, s_dev) =
+                                        sender_id_str.split_once('#').ok_or_else(|| {
+                                            MLSError::Cryptography(
+                                                "unscoped credential".to_string(),
+                                            )
+                                        })?;
+                                    if body["actorDid"].as_str() != Some(s_did)
+                                        || body["actorDeviceId"].as_str() != Some(s_dev)
+                                    {
+                                        return Err(MLSError::Cryptography(
+                                            "verified outer sender differs from decrypted MLS sender"
+                                                .into(),
+                                        ));
+                                    }
+                                    (s_did.to_owned(), s_dev.to_owned())
+                                };
+                                let member = group
+                                    .members()
+                                    .find(|m| {
+                                        m.credential.serialized_content()
+                                            == sender_cred.serialized_content()
+                                    })
+                                    .ok_or_else(|| {
+                                        MLSError::Cryptography(
+                                            "I4: applicationMessage sender leaf not in group roster"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                chat_wire::verify_leaf_slice_i4(
+                                    member.credential.serialized_content(),
+                                    member.signature_key.as_slice(),
+                                    &flat_auth_keys,
+                                )?;
+                                let member_sig_key = member.signature_key.clone();
+                                let expected_member_dids: Vec<String> = group
+                                    .members()
+                                    .map(|m| {
+                                        root_did_from_credential_bytes(
+                                            m.credential.serialized_content(),
+                                        )
+                                        .map(|(did, _)| did)
+                                    })
+                                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?
+                                    .into_iter()
+                                    .collect();
+                                Ok((
+                                    processed,
+                                    aad_bytes,
+                                    s_did_owned,
+                                    s_dev_owned,
+                                    member_sig_key,
+                                    expected_member_dids,
+                                ))
+                            },
+                        )?
+                        .ok_or_else(|| MLSError::group_not_found(cid))?;
+                    let sender_did = sender_did_owned.as_str();
+                    let sender_dev_id = sender_dev_id_owned.as_str();
 
                     let ProcessedMessageContent::ApplicationMessage(app_msg) =
                         processed.into_content()
@@ -5746,7 +6054,7 @@ impl CatbirdMlsClient {
                         || original_sender_attestation
                             .sender_transport_public_key
                             .as_slice()
-                            != member.signature_key.as_slice()
+                            != member_sig_key.as_slice()
                     {
                         return Err(MLSError::Cryptography(
                             "original sender attestation differs from decrypted MLS sender leaf"
@@ -5818,17 +6126,7 @@ impl CatbirdMlsClient {
                         conversation_id: cid.to_owned(),
                         group_id_hex: hex::encode(&c.group_id),
                         epoch: msg_epoch,
-                        expected_member_dids: group
-                            .members()
-                            .map(|member| {
-                                root_did_from_credential_bytes(
-                                    member.credential.serialized_content(),
-                                )
-                                .map(|(did, _)| did)
-                            })
-                            .collect::<Result<std::collections::BTreeSet<_>, _>>()?
-                            .into_iter()
-                            .collect(),
+                        expected_member_dids,
                         seq: entry_seq,
                         sender_did: sender_did.to_owned(),
                         sender_device_id: sender_dev_id.to_owned(),
@@ -5985,14 +6283,13 @@ impl CatbirdMlsClient {
             else {
                 return Ok(None);
             };
-            let metadata_carry = self
-                .metadata_snapshot_plaintext_for_carry_forward(
-                    tx,
-                    cid,
-                    &convo.group_id,
-                    &mut old_group,
-                    &provider,
-                )?;
+            let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
+                tx,
+                cid,
+                &convo.group_id,
+                &mut old_group,
+                &provider,
+            )?;
 
             let group_info_bytes = old_group
                 .export_group_info(provider.crypto(), signer, true)
@@ -6036,6 +6333,7 @@ impl CatbirdMlsClient {
                 Some(&[]),
                 Some(&[CredentialType::Basic]),
             );
+            self.clear_cached_groups();
             let (mut group, bundle) = MlsGroup::external_commit_builder()
                 .with_config(build_join_config())
                 .with_aad(commit_aad_bytes)
@@ -6140,6 +6438,952 @@ impl CatbirdMlsClient {
             );
         }
         Ok(())
+    }
+
+    /// Coalesce a contiguous prefix of normal inbound peer `ApplicationSend` entries into one
+    /// FULL-synchronous `db.write_tx` using per-entry `SAVEPOINT`s (`I6`, `I7`, `I13`).
+    ///
+    /// Pre-verifies outer Ed25519 signatures and resolves sequencer receipt keys strictly outside
+    /// `write_tx` (`I6`). Any special case (erased message, NSE pre-decrypted duplicate, own send
+    /// journal, fork/coordinate mismatch, planted sim bug, or decrypt/receipt error) stops the
+    /// batch cleanly at that exact entry boundary after committing the applied prefix so the main
+    /// single-entry loop handles that entry with 100% unchanged semantics.
+    #[allow(clippy::too_many_arguments)]
+    fn try_apply_inbound_application_batch(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        sequencer_did: &str,
+        remaining_entries: &[Value],
+        start_expected_seq: i64,
+        has_pending_receipt: impl Fn(i64) -> bool,
+        flat_auth_keys: &[AuthorizedPeerDeviceKey],
+    ) -> Result<usize, MLSError> {
+        if crate::planted::is_planted_bug_active(
+            crate::planted::PlantedBug::P9AutomatedForcedRejoinOnDecryptFailure,
+        ) || crate::planted::is_planted_bug_active(
+            crate::planted::PlantedBug::P13AdvanceSeqCursorBeforeDurableStore,
+        ) {
+            return Ok(0);
+        }
+        #[cfg(feature = "sim")]
+        if self.sim_reopened
+            && crate::planted::is_planted_bug_active(
+                crate::planted::PlantedBug::P12SkipMessageIdDedupeAfterCrashRestart,
+            )
+        {
+            return Ok(0);
+        }
+
+        struct PreparedInboundApp<'a> {
+            entry_seq: i64,
+            msg_id: &'a str,
+            expected_rcpt_entry_id: &'a str,
+            rcpt_val: &'a Value,
+            rcpt_sec1: Vec<u8>,
+            verified_body: Value,
+            prior: Value,
+            prior_epoch: i64,
+            prior_gen: i64,
+            actor_did: String,
+            actor_dev_id: String,
+            send_counter: u64,
+            ct_bytes: Vec<u8>,
+        }
+
+        let mut prepared = Vec::new();
+        let mut expected_seq = start_expected_seq;
+        let mut cached_kid_sec1: Option<(String, Vec<u8>)> = None;
+
+        for entry in remaining_entries {
+            let Some(entry_seq) = entry.get("seq").and_then(Value::as_i64).filter(|s| *s >= 1)
+            else {
+                break;
+            };
+            if entry_seq != expected_seq || has_pending_receipt(entry_seq) {
+                break;
+            }
+            let label = entry.get("$type").and_then(Value::as_str);
+            let signed_req = entry.get("signedRequest").unwrap_or(entry);
+            let raw_body = signed_req.get("body").unwrap_or(signed_req);
+            let body_type = raw_body.get("$type").and_then(Value::as_str).unwrap_or("");
+            let is_application = label.map_or(
+                body_type == SignedMutationKind::ApplicationSend.type_id(),
+                |lbl| lbl == crate::chat_v2::wire::APPLICATION_ENTRY_KIND,
+            );
+            if !is_application || entry.get("payloadPruned").and_then(Value::as_bool) == Some(true)
+            {
+                break;
+            }
+            let msg_id = raw_body
+                .get("messageId")
+                .or_else(|| entry.get("messageId"))
+                .or_else(|| entry.get("entryId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if msg_id.is_empty() {
+                break;
+            }
+            let (Some(actor_did), Some(actor_dev_id)) = (
+                raw_body.get("actorDid").and_then(Value::as_str),
+                raw_body.get("actorDeviceId").and_then(Value::as_str),
+            ) else {
+                break;
+            };
+            if actor_did == self.normalized_did && actor_dev_id == canonical_dev_id {
+                break;
+            }
+            let Some(outer_key) = flat_auth_keys
+                .iter()
+                .find(|k| k.did == actor_did && k.device_id == actor_dev_id)
+            else {
+                break;
+            };
+            let Ok(verified_body) = verify_signed_mutation_body(
+                signed_req,
+                SignedMutationKind::ApplicationSend,
+                &outer_key.signature_public_key,
+            ) else {
+                break;
+            };
+            if verified_body["actorDid"].as_str() != Some(actor_did)
+                || verified_body["actorDeviceId"].as_str() != Some(actor_dev_id)
+                || verified_body["messageId"].as_str() != Some(msg_id)
+                || verified_body["prior"]["conversationId"].as_str() != Some(cid)
+                || entry
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|conversation| conversation != cid)
+            {
+                break;
+            }
+            let Ok(prior) =
+                chat_wire::canonicalize_wire_coordinate(&verified_body["prior"], Some(cid))
+            else {
+                break;
+            };
+            let (Some(prior_epoch), Some(prior_gen), Some(send_counter)) = (
+                prior["epoch"].as_i64(),
+                prior["generation"].as_i64(),
+                verified_body["sendCounter"].as_u64(),
+            ) else {
+                break;
+            };
+            let Some(rcpt_val) = entry.get("sequencerReceipt").filter(|v| v.is_object()) else {
+                break;
+            };
+            let Ok(kid) = chat_wire::sequencer_receipt_kid(sequencer_did, rcpt_val) else {
+                break;
+            };
+            let rcpt_sec1 = if let Some((ref cached_kid, ref sec1)) = cached_kid_sec1 {
+                if cached_kid == kid {
+                    sec1.clone()
+                } else {
+                    match self.resolve_sequencer_receipt_key(sequencer_did, kid) {
+                        Ok(Some(sec1)) => {
+                            cached_kid_sec1 = Some((kid.to_owned(), sec1.clone()));
+                            sec1
+                        }
+                        _ => break,
+                    }
+                }
+            } else {
+                match self.resolve_sequencer_receipt_key(sequencer_did, kid) {
+                    Ok(Some(sec1)) => {
+                        cached_kid_sec1 = Some((kid.to_owned(), sec1.clone()));
+                        sec1
+                    }
+                    _ => break,
+                }
+            };
+            let app_obj = verified_body
+                .get("applicationMessage")
+                .or_else(|| entry.get("applicationMessage"))
+                .unwrap_or(entry);
+            let Some(raw_ct_field) = app_obj.get("bytes").or_else(|| entry.get("ciphertext"))
+            else {
+                break;
+            };
+            let Ok(ct_bytes) = chat_wire::json_bytes(raw_ct_field) else {
+                break;
+            };
+            let expected_rcpt_entry_id = entry
+                .get("entryId")
+                .and_then(Value::as_str)
+                .unwrap_or(msg_id);
+
+            prepared.push(PreparedInboundApp {
+                entry_seq,
+                msg_id,
+                expected_rcpt_entry_id,
+                rcpt_val,
+                rcpt_sec1,
+                verified_body,
+                prior,
+                prior_epoch,
+                prior_gen,
+                actor_did: actor_did.to_owned(),
+                actor_dev_id: actor_dev_id.to_owned(),
+                send_counter,
+                ct_bytes,
+            });
+            let Some(next_seq) = expected_seq.checked_add(1) else {
+                break;
+            };
+            expected_seq = next_seq;
+        }
+
+        if prepared.is_empty() {
+            return Ok(0);
+        }
+
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            let Some(mut c) = tx.get_conversation(cid)? else {
+                return Ok(0);
+            };
+            let local_coords_opt: Option<(i64, Value, Vec<u8>, Vec<u8>)> =
+                if let Some(raw) = tx.get_account_meta(&format!("conversation_coords:{cid}"))? {
+                    let parsed: Value = serde_json::from_str(&raw)
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    let canon = chat_wire::canonicalize_wire_coordinate(&parsed, Some(cid))?;
+                    let l_epoch = canon["epoch"]
+                        .as_i64()
+                        .ok_or_else(|| MLSError::Internal("local coordinate missing epoch".into()))?;
+                    let l_hash = chat_wire::json_bytes(&canon["groupContextHash"])?;
+                    let l_tag = chat_wire::json_bytes(&canon["confirmationTag"])?;
+                    Some((l_epoch, canon["generation"].clone(), l_hash, l_tag))
+                } else {
+                    None
+                };
+            let c_group_hex = hex::encode(&c.group_id);
+            let mut applied = 0usize;
+
+            for prep in &prepared {
+                if prep.entry_seq <= c.last_seq {
+                    break;
+                }
+                if super::message_erase::is_locally_erased(tx, cid, prep.msg_id)?
+                    || tx.get_message(prep.msg_id)?.is_some()
+                    || tx.get_pending_op("application_send", prep.msg_id)?.is_some()
+                {
+                    break;
+                }
+                if let Some((l_epoch, ref l_gen, ref l_hash, ref l_tag)) = local_coords_opt {
+                    if prep.prior_epoch > l_epoch {
+                        break;
+                    }
+                    if prep.prior_epoch == l_epoch {
+                        if prep.prior["generation"] != *l_gen {
+                            break;
+                        }
+                        let Ok(p_hash) = chat_wire::json_bytes(&prep.prior["groupContextHash"])
+                        else {
+                            break;
+                        };
+                        let Ok(p_tag) = chat_wire::json_bytes(&prep.prior["confirmationTag"])
+                        else {
+                            break;
+                        };
+                        if p_hash != *l_hash || p_tag != *l_tag {
+                            break;
+                        }
+                    }
+                }
+                if super::send_counter::check_peer_send_counter(
+                    tx,
+                    cid,
+                    prep.prior_gen,
+                    prep.prior_epoch,
+                    &prep.actor_did,
+                    &prep.actor_dev_id,
+                    prep.send_counter,
+                )
+                .is_err()
+                {
+                    break;
+                }
+
+                tx.conn()
+                    .prepare_cached("SAVEPOINT app_batch_sp;")
+                    .and_then(|mut s| s.execute([]))
+                    .map_err(|e| map_rusqlite_err("SAVEPOINT app_batch_sp", &e))?;
+
+                let mut entry_c = c.clone();
+                let step_res = (|| -> Result<(), MLSError> {
+                    if super::send_counter::has_own_receipt_mismatch_at_entry(
+                        tx,
+                        cid,
+                        prep.entry_seq,
+                        Some(prep.msg_id),
+                    )? {
+                        super::send_counter::check_own_receipt_at_entry(
+                            tx,
+                            cid,
+                            prep.entry_seq,
+                            Some(prep.msg_id),
+                            now_ms,
+                        )?;
+                    }
+                    super::send_counter::record_peer_send_counter(
+                        tx,
+                        cid,
+                        prep.prior_gen,
+                        prep.prior_epoch,
+                        &prep.actor_did,
+                        &prep.actor_dev_id,
+                        Some(prep.send_counter),
+                        prep.entry_seq,
+                        now_ms,
+                    )?;
+                    let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                    let provider = self.hooks.openmls_provider(storage);
+                    let msg_in = MlsMessageIn::tls_deserialize_exact(&prep.ct_bytes).map_err(
+                        |e| MLSError::Cryptography(format!("deserialize app msg: {e:?}")),
+                    )?;
+                    let proto = msg_in
+                        .try_into_protocol_message()
+                        .map_err(|e| MLSError::Cryptography(format!("app protocol msg: {e:?}")))?;
+                    let msg_epoch = proto.epoch().as_u64() as i64;
+                    let (
+                        processed,
+                        aad_bytes,
+                        sender_did_owned,
+                        sender_dev_id_owned,
+                        member_sig_key,
+                        expected_member_dids,
+                    ) = self
+                        .with_cached_group(
+                            &entry_c.group_id,
+                            || {
+                                MlsGroup::load(
+                                    provider.storage(),
+                                    &GroupId::from_slice(&entry_c.group_id),
+                                )
+                                .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))
+                            },
+                            |group| {
+                                let processed =
+                                    group.process_message(&provider, proto).map_err(|e| {
+                                        MLSError::Cryptography(format!("decrypt app msg: {e:?}"))
+                                    })?;
+                                let sender_cred = processed.credential().clone();
+                                let aad_bytes = processed.aad().to_vec();
+                                let signed_aad = canonical_application_aad_bytes(
+                                    prep.verified_body.get("aad").ok_or_else(|| {
+                                        MLSError::Cryptography(
+                                            "signed application body missing MLS AAD".into(),
+                                        )
+                                    })?,
+                                )
+                                .map_err(|error| {
+                                    MLSError::Cryptography(format!(
+                                        "invalid signed application AAD: {error}"
+                                    ))
+                                })?;
+                                if signed_aad != aad_bytes {
+                                    return Err(MLSError::Cryptography(
+                                        "decrypted MLS AAD differs from signed outer application AAD"
+                                            .into(),
+                                    ));
+                                }
+                                let (s_did_owned, s_dev_owned) = {
+                                    let sender_id_str =
+                                        std::str::from_utf8(sender_cred.serialized_content())
+                                            .map_err(|_| {
+                                                MLSError::Cryptography(
+                                                    "non-UTF8 credential".to_string(),
+                                                )
+                                            })?;
+                                    let (s_did, s_dev) =
+                                        sender_id_str.split_once('#').ok_or_else(|| {
+                                            MLSError::Cryptography(
+                                                "unscoped credential".to_string(),
+                                            )
+                                        })?;
+                                    if s_did != prep.actor_did || s_dev != prep.actor_dev_id {
+                                        return Err(MLSError::Cryptography(
+                                            "verified outer sender differs from decrypted MLS sender"
+                                                .into(),
+                                        ));
+                                    }
+                                    (s_did.to_owned(), s_dev.to_owned())
+                                };
+                                let member = group
+                                    .members()
+                                    .find(|m| {
+                                        m.credential.serialized_content()
+                                            == sender_cred.serialized_content()
+                                    })
+                                    .ok_or_else(|| {
+                                        MLSError::Cryptography(
+                                            "I4: applicationMessage sender leaf not in group roster"
+                                                .to_string(),
+                                        )
+                                    })?;
+                                chat_wire::verify_leaf_slice_i4(
+                                    member.credential.serialized_content(),
+                                    member.signature_key.as_slice(),
+                                    flat_auth_keys,
+                                )?;
+                                let member_sig_key = member.signature_key.clone();
+                                let expected_member_dids: Vec<String> = group
+                                    .members()
+                                    .map(|m| {
+                                        root_did_from_credential_bytes(
+                                            m.credential.serialized_content(),
+                                        )
+                                        .map(|(did, _)| did)
+                                    })
+                                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?
+                                    .into_iter()
+                                    .collect();
+                                Ok((
+                                    processed,
+                                    aad_bytes,
+                                    s_did_owned,
+                                    s_dev_owned,
+                                    member_sig_key,
+                                    expected_member_dids,
+                                ))
+                            },
+                        )?
+                        .ok_or_else(|| MLSError::group_not_found(cid))?;
+                    let sender_did = sender_did_owned.as_str();
+                    let sender_dev_id = sender_dev_id_owned.as_str();
+
+                    let ProcessedMessageContent::ApplicationMessage(app_msg) =
+                        processed.into_content()
+                    else {
+                        return Err(MLSError::Cryptography(
+                            "expected ApplicationMessage".to_string(),
+                        ));
+                    };
+                    let plaintext = app_msg.into_bytes();
+                    let (
+                        _display_body,
+                        json_str,
+                        verified_commitment_opt,
+                        original_sender_attestation,
+                    ) = extract_plaintext_body_and_verify_aad(&plaintext, &aad_bytes)?;
+                    let verified_commitment = verified_commitment_opt.ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "I13: applicationEntry missing verified AAD archiveCommitment"
+                                .to_string(),
+                        )
+                    })?;
+                    let original_sender_attestation =
+                        original_sender_attestation.ok_or_else(|| {
+                            MLSError::Cryptography(
+                                "application message missing original sender archive attestation"
+                                    .into(),
+                            )
+                        })?;
+                    if original_sender_attestation.sender_did != sender_did
+                        || original_sender_attestation.sender_device_id != sender_dev_id
+                        || original_sender_attestation
+                            .sender_transport_public_key
+                            .as_slice()
+                            != member_sig_key.as_slice()
+                    {
+                        return Err(MLSError::Cryptography(
+                            "original sender attestation differs from decrypted MLS sender leaf"
+                                .into(),
+                        ));
+                    }
+
+                    let (rcpt_seq, rcpt_generation, archived_receipt_json) =
+                        chat_wire::parse_and_verify_i13_sequencer_receipt(
+                            prep.rcpt_val,
+                            &prep.rcpt_sec1,
+                            &entry_c.sequencer_did,
+                            cid,
+                            &entry_c.group_id,
+                            msg_epoch.max(0) as u64,
+                            prep.expected_rcpt_entry_id,
+                            prep.msg_id,
+                            &verified_commitment,
+                            Some(&original_sender_attestation),
+                        )?;
+                    if rcpt_seq as i64 != prep.entry_seq {
+                        return Err(MLSError::Cryptography(format!(
+                            "I13: receipt seq {rcpt_seq} != entry seq {}",
+                            prep.entry_seq
+                        )));
+                    }
+                    if rcpt_generation != entry_c.generation.max(0) as u64 {
+                        return Err(MLSError::Cryptography(
+                            "I13: receipt generation mismatch".into(),
+                        ));
+                    }
+                    if crate::client::deletion_authority::suppress_local_frame(
+                        tx,
+                        cid,
+                        sender_did,
+                        sender_dev_id,
+                        prep.entry_seq,
+                        prep.rcpt_val["issuedAtMs"].as_i64(),
+                    )? {
+                        entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
+                        entry_c.updated_at_ms = now_ms;
+                        return tx.upsert_conversation(&entry_c);
+                    }
+                    if super::message_erase::is_frame_erased(
+                        tx,
+                        cid,
+                        prep.msg_id,
+                        sender_did,
+                        &json_str,
+                    )? {
+                        entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
+                        entry_c.updated_at_ms = now_ms;
+                        return tx.upsert_conversation(&entry_c);
+                    }
+                    let inner: crate::messaging::receive::PrivateMessagePlaintextEnvelope =
+                        serde_json::from_slice(&plaintext).map_err(|e| {
+                            MLSError::Cryptography(format!(
+                                "missing authenticated archive frame: {e}"
+                            ))
+                        })?;
+                    let canonical_frame = String::from_utf8(inner.canonical_payload_bytes)
+                        .map_err(|e| MLSError::Cryptography(format!("archive frame UTF-8: {e}")))?;
+                    serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(
+                        &canonical_frame,
+                    )
+                    .map_err(|e| MLSError::Cryptography(format!("archive frame payload: {e}")))?;
+                    let archive = QueuedLabyrinthArchivePayload {
+                        version: 1,
+                        message_id: prep.msg_id.to_owned(),
+                        conversation_id: cid.to_owned(),
+                        group_id_hex: c_group_hex.clone(),
+                        epoch: msg_epoch,
+                        expected_member_dids,
+                        seq: prep.entry_seq,
+                        sender_did: sender_did.to_owned(),
+                        sender_device_id: sender_dev_id.to_owned(),
+                        sequencer_did: entry_c.sequencer_did.clone(),
+                        space_uri: entry_c.space_uri.clone(),
+                        plaintext_json: json_str.clone(),
+                        labyrinth_frame_json: canonical_frame,
+                        mls_ciphertext_b64: STANDARD.encode(&prep.ct_bytes),
+                        frame_nonce_b64: Some(STANDARD.encode(inner.frame_nonce)),
+                        sequencer_receipt_json: Some(archived_receipt_json),
+                        original_sender_attestation_json: Some(
+                            serde_json::to_string(&original_sender_attestation).map_err(
+                                |error| {
+                                    MLSError::Internal(format!(
+                                        "serialize original sender archive attestation: {error}"
+                                    ))
+                                },
+                            )?,
+                        ),
+                        created_at_ms: now_ms,
+                    };
+                    tx.put_labyrinth_state(
+                        &format!("native.message:{cid}:{}", prep.msg_id),
+                        &serde_json::to_vec(&archive)?,
+                        now_ms,
+                    )?;
+                    super::archive_policy::observe_frame(tx, &archive)?;
+                    tx.put_labyrinth_state(
+                        &format!("push.verified_receipt:{cid}:{}", prep.msg_id),
+                        b"1",
+                        now_ms,
+                    )?;
+                    if sender_did != self.normalized_did {
+                        super::live_plane::enqueue_labyrinth_archive(tx, &archive)?;
+                    }
+                    tx.insert_message(&MessageRow {
+                        message_id: prep.msg_id.to_string(),
+                        conversation_id: cid.to_string(),
+                        group_id: entry_c.group_id.clone(),
+                        epoch: msg_epoch,
+                        seq: prep.entry_seq,
+                        sender_did: sender_did.to_string(),
+                        sender_device_id: sender_dev_id.to_string(),
+                        plaintext_json: json_str,
+                        created_at_ms: now_ms,
+                        is_own: sender_did == self.normalized_did,
+                    })?;
+                    entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
+                    if sender_did != self.normalized_did {
+                        entry_c.unread_count = entry_c.unread_count.saturating_add(1);
+                    }
+                    entry_c.updated_at_ms = now_ms;
+                    tx.upsert_conversation(&entry_c)
+                })();
+
+                match step_res {
+                    Ok(()) => {
+                        tx.conn()
+                            .prepare_cached("RELEASE SAVEPOINT app_batch_sp;")
+                            .and_then(|mut s| s.execute([]))
+                            .map_err(|e| map_rusqlite_err("RELEASE SAVEPOINT app_batch_sp", &e))?;
+                        c = entry_c;
+                        applied += 1;
+                    }
+                    Err(_) => {
+                        let _ = tx.conn().execute_batch(
+                            "ROLLBACK TO SAVEPOINT app_batch_sp; RELEASE SAVEPOINT app_batch_sp;",
+                        );
+                        self.evict_cached_group(&c.group_id);
+                        break;
+                    }
+                }
+            }
+
+            Ok(applied)
+        })
+    }
+
+    /// Reconcile a single known conversation using 1-RTT `getEntries?includeState=true` (`WP-2`),
+    /// falling back to full [`Self::sync`] only when the conversation is not yet locally tracked.
+    pub fn sync_conversation(&self, conversation_id: &str) -> Result<u32, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let parsed_uuid = uuid::Uuid::parse_str(conversation_id.trim())
+            .map_err(|_| MLSError::invalid_input("conversation_id must be a UUIDv4"))?;
+        if parsed_uuid.get_version() != Some(uuid::Version::Random)
+            || parsed_uuid.get_variant() != uuid::Variant::RFC4122
+        {
+            return Err(MLSError::invalid_input("conversation_id must be a UUIDv4"));
+        }
+        let cid = parsed_uuid.hyphenated().to_string();
+        let Some(canonical_dev_id) = self.canonical_uuid_v4_device_id() else {
+            return Ok(0);
+        };
+        let Some(convo) = self.db.read_tx(|tx| tx.get_conversation(&cid))? else {
+            return self.sync();
+        };
+        let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
+        let applied =
+            self.sync_one_conversation(&canonical_dev_id, &signer, auth_generation, &convo, false)?;
+        if applied > 0 {
+            self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+        }
+        Ok(applied)
+    }
+
+    /// Consume a live `subscribeEvents` WebSocket JSON frame (`eventEnvelope` or bare event),
+    /// applying contiguous inline `messageAvailableEvent.entry` pushes in **0 HTTP RTTs** (`WP-1`).
+    ///
+    /// Verifies the outer `CATBIRD-CHAT-MESSAGE\0` Ed25519 signature, `I4` PDS device directory,
+    /// OpenMLS ciphertext + AAD binding, and `I13` ES256 `sequencerReceipt` before persisting or
+    /// enqueueing Labyrinth archive copies. Falls back to 1-RTT [`Self::sync_conversation`] when
+    /// `entry` is omitted, when `seq > last_seq + 1` (sequence gap), or when epoch/generation
+    /// coordinates require control-transition reconciliation.
+    pub fn apply_realtime_event_json(&self, frame_json: &str) -> Result<u32, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let Some(canonical_dev_id) = self.canonical_uuid_v4_device_id() else {
+            return Ok(0);
+        };
+        let mut value: Value = serde_json::from_str(frame_json)
+            .map_err(|e| MLSError::invalid_input(format!("invalid realtime event JSON: {e}")))?;
+        if value.get("payload").is_some() {
+            if let Some(env_type) = value.get("$type").and_then(Value::as_str) {
+                if env_type != "blue.catbird.chat.defs#eventEnvelope" {
+                    return Err(MLSError::invalid_input("unknown event envelope $type"));
+                }
+            }
+            for cursor_field in ["previousCursor", "cursor"] {
+                let Some(c_str) = value.get(cursor_field).and_then(Value::as_str) else {
+                    return Err(MLSError::invalid_input(format!(
+                        "eventEnvelope missing {cursor_field}"
+                    )));
+                };
+                if !(1..=512).contains(&c_str.len()) {
+                    return Err(MLSError::invalid_input("invalid event cursor length"));
+                }
+            }
+            if value.get("createdAt").and_then(Value::as_str).is_none() {
+                return Err(MLSError::invalid_input("eventEnvelope missing createdAt"));
+            }
+            value = value["payload"].take();
+        }
+
+        let event_type = value
+            .get("$type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MLSError::invalid_input("realtime event missing $type"))?;
+
+        match event_type {
+            "blue.catbird.chat.defs#typingEvent"
+            | "blue.catbird.chat.defs#watermarkEvent"
+            | "blue.catbird.chat.defs#welcomeDispositionEvent" => Ok(0),
+            "blue.catbird.chat.defs#messageAvailableEvent" => {
+                let raw_cid = value
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        MLSError::invalid_input("messageAvailableEvent missing conversationId")
+                    })?;
+                let parsed_uuid = uuid::Uuid::parse_str(raw_cid.trim()).map_err(|_| {
+                    MLSError::invalid_input("messageAvailableEvent conversationId must be a UUIDv4")
+                })?;
+                if parsed_uuid.get_version() != Some(uuid::Version::Random)
+                    || parsed_uuid.get_variant() != uuid::Variant::RFC4122
+                {
+                    return Err(MLSError::invalid_input(
+                        "messageAvailableEvent conversationId must be a UUIDv4",
+                    ));
+                }
+                let cid = parsed_uuid.hyphenated().to_string();
+                let event_seq = value
+                    .get("seq")
+                    .and_then(Value::as_i64)
+                    .filter(|s| (1..=crate::chat_v2::ids::MAX_SAFE_INTEGER).contains(s))
+                    .ok_or_else(|| {
+                        MLSError::invalid_input(
+                            "messageAvailableEvent seq must be a positive safe integer",
+                        )
+                    })?;
+                if self.is_conversation_closed(&cid)? {
+                    return Ok(0);
+                }
+
+                let (convo_opt, has_pending_receipt, local_coords_raw) = self.db.read_tx(|tx| {
+                    let convo = tx.get_conversation(&cid)?;
+                    let pending_count: i64 = tx
+                        .conn()
+                        .prepare_cached(
+                            "SELECT COUNT(1) FROM pending_ops \
+                                 WHERE op_kind = ?1 \
+                                   AND json_extract(payload_json, '$.conversation_id') = ?2 \
+                                   AND json_extract(payload_json, '$.seq') <= ?3;",
+                        )
+                        .and_then(|mut s| {
+                            s.query_row(
+                                rusqlite::params![NATIVE_ARCHIVE_RECEIPT_OP, &cid, event_seq],
+                                |row| row.get(0),
+                            )
+                        })
+                        .map_err(|e| map_rusqlite_err("live push pending_ops check", &e))?;
+                    let coords = tx.get_account_meta(&format!("conversation_coords:{cid}"))?;
+                    Ok((convo, pending_count > 0, coords))
+                })?;
+
+                let Some(convo) = convo_opt else {
+                    return self.sync();
+                };
+                if self.is_retired(&convo)? {
+                    return self.sync_conversation(&cid);
+                }
+                if event_seq <= convo.last_seq && !has_pending_receipt {
+                    return Ok(0);
+                }
+
+                let Some(raw_entry) = value.get("entry").filter(|v| !v.is_null()) else {
+                    return self.sync_conversation(&cid);
+                };
+                if !raw_entry.is_object() {
+                    return Err(MLSError::invalid_input(
+                        "messageAvailableEvent.entry must be an object",
+                    ));
+                }
+                if raw_entry.get("conversationId").and_then(Value::as_str) != Some(cid.as_str()) {
+                    return Err(MLSError::Cryptography(
+                        "messageAvailableEvent.entry conversationId mismatch".into(),
+                    ));
+                }
+                if raw_entry.get("seq").and_then(Value::as_i64) != Some(event_seq) {
+                    return Err(MLSError::Cryptography(
+                        "messageAvailableEvent.entry seq mismatch".into(),
+                    ));
+                }
+                if raw_entry
+                    .get("$type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t != crate::chat_v2::wire::APPLICATION_ENTRY_KIND)
+                {
+                    return Err(MLSError::invalid_input(
+                        "messageAvailableEvent.entry must be applicationEntry",
+                    ));
+                }
+
+                let mut entry_obj = raw_entry.clone();
+                if let Some(top_rcpt) = value.get("sequencerReceipt").filter(|v| !v.is_null()) {
+                    if !top_rcpt.is_object() {
+                        return Err(MLSError::invalid_input(
+                            "messageAvailableEvent.sequencerReceipt must be an object",
+                        ));
+                    }
+                    if let Some(inner_rcpt) =
+                        entry_obj.get("sequencerReceipt").filter(|v| !v.is_null())
+                    {
+                        if inner_rcpt != top_rcpt {
+                            return Err(MLSError::Cryptography(
+                                "messageAvailableEvent top-level sequencerReceipt disagrees with entry.sequencerReceipt"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    if let Some(map) = entry_obj.as_object_mut() {
+                        map.insert("sequencerReceipt".to_string(), top_rcpt.clone());
+                    }
+                }
+
+                let expected_next_seq = convo.last_seq.max(0).saturating_add(1);
+                if event_seq != expected_next_seq
+                    || has_pending_receipt
+                    || entry_obj.get("payloadPruned").and_then(Value::as_bool) == Some(true)
+                {
+                    return self.sync_conversation(&cid);
+                }
+
+                if !entry_obj
+                    .get("sequencerReceipt")
+                    .is_some_and(Value::is_object)
+                {
+                    return Err(MLSError::Cryptography(
+                        "I13: inline messageAvailableEvent entry missing sequencerReceipt".into(),
+                    ));
+                }
+                let signed_req = entry_obj.get("signedRequest").ok_or_else(|| {
+                    MLSError::Cryptography("inline applicationEntry missing signedRequest".into())
+                })?;
+                let raw_body = signed_req.get("body").ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "inline applicationEntry signedRequest missing body".into(),
+                    )
+                })?;
+                let actor_did = raw_body
+                    .get("actorDid")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MLSError::Cryptography("inline applicationSendBody missing actorDid".into())
+                    })?;
+                let actor_dev_id = raw_body
+                    .get("actorDeviceId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "inline applicationSendBody missing actorDeviceId".into(),
+                        )
+                    })?;
+                let msg_id = raw_body
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "inline applicationSendBody missing messageId".into(),
+                        )
+                    })?;
+
+                if actor_did == self.normalized_did && actor_dev_id == canonical_dev_id {
+                    return self.sync_conversation(&cid);
+                }
+
+                let special_local_state = self.db.read_tx(|tx| {
+                    Ok(super::message_erase::is_locally_erased(tx, &cid, msg_id)?
+                        || tx.get_message(msg_id)?.is_some()
+                        || tx.get_pending_op("application_send", msg_id)?.is_some())
+                })?;
+                if special_local_state {
+                    return self.sync_conversation(&cid);
+                }
+
+                let auth_keys =
+                    self.fresh_or_fetch_authorized_pds_device_keys(actor_did, actor_dev_id)?;
+                let outer_key = auth_keys
+                    .iter()
+                    .find(|k| k.did == actor_did && k.device_id == actor_dev_id)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography(format!(
+                            "I4: sender device {actor_did}#{actor_dev_id} is not authorized on PDS"
+                        ))
+                    })?;
+                let verified_body = verify_signed_mutation_body(
+                    signed_req,
+                    SignedMutationKind::ApplicationSend,
+                    &outer_key.signature_public_key,
+                )?;
+                if verified_body["actorDid"].as_str() != Some(actor_did)
+                    || verified_body["actorDeviceId"].as_str() != Some(actor_dev_id)
+                    || verified_body["messageId"].as_str() != Some(msg_id)
+                    || verified_body["prior"]["conversationId"].as_str() != Some(cid.as_str())
+                {
+                    return Err(MLSError::Cryptography(
+                        "inline applicationEntry outer body field mismatch".into(),
+                    ));
+                }
+
+                let prior =
+                    chat_wire::canonicalize_wire_coordinate(&verified_body["prior"], Some(&cid))?;
+                if prior["generation"].as_i64() != Some(convo.generation)
+                    || prior["epoch"].as_i64() != Some(convo.epoch)
+                {
+                    return self.sync_conversation(&cid);
+                }
+                if let Some(raw_coords) = local_coords_raw {
+                    let parsed: Value = serde_json::from_str(&raw_coords)
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    let canon = chat_wire::canonicalize_wire_coordinate(&parsed, Some(&cid))?;
+                    if canon["epoch"].as_i64() == Some(convo.epoch)
+                        && (canon["generation"] != prior["generation"]
+                            || chat_wire::json_bytes(&canon["groupContextHash"])?
+                                != chat_wire::json_bytes(&prior["groupContextHash"])?
+                            || chat_wire::json_bytes(&canon["confirmationTag"])?
+                                != chat_wire::json_bytes(&prior["confirmationTag"])?)
+                    {
+                        return self.sync_conversation(&cid);
+                    }
+                }
+
+                if crate::planted::is_planted_bug_active(
+                    crate::planted::PlantedBug::P9AutomatedForcedRejoinOnDecryptFailure,
+                ) || crate::planted::is_planted_bug_active(
+                    crate::planted::PlantedBug::P13AdvanceSeqCursorBeforeDurableStore,
+                ) {
+                    return self.sync_conversation(&cid);
+                }
+
+                let applied = self.try_apply_inbound_application_batch(
+                    &cid,
+                    &canonical_dev_id,
+                    &convo.sequencer_did,
+                    std::slice::from_ref(&entry_obj),
+                    event_seq,
+                    |_| false,
+                    &auth_keys,
+                )?;
+                if applied == 0 {
+                    return Err(MLSError::Cryptography(
+                        "WP-1 inline messageAvailableEvent failed MLS decrypt or I13 receipt verification"
+                            .into(),
+                    ));
+                }
+
+                self.notify_change(PlatformChangeEvent::MessagesUpdated {
+                    conversation_id: cid,
+                });
+                self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+                Ok(applied as u32)
+            }
+            "blue.catbird.chat.defs#conversationChangedEvent"
+            | "blue.catbird.chat.defs#leafRecoveryEvent"
+            | "blue.catbird.chat.defs#leaveRequestEvent"
+            | "blue.catbird.chat.defs#resetRequestedEvent" => {
+                let raw_cid = value
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        MLSError::invalid_input("conversation event missing conversationId")
+                    })?;
+                self.sync_conversation(raw_cid)
+            }
+            "blue.catbird.chat.defs#conversationClosedEvent"
+            | "blue.catbird.chat.defs#accessEndedEvent"
+            | "blue.catbird.chat.defs#welcomeAvailableEvent" => self.sync(),
+            _ => Err(MLSError::invalid_input(format!(
+                "unknown realtime event $type: {event_type}"
+            ))),
+        }
     }
 }
 

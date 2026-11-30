@@ -952,6 +952,26 @@ pub fn observe_pds_repo_rev_floor(
         return Err(format!("invalid ATProto commit rev TID `{rev}`"));
     }
     let meta_key = format!("pds_repo_rev_floor:{did}");
+    if let Some(existing) = db
+        .read_tx(|tx| tx.get_account_meta(&meta_key))
+        .map_err(|e| e.to_string())?
+    {
+        if !is_valid_tid(&existing) {
+            return Err(crate::error::MLSError::Cryptography(format!(
+                "corrupt pinned repository commit rev floor for `{did}`"
+            ))
+            .to_string());
+        }
+        if rev < existing.as_str() {
+            return Err(crate::error::MLSError::Cryptography(format!(
+                "ATProto commit rev rolled back for `{did}`: `{rev}` < `{existing}`"
+            ))
+            .to_string());
+        }
+        if rev == existing.as_str() {
+            return Ok(());
+        }
+    }
     db.write_tx(|tx| {
         if let Some(existing) = tx.get_account_meta(&meta_key)? {
             if !is_valid_tid(&existing) {

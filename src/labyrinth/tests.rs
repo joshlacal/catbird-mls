@@ -400,6 +400,8 @@ async fn fresh_device_must_restore_existing_mailbox_before_genesis_writes() {
     assert!(presence.pds_head);
     assert!(presence.ds_head);
     assert!(presence.requires_recovery());
+    assert!(fresh.clone().try_enable().await.unwrap().is_none());
+    assert!(first.clone().try_enable().await.unwrap().is_some());
     let error = fresh.enable().await.err().expect("must refuse new genesis");
     assert!(error.to_string().contains("restore"));
     assert_eq!(first.list_mailbox_devices().await.unwrap().len(), 1);
