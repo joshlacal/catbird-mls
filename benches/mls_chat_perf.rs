@@ -116,12 +116,17 @@ struct PerfDsState {
     dr_revisions: BTreeMap<(String, String), i64>,
     creates: BTreeMap<String, (Vec<u8>, Value)>,
     send_order: BTreeMap<(String, String, String), (u64, u64, u64)>,
+    last_sequenced_event: Option<(String, u64, Value, Value)>,
+    get_conversation_state_calls: usize,
+    acknowledge_entries_calls: usize,
 }
 
 struct SharedPerfDs {
     inner: Mutex<PerfDsState>,
     archive_auth: NativeArchiveAuthFixture,
     http_calls: AtomicUsize,
+    transport_http_calls: AtomicUsize,
+    space_cred_calls: AtomicUsize,
 }
 
 impl SharedPerfDs {
@@ -148,17 +153,29 @@ impl SharedPerfDs {
                 dr_revisions: BTreeMap::new(),
                 creates: BTreeMap::new(),
                 send_order: BTreeMap::new(),
+                last_sequenced_event: None,
+                get_conversation_state_calls: 0,
+                acknowledge_entries_calls: 0,
             }),
             archive_auth: NativeArchiveAuthFixture::new(
                 ALICE_DID,
                 Arc::new(|| chrono::Utc::now().timestamp_millis()),
             ),
             http_calls: AtomicUsize::new(0),
+            transport_http_calls: AtomicUsize::new(0),
+            space_cred_calls: AtomicUsize::new(0),
         })
     }
 
     fn take_http_calls(&self) -> usize {
         self.http_calls.swap(0, Ordering::Relaxed)
+    }
+
+    fn take_transport_http_calls(&self) -> (usize, usize) {
+        (
+            self.transport_http_calls.swap(0, Ordering::Relaxed),
+            self.space_cred_calls.swap(0, Ordering::Relaxed),
+        )
     }
 
     fn for_account(self: &Arc<Self>, account_did: &str) -> Arc<dyn PlatformTransport> {
@@ -721,6 +738,7 @@ impl SharedPerfDs {
         }
 
         if url.contains("/xrpc/blue.catbird.chat.getConversationState") {
+            g.get_conversation_state_calls += 1;
             let cid = q.get("conversationId").expect("conversation ID");
             let dev = q.get("actorDeviceId").expect("actor device ID");
             let Some(state) = g.conversations.get(cid).cloned() else {
@@ -788,10 +806,41 @@ impl SharedPerfDs {
                 .cloned()
                 .collect();
             list.sort_by_key(|e| e["seq"].as_i64().unwrap_or_default());
-            return ok_json(json!({ "entries": list }));
+            let mut out = json!({ "entries": list });
+            if q.get("includeState").map(String::as_str) == Some("true") {
+                if let Some(state) = g.conversations.get(&cid).cloned() {
+                    let dev = q.get("actorDeviceId").cloned().unwrap_or_default();
+                    let current_leaf = state["leaves"].as_array().is_some_and(|leaves| {
+                        leaves
+                            .iter()
+                            .any(|leaf| leaf["deviceId"].as_str() == Some(dev.as_str()))
+                    });
+                    let requests: Vec<Value> = g
+                        .leaf_recoveries
+                        .get(&cid)
+                        .into_iter()
+                        .flatten()
+                        .filter(|r| {
+                            current_leaf
+                                && r["requesterDeviceId"].as_str() != Some(dev.as_str())
+                                && r["status"] == "open"
+                        })
+                        .cloned()
+                        .collect();
+                    out["conversationState"] = json!({
+                        "state": state,
+                        "pendingLeafRecoveryRequests": requests,
+                        "pendingResetRequests": [],
+                        "pendingLeaveRequests": [],
+                        "accountDeletions": [],
+                    });
+                }
+            }
+            return ok_json(out);
         }
 
         if url.contains("/xrpc/blue.catbird.chat.acknowledgeEntries") {
+            g.acknowledge_entries_calls += 1;
             let cid = body_json["conversationId"]
                 .as_str()
                 .unwrap_or_default()
@@ -816,6 +865,16 @@ struct AccountTransport {
 
 impl PlatformTransport for AccountTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        self.ds.transport_http_calls.fetch_add(1, Ordering::Relaxed);
+        if request
+            .url
+            .contains("/xrpc/com.atproto.space.authorizeSpaceSync")
+            || request
+                .url
+                .contains("/xrpc/blue.catbird.chat.relaySpaceCredential")
+        {
+            self.ds.space_cred_calls.fetch_add(1, Ordering::Relaxed);
+        }
         self.ds
             .archive_auth
             .execute_for(&self.account_did, &request, |raw| {
@@ -944,8 +1003,20 @@ fn sequence_send(g: &mut PerfDsState, body_json: &Value) -> Result<PlatformHttpR
         "sequencerReceipt": rcpt_json.clone(),
         "receivedAt": b["signedAt"],
     });
-    g.entries.entry(cid).or_default().push(entry.clone());
-    ok_json(json!({ "entry": entry, "sequencerReceipt": rcpt_json }))
+    g.last_sequenced_event = Some((cid.clone(), seq, entry.clone(), rcpt_json.clone()));
+    g.entries
+        .entry(cid.clone())
+        .or_default()
+        .push(entry.clone());
+    let mut resp = json!({ "entry": entry, "sequencerReceipt": rcpt_json });
+    if let Some(ack) = body_json.get("acknowledge").filter(|v| v.is_object()) {
+        if let Some(wm) = ack["upToSeq"].as_i64().filter(|s| *s >= 1) {
+            g.acked_watermarks.insert((cid, actor_dev), wm);
+            resp["acknowledgedSeq"] = json!(wm);
+            resp["prunedCount"] = json!(0);
+        }
+    }
+    ok_json(resp)
 }
 
 fn ok_json(val: Value) -> Result<PlatformHttpResponse, MLSError> {
@@ -1354,6 +1425,11 @@ fn bench_live_client_end_to_end() {
 
     alice.enroll_device(&scopes).expect("enroll alice");
     bob.enroll_device(&scopes).expect("enroll bob");
+    alice
+        .prepare_labyrinth_archive()
+        .expect("prepare alice archive");
+    bob.prepare_labyrinth_archive()
+        .expect("prepare bob archive");
 
     let cid = "33333333-3333-4333-8333-333333333333";
     alice
@@ -1508,6 +1584,294 @@ fn bench_live_client_end_to_end() {
     summarize("query_list_messages_limit_50", &mut list_msgs_samples);
     summarize("query_list_members", &mut list_members_samples);
     summarize("acknowledge_entries_idempotent_noop", &mut noop_ack_samples);
+
+    // (e) ATProto Spaces Labyrinth archive flush, read-state advance, and history verification (Cold vs Warm)
+    let _ = alice
+        .flush_labyrinth_queue()
+        .expect("initial alice archive bootstrap + flush");
+    let _ = bob
+        .flush_labyrinth_queue()
+        .expect("initial bob archive bootstrap + flush");
+    let _ = ds.take_transport_http_calls();
+
+    let spaces_iters = 15usize;
+    let mut flush_cold_samples = Vec::with_capacity(spaces_iters);
+    let (mut flush_cold_http, mut flush_cold_cred) = (0usize, 0usize);
+    let mut flush_samples = Vec::with_capacity(spaces_iters);
+    let mut flush_http_total = 0usize;
+    let mut flush_cred_total = 0usize;
+    for i in 0..spaces_iters {
+        // Cold step (cleared cache)
+        let mid_c = det_uuid();
+        alice
+            .send_message(cid, &mid_c, &format!("spaces cold archive bench #{i}"))
+            .expect("send before cold spaces flush");
+        bob.sync().expect("bob sync before cold spaces flush");
+        alice.clear_space_auth_cache();
+        let _ = ds.take_transport_http_calls();
+        let t0 = Instant::now();
+        let flushed = alice
+            .flush_labyrinth_queue()
+            .expect("alice cold spaces flush");
+        flush_cold_samples.push(t0.elapsed());
+        let (h, c) = ds.take_transport_http_calls();
+        flush_cold_http += h;
+        flush_cold_cred += c;
+        assert_eq!(flushed, 1);
+
+        // Warm step immediately at matching repo scale (cache populated by prior step)
+        let mid_w = det_uuid();
+        alice
+            .send_message(cid, &mid_w, &format!("spaces warm archive bench #{i}"))
+            .expect("send before warm spaces flush");
+        bob.sync().expect("bob sync before warm spaces flush");
+        let _ = ds.take_transport_http_calls();
+        let t1 = Instant::now();
+        let flushed_w = alice
+            .flush_labyrinth_queue()
+            .expect("alice warm spaces flush");
+        flush_samples.push(t1.elapsed());
+        let (hw, cw) = ds.take_transport_http_calls();
+        flush_http_total += hw;
+        flush_cred_total += cw;
+        assert_eq!(flushed_w, 1);
+    }
+
+    let mut read_state_cold_samples = Vec::with_capacity(spaces_iters);
+    let (mut read_state_cold_http, mut read_state_cold_cred) = (0usize, 0usize);
+    let mut read_state_samples = Vec::with_capacity(spaces_iters);
+    let mut read_state_http_total = 0usize;
+    let mut read_state_cred_total = 0usize;
+    let base_read_seq = bob.list_messages(cid, None, 1).unwrap()[0].seq.max(1) as u64;
+    for i in 0..spaces_iters {
+        alice.clear_space_auth_cache();
+        let _ = ds.take_transport_http_calls();
+        let t0 = Instant::now();
+        let _ = alice
+            .advance_read_state(cid, base_read_seq + (i as u64) * 2 + 1)
+            .expect("cold advance_read_state");
+        read_state_cold_samples.push(t0.elapsed());
+        let (h, c) = ds.take_transport_http_calls();
+        read_state_cold_http += h;
+        read_state_cold_cred += c;
+
+        let _ = ds.take_transport_http_calls();
+        let t1 = Instant::now();
+        let _ = alice
+            .advance_read_state(cid, base_read_seq + (i as u64) * 2 + 2)
+            .expect("warm advance_read_state");
+        read_state_samples.push(t1.elapsed());
+        let (hw, cw) = ds.take_transport_http_calls();
+        read_state_http_total += hw;
+        read_state_cred_total += cw;
+    }
+
+    let mut reindex_cold_samples = Vec::with_capacity(spaces_iters);
+    let (mut reindex_cold_http, mut reindex_cold_cred) = (0usize, 0usize);
+    let mut reindex_samples = Vec::with_capacity(spaces_iters);
+    let mut reindex_http_total = 0usize;
+    let mut reindex_cred_total = 0usize;
+    for _ in 0..spaces_iters {
+        bob.clear_space_auth_cache();
+        let _ = ds.take_transport_http_calls();
+        let t0 = Instant::now();
+        let _ = bob
+            .verify_and_reindex_history(cid)
+            .expect("cold verify_and_reindex_history");
+        reindex_cold_samples.push(t0.elapsed());
+        let (h, c) = ds.take_transport_http_calls();
+        reindex_cold_http += h;
+        reindex_cold_cred += c;
+
+        let _ = ds.take_transport_http_calls();
+        let t1 = Instant::now();
+        let _ = bob
+            .verify_and_reindex_history(cid)
+            .expect("warm verify_and_reindex_history");
+        reindex_samples.push(t1.elapsed());
+        let (hw, cw) = ds.take_transport_http_calls();
+        reindex_http_total += hw;
+        reindex_cred_total += cw;
+    }
+
+    // (f) Wire-Protocol Upgrades (WP-1 0-RTT live push, WP-2 1-RTT sync_conversation, WP-3 piggybacked ack)
+    let _ = bob
+        .flush_labyrinth_queue()
+        .expect("bob flush witness queue");
+    let wp_iters = 25usize;
+    let mut wp1_samples = Vec::with_capacity(wp_iters);
+    let mut wp1_http_total = 0usize;
+    // Prime Bob's 60s PDS device-key cache once (as any active room session already has)
+    {
+        let mid = det_uuid();
+        alice
+            .send_message(cid, &mid, "wp1 prime pds cache")
+            .expect("wp1 prime send");
+        bob.sync_conversation(cid)
+            .expect("wp1 prime sync_conversation");
+    }
+    for i in 0..wp_iters {
+        let mid = det_uuid();
+        alice
+            .send_message(cid, &mid, &format!("wp1 0-RTT live push #{i}"))
+            .expect("wp1 send");
+        let (ev_cid, ev_seq, ev_entry, ev_rcpt) = ds
+            .inner
+            .lock()
+            .unwrap()
+            .last_sequenced_event
+            .clone()
+            .expect("last_sequenced_event");
+        let frame_json = serde_json::to_string(&json!({
+            "$type": "blue.catbird.chat.defs#eventEnvelope",
+            "previousCursor": format!("cur-{i}"),
+            "cursor": format!("cur-{}", i + 1),
+            "createdAt": "2026-11-30T18:00:00.000Z",
+            "payload": {
+                "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+                "conversationId": ev_cid,
+                "seq": ev_seq,
+                "entry": ev_entry,
+                "sequencerReceipt": ev_rcpt,
+            }
+        }))
+        .unwrap();
+        let _ = ds.take_transport_http_calls();
+        let t0 = Instant::now();
+        let applied = bob
+            .apply_realtime_event_json(&frame_json)
+            .expect("wp1 apply_realtime_event_json");
+        wp1_samples.push(t0.elapsed());
+        let (h, _) = ds.take_transport_http_calls();
+        wp1_http_total += h;
+        assert_eq!(applied, 1);
+    }
+
+    let mut wp2_samples = Vec::with_capacity(wp_iters);
+    let mut wp2_ds_http_total = 0usize;
+    let get_state_before = ds.inner.lock().unwrap().get_conversation_state_calls;
+    for i in 0..wp_iters {
+        let mid = det_uuid();
+        alice
+            .send_message(cid, &mid, &format!("wp2 1-RTT room sync #{i}"))
+            .expect("wp2 send");
+        let _ = ds.take_http_calls();
+        let t0 = Instant::now();
+        let applied = bob.sync_conversation(cid).expect("wp2 sync_conversation");
+        wp2_samples.push(t0.elapsed());
+        wp2_ds_http_total += ds.take_http_calls();
+        assert_eq!(applied, 1);
+    }
+    let wp2_get_state_delta =
+        ds.inner.lock().unwrap().get_conversation_state_calls - get_state_before;
+
+    let _ = bob
+        .flush_labyrinth_queue()
+        .expect("bob flush before wp3 reply loop");
+    let mut wp3_reply_samples = Vec::with_capacity(wp_iters);
+    let mut wp3_followup_ack_http = 0usize;
+    let ack_calls_before = ds.inner.lock().unwrap().acknowledge_entries_calls;
+    for i in 0..wp_iters {
+        let in_mid = det_uuid();
+        alice
+            .send_message(cid, &in_mid, &format!("wp3 inbound #{i}"))
+            .expect("wp3 inbound send");
+        let (ev_cid, ev_seq, ev_entry, ev_rcpt) = ds
+            .inner
+            .lock()
+            .unwrap()
+            .last_sequenced_event
+            .clone()
+            .unwrap();
+        let frame = serde_json::to_string(&json!({
+            "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+            "conversationId": ev_cid,
+            "seq": ev_seq,
+            "entry": ev_entry,
+            "sequencerReceipt": ev_rcpt,
+        }))
+        .unwrap();
+        bob.apply_realtime_event_json(&frame).unwrap();
+        // Flush Bob's witness copy so `ev_seq` is archive-durable and eligible for piggybacked ack
+        bob.flush_labyrinth_queue().unwrap();
+
+        let reply_mid = det_uuid();
+        let t0 = Instant::now();
+        bob.send_message(cid, &reply_mid, &format!("wp3 reply #{i} piggybacking ack"))
+            .expect("wp3 reply send_message");
+        wp3_reply_samples.push(t0.elapsed());
+
+        let _ = ds.take_http_calls();
+        bob.acknowledge_entries_up_to(cid, ev_seq as i64)
+            .expect("wp3 post-reply acknowledge_entries_up_to should be 0-HTTP noop");
+        wp3_followup_ack_http += ds.take_http_calls();
+        alice.sync_conversation(cid).unwrap();
+    }
+    let wp3_explicit_ack_delta =
+        ds.inner.lock().unwrap().acknowledge_entries_calls - ack_calls_before;
+
+    println!("\n--- ATProto Spaces & Labyrinth Archive Benchmarks (Cold vs Warm PoP Cache) ---");
+    summarize("spaces_flush_labyrinth_queue_COLD", &mut flush_cold_samples);
+    println!(
+        "  -> COLD avg transport HTTP / Space cred exchanges       : {:.2} HTTP ({:.2} cred)",
+        flush_cold_http as f64 / spaces_iters as f64,
+        flush_cold_cred as f64 / spaces_iters as f64
+    );
+    summarize("spaces_flush_labyrinth_queue_WARM", &mut flush_samples);
+    println!(
+        "  -> WARM avg transport HTTP / Space cred exchanges       : {:.2} HTTP ({:.2} cred)",
+        flush_http_total as f64 / spaces_iters as f64,
+        flush_cred_total as f64 / spaces_iters as f64
+    );
+    summarize(
+        "spaces_advance_read_state_COLD",
+        &mut read_state_cold_samples,
+    );
+    println!(
+        "  -> COLD avg transport HTTP / Space cred exchanges       : {:.2} HTTP ({:.2} cred)",
+        read_state_cold_http as f64 / spaces_iters as f64,
+        read_state_cold_cred as f64 / spaces_iters as f64
+    );
+    summarize("spaces_advance_read_state_WARM", &mut read_state_samples);
+    println!(
+        "  -> WARM avg transport HTTP / Space cred exchanges       : {:.2} HTTP ({:.2} cred)",
+        read_state_http_total as f64 / spaces_iters as f64,
+        read_state_cred_total as f64 / spaces_iters as f64
+    );
+    summarize("spaces_verify_and_reindex_COLD", &mut reindex_cold_samples);
+    println!(
+        "  -> COLD avg transport HTTP / Space cred exchanges       : {:.2} HTTP ({:.2} cred)",
+        reindex_cold_http as f64 / spaces_iters as f64,
+        reindex_cold_cred as f64 / spaces_iters as f64
+    );
+    summarize("spaces_verify_and_reindex_WARM", &mut reindex_samples);
+    println!(
+        "  -> WARM avg transport HTTP / Space cred exchanges       : {:.2} HTTP ({:.2} cred)",
+        reindex_http_total as f64 / spaces_iters as f64,
+        reindex_cred_total as f64 / spaces_iters as f64
+    );
+
+    println!("\n--- Wire-Protocol Upgrades (WP-1 / WP-2 / WP-3) ---");
+    summarize("wp1_apply_realtime_event_0rtt", &mut wp1_samples);
+    println!(
+        "  -> avg HTTP roundtrips per WP-1 live push               : {:.2} HTTP",
+        wp1_http_total as f64 / wp_iters as f64
+    );
+    summarize("wp2_sync_conversation_include_state", &mut wp2_samples);
+    println!(
+        "  -> avg DS+PDS HTTP calls: {:.2} | getConversationState calls: {}",
+        wp2_ds_http_total as f64 / wp_iters as f64,
+        wp2_get_state_delta
+    );
+    summarize(
+        "wp3_send_message_with_piggybacked_ack",
+        &mut wp3_reply_samples,
+    );
+    println!(
+        "  -> follow-up acknowledge_entries HTTP calls: {:.2} | explicit acknowledgeEntries RPCs: {}",
+        wp3_followup_ack_http as f64 / wp_iters as f64,
+        wp3_explicit_ack_delta
+    );
 }
 
 fn main() {

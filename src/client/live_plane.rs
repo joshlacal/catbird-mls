@@ -65,6 +65,8 @@ const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA
 pub(crate) struct PendingApplicationSend {
     pub(crate) body: Value,
     pub(crate) archive: QueuedLabyrinthArchivePayload,
+    #[serde(skip)]
+    pub(crate) piggybacked_ack: Option<(i64, i64)>,
 }
 
 /// The AEAD/exporter construction of an authenticated metadata snapshot.
@@ -1072,13 +1074,73 @@ impl CatbirdMlsClient {
         Ok(())
     }
 
+    /// Resolve `ADR-009` `blue.catbird.chat.device` records for `target_did`, reusing an in-memory
+    /// or `account_meta` snapshot fetched within the last 60s when `actor_dev_id` is already present.
+    ///
+    /// Used on the 0-RTT live WebSocket push path (`WP-1`) so warm steady-state pushes execute in
+    /// zero PDS/DS HTTP round-trips while refreshing device revocations at least every 60s and
+    /// immediately on any newly enrolled `actor_dev_id` or full `sync()`.
+    pub(crate) fn fresh_or_fetch_authorized_pds_device_keys(
+        &self,
+        target_did: &str,
+        actor_dev_id: &str,
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+        const LIVE_PUSH_PDS_KEYS_TTL_MS: i64 = 60_000;
+        let now_ms = self.hooks.now_ms();
+        if let Ok(guard) = self.cached_pds_device_keys.lock() {
+            if let Some((fetched_at_ms, keys)) = guard.get(target_did) {
+                if now_ms >= *fetched_at_ms
+                    && now_ms.saturating_sub(*fetched_at_ms) < LIVE_PUSH_PDS_KEYS_TTL_MS
+                    && keys.iter().any(|k| k.device_id == actor_dev_id)
+                {
+                    return Ok(keys.clone());
+                }
+            }
+        }
+        let cache_key = format!("authorized_device_keys:{target_did}");
+        let meta_row: Option<(String, i64)> = self.db.read_tx(|tx| {
+            use rusqlite::OptionalExtension as _;
+            tx.conn()
+                .prepare_cached(
+                    "SELECT value_text, updated_at_ms FROM account_meta WHERE key = ?1;",
+                )
+                .and_then(|mut s| {
+                    s.query_row(rusqlite::params![&cache_key], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                })
+                .map_err(|e| map_rusqlite_err("read cached pds device keys", &e))
+        })?;
+        if let Some((encoded, updated_at_ms)) = meta_row {
+            if now_ms >= updated_at_ms
+                && now_ms.saturating_sub(updated_at_ms) < LIVE_PUSH_PDS_KEYS_TTL_MS
+            {
+                if let Ok(keys) = serde_json::from_str::<Vec<AuthorizedPeerDeviceKey>>(&encoded) {
+                    if keys.iter().any(|k| k.device_id == actor_dev_id) {
+                        if let Ok(mut guard) = self.cached_pds_device_keys.lock() {
+                            guard.insert(target_did.to_string(), (updated_at_ms, keys.clone()));
+                        }
+                        return Ok(keys);
+                    }
+                }
+            }
+        }
+        self.fetch_and_cache_authorized_pds_device_keys(target_did)
+    }
+
     pub(crate) fn fetch_and_cache_authorized_pds_device_keys_checked(
         &self,
         target_did: &str,
         require_repo_proof: bool,
     ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
         let cache_key = format!("authorized_device_keys:{target_did}");
-        let invalidate = || self.db.write_tx(|tx| tx.delete_account_meta(&cache_key));
+        let invalidate = || {
+            if let Ok(mut guard) = self.cached_pds_device_keys.lock() {
+                guard.remove(target_did);
+            }
+            self.db.write_tx(|tx| tx.delete_account_meta(&cache_key))
+        };
         let resolved = match self.resolve_did_document(target_did) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -1316,6 +1378,9 @@ impl CatbirdMlsClient {
         if !unchanged {
             self.db
                 .write_tx(|tx| tx.put_account_meta(&cache_key, &encoded, now_ms))?;
+        }
+        if let Ok(mut guard) = self.cached_pds_device_keys.lock() {
+            guard.insert(target_did.to_string(), (now_ms, authorized.clone()));
         }
         Ok(authorized)
     }
@@ -4497,9 +4562,45 @@ impl CatbirdMlsClient {
             .map_err(|error| (error, false))?;
             let operation = prepared.operation;
             let url = format!("{}{}", self.ds_base(), prepared.path);
-            let response = self
-                .post_json_raw(&url, prepared.body.unwrap_or_default())
+            let base_body = prepared.body.unwrap_or_default();
+            let (wire_body, attached_ack) =
+                if let Some((ack_seq, ack_gen)) = pending.piggybacked_ack {
+                    let ack_val = chat_wire::build_piggybacked_entry_ack_value(
+                        &canonical_convo_id,
+                        ack_gen,
+                        &canonical_dev_id,
+                        auth_generation,
+                        ack_seq,
+                        signer,
+                        &self.hooks.now_rfc3339_millis(),
+                    )
+                    .map_err(|error| (error, false))?;
+                    match serde_json::from_slice::<Value>(&base_body) {
+                        Ok(Value::Object(mut obj)) => {
+                            obj.insert("acknowledge".to_owned(), ack_val);
+                            match serde_json::to_vec(&Value::Object(obj)) {
+                                Ok(bytes) => (bytes, true),
+                                Err(_) => (base_body.clone(), false),
+                            }
+                        }
+                        _ => (base_body.clone(), false),
+                    }
+                } else {
+                    (base_body.clone(), false)
+                };
+            let mut response = self
+                .post_json_raw(&url, wire_body)
                 .map_err(|error| (error, false))?;
+            // Graceful fallback if talking to an older strict server that rejects unknown field `acknowledge`.
+            if attached_ack
+                && response.status == 400
+                && std::str::from_utf8(&response.body)
+                    .is_ok_and(|s| s.contains("acknowledge") && s.contains("unknown field"))
+            {
+                response = self
+                    .post_json_raw(&url, base_body)
+                    .map_err(|error| (error, false))?;
+            }
             if response.status >= 400 {
                 let terminal = is_terminal_rejection(&response);
                 return Err((
@@ -4600,12 +4701,17 @@ impl CatbirdMlsClient {
             .pointer("/entry/entryId")
             .and_then(|v| v.as_str())
             .unwrap_or(&canonical_msg_id);
-        let (final_row, needs_gap_sync) = self.finish_application_send(
+        let acknowledged_seq = resp_val
+            .get("acknowledgedSeq")
+            .and_then(Value::as_i64)
+            .filter(|s| *s >= 1);
+        let (final_row, needs_gap_sync) = self.finish_application_send_with_ack(
             pending,
             receipt_val,
             expected_entry_id,
             None,
             send_retry,
+            acknowledged_seq,
         )?;
 
         if needs_gap_sync {
@@ -4691,8 +4797,14 @@ impl CatbirdMlsClient {
                             MLSError::InvalidState("device signer not initialized".to_string())
                         })?;
                 let signer = self.parse_or_cache_enrolled_signer(&signer_json)?;
-                let pending: PendingApplicationSend = serde_json::from_str(&raw)
+                let mut pending: PendingApplicationSend = serde_json::from_str(&raw)
                     .map_err(|e| MLSError::Internal(format!("parse pending send: {e}")))?;
+                pending.piggybacked_ack = Self::compute_clamped_ack_watermark_conn(
+                    tx.conn(),
+                    &self.normalized_did,
+                    &canonical_convo_id,
+                    None,
+                )?;
                 if pending.archive.conversation_id != canonical_convo_id
                     || pending.archive.plaintext_json != display_json
                     || pending.archive.sender_device_id != canonical_dev_id
@@ -4907,6 +5019,12 @@ impl CatbirdMlsClient {
                     original_sender_attestation_json: Some(original_sender_attestation_json),
                     created_at_ms: now_ms,
                 },
+                piggybacked_ack: Self::compute_clamped_ack_watermark_conn(
+                    tx.conn(),
+                    &self.normalized_did,
+                    &canonical_convo_id,
+                    None,
+                )?,
             };
             let payload = serde_json::to_string(&pending)
                 .map_err(|e| MLSError::Internal(format!("serialize pending send: {e}")))?;
@@ -4923,9 +5041,29 @@ impl CatbirdMlsClient {
         ordered_seq: Option<i64>,
         send_retry: bool,
     ) -> Result<(MessageRow, bool), MLSError> {
+        self.finish_application_send_with_ack(
+            pending,
+            receipt,
+            entry_id,
+            ordered_seq,
+            send_retry,
+            None,
+        )
+    }
+
+    pub(crate) fn finish_application_send_with_ack(
+        &self,
+        pending: PendingApplicationSend,
+        receipt: &Value,
+        entry_id: &str,
+        ordered_seq: Option<i64>,
+        send_retry: bool,
+        acknowledged_seq: Option<i64>,
+    ) -> Result<(MessageRow, bool), MLSError> {
         let send_counter = pending.body["sendCounter"]
             .as_u64()
             .ok_or_else(|| MLSError::Internal("pending send missing valid sendCounter".into()))?;
+        let piggybacked_ack_max = pending.piggybacked_ack.map(|(seq, _)| seq).unwrap_or(0);
         let mut queued = pending.archive;
         let group_id = hex::decode(&queued.group_id_hex)
             .map_err(|e| MLSError::Internal(format!("pending send group_id: {e}")))?;
@@ -5050,6 +5188,7 @@ impl CatbirdMlsClient {
             }
             let mut gap = false;
             if let Some(mut c) = tx.get_conversation(&queued.conversation_id)? {
+                let prior_durable_seq = c.last_seq;
                 if ordered_seq.is_some() || seq == c.last_seq.saturating_add(1) {
                     c.last_seq = c.last_seq.max(seq);
                 } else if seq > c.last_seq.saturating_add(1) {
@@ -5057,6 +5196,20 @@ impl CatbirdMlsClient {
                 }
                 c.updated_at_ms = self.hooks.now_ms();
                 tx.upsert_conversation(&c)?;
+                if let Some(ack_seq) = acknowledged_seq {
+                    let clamped_ack = ack_seq.min(piggybacked_ack_max).min(prior_durable_seq);
+                    if clamped_ack >= 1 {
+                        tx.conn()
+                            .prepare_cached(
+                                "UPDATE conversations SET acked_seq = MAX(acked_seq, ?1) \
+                                 WHERE conversation_id = ?2;",
+                            )
+                            .and_then(|mut s| {
+                                s.execute(rusqlite::params![clamped_ack, &queued.conversation_id])
+                            })
+                            .map_err(|e| map_rusqlite_err("update piggybacked acked_seq", &e))?;
+                    }
+                }
             }
             if !suppressed
                 && !(send_retry
@@ -5544,10 +5697,25 @@ impl CatbirdMlsClient {
         canonical_dev_id: &str,
         signer: &SignatureKeyPair,
     ) -> Result<bool, MLSError> {
+        self.complete_participant_removals_with_state(
+            conversation_id,
+            canonical_dev_id,
+            signer,
+            None,
+        )
+    }
+
+    pub(crate) fn complete_participant_removals_with_state(
+        &self,
+        conversation_id: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        prefetched_state: Option<&Value>,
+    ) -> Result<bool, MLSError> {
         let intents: Vec<(String, String)> = self.db.read_tx(|tx| {
             let mut stmt = tx
                 .conn()
-                .prepare(
+                .prepare_cached(
                     "SELECT op_key, json_extract(payload_json, '$.target_did') FROM pending_ops \
                      WHERE op_kind = ?1 AND json_extract(payload_json, '$.conversation_id') = ?2 \
                      ORDER BY op_key",
@@ -5578,7 +5746,7 @@ impl CatbirdMlsClient {
             return Ok(false);
         }
         let (_, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
-        let mut state: Option<Value> = None;
+        let mut state: Option<Value> = prefetched_state.cloned();
         let mut gap = false;
         for (op_key, target_did) in intents {
             // Wait while the leaf-removal Commit is in flight; forget a rejected one.

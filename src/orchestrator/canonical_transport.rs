@@ -4175,6 +4175,8 @@ pub(crate) fn get_entries(
         actor_device_id: auth.device_id.clone(),
         conversation_id: conversation_id.to_owned(),
         after_seq,
+        deletions_after: None,
+        include_state: None,
         limit,
     };
     // Pinned spelling and order of the pre-Petrel query string.

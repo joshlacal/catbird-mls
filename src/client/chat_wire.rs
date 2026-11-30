@@ -51,6 +51,30 @@ pub fn json_bytes(v: &Value) -> Result<Vec<u8>, MLSError> {
         .map_err(|e| MLSError::invalid_input(format!("invalid base64 bytes: {e}")))
 }
 
+/// Positive evidence for last-device retirement. Partial pages, absent devices, and
+/// unrecognized statuses leave the account's group memberships intact.
+pub fn is_only_active_device(inventory: &Value, device_id: &str) -> bool {
+    if inventory["hasMore"].as_bool() != Some(false) || !inventory["nextPageCursor"].is_null() {
+        return false;
+    }
+    let Some(items) = inventory["items"].as_array() else {
+        return false;
+    };
+    let mut found = false;
+    for item in items {
+        let device = &item["device"];
+        let Some(id) = device["deviceId"].as_str().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        match (id == device_id, device["status"].as_str()) {
+            (true, Some("active")) if !found => found = true,
+            (false, Some("revoked")) => {}
+            _ => return false,
+        }
+    }
+    found
+}
+
 /// The active `getOwnDevices` item for `device_id` under `signature_public_key`. After a lost
 /// `enrollDevice` response (`DeviceAlreadyExists` on retry) it is the only proof that `mls-ds`
 /// holds this signer; without it enrollment fails closed (a new key needs a new device ID).
@@ -1707,9 +1731,9 @@ pub fn build_acknowledge_entries_request(
     )
 }
 
-/// Build a signed `POST /xrpc/blue.catbird.chat.acknowledgeEntries` JSON body (`I14`)
+/// Build a signed `piggybackedEntryAck` / `acknowledgeEntries` JSON value (`I14`, `WP-3`)
 /// using a caller-supplied RFC 3339 millisecond timestamp (`signed_at`).
-pub fn build_acknowledge_entries_request_at(
+pub fn build_piggybacked_entry_ack_value(
     conversation_id: &str,
     generation: i64,
     actor_device_id: &str,
@@ -1717,7 +1741,7 @@ pub fn build_acknowledge_entries_request_at(
     up_to_seq: i64,
     signer: &SignatureKeyPair,
     signed_at: &str,
-) -> Result<Vec<u8>, MLSError> {
+) -> Result<Value, MLSError> {
     let key_id = derive_key_id(signer.public());
     let payload = AckTranscriptPayload {
         key_id: &key_id,
@@ -1736,7 +1760,7 @@ pub fn build_acknowledge_entries_request_at(
     let sig = signer
         .sign(&transcript)
         .map_err(|e| MLSError::Cryptography(format!("sign acknowledgeEntries failed: {e:?}")))?;
-    serde_json::to_vec(&json!({
+    Ok(json!({
         "conversationId": conversation_id,
         "generation": generation,
         "actorDeviceId": actor_device_id,
@@ -1746,7 +1770,30 @@ pub fn build_acknowledge_entries_request_at(
         "signedAt": signed_at,
         "signature": { "$bytes": STANDARD.encode(&sig) }
     }))
-    .map_err(|e| MLSError::Internal(format!("serialize acknowledgeEntries JSON: {e}")))
+}
+
+/// Build a signed `POST /xrpc/blue.catbird.chat.acknowledgeEntries` JSON body (`I14`)
+/// using a caller-supplied RFC 3339 millisecond timestamp (`signed_at`).
+pub fn build_acknowledge_entries_request_at(
+    conversation_id: &str,
+    generation: i64,
+    actor_device_id: &str,
+    auth_generation: i64,
+    up_to_seq: i64,
+    signer: &SignatureKeyPair,
+    signed_at: &str,
+) -> Result<Vec<u8>, MLSError> {
+    let val = build_piggybacked_entry_ack_value(
+        conversation_id,
+        generation,
+        actor_device_id,
+        auth_generation,
+        up_to_seq,
+        signer,
+        signed_at,
+    )?;
+    serde_json::to_vec(&val)
+        .map_err(|e| MLSError::Internal(format!("serialize acknowledgeEntries JSON: {e}")))
 }
 
 /// Build `com.atproto.repo.putRecord` JSON body for `blue.catbird.chat.device/{device_id}` (`ADR-009`, `I4`).
@@ -2595,6 +2642,106 @@ pub struct StoredArchivedReceipt {
     pub generation: u64,
     pub original_sender_attestation:
         Option<crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope>,
+}
+
+/// Verify that an archived message can replace this particular pruned-message placeholder.
+#[cfg(feature = "labyrinth")]
+pub fn unavailable_placeholder_matches_restore_copy(
+    conversation_id: &str,
+    placeholder: &crate::storage::MessageRow,
+    unavailable: &UnavailableEntryEvidence,
+    row: &crate::storage::MessageRow,
+    receipt: &StoredArchivedReceipt,
+) -> Result<bool, MLSError> {
+    let Some(seq) = u64::try_from(unavailable.seq).ok() else {
+        return Ok(false);
+    };
+    let Some(epoch) = u64::try_from(unavailable.epoch).ok() else {
+        return Ok(false);
+    };
+    let Some(generation) = u64::try_from(unavailable.generation).ok() else {
+        return Ok(false);
+    };
+    if unavailable.version != 1
+        || unavailable.reason != PAYLOAD_PRUNED_REASON
+        || unavailable.conversation_id != conversation_id
+        || unavailable.message_id != unavailable.entry_id
+        || unavailable.entry_id != receipt.entry_id
+        || seq != receipt.seq
+        || epoch != receipt.epoch
+        || generation != receipt.generation
+        || row.conversation_id != conversation_id
+        || row.group_id != receipt.group_id
+        || row.seq != unavailable.seq
+        || row.epoch != unavailable.epoch
+        || row.sender_did != unavailable.sender_did
+        || row.sender_device_id != unavailable.sender_device_id
+        || receipt.conversation_id != conversation_id
+        || receipt.sender_device_did_url
+            != format!(
+                "{}#{}",
+                unavailable.sender_did, unavailable.sender_device_id
+            )
+        || unavailable.placeholder_row(&receipt.group_id, placeholder.is_own)? != *placeholder
+    {
+        return Ok(false);
+    }
+
+    let wire = &unavailable.receipt;
+    if wire.get("sequencerDid").and_then(serde_json::Value::as_str)
+        != Some(receipt.sequencer_did.as_str())
+        || wire
+            .get("conversationId")
+            .and_then(serde_json::Value::as_str)
+            != Some(receipt.conversation_id.as_str())
+        || wire.get("generation").and_then(serde_json::Value::as_u64) != Some(receipt.generation)
+        || json_bytes(
+            wire.get("groupId").ok_or_else(|| {
+                MLSError::Cryptography("unavailable receipt missing groupId".into())
+            })?,
+        )? != receipt.group_id
+        || wire.get("epoch").and_then(serde_json::Value::as_u64) != Some(receipt.epoch)
+        || wire.get("seq").and_then(serde_json::Value::as_u64) != Some(receipt.seq)
+        || wire.get("entryId").and_then(serde_json::Value::as_str)
+            != Some(receipt.entry_id.as_str())
+        || wire.get("senderDid").and_then(serde_json::Value::as_str)
+            != Some(unavailable.sender_did.as_str())
+        || wire
+            .get("senderDeviceId")
+            .and_then(serde_json::Value::as_str)
+            != Some(unavailable.sender_device_id.as_str())
+        || json_bytes(wire.get("archiveCommitment").ok_or_else(|| {
+            MLSError::Cryptography("unavailable receipt missing archiveCommitment".into())
+        })?)?
+            != receipt.archive_commitment
+        || wire.get("issuedAtMs").and_then(serde_json::Value::as_i64) != Some(receipt.issued_at_ms)
+        || wire.get("kid").and_then(serde_json::Value::as_str) != Some(receipt.key_id.as_str())
+        || json_bytes(wire.get("signature").ok_or_else(|| {
+            MLSError::Cryptography("unavailable receipt missing signature".into())
+        })?)?
+            != receipt.signature
+    {
+        return Ok(false);
+    }
+
+    let commitment: [u8; 32] = receipt
+        .archive_commitment
+        .as_slice()
+        .try_into()
+        .map_err(|_| MLSError::Cryptography("archive commitment must be 32 bytes".into()))?;
+    let attestation = receipt
+        .original_sender_attestation
+        .as_ref()
+        .ok_or_else(|| {
+            MLSError::Cryptography("archive copy missing original sender attestation".into())
+        })?;
+    if attestation.sender_did != row.sender_did
+        || attestation.sender_device_id != row.sender_device_id
+    {
+        return Ok(false);
+    }
+    attestation.verify(conversation_id, &row.message_id, &commitment)?;
+    Ok(true)
 }
 
 impl StoredArchivedReceipt {
@@ -3493,6 +3640,22 @@ pub fn build_space_apply_writes_for_queue_payload(
 mod tests {
     use super::*;
 
+    #[test]
+    fn last_device_requires_a_complete_positive_inventory() {
+        let sole =
+            json!({"items":[{"device":{"deviceId":"this","status":"active"}}], "hasMore":false});
+        assert!(super::is_only_active_device(&sole, "this"));
+        for inventory in [
+            json!(null),
+            json!({"items":[], "hasMore":false}),
+            json!({"items":sole["items"], "hasMore":true}),
+            json!({"items":sole["items"], "hasMore":false, "nextPageCursor":"more"}),
+            json!({"items":[sole["items"][0], {"device":{"deviceId":"other","status":"pending_approval"}}], "hasMore":false}),
+        ] {
+            assert!(!super::is_only_active_device(&inventory, "this"));
+        }
+    }
+
     /// A device record as the reference PDS returns it: key bytes in unpadded base64.
     #[test]
     fn device_records_from_the_reference_pds_are_accepted() {
@@ -3953,12 +4116,8 @@ mod tests {
         let mut malformed: Value = serde_json::from_slice(&bytes).unwrap();
         malformed["historyBackup"] = json!("not-a-bool");
         assert_eq!(
-            attested_history_backup(
-                &serde_json::to_vec(&malformed).unwrap(),
-                CONVERSATION,
-                2
-            )
-            .unwrap(),
+            attested_history_backup(&serde_json::to_vec(&malformed).unwrap(), CONVERSATION, 2)
+                .unwrap(),
             Some(false)
         );
         let leaf_dids = [alice.to_owned()];

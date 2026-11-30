@@ -641,10 +641,15 @@ pub(crate) mod native_client {
             Arc<Mutex<std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>>>,
         /// Cached deserialized `enrolled_signer_json -> Arc<SignatureKeyPair>`.
         cached_enrolled_signer: Arc<Mutex<Option<(String, Arc<SignatureKeyPair>)>>>,
+        /// Short-TTL (`60s`) in-memory cache of verified `I4` PDS device keys `(fetched_at_ms, keys)`.
+        pub(crate) cached_pds_device_keys:
+            Arc<Mutex<std::collections::HashMap<String, (i64, Vec<AuthorizedPeerDeviceKey>)>>>,
         outbox_flush_lock: Mutex<()>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
         pending_otc_initiator: Mutex<Option<(String, labyrinth::otc::Initiator, u32, [u8; 32])>>,
+        #[cfg(feature = "labyrinth")]
+        pub(super) space_auth_cache: Arc<NativeSpaceAuthCache>,
         wipe_report: PreCutoverWipeReport,
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         offline_archive_for_test: bool,
@@ -761,11 +766,17 @@ pub(crate) mod native_client {
             let cached_groups = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_group_rosters = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_enrolled_signer = Arc::new(Mutex::new(None));
+            let cached_pds_device_keys = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            #[cfg(feature = "labyrinth")]
+            let space_auth_cache = Arc::new(NativeSpaceAuthCache::default());
             {
                 let titles_ref = Arc::clone(&cached_group_titles);
                 let groups_ref = Arc::clone(&cached_groups);
                 let rosters_ref = Arc::clone(&cached_group_rosters);
                 let signer_ref = Arc::clone(&cached_enrolled_signer);
+                let pds_keys_ref = Arc::clone(&cached_pds_device_keys);
+                #[cfg(feature = "labyrinth")]
+                let space_auth_ref = Arc::clone(&space_auth_cache);
                 db.register_cache_eviction_hook(Arc::new(move || {
                     if let Ok(mut guard) = titles_ref.lock() {
                         guard.clear();
@@ -779,6 +790,11 @@ pub(crate) mod native_client {
                     if let Ok(mut guard) = signer_ref.lock() {
                         *guard = None;
                     }
+                    if let Ok(mut guard) = pds_keys_ref.lock() {
+                        guard.clear();
+                    }
+                    #[cfg(feature = "labyrinth")]
+                    space_auth_ref.clear();
                 }));
             }
 
@@ -832,10 +848,13 @@ pub(crate) mod native_client {
                 cached_groups,
                 cached_group_rosters,
                 cached_enrolled_signer,
+                cached_pds_device_keys,
                 outbox_flush_lock: Mutex::new(()),
                 pending_otc_offer_digits: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
                 pending_otc_initiator: Mutex::new(None),
+                #[cfg(feature = "labyrinth")]
+                space_auth_cache,
                 wipe_report,
                 #[cfg(any(test, feature = "test-utils", feature = "sim"))]
                 offline_archive_for_test,
@@ -945,6 +964,24 @@ pub(crate) mod native_client {
             group_id: &[u8],
             epoch: i64,
         ) -> Result<Option<CachedGroupRoster>, MLSError> {
+            Self::load_cached_group_roster_shared(
+                &self.cached_group_rosters,
+                &self.hooks,
+                tx,
+                group_id,
+                epoch,
+            )
+        }
+
+        pub(crate) fn load_cached_group_roster_shared(
+            cached_group_rosters: &Mutex<
+                std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>,
+            >,
+            hooks: &crate::sim_hooks::SimClientHooks,
+            tx: &crate::storage::SqlReadTx<'_>,
+            group_id: &[u8],
+            epoch: i64,
+        ) -> Result<Option<CachedGroupRoster>, MLSError> {
             let mls_gid = openmls::group::GroupId::from_slice(group_id);
             let gid_key = serde_json::to_vec(&mls_gid)
                 .map_err(|e| MLSError::Internal(format!("serialize group_id key: {e}")))?;
@@ -960,7 +997,7 @@ pub(crate) mod native_client {
             };
 
             let cache_key = (group_id.to_vec(), epoch);
-            if let Ok(guard) = self.cached_group_rosters.lock() {
+            if let Ok(guard) = cached_group_rosters.lock() {
                 if let Some(existing) = guard.get(&cache_key) {
                     if existing.group_state_bytes == state_bytes {
                         return Ok(Some(existing.clone()));
@@ -970,7 +1007,7 @@ pub(crate) mod native_client {
 
             let storage =
                 crate::storage::OpenMlsKvStorage::new(crate::storage::RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
+            let provider = hooks.openmls_provider(storage);
             let Some(group) = MlsGroup::load(provider.storage(), &mls_gid)
                 .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
             else {
@@ -993,7 +1030,7 @@ pub(crate) mod native_client {
                 leaves,
             };
             if group.epoch().as_u64() as i64 == epoch {
-                if let Ok(mut guard) = self.cached_group_rosters.lock() {
+                if let Ok(mut guard) = cached_group_rosters.lock() {
                     guard.insert(cache_key, roster.clone());
                 }
             }
@@ -1436,6 +1473,11 @@ pub(crate) mod native_client {
 
         /// Close `<did_hash>.db`, remove the account's SQLite files, and purge Keychain items.
         pub fn sign_out_and_wipe(&self) -> Result<(), MLSError> {
+            if let Ok(mut guard) = self.cached_pds_device_keys.lock() {
+                guard.clear();
+            }
+            #[cfg(feature = "labyrinth")]
+            self.space_auth_cache.clear();
             let _ = self.transport.disconnect_realtime_stream();
             let _ = self.db.prepare_for_background();
             for suffix in ["", "-wal", "-shm"] {
@@ -2125,6 +2167,137 @@ pub(crate) mod native_client {
                     .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
                 Ok(remaining.unwrap_or(0))
             })
+        }
+
+        /// Compute the clamped `(safe_seq, generation)` watermark eligible for `acknowledgeEntries`
+        /// or WP-3 piggybacked `sendMessage.acknowledge` inside an active SQLite transaction.
+        /// Returns `Ok(None)` when no advancement past `current_acked_seq` is safe.
+        pub(crate) fn compute_clamped_ack_watermark_conn(
+            conn: &rusqlite::Connection,
+            normalized_did: &str,
+            conv_id_db: &str,
+            up_to_seq_cap: Option<i64>,
+        ) -> Result<Option<(i64, i64)>, MLSError> {
+            let row_opt: Option<(i64, i64, i64)> = conn
+                .prepare_cached(
+                    "SELECT last_seq, acked_seq, generation FROM conversations WHERE conversation_id = ?1;",
+                )
+                .and_then(|mut s| {
+                    s.query_row(rusqlite::params![conv_id_db], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .optional()
+                })
+                .map_err(|e| MLSError::Internal(format!("query conversation ack bounds: {e}")))?;
+            let Some((last_seq, current_acked_seq, generation)) = row_opt else {
+                return Ok(None);
+            };
+            let mut safe_seq = match up_to_seq_cap {
+                Some(cap) => cap.min(last_seq),
+                None => last_seq,
+            };
+            if safe_seq < 1 || safe_seq <= current_acked_seq {
+                return Ok(None);
+            }
+
+            // Clamp strictly below any NSE/push entry still awaiting canonical foreground I13 receipt verification.
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT payload_json FROM pending_ops WHERE op_kind = 'native_archive_receipt';",
+                    )
+                    .map_err(|e| MLSError::Internal(format!("prepare pending_ops ack clamp: {e}")))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| MLSError::Internal(format!("query pending_ops ack clamp: {e}")))?;
+                for row in rows {
+                    let raw = row.map_err(|e| {
+                        MLSError::Internal(format!("read pending_ops ack clamp: {e}"))
+                    })?;
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if val["conversation_id"].as_str() == Some(conv_id_db) {
+                            if let Some(p_seq) = val["seq"].as_i64().filter(|s| *s >= 1) {
+                                safe_seq = safe_seq.min(p_seq - 1);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clamp strictly below any un-archived undecryptable entry gap so transient DS retention is preserved.
+            {
+                let prefix = format!("native.undecryptable:{conv_id_db}:");
+                let upper = format!("native.undecryptable:{conv_id_db};");
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT state_key, value_bytes FROM labyrinth_state \
+                         WHERE state_key >= ?1 AND state_key < ?2;",
+                    )
+                    .map_err(|e| {
+                        MLSError::Internal(format!("prepare undecryptable gap ack clamp: {e}"))
+                    })?;
+                let rows = stmt
+                    .query_map(rusqlite::params![prefix, upper], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })
+                    .map_err(|e| {
+                        MLSError::Internal(format!("query undecryptable gap ack clamp: {e}"))
+                    })?;
+                for row in rows {
+                    let (_, bytes) = row.map_err(|e| {
+                        MLSError::Internal(format!("read undecryptable gap ack clamp: {e}"))
+                    })?;
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(gap_seq) = val["seq"].as_i64().filter(|s| *s >= 1) {
+                            safe_seq = safe_seq.min(gap_seq - 1);
+                        }
+                    }
+                }
+            }
+
+            // When an active Labyrinth Space mailbox session is established on this account,
+            // clamp to durable archived watermark (strictly below the lowest unflushed
+            // `labyrinth_queue` item for this conversation).
+            let status_raw: Option<Vec<u8>> = conn
+                .prepare_cached(
+                    "SELECT value_bytes FROM labyrinth_state WHERE state_key = 'status_json';",
+                )
+                .and_then(|mut s| s.query_row([], |r| r.get(0)).optional())
+                .map_err(|e| MLSError::Internal(format!("query labyrinth status_json: {e}")))?;
+            let backup_enabled = status_raw
+                .and_then(|raw| serde_json::from_slice::<LabyrinthBackupStatus>(&raw).ok())
+                .is_some_and(|st| st.backup_enabled);
+            if backup_enabled {
+                let session_key = format!("native.session:{normalized_did}");
+                let has_session: bool = conn
+                    .prepare_cached("SELECT 1 FROM labyrinth_state WHERE state_key = ?1;")
+                    .and_then(|mut s| {
+                        s.query_row(rusqlite::params![&session_key], |_| Ok(true))
+                            .optional()
+                    })
+                    .map_err(|e| {
+                        MLSError::Internal(format!("query labyrinth native.session: {e}"))
+                    })?
+                    .unwrap_or(false);
+                if has_session {
+                    let min_unflushed: Option<i64> = conn
+                        .prepare_cached(
+                            "SELECT MIN(seq) FROM labyrinth_queue WHERE conversation_id = ?1 AND seq >= 1;",
+                        )
+                        .and_then(|mut s| s.query_row(rusqlite::params![conv_id_db], |row| row.get(0)))
+                        .map_err(|e| {
+                            MLSError::Internal(format!("query labyrinth_queue ack clamp: {e}"))
+                        })?;
+                    if let Some(q_seq) = min_unflushed {
+                        safe_seq = safe_seq.min(q_seq - 1);
+                    }
+                }
+            }
+
+            if safe_seq < 1 || safe_seq <= current_acked_seq {
+                return Ok(None);
+            }
+            Ok(Some((safe_seq, generation.max(0))))
         }
 
         /// Commit `acked_seq` locally BEFORE dispatching signed `blue.catbird.chat.acknowledgeEntries` (`I2`, `I6`, `I14`).

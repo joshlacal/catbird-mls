@@ -1268,7 +1268,9 @@ fn deletion_operation_dedupe_is_rechecked_in_the_apply_transaction() {
     };
     client
         .apply_conversation_entries(DEV_A1, &alice_signer, &convo, &mut pass, &mut Vec::new())
-        .expect("replayed accountDeletedEntry must advance sync cursor after quarantining evidence");
+        .expect(
+            "replayed accountDeletedEntry must advance sync cursor after quarantining evidence",
+        );
     let convo_after = client
         .db
         .read_tx(|tx| tx.get_conversation(CONVO_ID))

@@ -604,7 +604,7 @@
           "ref": "#directRequestProfile"
         }
       },
-      "description": "Protocol v1 exact capability profile: suite 0x004D, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures."
+      "description": "Protocol v1 exact capability profile: suite 0x004D, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures. This exact profile, including the empty KeyPackage, LeafNode and GroupContext extension lists, is fixed for protocol versions 1 and 2. A later protocol version may define optional LeafNode extensions in the RFC 9420 private-use range; such leaves appear only in conversations of that version, which the service never returns to a session whose supportedProtocolVersions does not list it. GroupContext extensions, GroupContextExtensions proposals and RequiredCapabilities stay unused. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon."
     },
     "deviceView": {
       "type": "object",
@@ -5065,6 +5065,58 @@
         }
       }
     },
+    "piggybackedEntryAck": {
+      "type": "object",
+      "required": [
+        "conversationId",
+        "generation",
+        "actorDeviceId",
+        "keyId",
+        "authGeneration",
+        "upToSeq",
+        "signedAt",
+        "signature"
+      ],
+      "properties": {
+        "conversationId": {
+          "type": "ref",
+          "ref": "#operationId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "actorDeviceId": {
+          "type": "ref",
+          "ref": "#deviceId"
+        },
+        "keyId": {
+          "type": "ref",
+          "ref": "#keyId"
+        },
+        "authGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "upToSeq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "signedAt": {
+          "type": "ref",
+          "ref": "#canonicalDatetime"
+        },
+        "signature": {
+          "type": "bytes",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      },
+      "description": "Device-signed entry acknowledgment piggybacked onto sendMessage, carrying the exact fields and Ed25519 signature of blue.catbird.chat.acknowledgeEntries."
+    },
     "signedTyping": {
       "type": "object",
       "required": [
@@ -5460,6 +5512,63 @@
           "ref": "#directRequestState"
         }
       }
+    },
+    "conversationStateSnapshot": {
+      "type": "object",
+      "required": [
+        "state",
+        "pendingResetRequests",
+        "pendingLeaveRequests",
+        "accountDeletions"
+      ],
+      "properties": {
+        "state": {
+          "type": "ref",
+          "ref": "#conversationState"
+        },
+        "pendingResetRequests": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#resetRequestView"
+          },
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "pendingLeaveRequests": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#leaveRequestView"
+          },
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "accountDeletions": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#accountDeletedEntry"
+          },
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "pendingLeafRecoveryRequests": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#leafRecoveryView"
+          },
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "deletionsCursor": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "description": "Inline conversation state snapshot matching blue.catbird.chat.getConversationState output, returned by getEntries when includeState is true."
     },
     "conversationRemovalTombstone": {
       "type": "object",
@@ -6251,6 +6360,49 @@
         "receivedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "actorWrite": {
+          "type": "ref",
+          "ref": "#accountDeletionActorWrite",
+          "description": "Optional. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon. The deleting device's own signed deleteAccountData request, copied verbatim. It sits beside sequencerAuthority, whose transcript does not cover it."
+        },
+        "keyProof": {
+          "type": "bytes",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "Optional; present only together with actorWrite. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon. A CARv1 repository proof in the com.atproto.sync.getRecord shape: the signed repository commit of deletedDid, the MST path, and the record block for blue.catbird.chat.device/{actorDeviceId}, where actorDeviceId comes from actorWrite.writeBody. It verifies under the #atproto key of deletedDid's DID document, so a reader can check the signing device's key after deletedDid's repository is gone. It is captured before the repository is deleted and copied verbatim into every copy of the entry."
+        },
+        "revocationProof": {
+          "type": "bytes",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "Optional, and valid only with actorWrite. Private Catbird surface (blue.catbird.*). CARv1 inclusion proof under deletedDid's #atproto key for the create-only record blue.catbird.chat.deviceRevocation/{actorDeviceId}. Both the actor and target must equal the actorDeviceId in the signed deletion request. The device signature must verify and reason must equal 'deleteAccountData:' followed by the lowercase hexadecimal operationId. The record's createdAt may equal or precede actorWrite.signedAt. A retry of the same operation can refresh the request signature while preserving its original repository record. A later createdAt or a different operationId invalidates the proof."
+        }
+      }
+    },
+    "accountDeletionActorWrite": {
+      "type": "object",
+      "description": "Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon. The signed request with which a device of deletedDid called blue.catbird.labyrinth.deleteAccountData. writeBody is the exact labyrinthWriteBody JSON bytes the device sent, {operationId, actorDeviceId, endpointNsid, payloadSha256, signedAt}, never re-encoded. payloadBytes is the exact HTTP JSON body whose SHA-256 equals writeBody.payloadSha256; readers parse it as an empty object and do not trust only the hash. signature is the device's 64-byte Ed25519 signature over UTF8(CATBIRD-LABYRINTH-WRITE\\0) followed by writeBody. endpointNsid is blue.catbird.labyrinth.deleteAccountData, actorDeviceId names the signing device of deletedDid, and signedAt is the device-signed deletion instant. Every direct, relayed and mirrored copy of the entry carries the same bytes. Historical entries without payloadBytes decode but do not meet the client deletion-proof gate.",
+      "required": [
+        "writeBody",
+        "signature"
+      ],
+      "properties": {
+        "writeBody": {
+          "type": "bytes",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "signature": {
+          "type": "bytes",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "payloadBytes": {
+          "type": "bytes",
+          "minLength": 2,
+          "maxLength": 1024,
+          "description": "Optional for historical decoding; required for client enforcement. Exact signed deleteAccountData HTTP request body bytes, copied before account data is removed. The reader verifies SHA-256 against writeBody.payloadSha256 and requires the parsed JSON object to have no members."
         }
       }
     },
@@ -6328,6 +6480,14 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991
+        },
+        "entry": {
+          "type": "ref",
+          "ref": "#applicationEntry"
+        },
+        "sequencerReceipt": {
+          "type": "ref",
+          "ref": "#sequencerReceipt"
         }
       }
     },
