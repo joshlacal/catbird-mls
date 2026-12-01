@@ -137,6 +137,31 @@ fn repo_scope_granted(granted_scopes: &[String], required: &str) -> bool {
     })
 }
 
+/// The `action` set a `space:` grant holds when it states none (upstream
+/// `SPACE_DEFAULT_ACTIONS`).
+const SPACE_DEFAULT_ACTIONS: &[&str] = &["read", "create", "update", "delete"];
+
+/// `application/x-www-form-urlencoded` value decoding. `None` on a malformed
+/// escape or non-UTF-8 result.
+fn decode_scope_value(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 fn scope_granted(granted_scopes: &[String], required: &str, account_did: &str) -> bool {
     if required.starts_with("repo:") {
         return repo_scope_granted(granted_scopes, required);
@@ -161,13 +186,32 @@ fn scope_granted(granted_scopes: &[String], required: &str, account_did: &str) -
         if granted_family != family {
             return false;
         }
+        let mut decoded = Vec::new();
+        for pair in query.split('&') {
+            let Some((key, raw)) = pair.split_once('=') else {
+                return false;
+            };
+            // Authorization servers return grants in canonical form, which
+            // form-encodes values (`authority=did%3Aplc%3A…`).
+            let Some(value) = decode_scope_value(raw) else {
+                return false;
+            };
+            decoded.push((key, value));
+        }
+        // Canonical form also omits a parameter equal to its default, so a
+        // stated `action=read&action=create&action=update&action=delete`
+        // comes back with no `action` at all. Retired grants still fail: they
+        // name no collections.
+        if !decoded.iter().any(|(key, _)| *key == "action") {
+            for action in SPACE_DEFAULT_ACTIONS {
+                decoded.push(("action", (*action).to_string()));
+            }
+        }
         let mut params = Vec::new();
         let mut authority = None;
         let mut skey = None;
-        for pair in query.split('&') {
-            let Some((key, value)) = pair.split_once('=') else {
-                return false;
-            };
+        for (key, value) in &decoded {
+            let (key, value) = (*key, value.as_str());
             if value.is_empty() {
                 return false;
             }
@@ -332,6 +376,43 @@ mod tests {
                 .iter()
                 .any(|required| scope_granted(&[legacy.into()], required, did)));
         }
+
+        // A server's canonical grant: `self` resolved to the form-encoded DID
+        // and the default `action` set omitted (Swan / upstream `format`).
+        let mailbox = REQUIRED_LABYRINTH_OAUTH_SCOPES[5];
+        let (family, query) = mailbox.split_once('?').unwrap();
+        let canonical = format!(
+            "{family}?authority=did%3Aplc%3Ascopeuser&{}",
+            query
+                .split('&')
+                .filter(|pair| !pair.starts_with("action="))
+                .collect::<Vec<_>>()
+                .join("&")
+        );
+        assert!(scope_granted(&[canonical.clone()], mailbox, did));
+        let other_account = canonical.replace("scopeuser", "someoneelse");
+        assert!(!scope_granted(&[other_account], mailbox, did));
+        assert!(!scope_granted(
+            &[canonical.replace("did%3A", "did%3")],
+            mailbox,
+            did
+        ));
+        let eligibility = evaluate_spaces_eligibility(&SpacesEligibilityInput {
+            account_did: did.into(),
+            pds_endpoint: "https://pds.example".into(),
+            pds_supports_spaces: true,
+            granted_oauth_scopes: REQUIRED_LABYRINTH_OAUTH_SCOPES
+                .iter()
+                .map(|s| {
+                    if *s == mailbox {
+                        canonical.clone()
+                    } else {
+                        (*s).into()
+                    }
+                })
+                .collect(),
+        });
+        assert!(eligibility.eligible, "{}", eligibility.user_message);
 
         // Verify repo scope rules & subsumption (`Y-6` / `D-12`):
         // `mailboxKeys` requires full CRUD (`putRecord` updates on epoch rotation),
