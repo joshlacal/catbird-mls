@@ -31,30 +31,30 @@ FIXTURE_SOURCES = (
         Path("mls-ds/server/tests/fixtures/mls_chat_control_fingerprint_source.json"),
         Path("src/orchestrator/generated/mls_chat_control_fingerprint_source.json"),
         13,
-        "f33406a5d99dba3b604da108c4df2e53d70531b9fa0be14b21e2db94ba07b311",
+        "5b143dda9bf9ee5e46820312f63da2afa453b5676ab8dc4118f511778c5d4bea",
     ),
     (
         Path("mls-ds/server/tests/fixtures/mls_chat_contract_vectors.json"),
         Path("src/orchestrator/generated/mls_chat_contract_vectors.json"),
         14,
-        "4bfaf0966facdf574fa0411fa245f06288de2badac5ffeb8ec2b076ba7b58d4e",
+        "2e536b60ca3311e286c49e65d896fede9550ca2f97c14c95fd5698c74b094e47",
     ),
     (
         Path("mls-ds/server/tests/fixtures/mls_chat_signing_domain_vectors.json"),
         Path("src/orchestrator/generated/mls_chat_signing_domain_vectors.json"),
         11,
-        "ed6ae218b707ab8199f5104365c0b04e12b7db114313a955cb080ee324a23bdb",
+        "1e5d54fcaa1dea4b3fb578884bf2fafe0d6aa97c92faef908fca5df94ea04729",
     ),
 )
 ARTIFACT_RELATIVE = Path("src/orchestrator/generated/blue.catbird.chat.defs.json")
 GENERATOR_NAME = "scripts/generate_chat_schema.py"
 GENERATOR_VERSION = 9
 PROVENANCE_KEY = "_catbird_mls_provenance"
-CANONICAL_SOURCE_REVISION = "517014dc51bab44dc5e6db959269205ca1bf8612"
-CANONICAL_SOURCE_TREE = "78226279e0b0bafba4af1253cd3fc6377be873a6"
-CANONICAL_SOURCE_SHA256 = "fa061b47c7591e9b2c36748e30000a995855382bc63e9c2f22e3ac5a0b9fd2c0"
-SERVER_SOURCE_REVISION = "fbe1e23f482486cb89d47feafc9e973d5f85b87d"
-SERVER_SOURCE_TREE = "ff65049e163afa04b3cc990e1cd2c675c939f2ca"
+CANONICAL_SOURCE_REVISION = "e1e2368f99d160113d915e387a86efbca26e31cf"
+CANONICAL_SOURCE_TREE = "77a5dc728c00b5cced1999923538aec238bddccd"
+CANONICAL_SOURCE_SHA256 = "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927"
+SERVER_SOURCE_REVISION = "f9440e0c9cab382102eda7860651a5885775a3f5"
+SERVER_SOURCE_TREE = "efa80a59603c5bc47e7fb237eb8bed3585a81ca2"
 SERVER_VECTOR_SET = "signed-mutation"
 SERVER_VECTOR_SET_COUNT = 25
 
