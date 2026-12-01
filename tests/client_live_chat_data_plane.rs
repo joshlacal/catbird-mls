@@ -207,6 +207,9 @@ struct MockDsState {
     account_deletions: BTreeMap<String, Vec<Value>>,
     // Persistent authenticated state denials: (session DID, conversation) -> (status, code).
     conversation_state_errors: BTreeMap<(String, String), (u16, String)>,
+    // Verify this account's signed entry requests, denying access to the indicated room.
+    restricted_entry_reader: Option<(String, String)>,
+    before_next_entry_read: Option<Arc<dyn Fn() + Send + Sync>>,
     // Every request as (session account, URL, body), for exact-replay and no-network checks.
     http_log: Vec<(String, String, Vec<u8>)>,
     // One-shot XRPC refusals: (route suffix, status, error code, `Retry-After`).
@@ -342,6 +345,8 @@ impl SharedMockDs {
                 creates: BTreeMap::new(),
                 account_deletions: BTreeMap::new(),
                 conversation_state_errors: BTreeMap::new(),
+                restricted_entry_reader: None,
+                before_next_entry_read: None,
                 http_log: Vec::new(),
                 hosted_erasure_reply: None,
                 xrpc_failures: Vec::new(),
@@ -646,6 +651,12 @@ impl SharedMockDs {
             req.body.clone().unwrap_or_default(),
         ));
         let url = req.url.as_str();
+        if url.contains("/xrpc/blue.catbird.chat.getEntries?") {
+            let before = self.inner.lock().unwrap().before_next_entry_read.take();
+            if let Some(before) = before {
+                before();
+            }
+        }
         let q = query_map(url);
         let body_json: Value = req
             .body
@@ -2448,7 +2459,7 @@ impl SharedMockDs {
             };
             return ok_json(json!({
                 "conversations": page,
-                "inventorySessionId": "mock-inventory-session",
+                "inventorySessionId": format!("mock-inventory-{}", list.len()),
                 "hasMore": next_cursor.is_some(),
                 "nextPageCursor": next_cursor,
             }));
@@ -2572,6 +2583,31 @@ impl SharedMockDs {
                 return Err(MLSError::Internal("entries response unavailable".into()));
             }
             let cid = q.get("conversationId").cloned().unwrap_or_default();
+            if let Some((_, denied_cid)) = g
+                .restricted_entry_reader
+                .as_ref()
+                .filter(|(did, _)| did == account)
+            {
+                let (claim, _) = device_signed_claim(
+                    &g,
+                    account,
+                    &req,
+                    chat_wire::CHAT_READ_HEADER,
+                    "deviceId",
+                    b"CATBIRD-CHAT-READ\0",
+                )
+                .expect("scoped entry read verifies with the enrolled device key");
+                assert_eq!(claim["did"], account);
+                assert_eq!(
+                    claim["deviceId"].as_str(),
+                    q.get("actorDeviceId").map(String::as_str)
+                );
+                assert_eq!(claim["nsid"], "blue.catbird.chat.getEntries");
+                assert_eq!(claim["query"], url.split_once('?').unwrap().1);
+                if denied_cid == &cid {
+                    return xrpc_error(403, "NotEntitled", "device may not read this room");
+                }
+            }
             synthesize_missing_control_receipts(&mut g, &cid);
             let after: i64 = q.get("afterSeq").and_then(|s| s.parse().ok()).unwrap_or(0);
             let device = q.get("actorDeviceId");
@@ -6298,7 +6334,6 @@ fn staged_creation_fingerprint(
         .unwrap()
 }
 
-#[cfg(feature = "sim")]
 fn adopted_epoch_authenticator(client: &CatbirdMlsClient, conversation_id: &str) -> Vec<u8> {
     use catbird_mls::storage::{OpenMlsKvProvider, OpenMlsKvStorage, RusqliteKvBackend};
 
@@ -9988,6 +10023,310 @@ fn sync_paginates_conversation_inventory_past_the_server_page_limit() {
     assert_eq!(pages.len(), 2);
     assert!(!pages[0].contains("pageCursor="));
     assert!(pages[1].contains("pageCursor=100"));
+}
+
+#[test]
+fn rate_limited_discovery_keeps_authorized_room_delivery_and_resumes_at_retry_after() {
+    use catbird_mls::client::{PlatformChangeEvent, PlatformChangeObserver};
+    use catbird_mls::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct RoomUpdates(AtomicUsize);
+    impl PlatformChangeObserver for RoomUpdates {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            if matches!(event, PlatformChangeEvent::ConversationsUpdated) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let device = new_id();
+    let clock = Arc::new(FixedStepClock::new(
+        chrono::Utc::now().timestamp_millis(),
+        0,
+    ));
+    let updates = Arc::new(RoomUpdates::default());
+    let keys = Arc::new(MemKeyStore::new());
+    let open_alice = || {
+        CatbirdMlsClient::open_with_hooks(
+            CatbirdMlsClientConfig {
+                storage_root: tmp.path().join("receiver").to_string_lossy().into_owned(),
+                account_did: ALICE_DID.into(),
+                device_id: device.clone(),
+                home_ds_did: DS_DID.into(),
+                home_ds_endpoint: DS_URL.into(),
+                pds_endpoint: PDS_URL.into(),
+            },
+            keys.clone(),
+            ds.for_account(ALICE_DID),
+            Some(updates.clone()),
+            SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy)),
+        )
+        .unwrap()
+    };
+    let mut alice = open_alice();
+    alice.enroll_device(&oauth_scopes()).unwrap();
+    let bob = enrolled(&tmp, &ds, "sender", BOB_DID, &new_id());
+    let (allowed, denied, joining) = (new_id(), new_id(), new_id());
+    for cid in [&allowed, &denied] {
+        alice
+            .create_group(
+                cid,
+                DS_DID,
+                vec![BOB_DID.into()],
+                Some("Shared room".into()),
+                None,
+            )
+            .unwrap();
+    }
+    bob.sync().unwrap();
+    alice.sync().unwrap();
+    bob.sync().unwrap();
+
+    // With seven distinct inventory heads seen, Alice accepts a new invitation at the
+    // eighth. Its Welcome and two application messages arrive at the ninth.
+    for _ in 0..7 {
+        seed_inert_conversation_inventory(&ds, 1);
+        alice.sync().unwrap();
+    }
+    bob.create_group(
+        &joining,
+        DS_DID,
+        vec![ALICE_DID.into()],
+        Some("New invitation".into()),
+        None,
+    )
+    .unwrap();
+    alice.sync().unwrap();
+    bob.sync().unwrap();
+    let pending = || {
+        ds.inner
+            .lock()
+            .unwrap()
+            .pending_welcomes
+            .get(&(ALICE_DID.to_owned(), device.clone()))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let welcome = pending();
+    assert!(!welcome.is_empty(), "an actual Welcome awaits inventory");
+    let message = new_id();
+    bob.send_message(&allowed, &message, "deliver during cooldown")
+        .unwrap();
+    let withheld = new_id();
+    bob.send_message(&denied, &withheld, "outside the membership interval")
+        .unwrap();
+    let denied_seq = last_seq(&alice, &denied);
+    let watermark = |cid: &str| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .acked_watermarks
+            .get(&(cid.to_owned(), device.clone()))
+            .copied()
+    };
+    let denied_ack = watermark(&denied);
+    let retired = new_id();
+    alice
+        .db()
+        .write_tx(|tx| {
+            // A restored history row holds no active MLS leaf.
+            let mut row = tx.get_conversation(&allowed)?.unwrap();
+            row.conversation_id = retired.clone();
+            row.group_id = uuid::Uuid::new_v4().as_bytes().to_vec();
+            row.last_seq = 0;
+            tx.upsert_conversation(&row)
+        })
+        .unwrap();
+    {
+        let mut g = ds.inner.lock().unwrap();
+        g.restricted_entry_reader = Some((ALICE_DID.into(), denied.clone()));
+        g.xrpc_failures.push((
+            "/blue.catbird.chat.getConversations",
+            429,
+            "RateLimited",
+            Some("601"),
+        ));
+        g.http_log.clear();
+    }
+
+    // Overlap a second sync with the first in-flight room read. Both calls must finish
+    // without opening another snapshot or racing the first pass for MLS state.
+    let (overlap_tx, overlap_rx) = mpsc::channel();
+    let receiver = Arc::downgrade(&alice);
+    ds.inner.lock().unwrap().before_next_entry_read = Some(Arc::new(move || {
+        let client = receiver.upgrade().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(client.sync());
+        });
+        overlap_tx
+            .send(done_rx.recv_timeout(Duration::from_secs(5)))
+            .unwrap();
+    }));
+
+    let count_calls = |endpoint: &str| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(did, url, _)| {
+                did == ALICE_DID && url.split('?').next().unwrap().ends_with(endpoint)
+            })
+            .count()
+    };
+    let wake_message = new_id();
+    for (is_wake, expected_message) in [(false, &message), (true, &wake_message)] {
+        let error = if is_wake {
+            bob.send_message(&allowed, &wake_message, "deliver during cooldown")
+                .unwrap();
+            drop(alice);
+            alice = open_alice();
+            clock.advance_ms(600_999);
+            let before = updates.0.load(Ordering::SeqCst);
+            let error = alice
+                .handle_darwin_push_wakeup()
+                .expect_err("wake preserves the inventory failure");
+            assert!(updates.0.load(Ordering::SeqCst) > before);
+            error
+        } else {
+            alice
+                .sync()
+                .expect_err("discovery and the denied room remain incomplete")
+        };
+        let MLSError::SyncIncomplete { applied, failures } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(*applied, 1, "{error}");
+        if !is_wake {
+            let overlap = overlap_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("overlapping caller does not wait on the same in-flight room read")
+                .expect_err("overlapping caller observes the discovery failure");
+            assert!(
+                matches!(&overlap, MLSError::SyncIncomplete { applied: 0, failures }
+                if matches!(failures.as_slice(), [failure] if failure.conversation_id == "<conversation-inventory>")),
+                "{overlap}"
+            );
+        }
+        assert_eq!(count_calls("chat.getEntries"), if is_wake { 4 } else { 2 });
+        assert_eq!(failures.len(), 2, "{error}");
+        for (cid, code) in [
+            ("<conversation-inventory>", "RateLimited"),
+            (denied.as_str(), "NotEntitled"),
+        ] {
+            assert!(failures.iter().any(|f| f.conversation_id == cid
+                && matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)), "{error}");
+        }
+        assert_eq!(last_seq(&alice, &denied), denied_seq);
+        assert_eq!(watermark(&denied), denied_ack);
+        assert!(!alice
+            .list_messages(&denied, None, 20)
+            .unwrap()
+            .iter()
+            .any(|row| row.message_id == withheld));
+        let delivered = alice
+            .list_messages(&allowed, None, 20)
+            .unwrap()
+            .into_iter()
+            .find(|row| &row.message_id == expected_message)
+            .expect("known-room message decrypted");
+        assert_eq!(
+            serde_json::from_str::<Value>(&delivered.plaintext_json).unwrap()["text"],
+            "deliver during cooldown"
+        );
+        assert_eq!(watermark(&allowed), Some(delivered.seq));
+        assert_eq!(pending(), welcome);
+        assert_eq!(count_calls("chat.getConversations"), 1);
+        for endpoint in [
+            "chat.getPendingWelcomes",
+            "chat.acknowledgeWelcome",
+            "chat.requestLeafRecovery",
+            "chat.getConversationState",
+        ] {
+            assert_eq!(count_calls(endpoint), 0, "{endpoint}");
+        }
+        assert!(!ds
+            .inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .any(|(did, url, _)| did == ALICE_DID
+                && query_map(url).get("conversationId") == Some(&retired)));
+    }
+    clock.advance_ms(1);
+    ds.inner.lock().unwrap().restricted_entry_reader = None;
+    alice
+        .sync()
+        .expect("resume discovery at the advertised deadline and join");
+    assert_eq!(count_calls("chat.getConversations"), 2);
+    assert_eq!(count_calls("chat.getPendingWelcomes"), 1);
+    assert_eq!(count_calls("chat.acknowledgeWelcome"), 1);
+    assert!(pending().is_empty());
+    assert_eq!(
+        adopted_epoch_authenticator(&alice, &joining),
+        adopted_epoch_authenticator(&bob, &joining)
+    );
+}
+
+#[test]
+fn rate_limited_discovery_requires_both_http_status_and_protocol_code() {
+    let (_tmp, ds, alice, bob, cid, _, _) = synced_group_pair();
+    let id = new_id();
+    alice
+        .send_message(&cid, &id, "await complete discovery")
+        .unwrap();
+    let baseline = last_seq(&bob, &cid);
+    for (status, code) in [
+        (403, "NotEntitled"),
+        (403, "RateLimited"),
+        (429, "InvalidRequest"),
+        (503, "CapacityUnavailable"),
+    ] {
+        let mut state = ds.inner.lock().unwrap();
+        state.http_log.clear();
+        state.xrpc_failures.push((
+            "/blue.catbird.chat.getConversations",
+            status,
+            code,
+            Some("601"),
+        ));
+        drop(state);
+        let error = bob
+            .sync()
+            .expect_err("other inventory refusals abort the pass");
+        assert!(
+            matches!(error, MLSError::SyncIncomplete { applied: 0, ref failures }
+            if matches!(failures.as_slice(), [f] if f.conversation_id == "<conversation-inventory>"
+                && matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code))),
+            "{error}"
+        );
+        assert_eq!(last_seq(&bob, &cid), baseline);
+        let state = ds.inner.lock().unwrap();
+        assert!(
+            state.xrpc_failures.is_empty(),
+            "each refusal was read afresh"
+        );
+        assert!(!state
+            .http_log
+            .iter()
+            .any(|(_, url, _)| url.contains("chat.getEntries")
+                || url.contains("chat.getPendingWelcomes")));
+    }
+    bob.sync()
+        .expect("no discovery cooldown for a different refusal");
+    assert!(bob
+        .list_messages(&cid, None, 20)
+        .unwrap()
+        .iter()
+        .any(|row| row.message_id == id));
 }
 
 #[test]
