@@ -392,6 +392,24 @@ pub(super) fn chat_response_error(
     }
 }
 
+/// Whether `mls-ds` refused a signed read because the request signature did not verify
+/// against the key it holds for the device.
+///
+/// This is deliberately narrower than [`is_chat_ds_auth_error`]. `AuthRequired`,
+/// `InsufficientPermissions` and a bare HTTP 401 come from the session, scope and gateway
+/// layers and say nothing about the device key. Even these codes are not proof of a key
+/// mismatch on their own: `mls-ds` also answers `NotAuthorized` for a replayed request.
+pub(super) fn is_device_key_rejection(error: &MLSError) -> bool {
+    matches!(
+        error,
+        MLSError::InvalidState(code)
+            if matches!(code.as_str(), "NotAuthorized" | "InvalidSignature" | "DeviceKeyMismatch")
+    )
+}
+
+/// Whether a signed `mls-ds` read failed for any authentication or authorization reason
+/// (device key, account session, scope or gateway). Callers surface it instead of falling
+/// back to unsigned data; it is not evidence that the device key is wrong.
 pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
     match error {
         MLSError::InsufficientPermissions { .. } => true,
@@ -1689,16 +1707,7 @@ impl CatbirdMlsClient {
             // An earlier attempt registered this device, but its response was lost (or it was
             // previously `pending_approval` and is now completing post-approval setup).
             Err(MLSError::InvalidState(code)) if code == "DeviceAlreadyExists" => {
-                let own = self
-                    .own_enrolled_device(canonical_device_id, &signer)
-                    .map_err(|err| {
-                        if is_chat_ds_auth_error(&err) {
-                            let _ = self.rollback_uncommitted_enrollment_meta();
-                            MLSError::InvalidState("EnrollmentDeviceIdentityMismatch".into())
-                        } else {
-                            err
-                        }
-                    })?;
+                let own = self.adopt_existing_enrollment(canonical_device_id, &signer)?;
                 let published = own.get("directRequestKeyPool").is_some();
                 (own, published)
             }
@@ -2019,6 +2028,67 @@ impl CatbirdMlsClient {
             )
         })?;
         Ok(())
+    }
+
+    /// Adopt the enrollment an earlier attempt left on `mls-ds`, or prove that `mls-ds` holds
+    /// this device ID under another key.
+    ///
+    /// `EnrollmentDeviceIdentityMismatch` makes the app discard this device's local identity,
+    /// so it is reported, and the uncommitted local enrollment rolled back, only on evidence:
+    /// two freshly signed reads are both refused as a signature or key failure, and the
+    /// account's verified PDS record for this device ID does not carry this key. That record
+    /// is written only once `mls-ds` holds the device under a key, so a record carrying this
+    /// key proves the refusals have another cause. A session, scope, gateway or transport
+    /// failure, a refusal that does not repeat, and an unreadable PDS all return the original
+    /// error unchanged, leaving local state intact for a retry.
+    fn adopt_existing_enrollment(
+        &self,
+        canonical_device_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<Value, MLSError> {
+        let first = match self.own_enrolled_device(canonical_device_id, signer) {
+            Ok(own) => return Ok(own),
+            Err(error) if is_device_key_rejection(&error) => error,
+            Err(error) => return Err(error),
+        };
+        // A second read is signed at a later instant, so it cannot be refused as a replay.
+        match self.own_enrolled_device(canonical_device_id, signer) {
+            Ok(own) => return Ok(own),
+            Err(error) if is_device_key_rejection(&error) => {}
+            Err(error) => return Err(error),
+        }
+        match self.pds_lists_own_device_under_key(canonical_device_id, signer.public()) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return Err(first),
+        }
+        self.rollback_uncommitted_enrollment_meta()?;
+        Err(MLSError::InvalidState(
+            "EnrollmentDeviceIdentityMismatch".into(),
+        ))
+    }
+
+    /// Whether this account's PDS lists a `blue.catbird.chat.device` record for `device_id`
+    /// carrying `public_key`. `Ok(false)` means the listing was read and holds no such record;
+    /// an unreadable PDS is an error, never `false`.
+    ///
+    /// The listing is read without a repository proof on purpose. It only ever withholds a
+    /// mismatch verdict, so a forged record cannot cause a local identity to be discarded.
+    fn pds_lists_own_device_under_key(
+        &self,
+        device_id: &str,
+        public_key: &[u8],
+    ) -> Result<bool, MLSError> {
+        let did = self.normalized_did.as_str();
+        let resolved = self.resolve_did_document(did)?;
+        let pds_endpoint = self.repo_pds_endpoint(did, resolved.as_deref())?;
+        let records = self
+            .paginate_pds_list_records(&pds_endpoint, did, "blue.catbird.chat.device", true)?
+            .unwrap_or_default();
+        Ok(chat_wire::parse_pds_device_entries(did, &records)
+            .iter()
+            .any(|(listed_id, listed_key, _)| {
+                listed_id == device_id && listed_key.as_slice() == public_key
+            }))
     }
 
     fn rollback_uncommitted_enrollment_meta(&self) -> Result<(), MLSError> {

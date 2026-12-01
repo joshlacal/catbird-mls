@@ -1188,11 +1188,10 @@ fn enroll_device_already_exists_plus_401_returns_mismatch_and_rolls_back_state()
         409,
         json!({ "error": "DeviceAlreadyExists", "message": "already enrolled under another key" }),
     );
-    world.push_json_fault(
-        "blue.catbird.chat.getOwnDevices",
-        401,
-        json!({ "error": "NotAuthorized", "message": "invalid device signature" }),
-    );
+    // The refusal repeats on a freshly signed read and the account's PDS holds no record of
+    // this device under this key, so the mismatch is proven.
+    push_signed_read_refusal(&world, "NotAuthorized");
+    push_signed_read_refusal(&world, "NotAuthorized");
 
     let err = alice
         .enroll_device(&all_scopes())
@@ -1227,6 +1226,218 @@ fn enroll_device_already_exists_plus_401_returns_mismatch_and_rolls_back_state()
         ks.get_key(&keychain_key),
         Some(prior_signer_bytes),
         "Keychain mls-signer must remain untouched on mismatch"
+    );
+}
+
+fn push_device_already_exists(world: &PlumbingWorld) {
+    world.push_json_fault(
+        "blue.catbird.chat.enrollDevice",
+        409,
+        json!({ "error": "DeviceAlreadyExists", "message": "already enrolled" }),
+    );
+}
+
+fn push_signed_read_refusal(world: &PlumbingWorld, code: &str) {
+    world.push_json_fault(
+        "blue.catbird.chat.getOwnDevices",
+        401,
+        json!({ "error": code, "message": "refused" }),
+    );
+}
+
+fn own_devices_read_count(world: &PlumbingWorld) -> usize {
+    let st = world.state.lock().unwrap();
+    st.log
+        .iter()
+        .filter(|line| line.contains("blue.catbird.chat.getOwnDevices"))
+        .count()
+}
+
+fn local_signer_json(dir: &std::path::Path) -> Option<String> {
+    open_account_db(dir, ALICE)
+        .read_tx(|tx| tx.get_account_meta("enrolled_signer_json"))
+        .unwrap()
+}
+
+fn is_identity_mismatch(err: &MLSError) -> bool {
+    matches!(err, MLSError::InvalidState(code) if code == "EnrollmentDeviceIdentityMismatch")
+}
+
+/// `mls-ds` answers `NotAuthorized` for a replayed request too. One refusal that does not
+/// repeat on a freshly signed read is not a mismatch: the existing enrollment is adopted.
+#[test]
+fn enroll_device_adopts_existing_enrollment_when_refusal_does_not_repeat() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, device_id) = world.client(ALICE, dir.path(), clock);
+
+    // First attempt: the enrollment request is lost before `mls-ds` answers.
+    world.push_json_fault(
+        "blue.catbird.chat.enrollDevice",
+        503,
+        json!({ "error": "Unavailable", "message": "ds restarting" }),
+    );
+    alice
+        .enroll_device(&all_scopes())
+        .expect_err("first attempt fails on the outage");
+    let signer_json = local_signer_json(dir.path()).expect("signer minted before the request");
+    let signer: SignatureKeyPair = serde_json::from_str(&signer_json).unwrap();
+
+    // `mls-ds` nevertheless recorded the device under this exact key.
+    world
+        .state
+        .lock()
+        .unwrap()
+        .devices
+        .entry(ALICE.to_owned())
+        .or_default()
+        .push(EnrolledDeviceRecord {
+            device_id: device_id.clone(),
+            key_id: catbird_mls::canonical_transport::derive_key_id(signer.public()),
+            signature_public_key_json: json!({
+                "$bytes": base64::engine::general_purpose::STANDARD.encode(signer.public())
+            }),
+            auth_generation: 1,
+            status: "active".to_owned(),
+        });
+
+    push_device_already_exists(&world);
+    push_signed_read_refusal(&world, "NotAuthorized");
+    let reads_before = own_devices_read_count(&world);
+
+    alice
+        .enroll_device(&all_scopes())
+        .expect("a refusal that does not repeat must not block adoption");
+    assert_eq!(
+        own_devices_read_count(&world) - reads_before,
+        2,
+        "the refused read is retried exactly once"
+    );
+    assert_eq!(
+        local_signer_json(dir.path()),
+        Some(signer_json),
+        "the adopted enrollment keeps its signer"
+    );
+}
+
+/// Session, scope and gateway failures say nothing about the device key. They are returned
+/// unchanged, without a second read and without touching local state.
+#[test]
+fn enroll_device_session_or_gateway_401_is_not_identity_mismatch() {
+    enum Refusal {
+        Code(&'static str),
+        RawGateway,
+    }
+    for refusal in [
+        Refusal::Code("AuthRequired"),
+        Refusal::Code("InsufficientPermissions"),
+        Refusal::Code("ReplayDetected"),
+        Refusal::RawGateway,
+    ] {
+        let (world, clock) = PlumbingWorld::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+
+        push_device_already_exists(&world);
+        let expected = match refusal {
+            Refusal::Code(code) => {
+                push_signed_read_refusal(&world, code);
+                code
+            }
+            Refusal::RawGateway => {
+                world.push_raw_fault("blue.catbird.chat.getOwnDevices", 401, b"Unauthorized");
+                "HTTP 401"
+            }
+        };
+
+        let err = alice
+            .enroll_device(&all_scopes())
+            .expect_err("the refused read fails enrollment");
+        assert!(!is_identity_mismatch(&err), "{expected}: got {err:?}");
+        assert!(
+            format!("{err:?}").contains(expected),
+            "{expected}: got {err:?}"
+        );
+        assert_eq!(
+            own_devices_read_count(&world),
+            1,
+            "{expected}: no second read"
+        );
+        assert!(
+            local_signer_json(dir.path()).is_some(),
+            "{expected}: the local signer must be kept for the retry"
+        );
+    }
+}
+
+/// A verified PDS record carrying this key proves `mls-ds` held the device under it, so a
+/// repeated refusal has another cause. The local identity is kept.
+#[test]
+fn enroll_device_repeated_refusal_is_not_mismatch_when_pds_holds_this_key() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+    alice.enroll_device(&all_scopes()).unwrap();
+    let signer_json = local_signer_json(dir.path()).expect("enrolled signer");
+
+    // Reopen the enrollment as if its completion had never been recorded locally.
+    open_account_db(dir.path(), ALICE)
+        .write_tx(|tx| {
+            tx.delete_account_meta("auth_generation")?;
+            tx.delete_account_meta("enrolled_device_id")
+        })
+        .unwrap();
+
+    push_device_already_exists(&world);
+    push_signed_read_refusal(&world, "NotAuthorized");
+    push_signed_read_refusal(&world, "NotAuthorized");
+
+    let err = alice
+        .enroll_device(&all_scopes())
+        .expect_err("the repeated refusal fails enrollment");
+    assert!(
+        matches!(err, MLSError::InvalidState(ref code) if code == "NotAuthorized"),
+        "expected the original NotAuthorized, got {err:?}"
+    );
+    assert_eq!(
+        local_signer_json(dir.path()),
+        Some(signer_json),
+        "a signer the PDS record vouches for must not be rolled back"
+    );
+}
+
+/// The production failure: the local database was wiped but the device ID kept, so a fresh
+/// signer meets a device ID that `mls-ds` and the PDS hold under the previous key.
+#[test]
+fn enroll_device_repeated_refusal_is_mismatch_when_pds_holds_another_key() {
+    let (world, clock) = PlumbingWorld::new();
+    let first_dir = tempfile::tempdir().unwrap();
+    let (first, _, device_id) = world.client(ALICE, first_dir.path(), clock.clone());
+    first.enroll_device(&all_scopes()).unwrap();
+
+    let wiped_dir = tempfile::tempdir().unwrap();
+    let reinstalled = world.client_with_id_and_ks(
+        ALICE,
+        &device_id,
+        wiped_dir.path(),
+        Arc::new(SharedMemKeyStore::default()),
+        clock,
+    );
+    push_device_already_exists(&world);
+    push_signed_read_refusal(&world, "NotAuthorized");
+    push_signed_read_refusal(&world, "NotAuthorized");
+
+    let err = reinstalled
+        .enroll_device(&all_scopes())
+        .expect_err("a device ID held under another key must fail closed");
+    assert!(is_identity_mismatch(&err), "got {err:?}");
+    assert!(
+        local_signer_json(wiped_dir.path()).is_none(),
+        "the uncommitted diverged signer must be rolled back"
+    );
+    assert!(
+        local_signer_json(first_dir.path()).is_some(),
+        "the original device keeps its state"
     );
 }
 
