@@ -613,7 +613,7 @@ pub(crate) mod native_client {
         UploadedConversationAttachment,
     };
 
-    const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
     const ACK_ENTRIES_SIGNATURE_DOMAIN: &[u8] = b"CATBIRD-CHAT-ACK-ENTRIES\0";
     const PUSH_GATEWAY_SIGNATURE_DOMAIN: &[u8] = b"CATBIRD-CHAT-PUSH-GATEWAY\0";
 
@@ -1264,6 +1264,7 @@ pub(crate) mod native_client {
                         .leaf_node_capabilities(
                             Capabilities::builder()
                                 .ciphersuites(vec![CIPHERSUITE])
+                                .credentials(vec![openmls::prelude::CredentialType::Basic])
                                 .build(),
                         )
                         .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
@@ -1279,6 +1280,7 @@ pub(crate) mod native_client {
                         .leaf_node_capabilities(
                             Capabilities::builder()
                                 .ciphersuites(vec![CIPHERSUITE])
+                                .credentials(vec![openmls::prelude::CredentialType::Basic])
                                 .build(),
                         )
                         .build(CIPHERSUITE, &provider, &signer, cred_with_key)

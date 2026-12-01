@@ -4128,7 +4128,7 @@ impl MLSContext {
         label: String,
         context: Vec<u8>,
         key_length: u64,
-    ) -> Result<ExportedSecret, MLSError> {
+    ) -> Result<crate::types::ExportedSecret, MLSError> {
         let mut guard = self
             .inner
             .lock()
@@ -4143,8 +4143,8 @@ impl MLSContext {
                 .map_err(|_| MLSError::SecretExportFailed)
         })?;
 
-        Ok(ExportedSecret {
-            secret: secret.to_vec(),
+        Ok(crate::types::ExportedSecret {
+            secret: secret.as_slice().to_vec(),
         })
     }
 
@@ -4168,13 +4168,14 @@ impl MLSContext {
 
         inner.with_group(&gid, |group, provider, _signer| {
             match group.safe_export_secret(provider.crypto(), provider.storage(), component_id) {
-                Ok(secret) => Ok(secret),
+                Ok(secret) => Ok(secret.as_slice().to_vec()),
                 Err(_) => {
                     // Fallback: derive a deterministic label from the component ID
                     let label = format!("catbird/safe-export/component/{}", component_id);
                     let context = group_id.clone();
                     group
                         .export_secret(provider.crypto(), &label, &context, 32)
+                        .map(|secret| secret.as_slice().to_vec())
                         .map_err(|_| MLSError::SecretExportFailed)
                 }
             }
@@ -4250,13 +4251,14 @@ impl MLSContext {
                 provider.storage(),
                 component_id,
             ) {
-                Ok(secret) => Ok(secret),
+                Ok(secret) => Ok(secret.as_slice().to_vec()),
                 Err(_) => {
                     // Fallback: derive a deterministic label from the component ID
                     let label = format!("catbird/safe-export/component/{}", component_id);
                     let context = group_id.clone();
                     group
                         .export_secret(provider.crypto(), &label, &context, 32)
+                        .map(|secret| secret.as_slice().to_vec())
                         .map_err(|_| MLSError::SecretExportFailed)
                 }
             }
@@ -6856,7 +6858,7 @@ impl MLSContext {
     ) -> Result<(KeyPackageResult, (String, String)), MLSError> {
         let credential = Credential::new(CredentialType::Basic, identity.as_bytes().to_vec());
 
-        let ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+        let ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

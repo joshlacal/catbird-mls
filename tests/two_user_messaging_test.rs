@@ -62,7 +62,9 @@ fn create_key_package(
 ) -> KeyPackage {
     // CRITICAL: Key packages must advertise support for RatchetTree extension
     let capabilities = Capabilities::builder()
+        .ciphersuites(vec![ciphersuite])
         .extensions(vec![ExtensionType::RatchetTree])
+        .credentials(vec![CredentialType::Basic])
         .build();
 
     KeyPackage::builder()

@@ -1,4 +1,4 @@
-//! `C33` direct requests (`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` KeyPackages with
+//! `C33` direct requests (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` KeyPackages with
 //! `not_after >= 35 days`, plus automatic Space archival of `first_message_id` once the sender
 //! observes `consent == 'accepted'`).
 

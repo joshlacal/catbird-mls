@@ -101,7 +101,7 @@ impl Provider {
         }
     }
 }
-const SUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const SUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 fn capabilities() -> Capabilities {
     Capabilities::new(
         Some(&[ProtocolVersion::Mls10]),
@@ -303,7 +303,9 @@ fn corpus_variant(count: usize, legacy: bool) {
     .unwrap();
     let context = group
         .export_secret(provider.crypto(), "request-coordinate", b"", 32)
-        .unwrap();
+        .unwrap()
+        .as_slice()
+        .to_vec();
     drop(group);
     drop(provider);
     for index in 1..count {
@@ -337,8 +339,9 @@ fn corpus_variant(count: usize, legacy: bool) {
         assert_eq!(
             group
                 .export_secret(provider.crypto(), "request-coordinate", b"", 32)
-                .unwrap(),
-            context
+                .unwrap()
+                .as_slice(),
+            context.as_slice()
         );
         let key = request_metadata_key(&group, &provider, &coordinates).unwrap();
         assert_eq!(key, metadata_key);

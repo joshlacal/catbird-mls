@@ -115,7 +115,7 @@ async fn test_c14_crossed_starts_loser_retains_draft_and_does_not_silently_accep
     let winner_state = json!({
         "conversationKind": b["conversationKind"],
         "coordinates": b["next"],
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "participants": participants,
         "leaves": [{
             "userDid": b["actorDid"],
@@ -710,7 +710,7 @@ async fn test_c18_pending_direct_request_refuses_orchestrator_sends_and_reaction
     let pending_state = json!({
         "conversationKind": b["conversationKind"],
         "coordinates": b["next"],
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "participants": participants,
         "leaves": [{
             "userDid": b["actorDid"],
@@ -852,7 +852,7 @@ async fn test_unaccepted_direct_request_with_needs_rejoin_or_epoch_behind_projec
     let pending_state = json!({
         "conversationKind": b["conversationKind"],
         "coordinates": b["next"],
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "participants": participants,
         "leaves": [{
             "userDid": b["actorDid"],

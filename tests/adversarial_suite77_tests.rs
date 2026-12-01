@@ -1,7 +1,7 @@
 //! Adversarial Suite-77 & Wire Format Policy Challenger Test Suite
 //!
 //! Empirically challenges:
-//! 1. Suite-77 (MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519 / 0x004D) engine operations
+//! 1. PQ suite 0x0010 (MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519) engine operations
 //! 2. PURE_CIPHERTEXT_WIRE_FORMAT_POLICY rejection of PublicMessage/Plaintext framing
 //! 3. WireFormatPolicyViolation typing vs FFI DecryptionFailed flattening
 //! 4. Signal D Layer-3 quarantine entry (RepeatedFramingFailures) on 3 distinct frames

@@ -252,7 +252,7 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
         )
         .map_err(crypto_error)?;
         if kp.last_resort()
-            || kp.ciphersuite() != Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519
+            || kp.ciphersuite() != crate::CLEAN_CHAT_CIPHERSUITE
             || kp
                 .hash_ref(provider.crypto())
                 .map_err(crypto_error)?
@@ -284,13 +284,13 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
     }
     let capabilities = Capabilities::new(
         Some(&[ProtocolVersion::Mls10]),
-        Some(&[Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519]),
+        Some(&[crate::CLEAN_CHAT_CIPHERSUITE]),
         Some(&[]),
         Some(&[]),
         Some(&[CredentialType::Basic]),
     );
     let config = MlsGroupCreateConfig::builder()
-        .ciphersuite(Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519)
+        .ciphersuite(crate::CLEAN_CHAT_CIPHERSUITE)
         .capabilities(capabilities)
         .lifetime(Lifetime::init(now.saturating_sub(60), now + 29 * 86400))
         .use_ratchet_tree_extension(true)
@@ -765,6 +765,7 @@ pub fn request_metadata_key<P: OpenMlsProvider>(
             32,
         )
         .map_err(crypto_error)?
+        .as_slice()
         .try_into()
         .map_err(|_| invalid("Invalid metadata key"))
 }
@@ -782,6 +783,7 @@ pub fn request_metadata_key_from_staged(
             32,
         )
         .map_err(crypto_error)?
+        .as_slice()
         .try_into()
         .map_err(|_| invalid("Invalid metadata key"))
 }

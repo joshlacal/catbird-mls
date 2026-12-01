@@ -51,7 +51,7 @@ const DS_URL: &str = "https://ds.catbird.blue";
 const PDS_URL: &str = "https://pds.catbird.blue";
 const ALICE_DID: &str = "did:plc:aliceperfbenchaaaaaaaaaa";
 const BOB_DID: &str = "did:plc:bobperfbenchbbbbbbbbbbbb";
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 
 struct MemKeyStore {
     seed: u8,
@@ -584,7 +584,7 @@ impl SharedPerfDs {
                     "requesterKeyId": b["keyId"],
                     "requesterAuthGeneration": b["authGeneration"],
                     "keyPackageRef": kp["keyPackageRef"],
-                    "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                     "purpose": "leafRecovery",
                     "status": "active",
                     "expiresAt": expires_at,

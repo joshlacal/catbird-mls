@@ -104,7 +104,7 @@ pub(crate) fn metadata_leaf_capabilities() -> Capabilities {
 
     Capabilities::new(
         Some(&[openmls::prelude::ProtocolVersion::Mls10]),
-        Some(&[Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519]),
+        Some(&[crate::CLEAN_CHAT_CIPHERSUITE]),
         Some(extensions),
         Some(proposals),
         Some(&[openmls::prelude::CredentialType::Basic]),
@@ -2624,7 +2624,7 @@ impl MLSContext {
             openmls::prelude::Lifetime::init(now.saturating_sub(60), now + 29 * 24 * 60 * 60)
         };
         let group_config_builder = MlsGroupCreateConfig::builder()
-            .ciphersuite(Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519)
+            .ciphersuite(crate::CLEAN_CHAT_CIPHERSUITE)
             .max_past_epochs(config.max_past_epochs as usize)
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(
                 config.out_of_order_tolerance,

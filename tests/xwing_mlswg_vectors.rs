@@ -1,4 +1,4 @@
-//! Pinned `0x004D` (`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` / `XWingKemDraft06`)
+//! Pinned `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` / `MLKEM768-X25519` `0x647a`)
 //! hybrid post-quantum and MLSWG test-vector suite with SHA-256 manifest verification.
 
 use std::collections::{BTreeMap, HashMap};
@@ -19,31 +19,31 @@ use openmls_traits::types::{
     Ciphersuite, HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType,
     SignatureScheme,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tls_codec::{Deserialize as _, Serialize as _, VLBytes};
 
-const SUITE_0X004D: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const SUITE_0X0010: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
 const VECTOR_NOW_SECS: u64 = 1_760_000_000;
 
-/// Expected vector filenames inside `tests/vectors/xwing_0x004d/`.
+/// Expected vector filenames inside `tests/vectors/pq_0x0010/`.
 const EXPECTED_VECTOR_FILES: &[&str] = &[
     "ietf_xwing_draft06_kats.json",
     "mlswg_deserialization.json",
     "mlswg_tree_math.json",
-    "openmls_0x004d_protocol_vectors.json",
-    "openmls_0x004d_storage_stability.json",
+    "openmls_0x0010_protocol_vectors.json",
+    "openmls_0x0010_storage_stability.json",
 ];
 
-/// Pinned SHA-256 of `tests/vectors/xwing_0x004d/MANIFEST.sha256` itself.
+/// Pinned SHA-256 of `tests/vectors/pq_0x0010/MANIFEST.sha256` itself.
 const EXPECTED_MANIFEST_SHA256: &str =
-    "0ba56756b44988ad43274b16efcac01fe9162167655d5e346f6d1e8d38532092";
+    "0e2f73f956f5ee87f71bfb73b2afcf5846aa27ada2bd450f0e1a1108544581a7";
 
 fn vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("vectors")
-        .join("xwing_0x004d")
+        .join("pq_0x0010")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -137,7 +137,7 @@ fn load_verified_vector_bytes(filename: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. IETF draft-connolly-cfrg-xwing-kem-06 KATs + HPKE 0x004D
+// 1. IETF X-Wing / MLKEM768-X25519 KATs + HPKE 0x647a / AES-128-GCM
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -151,19 +151,16 @@ struct XWingIetfKat {
 }
 
 #[test]
-fn xwing_0x004d_ciphersuite_ids_and_manifest_integrity() {
-    assert_eq!(SUITE_0X004D as u16, 0x004D);
-    assert_eq!(SUITE_0X004D as u16, 77);
-    assert_eq!(HpkeKemType::XWingKemDraft6 as u16, 0x004D);
+fn pq_0x0010_ciphersuite_ids_and_manifest_integrity() {
+    assert_eq!(SUITE_0X0010 as u16, 0x0010);
+    assert_eq!(SUITE_0X0010 as u16, 16);
+    assert_eq!(HpkeKemType::XWingKemDraft6 as u16, 0x647a);
     assert_eq!(
-        SUITE_0X004D.hpke_kem_algorithm(),
+        SUITE_0X0010.hpke_kem_algorithm(),
         HpkeKemType::XWingKemDraft6
     );
-    assert_eq!(
-        SUITE_0X004D.hpke_aead_algorithm(),
-        HpkeAeadType::ChaCha20Poly1305
-    );
-    assert_eq!(SUITE_0X004D.hpke_kdf_algorithm(), HpkeKdfType::HkdfSha256);
+    assert_eq!(SUITE_0X0010.hpke_aead_algorithm(), HpkeAeadType::AesGcm128);
+    assert_eq!(SUITE_0X0010.hpke_kdf_algorithm(), HpkeKdfType::HkdfSha256);
 
     let _ = load_verified_vector_bytes("ietf_xwing_draft06_kats.json");
 
@@ -188,7 +185,7 @@ fn xwing_0x004d_ciphersuite_ids_and_manifest_integrity() {
 }
 
 #[test]
-fn ietf_xwing_draft06_kats_and_hpke_0x004d_roundtrip() {
+fn ietf_xwing_draft06_kats_and_hpke_0x0010_roundtrip() {
     let raw = load_verified_vector_bytes("ietf_xwing_draft06_kats.json");
     let kats: Vec<XWingIetfKat> = serde_json::from_slice(&raw).expect("parse X-Wing KATs");
     assert_eq!(kats.len(), 3, "expected all 3 official IETF X-Wing KATs");
@@ -254,27 +251,27 @@ fn ietf_xwing_draft06_kats_and_hpke_0x004d_roundtrip() {
             .expect("X25519 component tamper diverges combiner output");
         assert_ne!(bad_x25519_ss.encode(), expected_ss);
 
-        // Exercise OpenMLS LibcruxCryptoProvider HPKE 0x004D (`XWingKemDraft6` + ChaCha20Poly1305)
+        // Exercise OpenMLS LibcruxCryptoProvider HPKE 0x647a (`XWingKemDraft6` + AesGcm128)
         // directly with this IETF KAT keypair.
         let crypto = LibcruxCryptoProvider::new().expect("libcrux crypto provider");
-        assert!(crypto.supports(SUITE_0X004D).is_ok());
+        assert!(crypto.supports(SUITE_0X0010).is_ok());
         let hpke_cfg = || {
             HpkeConfig(
                 HpkeKemType::XWingKemDraft6,
                 HpkeKdfType::HkdfSha256,
-                HpkeAeadType::ChaCha20Poly1305,
+                HpkeAeadType::AesGcm128,
             )
         };
-        let info = b"openmls-0x004d-hpke-info";
-        let aad = b"openmls-0x004d-hpke-aad";
+        let info = b"openmls-0x0010-hpke-info";
+        let aad = b"openmls-0x0010-hpke-aad";
         let plain = b"hybrid post-quantum leaf secret payload";
         let sealed: HpkeCiphertext = crypto
             .hpke_seal(hpke_cfg(), &expected_pk, info, aad, plain)
-            .expect("hpke_seal 0x004D");
+            .expect("hpke_seal 0x0010");
         assert_eq!(sealed.kem_output.as_slice().len(), 1120);
         let opened = crypto
             .hpke_open(hpke_cfg(), &sealed, &expected_sk, info, aad)
-            .expect("hpke_open 0x004D");
+            .expect("hpke_open 0x0010");
         assert_eq!(opened, plain);
         assert!(crypto
             .hpke_open(hpke_cfg(), &sealed, &expected_sk, info, b"wrong-aad")
@@ -283,10 +280,10 @@ fn ietf_xwing_draft06_kats_and_hpke_0x004d_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Upstream OpenMLS 0x004D Storage-Stability Vector
+// 2. OpenMLS 0x0010 Storage-Stability Vector
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct StorageStabilityEnvelope {
     cipher_suite_id: u16,
     cipher_suite_hex: String,
@@ -294,10 +291,26 @@ struct StorageStabilityEnvelope {
     entry: StorageStabilityKatData,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct StorageStabilityKatData {
     group_id: GroupId,
     storages: Vec<String>,
+}
+
+fn encode_openmls_kat_storage(storage: &MemoryStorage) -> Vec<u8> {
+    let guard = storage.values.read().unwrap();
+    let mut keys: Vec<&Vec<u8>> = guard.keys().collect();
+    keys.sort();
+    let mut out = Vec::new();
+    out.extend_from_slice(&(keys.len() as u64).to_be_bytes());
+    for k in keys {
+        let v = &guard[k];
+        out.extend_from_slice(&(k.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(v.len() as u64).to_be_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(v);
+    }
+    out
 }
 
 fn decode_openmls_kat_storage(serialized: &[u8]) -> MemoryStorage {
@@ -326,15 +339,15 @@ fn decode_openmls_kat_storage(serialized: &[u8]) -> MemoryStorage {
 }
 
 #[test]
-fn openmls_upstream_0x004d_storage_stability_vectors() {
-    let raw = load_verified_vector_bytes("openmls_0x004d_storage_stability.json");
+fn openmls_0x0010_storage_stability_vectors() {
+    let raw = load_verified_vector_bytes("openmls_0x0010_storage_stability.json");
     let env: StorageStabilityEnvelope =
-        serde_json::from_slice(&raw).expect("parse 0x004D storage-stability vector");
-    assert_eq!(env.cipher_suite_id, 0x004D);
-    assert_eq!(env.cipher_suite_hex, "0x004D");
+        serde_json::from_slice(&raw).expect("parse 0x0010 storage-stability vector");
+    assert_eq!(env.cipher_suite_id, 0x0010);
+    assert_eq!(env.cipher_suite_hex, "0x0010");
     assert_eq!(
         env.cipher_suite_name,
-        "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"
+        "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519"
     );
     assert_eq!(env.entry.storages.len(), 6);
 
@@ -351,11 +364,11 @@ fn openmls_upstream_0x004d_storage_stability_vectors() {
 
     let group_id = &env.entry.group_id;
 
-    // Stage 0: Newly created 0x004D group (epoch 0, alice).
+    // Stage 0: Newly created 0x0010 group (epoch 0, alice).
     let g0 = MlsGroup::load(&decoded_storages[0], group_id)
         .expect("load stage 0")
         .expect("group stage 0 present");
-    assert_eq!(g0.ciphersuite(), SUITE_0X004D);
+    assert_eq!(g0.ciphersuite(), SUITE_0X0010);
     assert_eq!(g0.epoch().as_u64(), 0);
     assert_eq!(g0.members().count(), 1);
     assert!(g0.pending_commit().is_none());
@@ -364,7 +377,7 @@ fn openmls_upstream_0x004d_storage_stability_vectors() {
     let g1 = MlsGroup::load(&decoded_storages[1], group_id)
         .expect("load stage 1")
         .expect("group stage 1 present");
-    assert_eq!(g1.ciphersuite(), SUITE_0X004D);
+    assert_eq!(g1.ciphersuite(), SUITE_0X0010);
     assert_eq!(g1.epoch().as_u64(), 0);
     let staged_add = g1.pending_commit().expect("pending add commit");
     assert_eq!(staged_add.add_proposals().count(), 1);
@@ -373,7 +386,7 @@ fn openmls_upstream_0x004d_storage_stability_vectors() {
     let g2 = MlsGroup::load(&decoded_storages[2], group_id)
         .expect("load stage 2")
         .expect("group stage 2 present");
-    assert_eq!(g2.ciphersuite(), SUITE_0X004D);
+    assert_eq!(g2.ciphersuite(), SUITE_0X0010);
     assert_eq!(g2.epoch().as_u64(), 1);
     let members_2: Vec<_> = g2.members().collect();
     assert_eq!(members_2.len(), 2);
@@ -386,7 +399,7 @@ fn openmls_upstream_0x004d_storage_stability_vectors() {
         BasicCredential::new(b"bob".to_vec()).into()
     );
 
-    // Stage 3 & 4: Pending GCE commit (epoch 1) -> merged GCE commit (epoch 2).
+    // Stage 3 & 4: Pending self-update commit (epoch 1) -> merged commit (epoch 2).
     let g3 = MlsGroup::load(&decoded_storages[3], group_id)
         .expect("load stage 3")
         .expect("group stage 3 present");
@@ -396,21 +409,21 @@ fn openmls_upstream_0x004d_storage_stability_vectors() {
     let g4 = MlsGroup::load(&decoded_storages[4], group_id)
         .expect("load stage 4")
         .expect("group stage 4 present");
-    assert_eq!(g4.ciphersuite(), SUITE_0X004D);
+    assert_eq!(g4.ciphersuite(), SUITE_0X0010);
     assert_eq!(g4.epoch().as_u64(), 2);
     assert!(g4.pending_commit().is_none());
 
-    // Stage 5: Queued Add(charlie) proposal at epoch 2 with 1216-byte X-Wing key package.
+    // Stage 5: Queued Add(charlie) proposal at epoch 2 with 1216-byte ML-KEM-768+X25519 key package.
     let g5 = MlsGroup::load(&decoded_storages[5], group_id)
         .expect("load stage 5")
         .expect("group stage 5 present");
-    assert_eq!(g5.ciphersuite(), SUITE_0X004D);
+    assert_eq!(g5.ciphersuite(), SUITE_0X0010);
     assert_eq!(g5.epoch().as_u64(), 2);
     let proposals: Vec<_> = g5.pending_proposals().collect();
     assert_eq!(proposals.len(), 1);
     match proposals[0].proposal() {
         Proposal::Add(add_p) => {
-            assert_eq!(add_p.key_package().ciphersuite(), SUITE_0X004D);
+            assert_eq!(add_p.key_package().ciphersuite(), SUITE_0X0010);
             assert_eq!(add_p.key_package().hpke_init_key().as_slice().len(), 1216);
             assert_eq!(
                 add_p.key_package().leaf_node().credential(),
@@ -574,11 +587,11 @@ fn mlswg_deserialization_and_tree_math_vectors() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Deterministic OpenMLS 0x004D Multi-Epoch Protocol Wire Vectors
+// 4. Deterministic OpenMLS 0x0010 Multi-Epoch Protocol Wire Vectors
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct OpenMls0x004dProtocolVectors {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OpenMls0x0010ProtocolVectors {
     cipher_suite: u16,
     cipher_suite_name: String,
     group_id_hex: String,
@@ -600,6 +613,13 @@ struct OpenMls0x004dProtocolVectors {
     epoch4_alice_remove_bob_commit_hex: String,
     epoch4_authenticator_hex: String,
     epoch4_exporter_secret_hex: String,
+}
+
+fn suite_0x0010_capabilities() -> Capabilities {
+    Capabilities::builder()
+        .ciphersuites(vec![SUITE_0X0010])
+        .credentials(vec![CredentialType::Basic])
+        .build()
 }
 
 fn apply_commit_wire<P: openmls::storage::OpenMlsProvider>(
@@ -626,7 +646,7 @@ fn apply_commit_wire<P: openmls::storage::OpenMlsProvider>(
     }
 }
 
-fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVectors) {
+fn build_0x0010_protocol_vectors() -> OpenMls0x0010ProtocolVectors {
     let mk_actor = |seed: u64, label: &[u8], cred_bytes: &[u8]| {
         let entropy: Arc<dyn SimEntropy> = Arc::new(ChaChaSimEntropy::from_seed(seed, label));
         let provider = SeededOpenMlsCryptoProvider::with_storage(
@@ -644,26 +664,24 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
     };
 
     let (alice_p, alice_sig, alice_cred) =
-        mk_actor(0x004D_A11C_E001, b"kat-0x004d-alice", b"did:plc:alice#dev1");
+        mk_actor(0x0010_A11C_E001, b"kat-0x0010-alice", b"did:plc:alice#dev1");
     let (bob_p, bob_sig, bob_cred) =
-        mk_actor(0x004D_B0B0_0002, b"kat-0x004d-bob", b"did:plc:bob#dev1");
+        mk_actor(0x0010_B0B0_0002, b"kat-0x0010-bob", b"did:plc:bob#dev1");
     let (carol_p, carol_sig, carol_cred) =
-        mk_actor(0x004D_CA20_1003, b"kat-0x004d-carol", b"did:plc:carol#dev1");
+        mk_actor(0x0010_CA20_1003, b"kat-0x0010-carol", b"did:plc:carol#dev1");
 
     let pinned_lifetime = Lifetime::init(1_700_000_000, 4_102_444_800);
-    let kp_caps = Capabilities::builder()
-        .ciphersuites(vec![SUITE_0X004D])
-        .build();
+    let kp_caps = suite_0x0010_capabilities();
     let bob_kp_bundle = KeyPackage::builder()
         .key_package_lifetime(pinned_lifetime)
         .leaf_node_capabilities(kp_caps.clone())
-        .build(SUITE_0X004D, &bob_p, &bob_sig, bob_cred)
-        .expect("bob 0x004D key package");
+        .build(SUITE_0X0010, &bob_p, &bob_sig, bob_cred)
+        .expect("bob 0x0010 key package");
     let carol_kp_bundle = KeyPackage::builder()
         .key_package_lifetime(pinned_lifetime)
-        .leaf_node_capabilities(kp_caps)
-        .build(SUITE_0X004D, &carol_p, &carol_sig, carol_cred)
-        .expect("carol 0x004D key package");
+        .leaf_node_capabilities(kp_caps.clone())
+        .build(SUITE_0X0010, &carol_p, &carol_sig, carol_cred)
+        .expect("carol 0x0010 key package");
 
     let bob_kp_bytes = bob_kp_bundle
         .key_package()
@@ -673,13 +691,11 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
         .key_package()
         .tls_serialize_detached()
         .expect("serialize carol kp");
-    assert_eq!(hex::encode(&bob_kp_bytes), pinned.bob_key_package_hex);
-    assert_eq!(hex::encode(&carol_kp_bytes), pinned.carol_key_package_hex);
 
-    let group_id_bytes = hex::decode(&pinned.group_id_hex).expect("group id hex");
-    assert_eq!(group_id_bytes, [0x4du8; 32]);
+    let group_id_bytes = [0x10u8; 32];
     let create_cfg = MlsGroupCreateConfig::builder()
-        .ciphersuite(SUITE_0X004D)
+        .ciphersuite(SUITE_0X0010)
+        .capabilities(kp_caps)
         .lifetime(pinned_lifetime)
         .use_ratchet_tree_extension(true)
         .build();
@@ -694,7 +710,354 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
         GroupId::from_slice(&group_id_bytes),
         alice_cred,
     )
-    .expect("create 0x004D group");
+    .expect("create 0x0010 group");
+
+    let bob_kp_verified = validate_key_package_at(
+        KeyPackageIn::tls_deserialize_exact(&bob_kp_bytes).expect("parse bob kp"),
+        alice_p.crypto(),
+        ProtocolVersion::Mls10,
+        VECTOR_NOW_SECS,
+    )
+    .expect("validate bob kp");
+    let (e1_commit, e1_welcome, _) = alice_group
+        .add_members(&alice_p, &alice_sig, &[bob_kp_verified])
+        .expect("add bob");
+    alice_group
+        .merge_pending_commit(&alice_p)
+        .expect("merge epoch 1");
+    let e1_auth_hex = hex::encode(alice_group.epoch_authenticator().as_slice());
+    let e1_commit_bytes = e1_commit.tls_serialize_detached().expect("e1 commit bytes");
+    let e1_welcome_bytes = e1_welcome
+        .tls_serialize_detached()
+        .expect("e1 welcome bytes");
+
+    let MlsMessageBodyIn::Welcome(welcome_bob) =
+        MlsMessageIn::tls_deserialize_exact(&e1_welcome_bytes)
+            .expect("parse e1 welcome")
+            .extract()
+    else {
+        panic!("expected Welcome");
+    };
+    let mut bob_group =
+        build_staged_welcome_at(&bob_p, &join_cfg, welcome_bob, None, VECTOR_NOW_SECS)
+            .expect("stage bob welcome")
+            .into_group(&bob_p)
+            .expect("bob into_group");
+
+    let e1_secret = alice_group
+        .export_secret(alice_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-1", 32)
+        .expect("export e1");
+    let app_plain = b"catbird 0x0010 draft-08 MLKEM768-X25519 AES128GCM vector payload".to_vec();
+    let app_out = alice_group
+        .create_message(&alice_p, &alice_sig, &app_plain)
+        .expect("create e1 app message");
+    let app_wire = app_out.tls_serialize_detached().expect("app wire");
+    let MlsMessageBodyIn::PrivateMessage(priv_in) = MlsMessageIn::tls_deserialize_exact(&app_wire)
+        .expect("parse app wire")
+        .extract()
+    else {
+        panic!("expected PrivateMessage");
+    };
+    let _ = bob_group
+        .process_message(&bob_p, priv_in)
+        .expect("bob decrypt app message");
+
+    let carol_kp_verified = validate_key_package_at(
+        KeyPackageIn::tls_deserialize_exact(&carol_kp_bytes).expect("parse carol kp"),
+        alice_p.crypto(),
+        ProtocolVersion::Mls10,
+        VECTOR_NOW_SECS,
+    )
+    .expect("validate carol kp");
+    let (e2_commit, e2_welcome, _) = alice_group
+        .add_members(&alice_p, &alice_sig, &[carol_kp_verified])
+        .expect("add carol");
+    alice_group
+        .merge_pending_commit(&alice_p)
+        .expect("alice merge e2");
+    let e2_auth_hex = hex::encode(alice_group.epoch_authenticator().as_slice());
+    let e2_commit_bytes = e2_commit.tls_serialize_detached().expect("e2 commit bytes");
+    let e2_welcome_bytes = e2_welcome
+        .tls_serialize_detached()
+        .expect("e2 welcome bytes");
+    let e2_secret = alice_group
+        .export_secret(alice_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-2", 32)
+        .expect("export e2");
+
+    apply_commit_wire(&mut bob_group, &bob_p, &e2_commit_bytes);
+    let MlsMessageBodyIn::Welcome(welcome_carol) =
+        MlsMessageIn::tls_deserialize_exact(&e2_welcome_bytes)
+            .expect("parse e2 welcome")
+            .extract()
+    else {
+        panic!("expected Welcome");
+    };
+    let mut carol_group =
+        build_staged_welcome_at(&carol_p, &join_cfg, welcome_carol, None, VECTOR_NOW_SECS)
+            .expect("stage carol welcome")
+            .into_group(&carol_p)
+            .expect("carol into_group");
+
+    // Epoch 3: Bob self-update with UpdatePath.
+    let e3_bundle = bob_group
+        .self_update(&bob_p, &bob_sig, LeafNodeParameters::default())
+        .expect("bob self update");
+    bob_group
+        .merge_pending_commit(&bob_p)
+        .expect("bob merge e3");
+    let e3_commit_bytes = e3_bundle
+        .into_commit()
+        .tls_serialize_detached()
+        .expect("e3 commit bytes");
+    apply_commit_wire(&mut alice_group, &alice_p, &e3_commit_bytes);
+    apply_commit_wire(&mut carol_group, &carol_p, &e3_commit_bytes);
+    let e3_auth_hex = hex::encode(alice_group.epoch_authenticator().as_slice());
+    let e3_secret = alice_group
+        .export_secret(alice_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-3", 32)
+        .expect("export e3");
+
+    // Epoch 4: Alice removes Bob.
+    let bob_leaf = bob_group.own_leaf_index();
+    let (e4_commit, _, _) = alice_group
+        .remove_members(&alice_p, &alice_sig, &[bob_leaf])
+        .expect("alice remove bob");
+    alice_group
+        .merge_pending_commit(&alice_p)
+        .expect("alice merge e4");
+    let e4_commit_bytes = e4_commit.tls_serialize_detached().expect("e4 commit bytes");
+    apply_commit_wire(&mut carol_group, &carol_p, &e4_commit_bytes);
+    let e4_auth_hex = hex::encode(carol_group.epoch_authenticator().as_slice());
+    let e4_secret = carol_group
+        .export_secret(carol_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-4", 32)
+        .expect("export e4");
+
+    OpenMls0x0010ProtocolVectors {
+        cipher_suite: SUITE_0X0010 as u16,
+        cipher_suite_name: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_owned(),
+        group_id_hex: hex::encode(group_id_bytes),
+        bob_key_package_hex: hex::encode(bob_kp_bytes),
+        carol_key_package_hex: hex::encode(carol_kp_bytes),
+        epoch1_add_bob_commit_hex: hex::encode(e1_commit_bytes),
+        epoch1_welcome_bob_hex: hex::encode(e1_welcome_bytes),
+        epoch1_authenticator_hex: e1_auth_hex,
+        epoch1_exporter_secret_hex: hex::encode(e1_secret.as_slice()),
+        epoch1_alice_app_ciphertext_hex: hex::encode(app_wire),
+        epoch1_alice_app_plaintext_hex: hex::encode(app_plain),
+        epoch2_add_carol_commit_hex: hex::encode(e2_commit_bytes),
+        epoch2_welcome_carol_hex: hex::encode(e2_welcome_bytes),
+        epoch2_authenticator_hex: e2_auth_hex,
+        epoch2_exporter_secret_hex: hex::encode(e2_secret.as_slice()),
+        epoch3_bob_self_update_commit_hex: hex::encode(e3_commit_bytes),
+        epoch3_authenticator_hex: e3_auth_hex,
+        epoch3_exporter_secret_hex: hex::encode(e3_secret.as_slice()),
+        epoch4_alice_remove_bob_commit_hex: hex::encode(e4_commit_bytes),
+        epoch4_authenticator_hex: e4_auth_hex,
+        epoch4_exporter_secret_hex: hex::encode(e4_secret.as_slice()),
+    }
+}
+
+fn build_0x0010_storage_stability() -> StorageStabilityEnvelope {
+    let url_safe = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        base64::engine::GeneralPurposeConfig::new(),
+    );
+    let mk_actor = |seed: u64, label: &[u8], cred_bytes: &[u8]| {
+        let entropy: Arc<dyn SimEntropy> = Arc::new(ChaChaSimEntropy::from_seed(seed, label));
+        let provider = SeededOpenMlsCryptoProvider::with_storage(
+            Arc::clone(&entropy),
+            MemoryStorage::default(),
+        );
+        let sig = sim_signature_keypair(entropy.as_ref(), SignatureScheme::ED25519)
+            .expect("actor signature keypair");
+        sig.store(provider.storage()).expect("store signer");
+        let cred = CredentialWithKey {
+            credential: BasicCredential::new(cred_bytes.to_vec()).into(),
+            signature_key: sig.public().into(),
+        };
+        (provider, sig, cred)
+    };
+    let (alice_p, alice_sig, alice_cred) =
+        mk_actor(0x0010_5700_0001, b"stab-0x0010-alice", b"alice");
+    let (bob_p, bob_sig, bob_cred) = mk_actor(0x0010_5700_0002, b"stab-0x0010-bob", b"bob");
+    let (charlie_p, charlie_sig, charlie_cred) =
+        mk_actor(0x0010_5700_0003, b"stab-0x0010-charlie", b"charlie");
+
+    let pinned_lifetime = Lifetime::init(1_700_000_000, 4_102_444_800);
+    let caps = suite_0x0010_capabilities();
+    let bob_kp = KeyPackage::builder()
+        .key_package_lifetime(pinned_lifetime)
+        .leaf_node_capabilities(caps.clone())
+        .build(SUITE_0X0010, &bob_p, &bob_sig, bob_cred)
+        .expect("bob kp")
+        .key_package()
+        .clone();
+    let charlie_kp = KeyPackage::builder()
+        .key_package_lifetime(pinned_lifetime)
+        .leaf_node_capabilities(caps.clone())
+        .build(SUITE_0X0010, &charlie_p, &charlie_sig, charlie_cred)
+        .expect("charlie kp")
+        .key_package()
+        .clone();
+
+    let group_id = GroupId::from_slice(&[
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+        0x10,
+    ]);
+    let create_cfg = MlsGroupCreateConfig::builder()
+        .ciphersuite(SUITE_0X0010)
+        .capabilities(caps)
+        .lifetime(pinned_lifetime)
+        .use_ratchet_tree_extension(true)
+        .build();
+    let mut alice = MlsGroup::new_with_group_id(
+        &alice_p,
+        &alice_sig,
+        &create_cfg,
+        group_id.clone(),
+        alice_cred,
+    )
+    .expect("create group");
+
+    let mut storages = Vec::new();
+    // Stage 0: initial epoch 0.
+    storages.push(url_safe.encode(encode_openmls_kat_storage(alice_p.storage())));
+    // Stage 1: pending Add(bob) commit in epoch 0.
+    let _ = alice
+        .add_members(&alice_p, &alice_sig, &[bob_kp])
+        .expect("add bob");
+    storages.push(url_safe.encode(encode_openmls_kat_storage(alice_p.storage())));
+    // Stage 2: merged epoch 1.
+    alice.merge_pending_commit(&alice_p).expect("merge add bob");
+    storages.push(url_safe.encode(encode_openmls_kat_storage(alice_p.storage())));
+    // Stage 3: pending self-update commit in epoch 1.
+    let _ = alice
+        .self_update(&alice_p, &alice_sig, LeafNodeParameters::default())
+        .expect("self update");
+    storages.push(url_safe.encode(encode_openmls_kat_storage(alice_p.storage())));
+    // Stage 4: merged epoch 2.
+    alice
+        .merge_pending_commit(&alice_p)
+        .expect("merge self update");
+    storages.push(url_safe.encode(encode_openmls_kat_storage(alice_p.storage())));
+    // Stage 5: queued Add(charlie) proposal in epoch 2.
+    let _ = alice
+        .propose_add_member(&alice_p, &alice_sig, &charlie_kp)
+        .expect("propose charlie");
+    storages.push(url_safe.encode(encode_openmls_kat_storage(alice_p.storage())));
+
+    StorageStabilityEnvelope {
+        cipher_suite_id: SUITE_0X0010 as u16,
+        cipher_suite_hex: "0x0010".to_owned(),
+        cipher_suite_name: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_owned(),
+        entry: StorageStabilityKatData { group_id, storages },
+    }
+}
+
+#[test]
+#[ignore = "vector regeneration helper; run explicitly with --ignored when updating pq_0x0010 vectors"]
+fn regenerate_0x0010_vectors_and_manifest() {
+    let dir = vectors_dir();
+    std::fs::create_dir_all(&dir).expect("mkdir vectors dir");
+
+    let proto = build_0x0010_protocol_vectors();
+    let proto_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&proto).expect("serialize proto")
+    );
+    std::fs::write(
+        dir.join("openmls_0x0010_protocol_vectors.json"),
+        &proto_json,
+    )
+    .expect("write proto vectors");
+
+    let stab = build_0x0010_storage_stability();
+    let stab_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&stab).expect("serialize stab")
+    );
+    std::fs::write(
+        dir.join("openmls_0x0010_storage_stability.json"),
+        &stab_json,
+    )
+    .expect("write stab vectors");
+
+    let mut manifest = String::new();
+    for &name in EXPECTED_VECTOR_FILES {
+        let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));
+        manifest.push_str(&format!("{}  {name}\n", sha256_hex(&bytes)));
+    }
+    std::fs::write(dir.join("MANIFEST.sha256"), manifest.as_bytes()).expect("write manifest");
+    println!("MANIFEST_SHA256={}", sha256_hex(manifest.as_bytes()));
+}
+
+fn verify_pinned_0x0010_protocol_transcript(pinned: &OpenMls0x0010ProtocolVectors) {
+    let mk_actor = |seed: u64, label: &[u8], cred_bytes: &[u8]| {
+        let entropy: Arc<dyn SimEntropy> = Arc::new(ChaChaSimEntropy::from_seed(seed, label));
+        let provider = SeededOpenMlsCryptoProvider::with_storage(
+            Arc::clone(&entropy),
+            MemoryStorage::default(),
+        );
+        let sig = sim_signature_keypair(entropy.as_ref(), SignatureScheme::ED25519)
+            .expect("actor signature keypair");
+        sig.store(provider.storage()).expect("store signer");
+        let cred = CredentialWithKey {
+            credential: BasicCredential::new(cred_bytes.to_vec()).into(),
+            signature_key: sig.public().into(),
+        };
+        (provider, sig, cred)
+    };
+
+    let (alice_p, alice_sig, alice_cred) =
+        mk_actor(0x0010_A11C_E001, b"kat-0x0010-alice", b"did:plc:alice#dev1");
+    let (bob_p, bob_sig, bob_cred) =
+        mk_actor(0x0010_B0B0_0002, b"kat-0x0010-bob", b"did:plc:bob#dev1");
+    let (carol_p, carol_sig, carol_cred) =
+        mk_actor(0x0010_CA20_1003, b"kat-0x0010-carol", b"did:plc:carol#dev1");
+
+    let pinned_lifetime = Lifetime::init(1_700_000_000, 4_102_444_800);
+    let kp_caps = suite_0x0010_capabilities();
+    let bob_kp_bundle = KeyPackage::builder()
+        .key_package_lifetime(pinned_lifetime)
+        .leaf_node_capabilities(kp_caps.clone())
+        .build(SUITE_0X0010, &bob_p, &bob_sig, bob_cred)
+        .expect("bob 0x0010 key package");
+    let carol_kp_bundle = KeyPackage::builder()
+        .key_package_lifetime(pinned_lifetime)
+        .leaf_node_capabilities(kp_caps.clone())
+        .build(SUITE_0X0010, &carol_p, &carol_sig, carol_cred)
+        .expect("carol 0x0010 key package");
+
+    let bob_kp_bytes = bob_kp_bundle
+        .key_package()
+        .tls_serialize_detached()
+        .expect("serialize bob kp");
+    let carol_kp_bytes = carol_kp_bundle
+        .key_package()
+        .tls_serialize_detached()
+        .expect("serialize carol kp");
+    assert_eq!(hex::encode(&bob_kp_bytes), pinned.bob_key_package_hex);
+    assert_eq!(hex::encode(&carol_kp_bytes), pinned.carol_key_package_hex);
+
+    let group_id_bytes = hex::decode(&pinned.group_id_hex).expect("group id hex");
+    assert_eq!(group_id_bytes, [0x10u8; 32]);
+    let create_cfg = MlsGroupCreateConfig::builder()
+        .ciphersuite(SUITE_0X0010)
+        .capabilities(kp_caps)
+        .lifetime(pinned_lifetime)
+        .use_ratchet_tree_extension(true)
+        .build();
+    let join_cfg = MlsGroupJoinConfig::builder()
+        .use_ratchet_tree_extension(true)
+        .build();
+
+    let mut alice_group = MlsGroup::new_with_group_id(
+        &alice_p,
+        &alice_sig,
+        &create_cfg,
+        GroupId::from_slice(&group_id_bytes),
+        alice_cred,
+    )
+    .expect("create 0x0010 group");
 
     let bob_kp_verified = validate_key_package_at(
         KeyPackageIn::tls_deserialize_exact(&bob_kp_bytes).expect("parse bob kp"),
@@ -743,17 +1106,18 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
     );
 
     let e1_secret_alice = alice_group
-        .export_secret(alice_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-1", 32)
+        .export_secret(alice_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-1", 32)
         .expect("export e1 alice");
     assert_eq!(
-        hex::encode(&e1_secret_alice),
+        hex::encode(e1_secret_alice.as_slice()),
         pinned.epoch1_exporter_secret_hex
     );
     assert_eq!(
         bob_group
-            .export_secret(bob_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-1", 32)
-            .unwrap(),
-        e1_secret_alice
+            .export_secret(bob_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-1", 32)
+            .unwrap()
+            .as_slice(),
+        e1_secret_alice.as_slice()
     );
 
     let app_plain = hex::decode(&pinned.epoch1_alice_app_plaintext_hex).expect("app plain hex");
@@ -766,13 +1130,12 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
         pinned.epoch1_alice_app_ciphertext_hex
     );
 
-    // Negative control: 1-bit flip on PrivateMessage ciphertext must fail AEAD authentication
-    // on an isolated snapshot of Bob's epoch-1 storage (preserving generation 0 on `bob_group`).
+    // Negative control: 1-bit flip on PrivateMessage ciphertext must fail AEAD authentication.
     let bob_e1_snapshot = MemoryStorage {
         values: RwLock::new(bob_p.storage().values.read().unwrap().clone()),
     };
     let bob_tamper_p = SeededOpenMlsCryptoProvider::with_storage(
-        Arc::new(ChaChaSimEntropy::from_seed(0x004D_9998, b"tamper-app")),
+        Arc::new(ChaChaSimEntropy::from_seed(0x0010_9998, b"tamper-app")),
         bob_e1_snapshot,
     );
     let mut bob_tamper_group = MlsGroup::load(
@@ -859,23 +1222,28 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
     );
 
     let e2_secret = alice_group
-        .export_secret(alice_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-2", 32)
+        .export_secret(alice_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-2", 32)
         .expect("export e2");
-    assert_eq!(hex::encode(&e2_secret), pinned.epoch2_exporter_secret_hex);
+    assert_eq!(
+        hex::encode(e2_secret.as_slice()),
+        pinned.epoch2_exporter_secret_hex
+    );
     assert_eq!(
         bob_group
-            .export_secret(bob_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-2", 32)
-            .unwrap(),
-        e2_secret
+            .export_secret(bob_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-2", 32)
+            .unwrap()
+            .as_slice(),
+        e2_secret.as_slice()
     );
     assert_eq!(
         carol_group
-            .export_secret(carol_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-2", 32)
-            .unwrap(),
-        e2_secret
+            .export_secret(carol_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-2", 32)
+            .unwrap()
+            .as_slice(),
+        e2_secret.as_slice()
     );
 
-    // Epoch 3: Consume pinned 2-level 0x004D X-Wing UpdatePath Commit from Bob on both Alice & Carol.
+    // Epoch 3: Consume pinned 2-level 0x0010 ML-KEM-768+X25519 UpdatePath Commit from Bob on both Alice & Carol.
     let e3_commit_bytes =
         hex::decode(&pinned.epoch3_bob_self_update_commit_hex).expect("e3 commit hex");
     assert!(e3_commit_bytes.len() > 6_000);
@@ -885,7 +1253,7 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
         values: RwLock::new(alice_p.storage().values.read().unwrap().clone()),
     };
     let alice_tamper_p = SeededOpenMlsCryptoProvider::with_storage(
-        Arc::new(ChaChaSimEntropy::from_seed(0x004D_9999, b"tamper")),
+        Arc::new(ChaChaSimEntropy::from_seed(0x0010_9999, b"tamper")),
         alice_e2_snapshot,
     );
     let mut alice_tamper_group = MlsGroup::load(
@@ -926,18 +1294,18 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
         pinned.epoch3_authenticator_hex
     );
     let e3_secret_alice = alice_group
-        .export_secret(alice_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-3", 32)
+        .export_secret(alice_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-3", 32)
         .expect("export e3 alice");
     let e3_secret_carol = carol_group
-        .export_secret(carol_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-3", 32)
+        .export_secret(carol_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-3", 32)
         .expect("export e3 carol");
     assert_eq!(
-        hex::encode(&e3_secret_alice),
+        hex::encode(e3_secret_alice.as_slice()),
         pinned.epoch3_exporter_secret_hex
     );
-    assert_eq!(e3_secret_alice, e3_secret_carol);
+    assert_eq!(e3_secret_alice.as_slice(), e3_secret_carol.as_slice());
 
-    // Epoch 4: Consume pinned 0x004D X-Wing Remove(Bob) Commit from Alice on Carol.
+    // Epoch 4: Consume pinned 0x0010 Remove(Bob) Commit from Alice on Carol.
     let e4_commit_bytes =
         hex::decode(&pinned.epoch4_alice_remove_bob_commit_hex).expect("e4 commit hex");
     assert!(e4_commit_bytes.len() > 3_500);
@@ -949,23 +1317,23 @@ fn verify_pinned_0x004d_protocol_transcript(pinned: &OpenMls0x004dProtocolVector
         pinned.epoch4_authenticator_hex
     );
     let e4_secret_carol = carol_group
-        .export_secret(carol_p.crypto(), "catbird-xwing-0x004d-kat", b"epoch-4", 32)
+        .export_secret(carol_p.crypto(), "catbird-pq-0x0010-kat", b"epoch-4", 32)
         .expect("export e4 carol");
     assert_eq!(
-        hex::encode(&e4_secret_carol),
+        hex::encode(e4_secret_carol.as_slice()),
         pinned.epoch4_exporter_secret_hex
     );
 }
 
 #[test]
-fn openmls_0x004d_pinned_protocol_wire_vectors_and_tamper_rejection() {
-    let raw = load_verified_vector_bytes("openmls_0x004d_protocol_vectors.json");
-    let pinned: OpenMls0x004dProtocolVectors =
-        serde_json::from_slice(&raw).expect("parse pinned 0x004D protocol vectors");
-    assert_eq!(pinned.cipher_suite, 0x004D);
+fn openmls_0x0010_pinned_protocol_wire_vectors_and_tamper_rejection() {
+    let raw = load_verified_vector_bytes("openmls_0x0010_protocol_vectors.json");
+    let pinned: OpenMls0x0010ProtocolVectors =
+        serde_json::from_slice(&raw).expect("parse pinned 0x0010 protocol vectors");
+    assert_eq!(pinned.cipher_suite, 0x0010);
 
-    // 1. Replay pinned 0x004D wire vectors across Epochs 0..4 and assert cryptographic parity.
-    verify_pinned_0x004d_protocol_transcript(&pinned);
+    // 1. Replay pinned 0x0010 wire vectors across Epochs 0..4 and assert cryptographic parity.
+    verify_pinned_0x0010_protocol_transcript(&pinned);
 
     // 2. Independently decode and validate pinned KeyPackage + negative signature tamper control.
     let crypto = LibcruxCryptoProvider::new().expect("libcrux crypto provider");
@@ -977,7 +1345,7 @@ fn openmls_0x004d_pinned_protocol_wire_vectors_and_tamper_rejection() {
         VECTOR_NOW_SECS,
     )
     .expect("bob kp valid");
-    assert_eq!(bob_kp.ciphersuite(), SUITE_0X004D);
+    assert_eq!(bob_kp.ciphersuite(), SUITE_0X0010);
     assert_eq!(bob_kp.hpke_init_key().as_slice().len(), 1216);
     let enc_key_wire = bob_kp
         .leaf_node()

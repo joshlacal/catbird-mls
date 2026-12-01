@@ -4,6 +4,15 @@
     clippy::type_complexity,
     clippy::module_inception
 )]
+/// Active Clean-Slate Catbird Chat MLS cipher suite (`0x0010`, draft-ietf-mls-pq-ciphersuites-08).
+pub const CLEAN_CHAT_CIPHERSUITE: openmls::prelude::Ciphersuite =
+    openmls::prelude::Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+
+/// Canonical wire string for [`CLEAN_CHAT_CIPHERSUITE`].
+pub const CLEAN_CHAT_CIPHERSUITE_NAME: &str = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519";
+
+pub use storage::{CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY};
+
 pub mod blob_crypto;
 /// Clean chat protocol (`blue.catbird.chat.*`). Isolated from `orchestrator`;
 /// the two protocols never interoperate.

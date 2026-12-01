@@ -192,7 +192,7 @@ where
             "capability": {
                 "protocolVersion": "1",
                 "mlsVersion": "1.0",
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": crate::CLEAN_CHAT_CIPHERSUITE_NAME,
                 "credentialType": "basic",
                 "addByValue": "supported",
                 "updatePath": "supported",

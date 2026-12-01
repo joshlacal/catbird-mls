@@ -59,7 +59,7 @@ use crate::storage::{
 
 use super::native_client::CatbirdMlsClient;
 
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PendingApplicationSend {
@@ -1677,7 +1677,7 @@ impl CatbirdMlsClient {
             "capability": {
                 "protocolVersion": "1",
                 "mlsVersion": "1.0",
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": crate::CLEAN_CHAT_CIPHERSUITE_NAME,
                 "credentialType": "basic",
                 "addByValue": "supported",
                 "updatePath": "supported",
@@ -2142,7 +2142,7 @@ impl CatbirdMlsClient {
             })
     }
 
-    /// Generate and upload `count` fresh `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` key packages.
+    /// Generate and upload `count` fresh `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` key packages.
     pub fn replenish_key_packages(&self, count: u32) -> Result<u32, MLSError> {
         if self.is_device_pending_approval()? {
             return Err(MLSError::PendingDeviceAccess {

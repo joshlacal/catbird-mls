@@ -43,8 +43,8 @@ static PINNED_TIME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64:
 /// failed with `Lifetime(Expired)` once real time passed that bound.
 static CLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The instant the committed v0.9 corpus was generated at (2026-08-30 UTC).
-const CORPUS_PINNED_SECS: i64 = 1_788_070_000;
+/// The instant the committed OpenMLS 0.10 / suite `0x0010` wire corpus was sealed at (2026-12-01 UTC).
+const CORPUS_PINNED_SECS: i64 = 1_796_170_000;
 
 struct PinnedClock {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -128,7 +128,7 @@ pub struct timeval_compat {
     pub tv_sec: i64,
     pub tv_usec: i32,
 }
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 
 const ALICE_ACTOR_DID: &str = "did:plc:alicefixtureaaaaaaaaaaaa";
 const BOB_ACTOR_DID: &str = "did:plc:bobterminalccccccccccccc";
@@ -948,7 +948,7 @@ fn native_crypto_wire_v09_committed_corpus_replay_and_verification() {
     };
     assert_eq!(rejoin_welcome.ciphersuite(), CIPHERSUITE);
 
-    // 10. Verify all 5 public group snapshots are valid schema-2 snapshots
+    // 10. Verify all 5 public group snapshots are valid schema-3 snapshots (OpenMLS 0.10 / suite 0x0010)
     for snapshot_name in [
         "genesis-public-state.bin",
         "committed-public-state.bin",
@@ -961,7 +961,7 @@ fn native_crypto_wire_v09_committed_corpus_replay_and_verification() {
         assert_eq!(&snapshot_bytes[..8], b"CBPGSNAP");
         assert_eq!(
             u16::from_be_bytes(snapshot_bytes[8..10].try_into().unwrap()),
-            2
+            3
         );
     }
 }
@@ -986,6 +986,8 @@ fn native_crypto_wire_v09_live_two_party_flow() {
     let bob_cred_ident = format!("{BOB_ACTOR_DID}#{BOB_DEVICE_ID}").into_bytes();
 
     let test_capabilities = Capabilities::builder()
+        .ciphersuites(vec![CIPHERSUITE])
+        .credentials(vec![CredentialType::Basic])
         .extensions(vec![
             ExtensionType::RatchetTree,
             ExtensionType::AppDataDictionary,

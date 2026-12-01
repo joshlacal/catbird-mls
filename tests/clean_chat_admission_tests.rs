@@ -158,7 +158,7 @@ async fn pending_fixture_for_kind(group_chat: bool) -> AdmissionFixture {
         });
     }
     let state = typed_state(json!({
-        "cipherSuite":"MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite":"MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "conversationKind":body["conversationKind"], "coordinates":body["next"],
         "metadataSnapshot":body["metadataSnapshot"], "snapshotSeq":1,
         "participants":participants,

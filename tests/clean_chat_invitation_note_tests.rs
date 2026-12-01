@@ -263,7 +263,7 @@ async fn setup_target_group(
     let prior_state = json!({
         "conversationKind": b["conversationKind"],
         "coordinates": b["next"],
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "participants": participants,
         "leaves": [{
             "userDid": b["actorDid"],
@@ -1207,7 +1207,7 @@ async fn c28_group_note_embed_requires_accepted_direct_channel() {
             "groupContextHash": STANDARD.encode([22u8; 32]),
             "confirmationTag": STANDARD.encode([33u8; 32]),
         },
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "participants": [
             {
                 "userDid": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1276,7 +1276,7 @@ async fn c28_group_note_embed_requires_accepted_direct_channel() {
             "groupContextHash": STANDARD.encode([55u8; 32]),
             "confirmationTag": STANDARD.encode([66u8; 32]),
         },
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "participants": [
             {
                 "userDid": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",

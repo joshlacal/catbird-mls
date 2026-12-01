@@ -406,7 +406,7 @@ fn component_0x8001_update_and_remove_returns_staged_commit_and_does_not_merge_b
 
     let alice_provider = LibcruxProvider::default();
     let bob_provider = LibcruxProvider::default();
-    let ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
     let alice_signer = SignatureKeyPair::new(ciphersuite.signature_algorithm()).unwrap();
     let alice_cred = BasicCredential::new(b"did:plc:alice".to_vec());
     let alice_cwk = CredentialWithKey {
@@ -414,11 +414,13 @@ fn component_0x8001_update_and_remove_returns_staged_commit_and_does_not_merge_b
         signature_key: alice_signer.to_public_vec().into(),
     };
     let alice_capabilities = Capabilities::builder()
+        .ciphersuites(vec![ciphersuite])
         .extensions(vec![
             ExtensionType::RatchetTree,
             ExtensionType::AppDataDictionary,
         ])
         .proposals(vec![ProposalType::AppDataUpdate])
+        .credentials(vec![CredentialType::Basic])
         .build();
     let mut alice_group = MlsGroup::new_with_group_id(
         &alice_provider,
@@ -441,11 +443,13 @@ fn component_0x8001_update_and_remove_returns_staged_commit_and_does_not_merge_b
         signature_key: bob_signer.to_public_vec().into(),
     };
     let bob_capabilities = Capabilities::builder()
+        .ciphersuites(vec![ciphersuite])
         .extensions(vec![
             ExtensionType::RatchetTree,
             ExtensionType::AppDataDictionary,
         ])
         .proposals(vec![ProposalType::AppDataUpdate])
+        .credentials(vec![CredentialType::Basic])
         .build();
     let bob_kp_bundle = KeyPackage::builder()
         .leaf_node_capabilities(bob_capabilities)

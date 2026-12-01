@@ -4980,7 +4980,7 @@ where
                 did: requester_did.clone(),
                 key_package_data: kp_bytes.clone(),
                 hash: Some(key_package_ref_b64.clone()),
-                cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".into(),
+                cipher_suite: crate::CLEAN_CHAT_CIPHERSUITE_NAME.into(),
             }],
             "leaf recovery fulfillment",
             Some(&resolved.conversation_id),

@@ -6414,7 +6414,7 @@ impl CatbirdMlsClient {
             let scoped_id = format!("{}#{}", self.normalized_did, canonical_dev_id);
             let caps = Capabilities::new(
                 Some(&[ProtocolVersion::Mls10]),
-                Some(&[Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519]),
+                Some(&[crate::CLEAN_CHAT_CIPHERSUITE]),
                 Some(&[]),
                 Some(&[]),
                 Some(&[CredentialType::Basic]),

@@ -4927,7 +4927,7 @@ where
         // existing create_conversation hardcoding (catmos
         // src-tauri/src/api_client.rs:776). When per-convo cipher_suite
         // plumbing lands, swap to derive from convo state.
-        let _cipher_suite = "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519";
+        let _cipher_suite = crate::CLEAN_CHAT_CIPHERSUITE_NAME;
         let result = self
             .submit_activate_reset_prepared(convo_id, payload, &group_info)
             .await;

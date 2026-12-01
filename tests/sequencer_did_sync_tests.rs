@@ -208,7 +208,7 @@ fn typed_convo_view_sequencer_did_flows_through() {
         "creator": "did:plc:creatorxyz",
         "members": [],
         "epoch": 7,
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "createdAt": "2026-06-12T00:00:00.000Z",
         "sequencerDid": "did:web:ds-b.example"
     }"#;
@@ -247,7 +247,7 @@ fn typed_convo_view_parses_without_sequencer_did() {
         "creator": "did:plc:creatorxyz",
         "members": [],
         "epoch": 7,
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "createdAt": "2026-06-12T00:00:00.000Z"
     }"#;
 

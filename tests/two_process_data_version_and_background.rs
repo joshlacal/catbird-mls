@@ -11,7 +11,7 @@ use catbird_mls::storage::{MessageRow, MlsAccountDb, OpenMode};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 
 #[cfg(target_os = "macos")]
 fn count_open_fds_matching_prefix(prefix: &Path) -> usize {

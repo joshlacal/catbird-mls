@@ -537,9 +537,10 @@ mod tests {
         assert_eq!(claim.did, DID);
         assert_eq!(claim.device_id, "device-a");
         assert!(claim.query.is_empty());
-        assert!(capability_request.headers.iter().any(|(name, _)| {
-            name == super::super::write_auth::READ_SIGNATURE_HEADER
-        }));
+        assert!(capability_request
+            .headers
+            .iter()
+            .any(|(name, _)| { name == super::super::write_auth::READ_SIGNATURE_HEADER }));
 
         *gateway.supported.lock().unwrap() = true;
         assert!(store.get_share(&vid, &token).await.unwrap().is_none());

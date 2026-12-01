@@ -1864,7 +1864,7 @@ impl SharedMockDs {
                     "requesterKeyId": b["keyId"],
                     "requesterAuthGeneration": b["authGeneration"],
                     "keyPackageRef": kp["keyPackageRef"],
-                    "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                     "purpose": "leafRecovery",
                     "status": "active",
                     "expiresAt": expires_at,
@@ -1951,7 +1951,7 @@ impl SharedMockDs {
                     "requesterKeyId": b["keyId"],
                     "requesterAuthGeneration": b["authGeneration"],
                     "keyPackageRef": kp["keyPackageRef"],
-                    "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                     "purpose": "leafRecovery",
                     "status": "active",
                     "expiresAt": expires_at,
@@ -3111,7 +3111,7 @@ fn run_live_catbird_mls_client_c33_dm_i4_i13_i14_labyrinth_and_group_sync(
         .unwrap()
         .pop();
 
-    // 7. Alice sends real `MLS_256_XWING` message with verified `I13` ES256 receipt -> Bob syncs + `I14` ack -> Alice flushes Labyrinth!
+    // 7. Alice sends real `MLS_128_MLKEM768X25519_AES128GCM` (0x0010) message with verified `I13` ES256 receipt -> Bob syncs + `I14` ack -> Alice flushes Labyrinth!
     let msg1_id = uuid::Uuid::new_v4().to_string();
     let sent1 = alice
         .send_message(&dm_cid, &msg1_id, "Hello after C33 acceptance!")
@@ -12866,7 +12866,7 @@ fn leaf_recovery_fulfills_only_a_verified_pending_acceptance() {
             "requesterDid": CAROL_DID, "requesterDeviceId": carol_dev,
             "requesterKeyId": derive_key_id(enrolled_signer(&_carol).public()),
             "requesterAuthGeneration": 1, "keyPackageRef": carol_package["keyPackageRef"],
-            "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+            "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
             "purpose": "leafRecovery", "status": "active",
             "expiresAt": "2099-01-01T00:00:00.000Z", "keyPackage": carol_package,
         },
