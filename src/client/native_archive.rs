@@ -650,6 +650,26 @@ fn native_archive_error(error: crate::orchestrator::error::OrchestratorError) ->
     }
 }
 
+/// Identifies one responder reply to a live OTC session, so a retry can be held to it.
+#[cfg(feature = "labyrinth")]
+fn otc_reply_digest(
+    responder_msg: &labyrinth::otc::ResponderMessage,
+    sealed_payload: &[u8],
+) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"catbird-mls-otc-reply-v1\0");
+    hasher.update(responder_msg.yb);
+    for part in [
+        responder_msg.kem_ct.as_slice(),
+        responder_msg.ad.as_slice(),
+        sealed_payload,
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
 /// Maps an owner-archive failure: invalid evidence for the messages themselves
 /// (frame, nonce, receipt, attestation) is `Cryptography`; a transport, directory
 /// or store failure keeps its retryable class.
@@ -4900,7 +4920,13 @@ impl CatbirdMlsClient {
             .pending_otc_initiator
             .lock()
             .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-        *guard = Some((session_id_hex.clone(), initiator, ek_len, code_digest));
+        *guard = Some(PendingOtcInitiator {
+            session_id_hex: session_id_hex.clone(),
+            initiator,
+            initiator_mlkem768_ek_len: ek_len,
+            code_digest,
+            finished_reply_digest: None,
+        });
         Ok(OtcInitiatedSession {
             session_id_hex,
             expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
@@ -5124,8 +5150,13 @@ impl CatbirdMlsClient {
         })
     }
 
-    /// Non-destructively polls `OwnerMailbox` for a responder reply to the active live OTC session.
-    /// Retains initiator state on `WaitingForApproval`, transient transport errors, and wrong codes.
+    /// Polls `OwnerMailbox` for a responder reply to the active live OTC session.
+    ///
+    /// The pending session survives `WaitingForApproval`, a wrong code typed on this device,
+    /// and a transport or backend failure at any point, including after the reply has
+    /// arrived: the next poll retries the same reply. It ends on completion, expiry,
+    /// cancellation, a reply that fails authentication, and a reply that differs from the
+    /// one already tried.
     pub fn poll_otc_pairing(
         &self,
         six_digit_code: &str,
@@ -5196,17 +5227,20 @@ impl CatbirdMlsClient {
                 .pending_otc_initiator
                 .lock()
                 .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-            let Some((sid, _, ek, expected_digest)) = guard.as_ref() else {
+            let Some(pending) = guard.as_ref() else {
                 return Err(MLSError::InvalidState(
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            if *expected_digest != provided_digest {
+            if pending.code_digest != provided_digest {
                 return Err(MLSError::insufficient_permissions(
                     "OTC code does not match initiated session",
                 ));
             }
-            (sid.clone(), *ek)
+            (
+                pending.session_id_hex.clone(),
+                pending.initiator_mlkem768_ek_len,
+            )
         };
         let session_id = hex::decode(&session_id_hex)
             .map_err(|_| MLSError::Internal("invalid OTC session_id_hex".into()))?;
@@ -5233,7 +5267,7 @@ impl CatbirdMlsClient {
                         .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
                     if guard
                         .as_ref()
-                        .is_some_and(|(sid, _, _, _)| sid == &session_id_hex)
+                        .is_some_and(|pending| pending.session_id_hex == session_id_hex)
                     {
                         *guard = None;
                     }
@@ -5245,26 +5279,39 @@ impl CatbirdMlsClient {
                     kem_ct_len,
                 } => (responder_msg, sealed_payload, kem_ct_len),
             };
+            let reply_digest = otc_reply_digest(&responder_msg, &sealed_payload);
+            // The pending session keeps its own copy until completion succeeds, so a
+            // transport failure below can be retried against this same reply.
             let initiator = {
                 let mut guard = self
                     .pending_otc_initiator
                     .lock()
                     .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-                let matches = guard
-                    .as_ref()
-                    .is_some_and(|(sid, _, _, digest)| {
-                        sid == &session_id_hex && *digest == provided_digest
-                    });
-                if !matches {
+                let Some(pending) = guard.as_mut().filter(|pending| {
+                    pending.session_id_hex == session_id_hex
+                        && pending.code_digest == provided_digest
+                }) else {
                     return Err(MLSError::InvalidState(
                         "No pending live OTC initiator session".into(),
                     ));
+                };
+                match pending.finished_reply_digest {
+                    Some(tried) if tried != reply_digest => {
+                        *guard = None;
+                        return Err(MLSError::InvalidState(
+                            "OTC responder reply changed after it was first read; start pairing again"
+                                .into(),
+                        ));
+                    }
+                    _ => pending.finished_reply_digest = Some(reply_digest),
                 }
-                guard.take().expect("checked Some").1
+                pending.initiator.clone()
             };
-            self.native_archive_run(async {
+            // The flag on a failure says whether the same reply may be tried again.
+            let completed = self.native_archive_run(async {
                 let (session, new_epoch, kem_ct_len) = self
-                    .native_archive_deps()?
+                    .native_archive_deps()
+                    .map_err(|error| (error, true))?
                     .complete_otc_session_with_reply(
                         initiator,
                         &session_id_hex,
@@ -5273,14 +5320,34 @@ impl CatbirdMlsClient {
                         kem_ct_len,
                     )
                     .await
-                    .map_err(native_archive_error)?;
-                let status = self.save_native_archive_status(&session, false)?;
-                Ok::<_, MLSError>((
+                    .map_err(|failure| {
+                        (
+                            native_archive_error(failure.error),
+                            failure.may_retry_same_reply,
+                        )
+                    })?;
+                // The enrollment is committed on the server from here on.
+                let status = self
+                    .save_native_archive_status(&session, false)
+                    .map_err(|error| (error, false))?;
+                Ok::<_, (MLSError, bool)>((
                     status.epoch_seq.max(new_epoch),
                     kem_ct_len,
                     status.pending_directory_epoch.is_none(),
                 ))
-            })?
+            });
+            match completed {
+                Ok(completed) => {
+                    self.clear_pending_otc_initiator(&session_id_hex)?;
+                    completed
+                }
+                Err((error, may_retry_same_reply)) => {
+                    if !may_retry_same_reply {
+                        self.clear_pending_otc_initiator(&session_id_hex)?;
+                    }
+                    return Err(error);
+                }
+            }
         };
         let ts = self.hooks.now_ms();
         self.db.write_tx(|tx| {
@@ -5324,6 +5391,21 @@ impl CatbirdMlsClient {
                 new_epoch_seq,
             },
         })
+    }
+
+    /// Drops the pending live OTC session if it is still `session_id_hex`.
+    fn clear_pending_otc_initiator(&self, session_id_hex: &str) -> Result<(), MLSError> {
+        let mut guard = self
+            .pending_otc_initiator
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
+        if guard
+            .as_ref()
+            .is_some_and(|pending| pending.session_id_hex == session_id_hex)
+        {
+            *guard = None;
+        }
+        Ok(())
     }
 
     pub(super) fn complete_live_otc_pairing(

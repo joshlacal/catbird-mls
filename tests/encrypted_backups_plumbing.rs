@@ -1069,6 +1069,95 @@ fn poll_otc_pairing_preserves_initiator_across_pending_wrong_code_and_transient_
 }
 
 #[test]
+fn poll_otc_pairing_survives_a_transport_failure_after_the_reply_arrives() {
+    let (world, clock) = PlumbingWorld::new();
+    let d1_dir = tempfile::tempdir().unwrap();
+    let d2_dir = tempfile::tempdir().unwrap();
+
+    let (alice_d1, _, _) = world.client(ALICE, d1_dir.path(), clock.clone());
+    alice_d1.enroll_device(&all_scopes()).unwrap();
+    let (alice_d2, _, _) = world.client(ALICE, d2_dir.path(), clock.clone());
+    let pairing = alice_d2.start_otc_pairing_with_generated_code().unwrap();
+    alice_d1
+        .respond_otc_pairing(&pairing.session_id_hex, Some(&pairing.six_digit_code))
+        .unwrap();
+
+    // The reply is readable, but the write that commits the enrollment fails twice.
+    for _ in 0..2 {
+        world.push_json_fault(
+            "com.atproto.space.applyWrites",
+            503,
+            json!({ "error": "ServiceUnavailable", "message": "transient 503" }),
+        );
+        alice_d2
+            .poll_otc_pairing(&pairing.six_digit_code)
+            .expect_err("the failed commit surfaces as an error");
+    }
+
+    // The same code and the same reply still complete the pairing.
+    let outcome = alice_d2
+        .poll_otc_pairing(&pairing.six_digit_code)
+        .expect("pairing completes once the transport recovers");
+    assert!(
+        matches!(outcome, OtcPairingPollOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    // A completed session is spent.
+    assert!(matches!(
+        alice_d2.poll_otc_pairing(&pairing.six_digit_code),
+        Err(MLSError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn poll_otc_pairing_ends_the_session_when_the_reply_is_replaced() {
+    let (world, clock) = PlumbingWorld::new();
+    let d1_dir = tempfile::tempdir().unwrap();
+    let d2_dir = tempfile::tempdir().unwrap();
+
+    let (alice_d1, _, _) = world.client(ALICE, d1_dir.path(), clock.clone());
+    alice_d1.enroll_device(&all_scopes()).unwrap();
+    alice_d1.prepare_labyrinth_archive().unwrap().unwrap();
+    let (alice_d2, _, _) = world.client(ALICE, d2_dir.path(), clock.clone());
+    let pairing = alice_d2.start_otc_pairing_with_generated_code().unwrap();
+    let unanswered = world.archive_auth.snapshot_space_state();
+
+    // d2 reads the first reply, then the commit fails: the session is now held to that reply.
+    alice_d1
+        .respond_otc_pairing(&pairing.session_id_hex, Some(&pairing.six_digit_code))
+        .unwrap();
+    world.push_json_fault(
+        "com.atproto.space.applyWrites",
+        503,
+        json!({ "error": "ServiceUnavailable", "message": "transient 503" }),
+    );
+    alice_d2
+        .poll_otc_pairing(&pairing.six_digit_code)
+        .expect_err("the failed commit surfaces as an error");
+
+    // The mailbox now serves a different reply for the same session.
+    world.archive_auth.restore_space_state(unanswered);
+    alice_d1
+        .respond_otc_pairing(&pairing.session_id_hex, Some(&pairing.six_digit_code))
+        .unwrap();
+
+    let err = alice_d2
+        .poll_otc_pairing(&pairing.six_digit_code)
+        .expect_err("a second reply must not be finished against");
+    assert!(
+        matches!(err, MLSError::InvalidState(ref m) if m.contains("reply changed")),
+        "{err:?}"
+    );
+    let err = alice_d2
+        .poll_otc_pairing(&pairing.six_digit_code)
+        .expect_err("the session is gone");
+    assert!(
+        matches!(err, MLSError::InvalidState(ref m) if m.contains("No pending")),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn start_otc_session_bootstraps_missing_mailbox_space() {
     let (world, clock) = PlumbingWorld::new();
     world.state.lock().unwrap().enforce_explicit_space_create = true;

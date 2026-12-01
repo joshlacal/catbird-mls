@@ -704,6 +704,20 @@ pub(crate) mod native_client {
         pub leaves: Vec<(String, String, Vec<u8>)>,
     }
 
+    /// The new device's half of a live one-time-code pairing, held until it completes,
+    /// expires or is cancelled.
+    #[cfg(feature = "labyrinth")]
+    pub(crate) struct PendingOtcInitiator {
+        pub session_id_hex: String,
+        pub initiator: labyrinth::otc::Initiator,
+        pub initiator_mlkem768_ek_len: u32,
+        pub code_digest: [u8; 32],
+        /// Digest of the one responder reply this session has been finished against.
+        /// Completion may be retried against that reply only: finishing against a second
+        /// reply would give whoever controls the mailbox another guess at the code.
+        pub finished_reply_digest: Option<[u8; 32]>,
+    }
+
     /// Unified per-account MLS + Labyrinth SDK client (`Spec §6.3`).
     #[derive(uniffi::Object)]
     pub struct CatbirdMlsClient {
@@ -736,7 +750,7 @@ pub(crate) mod native_client {
         outbox_flush_lock: Mutex<()>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
-        pending_otc_initiator: Mutex<Option<(String, labyrinth::otc::Initiator, u32, [u8; 32])>>,
+        pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
         #[cfg(feature = "labyrinth")]
         pub(super) space_auth_cache: Arc<NativeSpaceAuthCache>,
         wipe_report: PreCutoverWipeReport,

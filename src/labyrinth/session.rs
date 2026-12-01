@@ -1406,7 +1406,13 @@ impl SessionDeps {
         })
     }
 
-    /// Phase 2 of OTC completion: consumes `initiator` only after a verified responder reply arrives.
+    /// Phase 2 of OTC completion: finishes `initiator` against a responder reply and enrolls.
+    ///
+    /// A failure reports whether the caller may try the same reply again with a copy of
+    /// the initiator. That holds for a failure before the enrollment is committed that says
+    /// nothing about the code or the reply: this device's placement, signer or backends, and
+    /// a transport or backend error (`labyrinth::Error::Backend`). An authentication,
+    /// integrity or conflict failure, and anything after the commit, ends the session.
     pub async fn complete_otc_session_with_reply(
         self,
         initiator: labyrinth::otc::Initiator,
@@ -1414,9 +1420,14 @@ impl SessionDeps {
         responder_msg: labyrinth::otc::ResponderMessage,
         sealed_payload: Vec<u8>,
         kem_ct_len: u32,
-    ) -> Result<(LabyrinthSession, u64, u32)> {
-        let placement = self.probe_placement().await?;
-        let backends = self.backends(placement)?;
+    ) -> std::result::Result<(LabyrinthSession, u64, u32), OtcCompletionError> {
+        let placement = self
+            .probe_placement()
+            .await
+            .map_err(OtcCompletionError::retryable)?;
+        let backends = self
+            .backends(placement)
+            .map_err(OtcCompletionError::retryable)?;
         let fault = SignerFault::default();
         let enrolled = Labyrinth::enroll_via_otc_session(
             &self.did,
@@ -1428,19 +1439,23 @@ impl SessionDeps {
             backends,
         )
         .await;
-        surface(&fault)?;
-        let (lab, enrollment) = enrolled.map_err(map_error)?;
-        self.save_placement(placement)?;
+        surface(&fault).map_err(OtcCompletionError::retryable)?;
+        let (lab, enrollment) = enrolled.map_err(|error| OtcCompletionError {
+            may_retry_same_reply: matches!(error, labyrinth::Error::Backend(_)),
+            error: map_error(error),
+        })?;
+        self.save_placement(placement)
+            .map_err(OtcCompletionError::spent)?;
         let existing = self
             .vault
             .load_zeroizing(&self.did)
-            .map_err(OrchestratorError::Mls)?;
+            .map_err(|error| OtcCompletionError::spent(OrchestratorError::Mls(error)))?;
         let mut s = self.session(lab, fault, existing);
         if let Some(error) = enrollment.unfinished {
             s.note_directory_publication(&Err(error));
         }
         let new_epoch = s.latest_epoch();
-        s.save()?;
+        s.save().map_err(OtcCompletionError::spent)?;
         Ok((s, new_epoch, kem_ct_len))
     }
 
@@ -1466,8 +1481,8 @@ impl SessionDeps {
                 responder_msg,
                 sealed_payload,
                 kem_ct_len,
-            } => {
-                self.complete_otc_session_with_reply(
+            } => self
+                .complete_otc_session_with_reply(
                     initiator,
                     session_id_hex,
                     responder_msg,
@@ -1475,7 +1490,30 @@ impl SessionDeps {
                     kem_ct_len,
                 )
                 .await
-            }
+                .map_err(|failure| failure.error),
+        }
+    }
+}
+
+/// Why completing a live OTC session failed, and whether the same responder reply may be
+/// tried again.
+pub struct OtcCompletionError {
+    pub error: OrchestratorError,
+    pub may_retry_same_reply: bool,
+}
+
+impl OtcCompletionError {
+    fn retryable(error: OrchestratorError) -> Self {
+        Self {
+            error,
+            may_retry_same_reply: true,
+        }
+    }
+
+    fn spent(error: OrchestratorError) -> Self {
+        Self {
+            error,
+            may_retry_same_reply: false,
         }
     }
 }
