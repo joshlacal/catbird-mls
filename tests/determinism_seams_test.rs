@@ -884,8 +884,10 @@ fn two_seeded_clients_produce_byte_identical_enrollment_and_ciphertexts() {
     hasher.update(&(out_a.3.len() as u64).to_le_bytes());
     hasher.update(out_a.3.as_bytes());
     let digest_hex = hasher.finalize().to_hex().to_string();
+    // Moved in PR #36 (`3c7d47d5`, two separate processes agree): WP-3 piggybacked `sendMessage`
+    // acknowledge + PDS key cache clock tick advance the seeded send timestamp.
     assert_eq!(
-        digest_hex, "2eede06b61413adc5cc7bda913feb93f2d5313d1c0f101621efca6f87747c99b",
+        digest_hex, "be48b9bea73db0a1eca28fc69478530705e10209426b9a50ede9d01e1ff7cba6",
         "cross-process enrollment + X-Wing ciphertext blake3 digest drifted"
     );
 }
@@ -974,9 +976,11 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // carry `membersHash`.
     // Moved again (two separate processes agree): DID documents resolve only from PLC or the
     // did:web host's did.json, never through the account PDS or the DS endpoint.
+    // Moved again (two separate processes agree): PR #36 (`3c7d47d5`) WP-1/2/3 + Spaces PoP auth
+    // cache and Task 3 backup plumbing.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "fa90714947b1a703d085dd4d0cf7865aa07c481863313acbab4dde8ddc14c482",
+        "30afa3ce8dac3f665f119c1570769ec512fee15151f58c411b3e6b849bc1841d",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1055,9 +1059,11 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // `EpochPublic` / `mailboxKeys` `membersHash`.
     // Moved again with strict DID resolution (two separate processes agree; the base revision
     // reproduced the previous digest).
+    // Moved again (two separate processes agree): PR #36 (`3c7d47d5`) Spaces PoP auth cache +
+    // Task 3 `start_otc_session` `ensure_mailbox_space` and `respond_live_otc_pairing` archive prep.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "ef378930c3db7a79fa6a0f0bb0b66558adb0fa6ca2d3886ad1a2d2ec9c1760a9",
+        "469be60c9b0b7bb90d18841d7764361aa187ca70dd9ba55941f7aa31a16206ad",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }

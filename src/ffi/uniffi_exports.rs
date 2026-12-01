@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use crate::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, wipe_pre_cutover_local_artifacts,
-    CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport,
-    EnrollmentReceipt, GeneratedRecoveryCode, LabyrinthBackupStatus, LabyrinthRecoveryMethodInfo,
-    LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    PeerRepinProposalInfo, PendingGroupCreationStatus, PlatformChangeObserver, PlatformKeyStore,
-    PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RegisteredDeviceInfo,
+    ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto,
+    DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode, LabyrinthBackupStatus,
+    LabyrinthFlushReport, LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence,
+    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+    OtcPairingPollOutcome, PeerRepinProposalInfo, PendingGroupCreationStatus,
+    PendingOtcSessionInfo, PlatformChangeObserver, PlatformKeyStore, PlatformTransport,
+    PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RegisteredDeviceInfo,
     SignedPushGatewayRegistration, SpacesEligibilityInput, SpacesEligibilityStatus,
     UploadedConversationAttachment,
 };
@@ -451,6 +453,21 @@ impl CatbirdMlsClient {
         self.flush_labyrinth_queue()
     }
 
+    #[uniffi::method(name = "flush_labyrinth_queue_report")]
+    pub fn ffi_flush_labyrinth_queue_report(&self) -> Result<LabyrinthFlushReport, MLSError> {
+        self.flush_labyrinth_queue_report()
+    }
+
+    #[uniffi::method(name = "prepare_labyrinth_archive")]
+    pub fn ffi_prepare_labyrinth_archive(&self) -> Result<Option<LabyrinthBackupStatus>, MLSError> {
+        self.prepare_labyrinth_archive()
+    }
+
+    #[uniffi::method(name = "list_archived_threads")]
+    pub fn ffi_list_archived_threads(&self) -> Result<ArchivedThreadList, MLSError> {
+        self.list_archived_threads()
+    }
+
     #[uniffi::method(name = "unsend_message")]
     pub fn ffi_unsend_message(
         &self,
@@ -570,6 +587,31 @@ impl CatbirdMlsClient {
         six_digit_code: Option<String>,
     ) -> Result<(), MLSError> {
         self.respond_otc_pairing(&session_id_hex, six_digit_code.as_deref())
+    }
+
+    #[uniffi::method(name = "list_pending_otc_sessions")]
+    pub fn ffi_list_pending_otc_sessions(&self) -> Result<Vec<PendingOtcSessionInfo>, MLSError> {
+        self.list_pending_otc_sessions()
+    }
+
+    #[uniffi::method(name = "start_otc_pairing_with_generated_code")]
+    pub fn ffi_start_otc_pairing_with_generated_code(
+        &self,
+    ) -> Result<OtcInitiatedPairing, MLSError> {
+        self.start_otc_pairing_with_generated_code()
+    }
+
+    #[uniffi::method(name = "poll_otc_pairing")]
+    pub fn ffi_poll_otc_pairing(
+        &self,
+        six_digit_code: String,
+    ) -> Result<OtcPairingPollOutcome, MLSError> {
+        self.poll_otc_pairing(&six_digit_code)
+    }
+
+    #[uniffi::method(name = "cancel_otc_pairing")]
+    pub fn ffi_cancel_otc_pairing(&self) -> Result<(), MLSError> {
+        self.cancel_otc_pairing()
     }
 
     #[uniffi::method(name = "restore_with_passkey_prf")]

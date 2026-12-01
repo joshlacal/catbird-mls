@@ -144,6 +144,45 @@ pub struct LabyrinthRecoveryPresence {
     pub requires_recovery: bool,
 }
 
+/// Honest outcome of a Labyrinth outbox flush attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum LabyrinthFlushState {
+    /// At least one archive mutation or refresh actually synchronized with the server.
+    Flushed,
+    /// Archive is already established and fresh; no network write was needed.
+    IdleFresh,
+    /// Backup is enabled, but no remote archive session exists yet and the outbox is empty.
+    NotEstablished,
+    /// Backup is turned off for this account.
+    Disabled,
+}
+
+/// Result of `flush_labyrinth_queue_report`, distinguishing real server writes from no-op skips.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct LabyrinthFlushReport {
+    pub state: LabyrinthFlushState,
+    pub flushed_count: u32,
+}
+
+/// Summary of an archived conversation discovered in `OwnerMailbox` or conversation Spaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct ArchivedThreadSummary {
+    pub conversation_id: String,
+    pub sender_history: bool,
+    pub owner_archive: bool,
+}
+
+/// List of archived conversations (including left conversations) plus any unreachable sequencers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct ArchivedThreadList {
+    pub threads: Vec<ArchivedThreadSummary>,
+    pub incomplete_sequencer_dids: Vec<String>,
+}
+
 /// One displayable recovery code and the local receipt needed to acknowledge it.
 #[derive(uniffi::Record)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -222,6 +261,48 @@ pub struct OtcInitiatedSession {
     pub session_id_hex: String,
     pub expires_at_ms: i64,
     pub initiator_mlkem768_ek_len: u32,
+}
+
+/// Pending (unanswered, unexpired) remote OTC pairing request discovered in `OwnerMailbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct PendingOtcSessionInfo {
+    pub session_id_hex: String,
+    pub initiator_device_key_pubkey: Vec<u8>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Initiated live 2-device OTC pairing with a freshly generated 6-digit code (`I16`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct OtcInitiatedPairing {
+    pub session_id_hex: String,
+    pub six_digit_code: String,
+    pub formatted_code: String,
+    pub expires_at_ms: i64,
+    pub initiator_mlkem768_ek_len: u32,
+}
+
+impl core::fmt::Debug for OtcInitiatedPairing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OtcInitiatedPairing")
+            .field("session_id_hex", &self.session_id_hex)
+            .field("six_digit_code", &"<redacted>")
+            .field("formatted_code", &"<redacted>")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("initiator_mlkem768_ek_len", &self.initiator_mlkem768_ek_len)
+            .finish()
+    }
+}
+
+/// Non-destructive poll outcome while waiting for an existing device to approve OTC pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum OtcPairingPollOutcome {
+    WaitingForApproval,
+    Expired,
+    Completed { completion: OtcPairingCompletion },
 }
 
 /// Unified account device inventory entry combining `mls-ds` `getOwnDevices` and `OwnerMailbox` device metadata.
@@ -515,17 +596,21 @@ pub(crate) mod native_client {
     };
     use crate::sync::reconcile::persist_entries_then_acknowledge_sync;
 
+    #[cfg(feature = "labyrinth")]
+    use super::ArchivedThreadSummary;
     use super::{
         account_db_path, account_did_hash_hex, normalize_account_did, personal_mailbox_space_uri,
-        probe_and_check_spaces_eligibility, wipe_pre_cutover_local_artifacts,
+        probe_and_check_spaces_eligibility, wipe_pre_cutover_local_artifacts, ArchivedThreadList,
         CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport, EnrollmentReceipt,
-        GeneratedRecoveryCode, LabyrinthBackupStatus, LabyrinthRecoveryMethodInfo,
-        LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LabyrinthRotationExclusion,
-        MailboxReadStateRecord, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-        PeerRepinProposalInfo, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
-        PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
-        PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RegisteredDeviceInfo,
-        SignedPushGatewayRegistration, SpacesEligibilityStatus, UploadedConversationAttachment,
+        GeneratedRecoveryCode, LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthFlushState,
+        LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence, LabyrinthRevocationOutcome,
+        LabyrinthRotationExclusion, MailboxReadStateRecord, OtcInitiatedPairing,
+        OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer, OtcPairingPollOutcome,
+        PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
+        PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
+        PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
+        RegisteredDeviceInfo, SignedPushGatewayRegistration, SpacesEligibilityStatus,
+        UploadedConversationAttachment,
     };
 
     const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
@@ -1122,6 +1207,9 @@ pub(crate) mod native_client {
 
             let scoped_identity = format!("{}#{}", self.normalized_did, self.config.device_id);
             let mailbox_space_uri = personal_mailbox_space_uri(&self.normalized_did);
+            let keychain_key = format!("mls-signer:{}", self.account_did_hash);
+            let prior_keychain_signer =
+                self.keystore.load_signature_keypair(keychain_key.clone())?;
 
             let (signer, signer_bytes, direct_kp_bytes, recovery_kp_bytes) =
                 self.db.write_tx(|tx| {
@@ -1214,16 +1302,31 @@ pub(crate) mod native_client {
                     Ok((signer, signer_bytes, direct_bytes, recovery_bytes))
                 })?;
             let pub_key = signer.public().to_vec();
-            self.keystore.store_signature_keypair(
-                format!("mls-signer:{}", self.account_did_hash),
-                signer_bytes,
-            )?;
 
             // Strictly outside `write_tx` (`I6`): publish PDS `blue.catbird.chat.device` +
             // `enrollDevice` + `publishDirectRequestKeys` + `replenishKeyPackages` when using a
-            // canonical UUIDv4 device ID.
+            // canonical UUIDv4 device ID. Defer writing `mls-signer:<didHash>` to Keychain until
+            // live enrollment succeeds so a `DeviceAlreadyExists` + auth mismatch never poisons
+            // local SQLite or overwrites an existing Keychain signer.
             if let Some(canonical_dev_id) = self.canonical_uuid_v4_device_id() {
-                self.enroll_device_live(&canonical_dev_id, &pub_key)?;
+                if let Err(err) = self.enroll_device_live(&canonical_dev_id, &pub_key) {
+                    if let Some(prior) = prior_keychain_signer {
+                        let current = self
+                            .keystore
+                            .load_signature_keypair(keychain_key.clone())
+                            .ok()
+                            .flatten();
+                        if current.as_ref() != Some(&prior) {
+                            let _ = self.keystore.store_signature_keypair(keychain_key, prior);
+                        }
+                    }
+                    return Err(err);
+                }
+                self.keystore
+                    .store_signature_keypair(keychain_key, signer_bytes)?;
+            } else {
+                self.keystore
+                    .store_signature_keypair(keychain_key, signer_bytes)?;
             }
 
             self.notify(PlatformChangeEvent::LabyrinthStatusChanged { epoch_seq: 1 });
@@ -2637,52 +2740,58 @@ pub(crate) mod native_client {
             if self.is_handle_closed() {
                 return Err(MLSError::ContextClosed);
             }
+            #[cfg(not(feature = "labyrinth"))]
+            {
+                return Err(MLSError::InvalidState(
+                    "Labyrinth feature is disabled".into(),
+                ));
+            }
             #[cfg(feature = "labyrinth")]
             {
                 self.ensure_native_archive_ready_for_otc_offer()?;
+                let code = self
+                    .hooks
+                    .with_labyrinth_rng(labyrinth::otc::OneTimeCode::generate)
+                    .map_err(|e| MLSError::Cryptography(format!("generate OneTimeCode: {e}")))?;
+                let raw_digits = code.as_str().to_string();
+                let formatted_code = code.format_grouped();
+                let now_ms = self.hooks.now_ms();
+                let expires_at_ms = now_ms.saturating_add(5 * 60 * 1000);
+                let mut salt = [0u8; 16];
+                self.hooks.fill_bytes(&mut salt);
+                let mut hasher = Sha256::new();
+                hasher.update(b"catbird.otc.offer.v1\0");
+                hasher.update(salt);
+                hasher.update(raw_digits.as_bytes());
+                let code_digest_hex = hex::encode(hasher.finalize());
+                let offer_state = serde_json::json!({
+                    "salt_hex": hex::encode(salt),
+                    "code_digest_hex": code_digest_hex,
+                    "expires_at_ms": expires_at_ms,
+                    "attempts": 0_u8,
+                });
+                self.db.write_tx(|tx| {
+                    let _ = tx.conn().execute(
+                        "DELETE FROM labyrinth_state WHERE state_key = 'pending_otc_digits'",
+                        [],
+                    );
+                    tx.put_labyrinth_state(
+                        "pending_otc_offer",
+                        &serde_json::to_vec(&offer_state)
+                            .map_err(|e| MLSError::Internal(e.to_string()))?,
+                        now_ms,
+                    )
+                })?;
+                *self
+                    .pending_otc_offer_digits
+                    .lock()
+                    .map_err(|_| MLSError::lock_poisoned("pending_otc_offer_digits"))? =
+                    Some(zeroize::Zeroizing::new(raw_digits.clone()));
+                Ok(OtcPairingOffer {
+                    six_digit_code: raw_digits,
+                    formatted_code,
+                })
             }
-            let code = self
-                .hooks
-                .with_labyrinth_rng(labyrinth::otc::OneTimeCode::generate)
-                .map_err(|e| MLSError::Cryptography(format!("generate OneTimeCode: {e}")))?;
-            let raw_digits = code.as_str().to_string();
-            let formatted_code = code.format_grouped();
-            let now_ms = self.hooks.now_ms();
-            let expires_at_ms = now_ms.saturating_add(5 * 60 * 1000);
-            let mut salt = [0u8; 16];
-            self.hooks.fill_bytes(&mut salt);
-            let mut hasher = Sha256::new();
-            hasher.update(b"catbird.otc.offer.v1\0");
-            hasher.update(salt);
-            hasher.update(raw_digits.as_bytes());
-            let code_digest_hex = hex::encode(hasher.finalize());
-            let offer_state = serde_json::json!({
-                "salt_hex": hex::encode(salt),
-                "code_digest_hex": code_digest_hex,
-                "expires_at_ms": expires_at_ms,
-                "attempts": 0_u8,
-            });
-            self.db.write_tx(|tx| {
-                let _ = tx.conn().execute(
-                    "DELETE FROM labyrinth_state WHERE state_key = 'pending_otc_digits'",
-                    [],
-                );
-                tx.put_labyrinth_state(
-                    "pending_otc_offer",
-                    &serde_json::to_vec(&offer_state)
-                        .map_err(|e| MLSError::Internal(e.to_string()))?,
-                    now_ms,
-                )
-            })?;
-            *self
-                .pending_otc_offer_digits
-                .lock()
-                .map_err(|_| MLSError::lock_poisoned("pending_otc_offer_digits"))? =
-                Some(zeroize::Zeroizing::new(raw_digits.clone()));
-            Ok(OtcPairingOffer {
-                six_digit_code: raw_digits,
-                formatted_code,
-            })
         }
 
         /// Start a live 2-device CPace+ML-KEM-768 OTC session as the new device,
@@ -2739,6 +2848,14 @@ pub(crate) mod native_client {
             if self.is_handle_closed() {
                 return Err(MLSError::ContextClosed);
             }
+            #[cfg(not(feature = "labyrinth"))]
+            {
+                let _ = six_digit_code;
+                return Err(MLSError::InvalidState(
+                    "Labyrinth feature is disabled".into(),
+                ));
+            }
+            #[cfg(feature = "labyrinth")]
             let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
                 .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
 
@@ -2764,14 +2881,6 @@ pub(crate) mod native_client {
                         "No pending live OTC initiator session; call start_otc_pairing on this device and respond_otc_pairing on an enrolled device first".into(),
                     ));
                 }
-            }
-
-            #[cfg(not(feature = "labyrinth"))]
-            {
-                let _ = parsed;
-                return Err(MLSError::InvalidState(
-                    "Labyrinth feature is disabled".into(),
-                ));
             }
 
             #[cfg(all(
@@ -3187,6 +3296,83 @@ pub(crate) mod native_client {
         #[cfg(not(feature = "labyrinth"))]
         pub fn flush_labyrinth_queue(&self) -> Result<u32, MLSError> {
             Ok(0)
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn flush_labyrinth_queue_report(&self) -> Result<LabyrinthFlushReport, MLSError> {
+            Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::Disabled,
+                flushed_count: 0,
+            })
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn prepare_labyrinth_archive(&self) -> Result<Option<LabyrinthBackupStatus>, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn list_archived_threads(&self) -> Result<ArchivedThreadList, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn list_pending_otc_sessions(&self) -> Result<Vec<PendingOtcSessionInfo>, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn start_otc_pairing_with_generated_code(
+            &self,
+        ) -> Result<OtcInitiatedPairing, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn poll_otc_pairing(
+            &self,
+            _six_digit_code: &str,
+        ) -> Result<OtcPairingPollOutcome, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn cancel_otc_pairing(&self) -> Result<(), MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn unsend_message(
+            &self,
+            _conversation_id: &str,
+            _message_id: &str,
+        ) -> Result<u32, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn delete_message_for_me(
+            &self,
+            _conversation_id: &str,
+            _message_id: &str,
+        ) -> Result<(), MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".into(),
+            ))
         }
 
         #[cfg(not(feature = "labyrinth"))]

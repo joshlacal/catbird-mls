@@ -392,6 +392,22 @@ pub(super) fn chat_response_error(
     }
 }
 
+pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
+    match error {
+        MLSError::InsufficientPermissions { .. } => true,
+        MLSError::InvalidState(code) => matches!(
+            code.as_str(),
+            "NotAuthorized"
+                | "InsufficientPermissions"
+                | "AuthRequired"
+                | "InvalidSignature"
+                | "DeviceKeyMismatch"
+        ),
+        MLSError::Internal(msg) => msg.contains("HTTP 401"),
+        _ => false,
+    }
+}
+
 /// The 2xx answer to this device's own signed control, verified before anything moves: its
 /// `entry` is either an `entry_kind` tagged presentation or the untagged ref output, names
 /// `conversation_id`, and carries exactly `sent`, the signed request this device submitted.
@@ -1673,7 +1689,16 @@ impl CatbirdMlsClient {
             // An earlier attempt registered this device, but its response was lost (or it was
             // previously `pending_approval` and is now completing post-approval setup).
             Err(MLSError::InvalidState(code)) if code == "DeviceAlreadyExists" => {
-                let own = self.own_enrolled_device(canonical_device_id, &signer)?;
+                let own = self
+                    .own_enrolled_device(canonical_device_id, &signer)
+                    .map_err(|err| {
+                        if is_chat_ds_auth_error(&err) {
+                            let _ = self.rollback_uncommitted_enrollment_meta();
+                            MLSError::InvalidState("EnrollmentDeviceIdentityMismatch".into())
+                        } else {
+                            err
+                        }
+                    })?;
                 let published = own.get("directRequestKeyPool").is_some();
                 (own, published)
             }
@@ -1994,6 +2019,18 @@ impl CatbirdMlsClient {
             )
         })?;
         Ok(())
+    }
+
+    fn rollback_uncommitted_enrollment_meta(&self) -> Result<(), MLSError> {
+        self.db.write_tx(|tx| {
+            if tx.get_account_meta("enrolled_device_id")?.is_some() {
+                return Ok(());
+            }
+            tx.delete_account_meta("enrolled_signer_json")?;
+            tx.delete_account_meta("scoped_identity")?;
+            tx.delete_account_meta(&format!("authorized_device_keys:{}", self.normalized_did))?;
+            Ok(())
+        })
     }
 
     /// The DS's enrollment of this device under `signer` (`active` or `pending_approval`).

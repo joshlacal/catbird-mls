@@ -1279,6 +1279,7 @@ impl SessionDeps {
         now_ms: u64,
     ) -> Result<(labyrinth::otc::Initiator, String, u64, u32)> {
         let space_mb = self.space_store().ok_or_else(space_unreachable)?;
+        self.ensure_mailbox_space().await?;
         let ds_arc = Arc::new(self.ds_directory());
         let floors = Self::load_writer_rev_floors(&*self.placements, &self.did);
         let mailbox = SpaceMailbox::new(space_mb, Some(ds_arc));
@@ -1311,41 +1312,80 @@ impl SessionDeps {
         Ok((initiator, session_id_hex, expires_at_ms, ek_len))
     }
 
-    /// Completes a live 2-device OTC session on the new device once an already
-    /// enrolled device has written the responder half into `OwnerMailbox`.
-    pub async fn complete_otc_session(
-        self,
-        initiator: labyrinth::otc::Initiator,
+    /// Lists unanswered, unexpired `otcSession` records in `OwnerMailbox`, newest first.
+    pub async fn list_pending_otc_sessions(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<labyrinth::records::OtcSession>> {
+        let mailbox = self.open_mailbox_store()?;
+        let sessions = match mailbox.list_otc_sessions().await {
+            Ok(sessions) => sessions,
+            Err(labyrinth::Error::NotFound("space")) => Vec::new(),
+            Err(err) => return Err(map_error(err)),
+        };
+        Self::persist_writer_rev_floors(
+            &*self.placements,
+            &self.did,
+            &mailbox.export_writer_rev_floors(),
+        );
+        let mut pending: Vec<(u64, labyrinth::records::OtcSession)> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                if session.yb.is_some()
+                    || session.kem_ct.is_some()
+                    || session.sealed_payload.is_some()
+                {
+                    return None;
+                }
+                let expires_at_ms =
+                    labyrinth::records::ms_from_datetime(&session.expires_at).ok()?;
+                if now_ms >= expires_at_ms {
+                    return None;
+                }
+                let created_at_ms =
+                    labyrinth::records::ms_from_datetime(&session.created_at).ok()?;
+                Some((created_at_ms, session))
+            })
+            .collect();
+        pending.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.session_id.cmp(&b.1.session_id))
+        });
+        Ok(pending.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// Phase 1 of OTC completion: reads `OwnerMailbox` without consuming the initiator state.
+    pub async fn fetch_otc_responder_reply(
+        &self,
         session_id_hex: &str,
         now_ms: u64,
-    ) -> Result<(LabyrinthSession, u64, u32)> {
+    ) -> Result<OtcReplyPoll> {
         use sha2::{Digest, Sha256};
-        let placement = self.probe_placement().await?;
-        let backends = self.backends(placement)?;
-        let record = backends
-            .mailbox
+        let mailbox = self.open_mailbox_store()?;
+        let record = mailbox
             .get_otc_session(session_id_hex)
             .await
-            .map_err(map_error)?
-            .ok_or_else(|| {
-                OrchestratorError::InvalidInput("OTC session not found in OwnerMailbox".into())
-            })?;
+            .map_err(map_error)?;
+        Self::persist_writer_rev_floors(
+            &*self.placements,
+            &self.did,
+            &mailbox.export_writer_rev_floors(),
+        );
+        let Some(record) = record else {
+            return Err(OrchestratorError::InvalidInput(
+                "OTC session not found in OwnerMailbox".into(),
+            ));
+        };
         let expires_at_ms = labyrinth::records::ms_from_datetime(&record.expires_at)
             .map_err(|_| OrchestratorError::InvalidInput("Malformed OTC expiresAt".into()))?;
         if now_ms >= expires_at_ms {
-            return Err(OrchestratorError::InvalidInput(
-                "OTC session expired".into(),
-            ));
+            return Ok(OtcReplyPoll::Expired);
         }
-        let yb_vec = record
-            .yb
-            .ok_or_else(|| {
-                OrchestratorError::InvalidInput(
-                    "OTC session awaiting responder completion from enrolled device".into(),
-                )
-            })?
-            .0;
-        let yb: [u8; 32] = yb_vec
+        let Some(yb_bytes) = record.yb else {
+            return Ok(OtcReplyPoll::Pending);
+        };
+        let yb: [u8; 32] = yb_bytes
+            .0
             .try_into()
             .map_err(|_| OrchestratorError::InvalidInput("Malformed OTC yb".into()))?;
         let kem_ct = record
@@ -1359,6 +1399,24 @@ impl SessionDeps {
             .0;
         let ad = Sha256::digest(&kem_ct).to_vec();
         let responder_msg = labyrinth::otc::ResponderMessage { yb, kem_ct, ad };
+        Ok(OtcReplyPoll::Ready {
+            responder_msg,
+            sealed_payload,
+            kem_ct_len,
+        })
+    }
+
+    /// Phase 2 of OTC completion: consumes `initiator` only after a verified responder reply arrives.
+    pub async fn complete_otc_session_with_reply(
+        self,
+        initiator: labyrinth::otc::Initiator,
+        session_id_hex: &str,
+        responder_msg: labyrinth::otc::ResponderMessage,
+        sealed_payload: Vec<u8>,
+        kem_ct_len: u32,
+    ) -> Result<(LabyrinthSession, u64, u32)> {
+        let placement = self.probe_placement().await?;
+        let backends = self.backends(placement)?;
         let fault = SignerFault::default();
         let enrolled = Labyrinth::enroll_via_otc_session(
             &self.did,
@@ -1385,6 +1443,52 @@ impl SessionDeps {
         s.save()?;
         Ok((s, new_epoch, kem_ct_len))
     }
+
+    /// Completes a live 2-device OTC session on the new device once an already
+    /// enrolled device has written the responder half into `OwnerMailbox`.
+    pub async fn complete_otc_session(
+        self,
+        initiator: labyrinth::otc::Initiator,
+        session_id_hex: &str,
+        now_ms: u64,
+    ) -> Result<(LabyrinthSession, u64, u32)> {
+        match self
+            .fetch_otc_responder_reply(session_id_hex, now_ms)
+            .await?
+        {
+            OtcReplyPoll::Expired => Err(OrchestratorError::InvalidInput(
+                "OTC session expired".into(),
+            )),
+            OtcReplyPoll::Pending => Err(OrchestratorError::InvalidInput(
+                "OTC session awaiting responder completion from enrolled device".into(),
+            )),
+            OtcReplyPoll::Ready {
+                responder_msg,
+                sealed_payload,
+                kem_ct_len,
+            } => {
+                self.complete_otc_session_with_reply(
+                    initiator,
+                    session_id_hex,
+                    responder_msg,
+                    sealed_payload,
+                    kem_ct_len,
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Non-destructive poll state for a live 2-device OTC handshake in `OwnerMailbox`.
+pub enum OtcReplyPoll {
+    Pending,
+    Expired,
+    Ready {
+        responder_msg: labyrinth::otc::ResponderMessage,
+        sealed_payload: Vec<u8>,
+        kem_ct_len: u32,
+    },
 }
 
 struct VaultStateSink {
@@ -2382,6 +2486,11 @@ impl LabyrinthSession {
         if now_ms >= expires_at_ms {
             return Err(OrchestratorError::InvalidInput(
                 "OTC session expired".into(),
+            ));
+        }
+        if record.yb.is_some() || record.kem_ct.is_some() || record.sealed_payload.is_some() {
+            return Err(OrchestratorError::InvalidInput(
+                "OTC session already answered".into(),
             ));
         }
         let sid_bytes = hex::decode(session_id_hex)

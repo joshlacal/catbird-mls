@@ -1613,6 +1613,13 @@ impl CatbirdMlsClient {
     }
 
     pub(super) fn offline_flush_labyrinth_queue(&self) -> Result<u32, MLSError> {
+        self.offline_flush_labyrinth_queue_report()
+            .map(|report| report.flushed_count)
+    }
+
+    pub(super) fn offline_flush_labyrinth_queue_report(
+        &self,
+    ) -> Result<LabyrinthFlushReport, MLSError> {
         use labyrinth::sign::TransportSigner as _;
 
         let _outbox_guard = self
@@ -1626,14 +1633,25 @@ impl CatbirdMlsClient {
 
         let (status, owner_root) = self.load_status_and_owner_root()?;
         if !status.backup_enabled {
-            return Ok(0);
+            return Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::Disabled,
+                flushed_count: 0,
+            });
         }
 
         let pending_convos = self
             .db
             .read_tx(|tx| tx.list_labyrinth_queue_conversations())?;
         if pending_convos.is_empty() {
-            return Ok(0);
+            let state = if status.archive_established {
+                LabyrinthFlushState::IdleFresh
+            } else {
+                LabyrinthFlushState::NotEstablished
+            };
+            return Ok(LabyrinthFlushReport {
+                state,
+                flushed_count: 0,
+            });
         }
 
         if crate::buggify!("between_labyrinth_enqueue_and_flush") {
@@ -1983,7 +2001,10 @@ impl CatbirdMlsClient {
             return Err(err);
         }
 
-        Ok(total_committed)
+        Ok(LabyrinthFlushReport {
+            state: LabyrinthFlushState::Flushed,
+            flushed_count: total_committed,
+        })
     }
 
     pub(super) fn offline_rescue_conversation_on_kick(
