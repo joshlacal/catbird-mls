@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: 517014dc51bab44dc5e6db959269205ca1bf8612
+          ref: e1e2368f99d160113d915e387a86efbca26e31cf
           path: PetrelCatbird
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.

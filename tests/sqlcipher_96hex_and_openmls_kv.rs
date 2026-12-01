@@ -12,7 +12,7 @@ use catbird_mls::storage::{
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 
 #[test]
 fn i8_sqlcipher_96hex_plaintext_header_cold_reopen_never_bricks() {
@@ -216,7 +216,10 @@ fn pre_round4_database_is_refused_before_open_can_mutate_it() {
     };
     assert_eq!(
         format!("{error:?}"),
-        "LocalStateFormatUnsupported { found: 0, required: 1 }"
+        format!(
+            "LocalStateFormatUnsupported {{ found: 0, required: {} }}",
+            catbird_mls::storage::LOCAL_STATE_FORMAT_VERSION
+        )
     );
 
     // The failed open cannot upgrade or otherwise partially mutate the old database.

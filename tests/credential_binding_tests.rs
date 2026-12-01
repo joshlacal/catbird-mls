@@ -1135,7 +1135,7 @@ async fn fork_readd_refuses_sibling_device_or_other_authorized_key_for_exact_lea
             .clone_as(pool)
             .publish_key_package(
                 &substitute.key_package_data,
-                "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                 "",
                 None,
             )

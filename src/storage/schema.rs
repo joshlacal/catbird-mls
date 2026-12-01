@@ -6,8 +6,13 @@
 
 /// `account_meta` key gating the encrypted client database as one indivisible format.
 pub const LOCAL_STATE_FORMAT_KEY: &str = "local_state_format_version";
-/// First storage format carrying every Round 4 invariant. Version 0 means the pre-gate schema.
-pub const LOCAL_STATE_FORMAT_VERSION: u32 = 1;
+/// Storage format version 2: OpenMLS 0.10 / draft-ietf-mls-pq-ciphersuites-08 suite `0x0010`.
+/// Version 0 is pre-gate; version 1 is the pre-launch OpenMLS 0.9 / suite `0x004D` generation.
+pub const LOCAL_STATE_FORMAT_VERSION: u32 = 2;
+/// `account_meta` key recording the active clean-slate data generation.
+pub const CHAT_DATA_GENERATION_KEY: &str = "chat_data_generation";
+/// Active clean-slate data generation stamp for the OpenMLS 0.10 / suite `0x0010` cutover.
+pub const CHAT_DATA_GENERATION: &str = "2026-12-pq0010";
 
 /// Canonical 15 tables in every per-account Catbird MLS database (`Spec §6.1`).
 pub const UNIFIED_SCHEMA_TABLES: &[&str; 15] = &[

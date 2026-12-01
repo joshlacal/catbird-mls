@@ -13,7 +13,7 @@ use openmls_memory_storage::MemoryStorage;
 use openmls_traits::types::{Ciphersuite, SignatureScheme};
 use tls_codec::{Deserialize as _, Serialize as _};
 
-const SUITE_0X004D: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const SUITE_0X0010: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 const NOW_SECS: u64 = 1_760_000_000;
 
 fn valid_xwing_key_package_wire() -> &'static Vec<u8> {
@@ -35,10 +35,11 @@ fn valid_xwing_key_package_wire() -> &'static Vec<u8> {
             .key_package_lifetime(Lifetime::init(1_700_000_000, 4_102_444_800))
             .leaf_node_capabilities(
                 Capabilities::builder()
-                    .ciphersuites(vec![SUITE_0X004D])
+                    .ciphersuites(vec![SUITE_0X0010])
+                    .credentials(vec![CredentialType::Basic])
                     .build(),
             )
-            .build(SUITE_0X004D, &provider, &sig, cred)
+            .build(SUITE_0X0010, &provider, &sig, cred)
             .expect("build xwing kp");
         bundle
             .key_package()
@@ -62,7 +63,7 @@ fn check_key_package_bytes(crypto: &LibcruxCryptoProvider, bytes: &[u8]) {
                 kp.hpke_init_key().as_slice(),
                 kp_2.hpke_init_key().as_slice()
             );
-            if kp.ciphersuite() == SUITE_0X004D {
+            if kp.ciphersuite() == SUITE_0X0010 {
                 assert_eq!(kp.hpke_init_key().as_slice().len(), 1216);
             }
         }
@@ -78,7 +79,7 @@ fuzz_target!(|data: &[u8]| {
     // 1. Arbitrary untrusted KeyPackageIn wire bytes.
     check_key_package_bytes(&crypto, data);
 
-    // 2. Differential mutation over a valid 0x004D X-Wing KeyPackage.
+    // 2. Differential mutation over a valid 0x0010 MLKEM768-X25519 KeyPackage.
     if data.len() >= 3 {
         let base = valid_xwing_key_package_wire();
         if !base.is_empty() {

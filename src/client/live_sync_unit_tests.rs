@@ -29,7 +29,7 @@ use crate::orchestrator::canonical_transport::{derive_key_id, CanonicalOperation
 use crate::orchestrator::MLSMessagePayload;
 use crate::storage::{ConversationRow, MessageRow, OpenMlsKvStorage, RusqliteKvBackend};
 
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
 
 const SEQUENCER_DID: &str = "did:web:sequencer.example.com";
 const PINNED_SEQUENCER_DID: &str = "did:web:pinned.example.com";
@@ -1553,7 +1553,7 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
                 "requesterKeyId": derive_key_id(signer.public()),
                 "requesterAuthGeneration": 1,
                 "keyPackageRef": kp_val["keyPackageRef"],
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": crate::CLEAN_CHAT_CIPHERSUITE_NAME,
                 "purpose": "leafRecovery",
                 "status": "active",
                 "expiresAt": "2099-01-01T00:00:00.000Z",

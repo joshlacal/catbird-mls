@@ -15,9 +15,8 @@ use web_time::{SystemTime as OpenMlsSystemTime, UNIX_EPOCH as OPENMLS_UNIX_EPOCH
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 use hpke_rs_crypto::{
-    error::Error as HpkeCryptoError,
     types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm},
-    HpkeCrypto, HpkeTestRng, TryCryptoRng, TryRng,
+    TryCryptoRng, TryRng,
 };
 use hpke_rs_libcrux::HpkeLibcrux;
 use openmls::prelude::{
@@ -541,25 +540,6 @@ impl OpenMlsRand for SimOpenMlsRand {
     }
 }
 
-thread_local! {
-    static ACTIVE_HPKE_ENTROPY: RefCell<Option<Arc<dyn SimEntropy>>> = const { RefCell::new(None) };
-}
-
-fn with_active_hpke_entropy<T>(entropy: &Arc<dyn SimEntropy>, f: impl FnOnce() -> T) -> T {
-    struct Guard(Option<Arc<dyn SimEntropy>>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let prev = self.0.take();
-            ACTIVE_HPKE_ENTROPY.with(|slot| {
-                *slot.borrow_mut() = prev;
-            });
-        }
-    }
-    let prev = ACTIVE_HPKE_ENTROPY.with(|slot| slot.borrow_mut().replace(Arc::clone(entropy)));
-    let _guard = Guard(prev);
-    f()
-}
-
 struct SimHpkePrng {
     entropy: Arc<dyn SimEntropy>,
 }
@@ -591,153 +571,6 @@ impl TryRng for SimHpkePrng {
     }
 }
 
-impl HpkeTestRng for SimHpkePrng {
-    type Error = HpkeCryptoError;
-
-    fn try_fill_test_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        self.entropy.fill_bytes(dest);
-        Ok(())
-    }
-
-    fn seed(&mut self, _seed: &[u8]) {}
-}
-
-#[derive(Debug)]
-struct SimHpkeLibcrux;
-
-impl HpkeCrypto for SimHpkeLibcrux {
-    type HpkePrng = SimHpkePrng;
-
-    fn name() -> String {
-        "SimHpkeLibcrux".to_string()
-    }
-
-    fn supports_kdf(alg: KdfAlgorithm) -> Result<(), HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::supports_kdf(alg)
-    }
-
-    fn supports_kem(alg: KemAlgorithm) -> Result<(), HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::supports_kem(alg)
-    }
-
-    fn supports_aead(alg: AeadAlgorithm) -> Result<(), HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::supports_aead(alg)
-    }
-
-    fn prng() -> Self::HpkePrng {
-        let entropy = ACTIVE_HPKE_ENTROPY
-            .with(|slot| slot.borrow().clone())
-            .unwrap_or_else(|| Arc::new(OsSimEntropy));
-        SimHpkePrng { entropy }
-    }
-
-    fn kdf_extract(alg: KdfAlgorithm, salt: &[u8], ikm: &[u8]) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::kdf_extract(alg, salt, ikm)
-    }
-
-    fn kdf_expand(
-        alg: KdfAlgorithm,
-        prk: &[u8],
-        info: &[u8],
-        output_size: usize,
-    ) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::kdf_expand(alg, prk, info, output_size)
-    }
-
-    fn dh(alg: KemAlgorithm, pk: &[u8], sk: &[u8]) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::dh(alg, pk, sk)
-    }
-
-    fn secret_to_public(alg: KemAlgorithm, sk: &[u8]) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::secret_to_public(alg, sk)
-    }
-
-    fn kem_key_gen(
-        alg: KemAlgorithm,
-        prng: &mut Self::HpkePrng,
-    ) -> Result<(Vec<u8>, Vec<u8>), HpkeCryptoError> {
-        match alg {
-            KemAlgorithm::XWingDraft06 => {
-                libcrux_kem::key_gen(libcrux_kem::Algorithm::XWingKemDraft06, prng)
-                    .map(|(sk, pk)| (pk.encode(), sk.encode()))
-                    .map_err(|e| {
-                        HpkeCryptoError::CryptoLibraryError(format!("KEM key gen error: {e:?}"))
-                    })
-            }
-            KemAlgorithm::DhKem25519 => {
-                let sk = libcrux_ecdh::generate_secret(libcrux_ecdh::Algorithm::X25519, prng)
-                    .map_err(|e| {
-                        HpkeCryptoError::CryptoLibraryError(format!("ECDH key gen error: {e:?}"))
-                    })?;
-                let pk = <HpkeLibcrux as HpkeCrypto>::secret_to_public(alg, &sk)?;
-                Ok((pk, sk))
-            }
-            KemAlgorithm::DhKemP256 => {
-                let sk = libcrux_ecdh::generate_secret(libcrux_ecdh::Algorithm::P256, prng)
-                    .map_err(|e| {
-                        HpkeCryptoError::CryptoLibraryError(format!("ECDH key gen error: {e:?}"))
-                    })?;
-                let pk = <HpkeLibcrux as HpkeCrypto>::secret_to_public(alg, &sk)?;
-                Ok((pk, sk))
-            }
-            _ => Err(HpkeCryptoError::UnknownKemAlgorithm),
-        }
-    }
-
-    fn kem_key_gen_derand(
-        alg: KemAlgorithm,
-        seed: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::kem_key_gen_derand(alg, seed)
-    }
-
-    fn kem_encaps(
-        alg: KemAlgorithm,
-        pk_r: &[u8],
-        prng: &mut Self::HpkePrng,
-    ) -> Result<(Vec<u8>, Vec<u8>), HpkeCryptoError> {
-        let kem_alg = match alg {
-            KemAlgorithm::DhKem25519 => libcrux_kem::Algorithm::X25519,
-            KemAlgorithm::DhKemP256 => libcrux_kem::Algorithm::Secp256r1,
-            KemAlgorithm::XWingDraft06 => libcrux_kem::Algorithm::XWingKemDraft06,
-            _ => return Err(HpkeCryptoError::UnknownKemAlgorithm),
-        };
-        let pk = libcrux_kem::PublicKey::decode(kem_alg, pk_r)
-            .map_err(|_| HpkeCryptoError::KemInvalidPublicKey)?;
-        pk.encapsulate(prng)
-            .map_err(|e| HpkeCryptoError::CryptoLibraryError(format!("Encaps error: {e:?}")))
-            .map(|(ss, ct)| (ss.encode(), ct.encode()))
-    }
-
-    fn kem_decaps(alg: KemAlgorithm, ct: &[u8], sk_r: &[u8]) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::kem_decaps(alg, ct, sk_r)
-    }
-
-    fn dh_validate_sk(alg: KemAlgorithm, sk: &[u8]) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::dh_validate_sk(alg, sk)
-    }
-
-    fn aead_seal(
-        alg: AeadAlgorithm,
-        key: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        msg: &[u8],
-    ) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::aead_seal(alg, key, nonce, aad, msg)
-    }
-
-    fn aead_open(
-        alg: AeadAlgorithm,
-        key: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        msg: &[u8],
-    ) -> Result<Vec<u8>, HpkeCryptoError> {
-        <HpkeLibcrux as HpkeCrypto>::aead_open(alg, key, nonce, aad, msg)
-    }
-}
-
 fn shared_stateless_libcrux() -> Result<&'static LibcruxCryptoProvider, CryptoError> {
     static INSTANCE: OnceLock<Option<LibcruxCryptoProvider>> = OnceLock::new();
     INSTANCE
@@ -746,7 +579,10 @@ fn shared_stateless_libcrux() -> Result<&'static LibcruxCryptoProvider, CryptoEr
         .ok_or(CryptoError::InsufficientRandomness)
 }
 
-fn map_hpke_config(config: HpkeConfig) -> hpke_rs::Hpke<SimHpkeLibcrux> {
+fn map_hpke_config(
+    config: HpkeConfig,
+    entropy: &Arc<dyn SimEntropy>,
+) -> hpke_rs::Hpke<HpkeLibcrux<SimHpkePrng>> {
     let kem = match config.0 {
         HpkeKemType::DhKemP256 => KemAlgorithm::DhKemP256,
         HpkeKemType::DhKemP384 => KemAlgorithm::DhKemP384,
@@ -756,6 +592,8 @@ fn map_hpke_config(config: HpkeConfig) -> hpke_rs::Hpke<SimHpkeLibcrux> {
         HpkeKemType::XWingKemDraft6 => KemAlgorithm::XWingDraft06,
         HpkeKemType::MlKem768 => KemAlgorithm::MlKem768,
         HpkeKemType::MlKem1024 => KemAlgorithm::MlKem1024,
+        HpkeKemType::MlKem768P256 => KemAlgorithm::MlKem768P256,
+        HpkeKemType::MlKem1024P384 => KemAlgorithm::MlKem1024P384,
     };
     let kdf = match config.1 {
         HpkeKdfType::HkdfSha256 => KdfAlgorithm::HkdfSha256,
@@ -768,7 +606,15 @@ fn map_hpke_config(config: HpkeConfig) -> hpke_rs::Hpke<SimHpkeLibcrux> {
         HpkeAeadType::ChaCha20Poly1305 => AeadAlgorithm::ChaCha20Poly1305,
         HpkeAeadType::Export => AeadAlgorithm::HpkeExport,
     };
-    hpke_rs::Hpke::new(hpke_rs::Mode::Base, kem, kdf, aead)
+    hpke_rs::Hpke::<HpkeLibcrux<SimHpkePrng>>::new_with_rng(
+        hpke_rs::Mode::Base,
+        kem,
+        kdf,
+        aead,
+        SimHpkePrng {
+            entropy: Arc::clone(entropy),
+        },
+    )
 }
 
 /// Deterministic [`OpenMlsCrypto`] provider delegating pure primitives to `libcrux`
@@ -896,19 +742,17 @@ impl OpenMlsCrypto for SeededOpenMlsCrypto {
         aad: &[u8],
         ptxt: &[u8],
     ) -> Result<HpkeCiphertext, CryptoError> {
-        with_active_hpke_entropy(&self.entropy, || {
-            let mut hpke = map_hpke_config(config);
-            let pk_r = hpke_rs::HpkePublicKey::new(pk_r.to_vec());
-            let (kem_output, ciphertext) = hpke
-                .seal(&pk_r, info, aad, ptxt, None, None, None)
-                .map_err(|e| match e {
-                    hpke_rs::HpkeError::InvalidConfig => CryptoError::SenderSetupError,
-                    _ => CryptoError::HpkeEncryptionError,
-                })?;
-            Ok(HpkeCiphertext {
-                kem_output: kem_output.into(),
-                ciphertext: ciphertext.into(),
-            })
+        let mut hpke = map_hpke_config(config, &self.entropy);
+        let pk_r = hpke_rs::HpkePublicKey::new(pk_r.to_vec());
+        let (kem_output, ciphertext) = hpke
+            .seal(&pk_r, info, aad, ptxt, None, None, None)
+            .map_err(|e| match e {
+                hpke_rs::HpkeError::InvalidConfig => CryptoError::SenderSetupError,
+                _ => CryptoError::HpkeEncryptionError,
+            })?;
+        Ok(HpkeCiphertext {
+            kem_output: kem_output.into(),
+            ciphertext: ciphertext.into(),
         })
     }
 
@@ -931,16 +775,14 @@ impl OpenMlsCrypto for SeededOpenMlsCrypto {
         exporter_context: &[u8],
         exporter_length: usize,
     ) -> Result<(KemOutput, ExporterSecret), CryptoError> {
-        with_active_hpke_entropy(&self.entropy, || {
-            let mut hpke = map_hpke_config(config);
-            let pk_r = hpke_rs::HpkePublicKey::new(pk_r.to_vec());
-            let (enc, ctx) = hpke
-                .setup_sender(&pk_r, info, None, None, None)
-                .map_err(|_| CryptoError::SenderSetupError)?;
-            ctx.export(exporter_context, exporter_length)
-                .map_err(|_| CryptoError::ExporterError)
-                .map(|exported| (enc, exported.into()))
-        })
+        let mut hpke = map_hpke_config(config, &self.entropy);
+        let pk_r = hpke_rs::HpkePublicKey::new(pk_r.to_vec());
+        let (enc, ctx) = hpke
+            .setup_sender(&pk_r, info, None, None, None)
+            .map_err(|_| CryptoError::SenderSetupError)?;
+        ctx.export(exporter_context, exporter_length)
+            .map_err(|_| CryptoError::ExporterError)
+            .map(|exported| (enc, exported.into()))
     }
 
     fn hpke_setup_receiver_and_export(

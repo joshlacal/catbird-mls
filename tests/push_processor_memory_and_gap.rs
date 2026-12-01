@@ -35,7 +35,7 @@ use catbird_mls::storage::{
 };
 use catbird_mls::MLSError;
 
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const CIPHERSUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 const BOB_DEVICE_ID: &str = "b0b00000-0000-4000-8000-000000000001";
 const INLINE_MESSAGE_ID: &str = "b0b00000-0000-4000-8000-000000000002";
 const UNVERIFIED_MESSAGE_ID: &str = "b0b00000-0000-4000-8000-000000000003";
@@ -254,6 +254,7 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
                 .leaf_node_capabilities(
                     Capabilities::builder()
                         .ciphersuites(vec![CIPHERSUITE])
+                        .credentials(vec![CredentialType::Basic])
                         .build(),
                 )
                 .build(CIPHERSUITE, &provider, &bob_signer, cred_with_key)

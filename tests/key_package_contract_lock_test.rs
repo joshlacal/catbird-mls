@@ -91,7 +91,7 @@ fn generated_key_package_satisfies_clean_contract_and_matches_fixture() {
     assert_eq!(
         capabilities.ciphersuites(),
         &[VerifiableCiphersuite::from(
-            openmls::prelude::Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519
+            catbird_mls::CLEAN_CHAT_CIPHERSUITE
         )]
     );
     assert_eq!(
@@ -240,7 +240,10 @@ fn freshly_created_group_creator_leaf_satisfies_clean_lifetime_and_capabilities(
     // Genesis GroupContext assertions
     let context = &group_info.context;
     assert_eq!(context.protocol_version, 0x0001, "MLS 1.0 protocol version");
-    assert_eq!(context.ciphersuite, 0x004D, "XWING ciphersuite 0x004D");
+    assert_eq!(
+        context.ciphersuite, 0x0010,
+        "PQ draft-08 ciphersuite 0x0010"
+    );
     assert_eq!(context.epoch, 0, "genesis epoch must be 0");
     assert_eq!(
         context.group_id.as_slice(),
@@ -295,8 +298,8 @@ fn freshly_created_group_creator_leaf_satisfies_clean_lifetime_and_capabilities(
     assert_eq!(capabilities.versions, &[0x0001], "MLS 1.0");
     assert_eq!(
         capabilities.ciphersuites,
-        &[0x004D],
-        "XWING ciphersuite 0x004D"
+        &[0x0010],
+        "PQ draft-08 ciphersuite 0x0010"
     );
     assert_eq!(
         capabilities.credentials,

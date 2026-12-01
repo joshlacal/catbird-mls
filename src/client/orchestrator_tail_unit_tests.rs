@@ -575,7 +575,7 @@ async fn direct_request_commands_controls_projection_and_receive_unit_guards() {
         "conversationKind": "direct",
         "sequencerDid": authority_did,
         "coordinates": accepted["next"],
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": crate::CLEAN_CHAT_CIPHERSUITE_NAME,
         "participants": [
             { "userDid": p["actorDid"], "role": "admin", "status": "active", "leafCount": 1 },
             {
@@ -822,7 +822,7 @@ async fn group_invitation_reference_returns_verified_policy_invitation() {
     let prior_state = json!({
         "conversationKind": b["conversationKind"],
         "coordinates": b["next"],
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": crate::CLEAN_CHAT_CIPHERSUITE_NAME,
         "participants": participants,
         "leaves": [{
             "userDid": b["actorDid"],

@@ -12,7 +12,7 @@ use openmls_memory_storage::MemoryStorage;
 use openmls_traits::types::{Ciphersuite, SignatureScheme};
 use tls_codec::{Deserialize as _, Serialize as _};
 
-const SUITE_0X004D: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const SUITE_0X0010: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 
 struct SeedMessages {
     private_msg: Vec<u8>,
@@ -36,7 +36,7 @@ fn seed_messages() -> &'static SeedMessages {
             signature_key: alice_sig.public().into(),
         };
         let cfg = MlsGroupCreateConfig::builder()
-            .ciphersuite(SUITE_0X004D)
+            .ciphersuite(SUITE_0X0010)
             .lifetime(Lifetime::init(1_700_000_000, 4_102_444_800))
             .use_ratchet_tree_extension(true)
             .build();
@@ -104,7 +104,7 @@ fuzz_target!(|data: &[u8]| {
     // 1. Direct untrusted wire input.
     check_mls_wire_decode(data);
 
-    // 2. Differential mutation over valid 0x004D PrivateMessage and Commit frames.
+    // 2. Differential mutation over valid 0x0010 PrivateMessage and Commit frames.
     if data.len() >= 3 {
         let seeds = seed_messages();
         let base = if (data[0] & 1) == 0 {

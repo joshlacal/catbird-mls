@@ -221,7 +221,7 @@ pub fn derive_metadata_key(
         .map_err(|e| MetadataError::ExportSecret(format!("{e:?}")))?;
 
     let mut key = [0u8; 32];
-    key.copy_from_slice(&secret);
+    key.copy_from_slice(secret.as_slice());
     Ok(key)
 }
 
@@ -264,7 +264,7 @@ pub fn derive_metadata_key_from_group<Crypto: OpenMlsCrypto, Storage: StoragePro
         .map_err(|e| MetadataError::ExportSecret(format!("{e:?}")))?;
 
     let mut key = [0u8; 32];
-    key.copy_from_slice(&secret);
+    key.copy_from_slice(secret.as_slice());
     Ok(key)
 }
 

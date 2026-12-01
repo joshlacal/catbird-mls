@@ -94,6 +94,7 @@ impl EpochSecretManager {
         let context = group_id_hex.as_bytes();
         let export_result = group
             .export_secret(provider.crypto(), &label, context, 32)
+            .map(|secret| secret.as_slice().to_vec())
             .map_err(|e| {
                 crate::error_log!(
                     "[EPOCH-STORAGE] ERROR: Failed to export epoch secret: {:?}",
@@ -317,7 +318,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_epoch_export_is_idempotent() {
         let provider = OpenMlsRustCrypto::default();
-        let ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+        let ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
         let signer =
             SignatureKeyPair::new(ciphersuite.signature_algorithm()).expect("create signer");
         let credential_with_key = CredentialWithKey {

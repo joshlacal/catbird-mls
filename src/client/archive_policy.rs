@@ -465,19 +465,15 @@ mod tests {
 
             // A later peer Commit carries the older OFF plaintext exactly. It remains valid
             // metadata, but cannot manufacture a fresh OFF observation at the Commit sequence.
-            accept_snapshot(
-                tx,
-                CID,
-                4,
-                &off,
-                SnapshotPolicyAuthority::ExactCarry,
-                4,
-            )?;
+            accept_snapshot(tx, CID, 4, &off, SnapshotPolicyAuthority::ExactCarry, 4)?;
             tx.upsert_group_metadata(&super::super::chat_wire::group_metadata_row_from_v1(
                 CID, 2, 1, &off, 4,
             )?)?;
             assert!(!metadata_enabled(&off), "the carried JSON stays verbatim");
-            assert!(current_enabled(tx, CID)?, "the explicit ON remains effective");
+            assert!(
+                current_enabled(tx, CID)?,
+                "the explicit ON remains effective"
+            );
             assert!(enabled_at_seq(tx, CID, 4)?);
             assert_eq!(off.extra["futureSetting"], json!({"nested": [1, 2]}));
             Ok(())
@@ -527,14 +523,7 @@ mod tests {
 
             let mut carried = off.clone();
             set_metadata_enabled(&mut carried, true);
-            accept_snapshot(
-                tx,
-                CID,
-                0,
-                &carried,
-                SnapshotPolicyAuthority::ExactCarry,
-                2,
-            )?;
+            accept_snapshot(tx, CID, 0, &carried, SnapshotPolicyAuthority::ExactCarry, 2)?;
             tx.upsert_group_metadata(&super::super::chat_wire::group_metadata_row_from_v1(
                 CID, 2, 1, &carried, 2,
             )?)?;

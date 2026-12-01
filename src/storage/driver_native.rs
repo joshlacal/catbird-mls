@@ -33,7 +33,8 @@ use super::queries::{
     RequestRow, RoutingCacheRow,
 };
 use super::schema::{
-    LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION, UNIFIED_SCHEMA_DDL, UNIFIED_SCHEMA_TABLES,
+    CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, LOCAL_STATE_FORMAT_KEY,
+    LOCAL_STATE_FORMAT_VERSION, UNIFIED_SCHEMA_DDL, UNIFIED_SCHEMA_TABLES,
 };
 
 const SQLCIPHER_SALT_HKDF_INFO: &[u8] = b"catbird-mls-sqlcipher-salt-v1";
@@ -167,6 +168,13 @@ fn enforce_local_state_format(
                     [LOCAL_STATE_FORMAT_KEY, version.as_str()],
                 )
                 .map_err(|error| map_rusqlite_err("storage format INSERT", &error))?;
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO account_meta(key, value_json, updated_at_ms) \
+                     VALUES(?1, ?2, 0)",
+                    [CHAT_DATA_GENERATION_KEY, CHAT_DATA_GENERATION],
+                )
+                .map_err(|error| map_rusqlite_err("chat data generation INSERT", &error))?;
             let found = transaction
                 .query_row(
                     "SELECT value_json FROM account_meta WHERE key = ?1",
@@ -177,7 +185,17 @@ fn enforce_local_state_format(
                 .map_err(|error| map_rusqlite_err("storage format SELECT", &error))?
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(0);
-            if found != LOCAL_STATE_FORMAT_VERSION {
+            let generation = transaction
+                .query_row(
+                    "SELECT value_json FROM account_meta WHERE key = ?1",
+                    [CHAT_DATA_GENERATION_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| map_rusqlite_err("chat data generation SELECT", &error))?;
+            if found != LOCAL_STATE_FORMAT_VERSION
+                || generation.as_deref() != Some(CHAT_DATA_GENERATION)
+            {
                 return Err(MLSError::LocalStateFormatUnsupported {
                     found,
                     required: LOCAL_STATE_FORMAT_VERSION,
@@ -190,20 +208,30 @@ fn enforce_local_state_format(
         }
     }
 
-    let found = if existing_unified_tables == UNIFIED_SCHEMA_TABLES.len() {
-        conn.query_row(
-            "SELECT value_json FROM account_meta WHERE key = ?1",
-            [LOCAL_STATE_FORMAT_KEY],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|error| map_rusqlite_err("storage format SELECT", &error))?
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(0)
+    let (found, generation) = if existing_unified_tables == UNIFIED_SCHEMA_TABLES.len() {
+        let found = conn
+            .query_row(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                [LOCAL_STATE_FORMAT_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| map_rusqlite_err("storage format SELECT", &error))?
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0);
+        let generation = conn
+            .query_row(
+                "SELECT value_json FROM account_meta WHERE key = ?1",
+                [CHAT_DATA_GENERATION_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| map_rusqlite_err("chat data generation SELECT", &error))?;
+        (found, generation)
     } else {
-        0
+        (0, None)
     };
-    if found != LOCAL_STATE_FORMAT_VERSION {
+    if found != LOCAL_STATE_FORMAT_VERSION || generation.as_deref() != Some(CHAT_DATA_GENERATION) {
         return Err(MLSError::LocalStateFormatUnsupported {
             found,
             required: LOCAL_STATE_FORMAT_VERSION,

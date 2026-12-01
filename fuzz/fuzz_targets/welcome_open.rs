@@ -13,7 +13,7 @@ use openmls_memory_storage::MemoryStorage;
 use openmls_traits::types::{Ciphersuite, SignatureScheme};
 use tls_codec::{Deserialize as _, Serialize as _};
 
-const SUITE_0X004D: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const SUITE_0X0010: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 const NOW_SECS: u64 = 1_760_000_000;
 
 struct WelcomeSeed {
@@ -57,14 +57,15 @@ fn welcome_seed() -> &'static WelcomeSeed {
             .key_package_lifetime(pinned_lifetime)
             .leaf_node_capabilities(
                 Capabilities::builder()
-                    .ciphersuites(vec![SUITE_0X004D])
+                    .ciphersuites(vec![SUITE_0X0010])
+                    .credentials(vec![CredentialType::Basic])
                     .build(),
             )
-            .build(SUITE_0X004D, &bob_provider, &bob_sig, bob_cred)
+            .build(SUITE_0X0010, &bob_provider, &bob_sig, bob_cred)
             .expect("bob kp");
 
         let cfg = MlsGroupCreateConfig::builder()
-            .ciphersuite(SUITE_0X004D)
+            .ciphersuite(SUITE_0X0010)
             .lifetime(pinned_lifetime)
             .use_ratchet_tree_extension(true)
             .build();
@@ -147,7 +148,7 @@ fuzz_target!(|data: &[u8]| {
         try_open_welcome(seed, w_part, Some(rt_part));
     }
 
-    // 3. Differential mutation over a valid 0x004D X-Wing Welcome + RatchetTree.
+    // 3. Differential mutation over a valid 0x0010 MLKEM768-X25519 Welcome + RatchetTree.
     if data.len() >= 4 && !seed.welcome_wire.is_empty() {
         let mut mutated_welcome = seed.welcome_wire.clone();
         let w_off = usize::from(u16::from_be_bytes([data[0], data[1]])) % mutated_welcome.len();

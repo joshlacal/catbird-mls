@@ -55,7 +55,7 @@ use crate::storage::{
     MutationJournalRow, OpenMlsKvProvider, OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
 };
 
-const PUSH_CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const PUSH_CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
 const BOB_DEV_1: &str = "b0b00000-0000-4000-8000-000000000001";
 const BOB_DEV_2: &str = "b0b00000-0000-4000-8000-000000000002";
 
@@ -1112,6 +1112,7 @@ fn setup_push_unit_fixture(authorize_bob_in_alice_db: bool, two_bob_devices: boo
                 .leaf_node_capabilities(
                     Capabilities::builder()
                         .ciphersuites(vec![PUSH_CIPHERSUITE])
+                        .credentials(vec![openmls::prelude::CredentialType::Basic])
                         .build(),
                 )
                 .build(
@@ -1134,6 +1135,7 @@ fn setup_push_unit_fixture(authorize_bob_in_alice_db: bool, two_bob_devices: boo
                     .leaf_node_capabilities(
                         Capabilities::builder()
                             .ciphersuites(vec![PUSH_CIPHERSUITE])
+                            .credentials(vec![openmls::prelude::CredentialType::Basic])
                             .build(),
                     )
                     .build(

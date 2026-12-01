@@ -791,7 +791,7 @@ impl MLSAPIClient for HttpDSClient {
                     did,
                     key_package_data: kp_data,
                     hash: None,
-                    cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".into(),
+                    cipher_suite: catbird_mls::CLEAN_CHAT_CIPHERSUITE_NAME.into(),
                 })
             })
             .collect();

@@ -886,9 +886,11 @@ fn two_seeded_clients_produce_byte_identical_enrollment_and_ciphertexts() {
     let digest_hex = hasher.finalize().to_hex().to_string();
     // Moved in PR #36 (`3c7d47d5`, two separate processes agree): WP-3 piggybacked `sendMessage`
     // acknowledge + PDS key cache clock tick advance the seeded send timestamp.
+    // Moved on OpenMLS 0.10 / suite 0x0010 (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`,
+    // KEM 0x647a, upstream `HpkeLibcrux<SimHpkePrng>`).
     assert_eq!(
-        digest_hex, "be48b9bea73db0a1eca28fc69478530705e10209426b9a50ede9d01e1ff7cba6",
-        "cross-process enrollment + X-Wing ciphertext blake3 digest drifted"
+        digest_hex, "e8265c5b237490595d932deb823034ea954daec098d257dd10880cb0a8a7f770",
+        "cross-process enrollment + 0x0010 ciphertext blake3 digest drifted"
     );
 }
 
@@ -978,9 +980,10 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // did:web host's did.json, never through the account PDS or the DS endpoint.
     // Moved again (two separate processes agree): PR #36 (`3c7d47d5`) WP-1/2/3 + Spaces PoP auth
     // cache and Task 3 backup plumbing.
+    // Moved again on OpenMLS 0.10 / suite 0x0010 (enrollment capability + 0x0010 KeyPackages/ciphertexts).
     assert_eq!(
         hash_recorded_calls(&t1),
-        "30afa3ce8dac3f665f119c1570769ec512fee15151f58c411b3e6b849bc1841d",
+        "e51ddd36648085fbf2da495fd7038a515fdc1b3ea0f68886784178669e139a76",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1061,9 +1064,10 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // reproduced the previous digest).
     // Moved again (two separate processes agree): PR #36 (`3c7d47d5`) Spaces PoP auth cache +
     // Task 3 `start_otc_session` `ensure_mailbox_space` and `respond_live_otc_pairing` archive prep.
+    // Moved again on OpenMLS 0.10 / suite 0x0010 (enrollment capability + 0x0010 KeyPackages).
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "469be60c9b0b7bb90d18841d7764361aa187ca70dd9ba55941f7aa31a16206ad",
+        "20aff09dc86fdf505f970238d619a642b24afad5fbc2061d3a78c5b01bc0d666",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }
@@ -1082,7 +1086,7 @@ fn seeded_openmls_crypto_provider_draws_strictly_from_sim_entropy() {
         let alice_provider = SeededOpenMlsCryptoProvider::new(alice_entropy);
         let bob_provider = SeededOpenMlsCryptoProvider::new(bob_entropy);
 
-        let suite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+        let suite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
         let (alice_sk, alice_pk) = alice_provider
             .crypto()
             .signature_key_gen(suite.signature_algorithm())
@@ -1100,7 +1104,12 @@ fn seeded_openmls_crypto_provider_draws_strictly_from_sim_entropy() {
 
         let bob_kp = KeyPackage::builder()
             .key_package_lifetime(joiner_lifetime)
-            .leaf_node_capabilities(Capabilities::builder().ciphersuites(vec![suite]).build())
+            .leaf_node_capabilities(
+                Capabilities::builder()
+                    .ciphersuites(vec![suite])
+                    .credentials(vec![CredentialType::Basic])
+                    .build(),
+            )
             .build(
                 suite,
                 &bob_provider,
@@ -1204,14 +1213,14 @@ fn seeded_openmls_crypto_provider_draws_strictly_from_sim_entropy() {
     hasher.update(&o1.3);
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "b4db2ae80e97896e6e9e8c3bc9481e7818394db7339476ff4a3c1eb1a2d880d2",
-        "cross-process OpenMLS X-Wing Welcome + ciphertext digest drifted"
+        "2b45b52c8a1c0bb9118e3398b761a0113d1c446ea9a2ddbc97d3d5a5179b80b0",
+        "cross-process OpenMLS 0x0010 Welcome + ciphertext digest drifted"
     );
 }
 
 #[test]
 fn sim_clock_virtual_time_travel_validates_and_expires_welcomes() {
-    let suite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let suite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
     let join_cfg = MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .build();
@@ -1243,7 +1252,12 @@ fn sim_clock_virtual_time_travel_validates_and_expires_welcomes() {
                 PINNED_START_SECS - 60,
                 PINNED_FAR_NOT_AFTER_SECS,
             ))
-            .leaf_node_capabilities(Capabilities::builder().ciphersuites(vec![suite]).build())
+            .leaf_node_capabilities(
+                Capabilities::builder()
+                    .ciphersuites(vec![suite])
+                    .credentials(vec![CredentialType::Basic])
+                    .build(),
+            )
             .build(
                 suite,
                 &bob_provider,
@@ -1380,7 +1394,7 @@ fn sim_clock_virtual_time_travel_validates_and_expires_welcomes() {
 
 #[test]
 fn captured_clock_validates_and_expires_29_day_key_package() {
-    let suite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let suite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
     let clock = FixedStepClock::new(PINNED_START_MS, 10);
     let t0 = clock.now_secs();
     assert_eq!(t0, PINNED_START_SECS);
@@ -1399,7 +1413,12 @@ fn captured_clock_validates_and_expires_29_day_key_package() {
     // Narrow 29-day KeyPackage minted in Nov 2025 (`1_762_000_000`), already expired on real wall-clock!
     let kp_bundle = KeyPackage::builder()
         .key_package_lifetime(Lifetime::init(t0 - 60, t0 + 29 * 86_400))
-        .leaf_node_capabilities(Capabilities::builder().ciphersuites(vec![suite]).build())
+        .leaf_node_capabilities(
+            Capabilities::builder()
+                .ciphersuites(vec![suite])
+                .credentials(vec![CredentialType::Basic])
+                .build(),
+        )
         .build(
             suite,
             &provider,

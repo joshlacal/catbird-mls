@@ -259,7 +259,7 @@ impl TestWorld {
             .api_client()
             .publish_key_packages(
                 &pkgs,
-                "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                 "",
                 Some(&device_id),
             )

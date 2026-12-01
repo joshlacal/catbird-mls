@@ -586,7 +586,7 @@ impl SharedMockDs {
                     "requesterKeyId": b["keyId"],
                     "requesterAuthGeneration": b["authGeneration"],
                     "keyPackageRef": kp["keyPackageRef"],
-                    "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                     "purpose": "leafRecovery",
                     "status": "active",
                     "expiresAt": expires_at,

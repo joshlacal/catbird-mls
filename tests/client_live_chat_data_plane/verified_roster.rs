@@ -79,7 +79,7 @@ fn serve_fulfillment(
     bob_device: &str,
     attestation: impl Fn(&str) -> Option<Extension>,
 ) -> String {
-    const SUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    const SUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
     let cid = new_id();
     let provider = openmls_libcrux_crypto::Provider::new().unwrap();
     let capabilities = Capabilities::new(

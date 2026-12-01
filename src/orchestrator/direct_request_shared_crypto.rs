@@ -312,7 +312,7 @@ pub fn build_request_key_publication<P: OpenMlsProvider>(
     let signed_at = date(now)?;
     let expiry = date(now + 28 * 86400)?;
     let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
-    let suite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let suite = crate::CLEAN_CHAT_CIPHERSUITE;
     let capabilities = Capabilities::new(
         Some(&[ProtocolVersion::Mls10]),
         Some(&[suite]),

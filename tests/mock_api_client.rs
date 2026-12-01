@@ -102,7 +102,7 @@ fn conversation_state_json(conversation: &StoredConversation) -> serde_json::Val
     if state["metadataSnapshot"].get("authorProof").is_some() && state.get("leaves").is_some() {
         // Canonical signed creation/recovery fixtures retain the actual
         // cryptographic snapshot and exact device roster.
-        state["cipherSuite"] = serde_json::json!("MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519");
+        state["cipherSuite"] = serde_json::json!("MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519");
         let leaves = state["leaves"].as_array().unwrap().clone();
         if let Some(participants) = state["participants"].as_array_mut() {
             for participant in participants {
@@ -2896,7 +2896,7 @@ impl MLSAPIClient for MockDeliveryService {
                     for pkg in &pkgs {
                         guard.key_packages.entry(did.clone()).or_default().push(StoredKeyPackage {
                             data: pkg.clone(),
-                            cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".to_string(),
+                            cipher_suite: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_string(),
                             expires_at: "".to_string(),
                             device_id: Some(device_uuid.to_string()),
                         });
@@ -2969,13 +2969,13 @@ impl MLSAPIClient for MockDeliveryService {
                     for pkg in &pkgs {
                         guard.key_packages.entry(actor_did.to_string()).or_default().push(StoredKeyPackage {
                             data: pkg.clone(),
-                            cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".to_string(),
+                            cipher_suite: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_string(),
                             expires_at: "".to_string(),
                             device_id: Some(device_uuid.to_string()),
                         });
                         guard.key_packages.entry(mls_did.clone()).or_default().push(StoredKeyPackage {
                             data: pkg.clone(),
-                            cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".to_string(),
+                            cipher_suite: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_string(),
                             expires_at: "".to_string(),
                             device_id: Some(device_uuid.to_string()),
                         });
