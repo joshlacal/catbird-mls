@@ -2108,6 +2108,113 @@ impl CatbirdMlsClient {
         })
     }
 
+    /// Destructively clears the account's old Labyrinth backup mailbox and head chain ("Start fresh"),
+    /// wipes local backup state, and initializes a new unchained genesis backup at the server's
+    /// monotonic `restartEpochNumber`.
+    pub fn start_fresh_labyrinth_backup(&self) -> Result<LabyrinthBackupStatus, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return self.db.write_tx(|tx| {
+                let status = LabyrinthBackupStatus {
+                    backup_enabled: true,
+                    archive_established: true,
+                    mailbox_space_uri: super::personal_mailbox_space_uri(&self.normalized_did),
+                    has_recovery_code: false,
+                    has_passkey_prf: false,
+                    recovery_needs_attention: false,
+                    recovery_generation: 0,
+                    epoch_seq: 0,
+                    active_device_ids: vec![self.config.device_id.clone()],
+                    recovery_method_stale: false,
+                    rotation_exclusions: Vec::new(),
+                    pending_directory_epoch: None,
+                    directory_publication_stalled: false,
+                    directory_publication_retry_count: 0,
+                    directory_publication_error: None,
+                };
+                tx.put_labyrinth_state(
+                    "status_json",
+                    &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                    self.hooks.now_ms(),
+                )?;
+                Ok(status)
+            });
+        }
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        let session = self.native_archive_run(async {
+            self.native_archive_deps()?
+                .start_fresh_with_hook(|| self.clear_space_auth_cache())
+                .await
+                .map_err(native_archive_error)
+        })?;
+        // Clear any in-memory pairing offer/initiator tied to the deleted mailbox.
+        if let Ok(mut pending) = self.pending_otc_initiator.lock() {
+            *pending = None;
+        }
+        if let Ok(mut digits) = self.pending_otc_offer_digits.lock() {
+            *digits = None;
+        }
+        let (status, activation_refresh_due) = self.db.write_tx(|tx| {
+            let now_ms = self.hooks.now_ms();
+            let mut status = LabyrinthBackupStatus {
+                backup_enabled: true,
+                archive_established: true,
+                mailbox_space_uri: super::personal_mailbox_space_uri(&self.normalized_did),
+                epoch_seq: session.latest_epoch(),
+                active_device_ids: vec![self.config.device_id.clone()],
+                has_recovery_code: false,
+                has_passkey_prf: false,
+                recovery_needs_attention: false,
+                recovery_method_stale: false,
+                recovery_generation: 0,
+                pending_directory_epoch: session.pending_directory_epoch(),
+                directory_publication_retry_count: u64::from(session.directory_publish_attempted()),
+                directory_publication_error: session.directory_publish_error().map(str::to_owned),
+                directory_publication_stalled: session.pending_directory_epoch().is_some()
+                    && session.directory_publish_error().is_some(),
+                rotation_exclusions: Vec::new(),
+            };
+            // Preserve the account's backup_enabled flag if explicitly set off.
+            if let Some(raw) = tx.get_labyrinth_state("status_json")? {
+                if let Ok(prev) = serde_json::from_slice::<LabyrinthBackupStatus>(&raw) {
+                    status.backup_enabled = prev.backup_enabled;
+                }
+            }
+            for key in [
+                "pending_otc_offer",
+                "pending_otc_digits",
+                IDLE_ARCHIVE_REFRESH_STATE,
+            ] {
+                tx.conn()
+                    .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key])
+                    .map_err(|e| MLSError::Internal(format!("clear {key} on start fresh: {e}")))?;
+            }
+            // A pending_approval device whose restarted genesis published cleanly was just
+            // promoted to `active` by mls-ds; trigger an immediate device-status refresh.
+            let activation_refresh_due = status.pending_directory_epoch.is_none();
+            if activation_refresh_due {
+                tx.put_labyrinth_state(PENDING_DEVICE_ACTIVATION_REFRESH_STATE, b"1", now_ms)?;
+            }
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                now_ms,
+            )?;
+            Ok((status, activation_refresh_due))
+        })?;
+        self.notify(PlatformChangeEvent::LabyrinthStatusChanged {
+            epoch_seq: status.epoch_seq,
+        });
+        self.finish_pending_approval_after_archive_promotion(activation_refresh_due);
+        Ok(status)
+    }
+
     /// Discover conversations from the archive, including left conversations. A partial
     /// directory listing carries the unavailable sequencers in `incomplete_sequencer_dids`.
     pub fn list_archived_threads(&self) -> Result<ArchivedThreadList, MLSError> {

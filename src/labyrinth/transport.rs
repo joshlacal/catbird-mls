@@ -33,8 +33,7 @@ use crate::orchestrator::canonical_transport::{
 
 /// NSID prefix of every `mls-ds` Labyrinth endpoint.
 pub const NSID_PREFIX: &str = "blue.catbird.labyrinth.";
-const RECOVERY_SHARE_CAPABILITY_NSID: &str =
-    "blue.catbird.labyrinth.getRecoveryShareCapabilities";
+const RECOVERY_SHARE_CAPABILITY_NSID: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
 
 /// Transport-level error from a Labyrinth XRPC call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,11 +315,7 @@ impl GatewayXrpcTransport {
         self.clock.now_ms()
     }
 
-    fn wire_params<'a>(
-        &self,
-        nsid: &str,
-        params: &[(&'a str, String)],
-    ) -> Vec<(&'a str, String)> {
+    fn wire_params<'a>(&self, nsid: &str, params: &[(&'a str, String)]) -> Vec<(&'a str, String)> {
         let include_device = nsid != RECOVERY_SHARE_CAPABILITY_NSID;
         let mut all = Vec::with_capacity(params.len() + usize::from(include_device));
         if include_device {
@@ -959,14 +954,42 @@ impl DsDirectoryStore {
             .map_err(map_xrpc_error)
     }
 
-    pub async fn purge_mailbox_heads(&self) -> labyrinth::Result<()> {
+    pub async fn purge_mailbox_heads(&self) -> labyrinth::Result<u64> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PurgeMailboxOut {
+            #[serde(default)]
+            restart_epoch_number: Option<u64>,
+        }
         let mut op_id = [0u8; 16];
         labyrinth::encoding::random(&mut op_id)?;
-        self.transport
+        let raw = self
+            .transport
             .procedure("blue.catbird.labyrinth.purgeMailbox", b"{}", op_id)
             .await
-            .map(|_| ())
-            .map_err(map_xrpc_error)
+            .map_err(|e| {
+                if e.status == 401 || e.status == 403 {
+                    let code = e.error.as_deref().unwrap_or("NotAuthorized");
+                    let detail = e
+                        .message
+                        .as_deref()
+                        .filter(|m| !m.is_empty())
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default();
+                    labyrinth::Error::Backend(format!(
+                        "purgeMailbox refused (HTTP {} {code}){detail}",
+                        e.status
+                    ))
+                } else {
+                    map_xrpc_error(e)
+                }
+            })?;
+        if raw.is_empty() {
+            return Ok(0);
+        }
+        let parsed: PurgeMailboxOut = serde_json::from_slice(&raw)
+            .map_err(|_| labyrinth::Error::Malformed("purgeMailbox response"))?;
+        Ok(parsed.restart_epoch_number.unwrap_or(0))
     }
 
     pub async fn delete_account_data(&self) -> labyrinth::Result<()> {
@@ -1328,7 +1351,7 @@ impl KeyPublisher for DsDirectoryStore {
     }
 
     async fn retract(&self) -> labyrinth::Result<()> {
-        self.purge_mailbox_heads().await
+        self.purge_mailbox_heads().await.map(|_| ())
     }
 }
 
@@ -1944,6 +1967,63 @@ mod tests {
                 map_xrpc_error(err(500, name)),
                 labyrinth::Error::Backend(_)
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_mailbox_heads_parses_restart_epoch_and_legacy_empty_body() {
+        struct FixedPurgeGateway {
+            body: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl LabyrinthGateway for FixedPurgeGateway {
+            async fn submit_labyrinth(
+                &self,
+                req: LabyrinthRequest,
+            ) -> Result<GatewayResponse, String> {
+                assert_eq!(req.nsid, "blue.catbird.labyrinth.purgeMailbox");
+                Ok(GatewayResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    body: self.body.clone(),
+                })
+            }
+            async fn submit_canonical(
+                &self,
+                _req: PreparedRequest,
+                _headers: Vec<(String, String)>,
+            ) -> Result<GatewayResponse, String> {
+                unreachable!("canonical path unused")
+            }
+        }
+        struct DummySigner;
+        impl ChatKeySigner for DummySigner {
+            fn public_key(&self) -> [u8; 32] {
+                [9u8; 32]
+            }
+            fn sign(&self, _msg: &[u8]) -> Result<[u8; 64], String> {
+                Ok([0u8; 64])
+            }
+        }
+
+        for (raw, expected) in [
+            (br#"{"restartEpochNumber":5}"#.as_slice(), 5u64),
+            (br#"{"restartEpochNumber":0}"#.as_slice(), 0u64),
+            (br#"{}"#.as_slice(), 0u64),
+            (b"".as_slice(), 0u64),
+        ] {
+            let transport = Arc::new(GatewayXrpcTransport::new(
+                Arc::new(FixedPurgeGateway { body: raw.to_vec() }),
+                Arc::new(DummySigner),
+                "did:plc:alice".into(),
+                "11111111-1111-4111-8111-111111111111".into(),
+            ));
+            let store = DsDirectoryStore::new(transport, None);
+            let restart = store
+                .purge_mailbox_heads()
+                .await
+                .expect("purge_mailbox_heads should parse");
+            assert_eq!(restart, expected, "body={}", String::from_utf8_lossy(raw));
         }
     }
 }

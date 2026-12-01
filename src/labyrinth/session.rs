@@ -561,13 +561,16 @@ impl SessionDeps {
             .vault
             .has_state(&self.did)
             .map_err(OrchestratorError::Mls)?;
-        let mailbox_epoch = self
+        let mailbox_epoch = match self
             .space_store()
             .ok_or_else(space_unreachable)?
-            .get_epoch(0)
+            .list_epochs()
             .await
-            .map_err(map_error)?
-            .is_some();
+        {
+            Ok(epochs) => !epochs.is_empty(),
+            Err(labyrinth::Error::NotFound("space")) => false,
+            Err(err) => return Err(map_error(err)),
+        };
         let pds_head = match &self.pds {
             Some(pds) => PdsDirectory::new(pds.clone())
                 .latest(&self.did)
@@ -1166,6 +1169,129 @@ impl SessionDeps {
                     .unwrap_or_default(),
             ))),
         }
+    }
+
+    /// Deletes the account's personal mailbox Space on its PDS (`com.atproto.space.deleteSpace`)
+    /// as the Space authority. `SpaceNotFound` is treated as already absent so retries are idempotent.
+    async fn delete_mailbox_space(&self) -> Result<()> {
+        let Some(space) = &self.space else {
+            return Ok(());
+        };
+        let space_uri = SpaceRef::mailbox(&self.did).to_string();
+        let body = serde_json::json!({ "space": space_uri });
+        let body = serde_json::to_vec(&body).map_err(|e| {
+            OrchestratorError::InvalidInput(format!("labyrinth: deleteSpace request: {e}"))
+        })?;
+        match space
+            .procedure("com.atproto.space.deleteSpace", &body)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.status == 404 || e.error.as_deref() == Some("SpaceNotFound") => Ok(()),
+            Err(e) => Err(OrchestratorError::Api(format!(
+                "labyrinth: deleteSpace for the history mailbox failed: HTTP {} {}{}",
+                e.status,
+                e.error.as_deref().unwrap_or("no error name"),
+                e.message
+                    .as_deref()
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default(),
+            ))),
+        }
+    }
+
+    fn clear_mailbox_writer_rev_floors(&self) -> Result<()> {
+        let key = Self::writer_rev_floors_key(&self.did);
+        let mailbox_space = labyrinth::store::canonical_writer_floor_space(
+            &SpaceRef::mailbox(&self.did).to_string(),
+        );
+        let mut floors = Self::load_writer_rev_floors(&*self.placements, &self.did);
+        let before = floors.len();
+        floors.retain(|(space, _), _| space != &mailbox_space);
+        if floors.len() == before {
+            return Ok(());
+        }
+        let current = self.placements.load(&key).map_err(OrchestratorError::Mls)?;
+        if floors.is_empty() {
+            self.placements
+                .delete(&key)
+                .map_err(OrchestratorError::Mls)?;
+        } else {
+            let encoded: Vec<(String, String, String)> = floors
+                .into_iter()
+                .map(|((space, author), rev)| (space, author, rev))
+                .collect();
+            let bytes = serde_json::to_vec(&encoded).map_err(|e| {
+                OrchestratorError::InvalidInput(format!("labyrinth: writer floor encode: {e}"))
+            })?;
+            let swapped = self
+                .placements
+                .compare_exchange(&key, current.as_deref(), &bytes)
+                .map_err(OrchestratorError::Mls)?;
+            if !swapped {
+                return Err(OrchestratorError::Mls(crate::MLSError::InvalidState(
+                    "concurrent writer floor update during start fresh".into(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Destructively clears the account's old Labyrinth head chain and personal mailbox Space
+    /// ("Start fresh") and establishes a brand-new unchained genesis at `restartEpochNumber`.
+    ///
+    /// Order of operations is fail-closed:
+    /// 1. `mls-ds` `purgeMailbox` runs FIRST (admitting `pending_approval` only after its 72-hour
+    ///    hold with no awake active sibling) and returns the monotonic `restartEpochNumber`.
+    ///    If `mls-ds` refuses, neither the PDS Space nor local state is modified.
+    /// 2. `com.atproto.space.deleteSpace` deletes the personal mailbox Space (`SpaceNotFound` ok).
+    /// 3. Local Labyrinth session state and personal-mailbox writer floors are cleared (preserving
+    ///    conversation Space placements and rollback floors).
+    /// 4. `com.atproto.space.createSpace` creates a fresh personal mailbox Space.
+    /// 5. `Labyrinth::initialize_at_with_report` creates an unchained genesis at `restartEpochNumber`
+    ///    and publishes it to `mls-ds` (promoting a `pending_approval` caller) and PDS `mailboxKeys`.
+    pub async fn start_fresh(self) -> Result<LabyrinthSession> {
+        self.start_fresh_with_hook(|| {}).await
+    }
+
+    pub async fn start_fresh_with_hook<F: FnOnce()>(
+        self,
+        on_space_deleted: F,
+    ) -> Result<LabyrinthSession> {
+        let restart_epoch = self
+            .ds_directory()
+            .purge_mailbox_heads()
+            .await
+            .map_err(map_error)?;
+        self.delete_mailbox_space().await?;
+        on_space_deleted();
+        self.vault
+            .delete(&self.did)
+            .map_err(OrchestratorError::Mls)?;
+        self.placements
+            .delete(&self.did)
+            .map_err(OrchestratorError::Mls)?;
+        self.clear_mailbox_writer_rev_floors()?;
+        self.ensure_mailbox_space().await?;
+        let placement = self.probe_placement().await?;
+        let fault = SignerFault::default();
+        let initialized = Labyrinth::initialize_at_with_report(
+            &self.did,
+            restart_epoch,
+            self.transport_signer(&fault),
+            self.backends(placement)?,
+        )
+        .await;
+        surface(&fault)?;
+        let (lab, unfinished) = initialized.map_err(map_error)?;
+        self.save_placement(placement)?;
+        let mut s = self.session(lab, fault, None);
+        if let Some(error) = unfinished {
+            let failed: labyrinth::Result<()> = Err(error);
+            s.note_directory_publication(&failed);
+        }
+        s.save()?;
+        Ok(s)
     }
 
     /// Opens the saved session, or initializes the account's Space mailbox (`D4` auto-enrollment).

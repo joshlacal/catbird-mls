@@ -128,6 +128,7 @@ struct EnrolledDeviceRecord {
 struct PlumbingState {
     repo: BTreeMap<(String, String, String), (Value, String)>,
     heads: HashMap<String, Vec<Value>>,
+    head_floors: HashMap<String, u64>,
     chat_keys: HashMap<String, Vec<Value>>,
     devices: HashMap<String, Vec<EnrolledDeviceRecord>>,
     log: Vec<String>,
@@ -440,12 +441,82 @@ impl PlumbingTransport {
             "blue.catbird.chat.publishDirectRequestKeys" => ok(json!({ "published": true })),
             "blue.catbird.labyrinth.publishEpochHead" => {
                 let epoch = body["epoch"].clone();
-                let n = epoch["epochNumber"].as_u64();
+                let Some(n) = epoch["epochNumber"].as_u64() else {
+                    return reply(
+                        400,
+                        json!({ "error": "InvalidRequest", "message": "missing epochNumber" }),
+                    );
+                };
+                let has_prev_head = !epoch["previousEpochHead"].is_null();
+                let has_prev_sig = !epoch["prevSig"].is_null();
+                if has_prev_head != has_prev_sig {
+                    return reply(
+                        400,
+                        json!({ "error": "InvalidEpochChain", "message": "half-linked head" }),
+                    );
+                }
+                let expected_genesis = st
+                    .head_floors
+                    .get(&self.did)
+                    .copied()
+                    .map(|f| f + 1)
+                    .unwrap_or(0);
                 let list = st.heads.entry(self.did.clone()).or_default();
-                list.retain(|e| e["epochNumber"].as_u64() != n);
+                if list.is_empty() {
+                    if n != expected_genesis || has_prev_head {
+                        return reply(
+                            400,
+                            json!({
+                                "error": "InvalidEpochChain",
+                                "message": format!("expected unchained genesis at {expected_genesis}, got {n}")
+                            }),
+                        );
+                    }
+                } else if !list.iter().any(|e| e["epochNumber"].as_u64() == Some(n))
+                    && !has_prev_head
+                {
+                    return reply(
+                        400,
+                        json!({ "error": "InvalidEpochChain", "message": "unchained non-genesis head" }),
+                    );
+                }
+                list.retain(|e| e["epochNumber"].as_u64() != Some(n));
                 list.push(epoch);
                 list.sort_by_key(|e| e["epochNumber"].as_u64());
+                let floor = st.head_floors.entry(self.did.clone()).or_insert(0);
+                if n > *floor {
+                    *floor = n;
+                }
+                if let Some(devices) = st.devices.get_mut(&self.did) {
+                    for d in devices.iter_mut() {
+                        if d.status == "pending_approval" {
+                            d.status = "active".to_owned();
+                        }
+                    }
+                }
                 ok(json!({}))
+            }
+            "blue.catbird.labyrinth.purgeMailbox" => {
+                let max_head = st
+                    .heads
+                    .get(&self.did)
+                    .and_then(|list| list.iter().filter_map(|e| e["epochNumber"].as_u64()).max());
+                let prev_floor = st.head_floors.get(&self.did).copied();
+                let new_floor = match (max_head, prev_floor) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                st.heads.remove(&self.did);
+                let restart = match new_floor {
+                    Some(floor) => {
+                        st.head_floors.insert(self.did.clone(), floor);
+                        floor + 1
+                    }
+                    None => 0,
+                };
+                ok(json!({ "restartEpochNumber": restart }))
             }
             "blue.catbird.labyrinth.getEpochHead" => {
                 let did = q.get("did").cloned().unwrap_or_default();
@@ -603,6 +674,10 @@ impl PlatformTransport for PlumbingTransport {
                             .unwrap()
                             .created_spaces
                             .insert(format!("at:space/{}/{st_type}/{skey}", self.did));
+                    }
+                } else if nsid == "com.atproto.space.deleteSpace" {
+                    if let Some(space_uri) = body["space"].as_str() {
+                        self.state.lock().unwrap().created_spaces.remove(space_uri);
                     }
                 } else if matches!(
                     nsid,
@@ -1590,4 +1665,276 @@ fn list_devices_propagates_401_auth_error_and_keeps_503_pds_fallback() {
         .expect("own device returned from PDS fallback");
     assert_eq!(own.status, "ds_unavailable");
     assert!(own.is_current_device);
+}
+
+#[test]
+fn start_fresh_labyrinth_backup_fail_closed_when_purge_refused() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, dev_id) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .prepare_labyrinth_archive()
+        .unwrap()
+        .expect("fresh archive");
+    alice.setup_recovery_code().unwrap();
+    let before = alice.labyrinth_status().unwrap();
+    assert!(before.archive_established);
+    assert_eq!(before.epoch_seq, 0);
+    assert!(before.has_recovery_code);
+
+    world.push_json_fault(
+        "blue.catbird.labyrinth.purgeMailbox",
+        401,
+        json!({
+            "error": "NotAuthorized",
+            "message": "pending device must wait for the 72-hour notice hold to complete"
+        }),
+    );
+
+    let err = alice
+        .start_fresh_labyrinth_backup()
+        .expect_err("refused purgeMailbox must fail closed");
+    assert!(
+        format!("{err:?}").contains("NotAuthorized") || format!("{err}").contains("72-hour"),
+        "expected refusal error, got {err:?}"
+    );
+
+    // Must not have deleted the mailbox Space or cleared local state.
+    let log = world.state.lock().unwrap().log.clone();
+    assert!(
+        !log.iter()
+            .any(|entry| entry.contains("com.atproto.space.deleteSpace")),
+        "deleteSpace must not run when purgeMailbox is refused: {log:?}"
+    );
+    let after = alice.labyrinth_status().unwrap();
+    assert!(after.archive_established);
+    assert_eq!(after.epoch_seq, 0);
+    assert!(after.has_recovery_code);
+    assert_eq!(after.active_device_ids, vec![dev_id]);
+}
+
+#[test]
+fn start_fresh_labyrinth_backup_restarts_at_monotonic_epoch_and_preserves_device_and_convo_floors()
+{
+    let (world, clock) = PlumbingWorld::new();
+    world.state.lock().unwrap().enforce_explicit_space_create = true;
+    let d1_dir = tempfile::tempdir().unwrap();
+    let (alice_d1, _, dev1_id) = world.client(ALICE, d1_dir.path(), clock.clone());
+    alice_d1.enroll_device(&all_scopes()).unwrap();
+    let signer_before = open_account_db(d1_dir.path(), ALICE)
+        .read_tx(|tx| tx.get_account_meta("enrolled_signer_json"))
+        .unwrap()
+        .expect("enrolled signer");
+
+    // Establish epoch 0, set up recovery code, and restore a sibling device to advance 0 -> 1.
+    let initial = alice_d1
+        .prepare_labyrinth_archive()
+        .unwrap()
+        .expect("initial archive");
+    assert_eq!(initial.epoch_seq, 0);
+    let old_code = alice_d1.setup_recovery_code().unwrap();
+    let sibling_dir = tempfile::tempdir().unwrap();
+    let (alice_sibling, _, _) = world.client(ALICE, sibling_dir.path(), clock.clone());
+    alice_sibling.enroll_device(&all_scopes()).unwrap();
+    let sibling_restored = alice_sibling.restore_with_recovery_code(&old_code).unwrap();
+    assert_eq!(sibling_restored.epoch_seq, 1);
+
+    let before = alice_d1.labyrinth_status().unwrap();
+    assert!(before.has_recovery_code);
+
+    // Seed an unrelated conversation Space writer floor alongside the personal mailbox floor.
+    let convo_space_uri = "at:space/did:plc:peer/blue.catbird.mls.conversation/c1";
+    let floor_state_key = format!("native.placements:writer_rev_floors:{ALICE}");
+    {
+        let db = open_account_db(d1_dir.path(), ALICE);
+        db.write_tx(|tx| {
+            let mut entries: Vec<(String, String, String)> = tx
+                .get_labyrinth_state(&floor_state_key)?
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            entries.push((
+                convo_space_uri.to_owned(),
+                ALICE.to_owned(),
+                "3lb2convofloor".to_owned(),
+            ));
+            entries.push((
+                labyrinth::store::canonical_writer_floor_space(&before.mailbox_space_uri),
+                ALICE.to_owned(),
+                "3lb2oldmailbox".to_owned(),
+            ));
+            tx.put_labyrinth_state(
+                &floor_state_key,
+                &serde_json::to_vec(&entries).unwrap(),
+                clock.now_ms(),
+            )
+        })
+        .unwrap();
+    }
+
+    // Also open an OTC offer on device 1 so we verify OTC state is cleared on Start fresh.
+    let _otc = alice_d1.start_otc_pairing_with_generated_code().unwrap();
+
+    world.state.lock().unwrap().log.clear();
+
+    let restarted = alice_d1
+        .start_fresh_labyrinth_backup()
+        .expect("start_fresh_labyrinth_backup succeeds");
+    assert!(restarted.archive_established);
+    assert!(restarted.backup_enabled);
+    assert_eq!(restarted.epoch_seq, 2);
+    assert!(!restarted.has_recovery_code);
+    assert!(!restarted.has_passkey_prf);
+    assert!(!restarted.recovery_needs_attention);
+    assert_eq!(restarted.pending_directory_epoch, None);
+    assert_eq!(restarted.active_device_ids, vec![dev1_id.clone()]);
+
+    // Verify wire order: purgeMailbox -> deleteSpace -> createSpace -> publishEpochHead.
+    let log = world.state.lock().unwrap().log.clone();
+    let idx = |needle: &str| {
+        log.iter()
+            .position(|entry| entry.contains(needle))
+            .unwrap_or_else(|| panic!("expected {needle} in log: {log:?}"))
+    };
+    assert!(idx("blue.catbird.labyrinth.purgeMailbox") < idx("com.atproto.space.deleteSpace"));
+    assert!(idx("com.atproto.space.deleteSpace") < idx("com.atproto.space.createSpace"));
+    assert!(idx("com.atproto.space.createSpace") < idx("blue.catbird.labyrinth.publishEpochHead"));
+
+    // Verify DS epoch head is an unchained restarted genesis at epoch 2.
+    {
+        let st = world.state.lock().unwrap();
+        let heads = st.heads.get(ALICE).expect("restarted heads");
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0]["epochNumber"].as_u64(), Some(2));
+        assert!(heads[0]["previousEpochHead"].is_null());
+        assert!(heads[0]["prevSig"].is_null());
+    }
+
+    // Verify enrolled device_id & signer are preserved and conversation Space floor survived.
+    let db = open_account_db(d1_dir.path(), ALICE);
+    let signer_after = db
+        .read_tx(|tx| tx.get_account_meta("enrolled_signer_json"))
+        .unwrap()
+        .expect("enrolled signer preserved");
+    assert_eq!(signer_before, signer_after);
+    assert_eq!(
+        db.read_tx(|tx| tx.get_account_meta("enrolled_device_id"))
+            .unwrap()
+            .as_deref(),
+        Some(dev1_id.as_str())
+    );
+    let floor_entries: Vec<(String, String, String)> = serde_json::from_slice(
+        &db.read_tx(|tx| tx.get_labyrinth_state(&floor_state_key))
+            .unwrap()
+            .expect("writer floors present"),
+    )
+    .unwrap();
+    assert!(
+        floor_entries
+            .iter()
+            .any(|(space, author, rev)| space == convo_space_uri
+                && author == ALICE
+                && rev == "3lb2convofloor"),
+        "conversation Space anti-rollback floor must be preserved: {floor_entries:?}"
+    );
+    let canonical_mailbox =
+        labyrinth::store::canonical_writer_floor_space(&before.mailbox_space_uri);
+    assert!(
+        !floor_entries
+            .iter()
+            .any(|(space, _, rev)| space == &canonical_mailbox && rev == "3lb2oldmailbox"),
+        "stale personal mailbox writer floor must be cleared: {floor_entries:?}"
+    );
+
+    // A fresh recovery code enrolls on epoch 2, and a second device detects remote presence
+    // even though epoch 0 does not exist, then restores cleanly (2 -> 3).
+    let new_code = alice_d1.setup_recovery_code().unwrap();
+    assert_eq!(alice_d1.labyrinth_status().unwrap().epoch_seq, 2);
+
+    let d2_dir = tempfile::tempdir().unwrap();
+    let (alice_d2, _, _) = world.client(ALICE, d2_dir.path(), clock.clone());
+    alice_d2.enroll_device(&all_scopes()).unwrap();
+    let presence = alice_d2.labyrinth_recovery_presence().unwrap();
+    assert!(
+        presence.requires_recovery,
+        "second device must detect restarted backup chain without epoch 0"
+    );
+    let restored = alice_d2.restore_with_recovery_code(&new_code).unwrap();
+    assert!(restored.archive_established);
+    assert_eq!(restored.epoch_seq, 3);
+}
+
+#[test]
+fn start_fresh_labyrinth_backup_tolerates_missing_mailbox_space_on_retry() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .prepare_labyrinth_archive()
+        .unwrap()
+        .expect("initial archive");
+
+    // Simulate a retry where the PDS mailbox Space was already deleted in an earlier attempt.
+    world.push_json_fault(
+        "com.atproto.space.deleteSpace",
+        404,
+        json!({ "error": "SpaceNotFound", "message": "already deleted" }),
+    );
+    let status = alice
+        .start_fresh_labyrinth_backup()
+        .expect("SpaceNotFound on deleteSpace must be treated as idempotent");
+    assert!(status.archive_established);
+    assert_eq!(status.epoch_seq, 1);
+}
+
+#[test]
+fn start_fresh_labyrinth_backup_promotes_pending_approval_device_to_active() {
+    let (world, clock) = PlumbingWorld::new();
+    let d1_dir = tempfile::tempdir().unwrap();
+    let (alice_d1, _, _) = world.client(ALICE, d1_dir.path(), clock.clone());
+    alice_d1.enroll_device(&all_scopes()).unwrap();
+    alice_d1
+        .prepare_labyrinth_archive()
+        .unwrap()
+        .expect("initial archive");
+    alice_d1.setup_recovery_code().unwrap();
+
+    // Enroll a second device and mark it pending_approval on DS (simulating post-72h hold).
+    let d2_dir = tempfile::tempdir().unwrap();
+    let (alice_d2, _, dev2_id) = world.client(ALICE, d2_dir.path(), clock.clone());
+    alice_d2.enroll_device(&all_scopes()).unwrap();
+    {
+        let mut st = world.state.lock().unwrap();
+        let devices = st.devices.get_mut(ALICE).unwrap();
+        let d2 = devices.iter_mut().find(|d| d.device_id == dev2_id).unwrap();
+        d2.status = "pending_approval".to_owned();
+    }
+    let before_devices = alice_d2.list_devices().unwrap();
+    assert_eq!(
+        before_devices
+            .iter()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap()
+            .status,
+        "pending_approval"
+    );
+
+    let restarted = alice_d2
+        .start_fresh_labyrinth_backup()
+        .expect("pending device can start fresh after 72h hold");
+    assert!(restarted.archive_established);
+    assert_eq!(restarted.epoch_seq, 1);
+    assert_eq!(restarted.pending_directory_epoch, None);
+
+    let after_devices = alice_d2.list_devices().unwrap();
+    assert_eq!(
+        after_devices
+            .iter()
+            .find(|d| d.device_id == dev2_id)
+            .unwrap()
+            .status,
+        "active",
+        "publishing the restarted genesis head must promote pending_approval to active"
+    );
 }

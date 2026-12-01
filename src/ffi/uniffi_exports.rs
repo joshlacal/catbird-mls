@@ -463,6 +463,11 @@ impl CatbirdMlsClient {
         self.prepare_labyrinth_archive()
     }
 
+    #[uniffi::method(name = "start_fresh_labyrinth_backup")]
+    pub fn ffi_start_fresh_labyrinth_backup(&self) -> Result<LabyrinthBackupStatus, MLSError> {
+        self.start_fresh_labyrinth_backup()
+    }
+
     #[uniffi::method(name = "list_archived_threads")]
     pub fn ffi_list_archived_threads(&self) -> Result<ArchivedThreadList, MLSError> {
         self.list_archived_threads()
