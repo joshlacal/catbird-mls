@@ -58,14 +58,16 @@ pub mod voice;
 pub mod atproto_bytes;
 
 pub mod atproto;
+pub use client::{
+    ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, CircleOwnerStateDto,
+    DeviceRevocationReport, LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome,
+    PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
+    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
+    PlatformTransport, RegisteredDeviceInfo, UploadedConversationAttachment,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{CatbirdMlsClient, GeneratedRecoveryCode};
-pub use client::{
-    CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedSession, PeerRepinProposalInfo, PlatformChangeEvent,
-    PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse,
-    PlatformKeyStore, PlatformTransport, RegisteredDeviceInfo, UploadedConversationAttachment,
-};
 #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub use engine::*;
 pub use error::*;

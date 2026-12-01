@@ -561,13 +561,16 @@ impl SessionDeps {
             .vault
             .has_state(&self.did)
             .map_err(OrchestratorError::Mls)?;
-        let mailbox_epoch = self
+        let mailbox_epoch = match self
             .space_store()
             .ok_or_else(space_unreachable)?
-            .get_epoch(0)
+            .list_epochs()
             .await
-            .map_err(map_error)?
-            .is_some();
+        {
+            Ok(epochs) => !epochs.is_empty(),
+            Err(labyrinth::Error::NotFound("space")) => false,
+            Err(err) => return Err(map_error(err)),
+        };
         let pds_head = match &self.pds {
             Some(pds) => PdsDirectory::new(pds.clone())
                 .latest(&self.did)
@@ -1168,6 +1171,129 @@ impl SessionDeps {
         }
     }
 
+    /// Deletes the account's personal mailbox Space on its PDS (`com.atproto.space.deleteSpace`)
+    /// as the Space authority. `SpaceNotFound` is treated as already absent so retries are idempotent.
+    async fn delete_mailbox_space(&self) -> Result<()> {
+        let Some(space) = &self.space else {
+            return Ok(());
+        };
+        let space_uri = SpaceRef::mailbox(&self.did).to_string();
+        let body = serde_json::json!({ "space": space_uri });
+        let body = serde_json::to_vec(&body).map_err(|e| {
+            OrchestratorError::InvalidInput(format!("labyrinth: deleteSpace request: {e}"))
+        })?;
+        match space
+            .procedure("com.atproto.space.deleteSpace", &body)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.status == 404 || e.error.as_deref() == Some("SpaceNotFound") => Ok(()),
+            Err(e) => Err(OrchestratorError::Api(format!(
+                "labyrinth: deleteSpace for the history mailbox failed: HTTP {} {}{}",
+                e.status,
+                e.error.as_deref().unwrap_or("no error name"),
+                e.message
+                    .as_deref()
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default(),
+            ))),
+        }
+    }
+
+    fn clear_mailbox_writer_rev_floors(&self) -> Result<()> {
+        let key = Self::writer_rev_floors_key(&self.did);
+        let mailbox_space = labyrinth::store::canonical_writer_floor_space(
+            &SpaceRef::mailbox(&self.did).to_string(),
+        );
+        let mut floors = Self::load_writer_rev_floors(&*self.placements, &self.did);
+        let before = floors.len();
+        floors.retain(|(space, _), _| space != &mailbox_space);
+        if floors.len() == before {
+            return Ok(());
+        }
+        let current = self.placements.load(&key).map_err(OrchestratorError::Mls)?;
+        if floors.is_empty() {
+            self.placements
+                .delete(&key)
+                .map_err(OrchestratorError::Mls)?;
+        } else {
+            let encoded: Vec<(String, String, String)> = floors
+                .into_iter()
+                .map(|((space, author), rev)| (space, author, rev))
+                .collect();
+            let bytes = serde_json::to_vec(&encoded).map_err(|e| {
+                OrchestratorError::InvalidInput(format!("labyrinth: writer floor encode: {e}"))
+            })?;
+            let swapped = self
+                .placements
+                .compare_exchange(&key, current.as_deref(), &bytes)
+                .map_err(OrchestratorError::Mls)?;
+            if !swapped {
+                return Err(OrchestratorError::Mls(crate::MLSError::InvalidState(
+                    "concurrent writer floor update during start fresh".into(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Destructively clears the account's old Labyrinth head chain and personal mailbox Space
+    /// ("Start fresh") and establishes a brand-new unchained genesis at `restartEpochNumber`.
+    ///
+    /// Order of operations is fail-closed:
+    /// 1. `mls-ds` `purgeMailbox` runs FIRST (admitting `pending_approval` only after its 72-hour
+    ///    hold with no awake active sibling) and returns the monotonic `restartEpochNumber`.
+    ///    If `mls-ds` refuses, neither the PDS Space nor local state is modified.
+    /// 2. `com.atproto.space.deleteSpace` deletes the personal mailbox Space (`SpaceNotFound` ok).
+    /// 3. Local Labyrinth session state and personal-mailbox writer floors are cleared (preserving
+    ///    conversation Space placements and rollback floors).
+    /// 4. `com.atproto.space.createSpace` creates a fresh personal mailbox Space.
+    /// 5. `Labyrinth::initialize_at_with_report` creates an unchained genesis at `restartEpochNumber`
+    ///    and publishes it to `mls-ds` (promoting a `pending_approval` caller) and PDS `mailboxKeys`.
+    pub async fn start_fresh(self) -> Result<LabyrinthSession> {
+        self.start_fresh_with_hook(|| Ok(())).await
+    }
+
+    pub async fn start_fresh_with_hook<F: FnOnce() -> Result<()>>(
+        self,
+        on_destructive_boundary: F,
+    ) -> Result<LabyrinthSession> {
+        let restart_epoch = self
+            .ds_directory()
+            .purge_mailbox_heads()
+            .await
+            .map_err(map_error)?;
+        self.delete_mailbox_space().await?;
+        self.vault
+            .delete(&self.did)
+            .map_err(OrchestratorError::Mls)?;
+        self.placements
+            .delete(&self.did)
+            .map_err(OrchestratorError::Mls)?;
+        self.clear_mailbox_writer_rev_floors()?;
+        on_destructive_boundary()?;
+        self.ensure_mailbox_space().await?;
+        let placement = self.probe_placement().await?;
+        let fault = SignerFault::default();
+        let initialized = Labyrinth::initialize_at_with_report(
+            &self.did,
+            restart_epoch,
+            self.transport_signer(&fault),
+            self.backends(placement)?,
+        )
+        .await;
+        surface(&fault)?;
+        let (lab, unfinished) = initialized.map_err(map_error)?;
+        self.save_placement(placement)?;
+        let mut s = self.session(lab, fault, None);
+        if let Some(error) = unfinished {
+            let failed: labyrinth::Result<()> = Err(error);
+            s.note_directory_publication(&failed);
+        }
+        s.save()?;
+        Ok(s)
+    }
+
     /// Opens the saved session, or initializes the account's Space mailbox (`D4` auto-enrollment).
     pub async fn enable(self) -> Result<LabyrinthSession> {
         self.try_enable().await?.ok_or_else(|| {
@@ -1279,6 +1405,7 @@ impl SessionDeps {
         now_ms: u64,
     ) -> Result<(labyrinth::otc::Initiator, String, u64, u32)> {
         let space_mb = self.space_store().ok_or_else(space_unreachable)?;
+        self.ensure_mailbox_space().await?;
         let ds_arc = Arc::new(self.ds_directory());
         let floors = Self::load_writer_rev_floors(&*self.placements, &self.did);
         let mailbox = SpaceMailbox::new(space_mb, Some(ds_arc));
@@ -1311,41 +1438,80 @@ impl SessionDeps {
         Ok((initiator, session_id_hex, expires_at_ms, ek_len))
     }
 
-    /// Completes a live 2-device OTC session on the new device once an already
-    /// enrolled device has written the responder half into `OwnerMailbox`.
-    pub async fn complete_otc_session(
-        self,
-        initiator: labyrinth::otc::Initiator,
+    /// Lists unanswered, unexpired `otcSession` records in `OwnerMailbox`, newest first.
+    pub async fn list_pending_otc_sessions(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<labyrinth::records::OtcSession>> {
+        let mailbox = self.open_mailbox_store()?;
+        let sessions = match mailbox.list_otc_sessions().await {
+            Ok(sessions) => sessions,
+            Err(labyrinth::Error::NotFound("space")) => Vec::new(),
+            Err(err) => return Err(map_error(err)),
+        };
+        Self::persist_writer_rev_floors(
+            &*self.placements,
+            &self.did,
+            &mailbox.export_writer_rev_floors(),
+        );
+        let mut pending: Vec<(u64, labyrinth::records::OtcSession)> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                if session.yb.is_some()
+                    || session.kem_ct.is_some()
+                    || session.sealed_payload.is_some()
+                {
+                    return None;
+                }
+                let expires_at_ms =
+                    labyrinth::records::ms_from_datetime(&session.expires_at).ok()?;
+                if now_ms >= expires_at_ms {
+                    return None;
+                }
+                let created_at_ms =
+                    labyrinth::records::ms_from_datetime(&session.created_at).ok()?;
+                Some((created_at_ms, session))
+            })
+            .collect();
+        pending.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.session_id.cmp(&b.1.session_id))
+        });
+        Ok(pending.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// Phase 1 of OTC completion: reads `OwnerMailbox` without consuming the initiator state.
+    pub async fn fetch_otc_responder_reply(
+        &self,
         session_id_hex: &str,
         now_ms: u64,
-    ) -> Result<(LabyrinthSession, u64, u32)> {
+    ) -> Result<OtcReplyPoll> {
         use sha2::{Digest, Sha256};
-        let placement = self.probe_placement().await?;
-        let backends = self.backends(placement)?;
-        let record = backends
-            .mailbox
+        let mailbox = self.open_mailbox_store()?;
+        let record = mailbox
             .get_otc_session(session_id_hex)
             .await
-            .map_err(map_error)?
-            .ok_or_else(|| {
-                OrchestratorError::InvalidInput("OTC session not found in OwnerMailbox".into())
-            })?;
+            .map_err(map_error)?;
+        Self::persist_writer_rev_floors(
+            &*self.placements,
+            &self.did,
+            &mailbox.export_writer_rev_floors(),
+        );
+        let Some(record) = record else {
+            return Err(OrchestratorError::InvalidInput(
+                "OTC session not found in OwnerMailbox".into(),
+            ));
+        };
         let expires_at_ms = labyrinth::records::ms_from_datetime(&record.expires_at)
             .map_err(|_| OrchestratorError::InvalidInput("Malformed OTC expiresAt".into()))?;
         if now_ms >= expires_at_ms {
-            return Err(OrchestratorError::InvalidInput(
-                "OTC session expired".into(),
-            ));
+            return Ok(OtcReplyPoll::Expired);
         }
-        let yb_vec = record
-            .yb
-            .ok_or_else(|| {
-                OrchestratorError::InvalidInput(
-                    "OTC session awaiting responder completion from enrolled device".into(),
-                )
-            })?
-            .0;
-        let yb: [u8; 32] = yb_vec
+        let Some(yb_bytes) = record.yb else {
+            return Ok(OtcReplyPoll::Pending);
+        };
+        let yb: [u8; 32] = yb_bytes
+            .0
             .try_into()
             .map_err(|_| OrchestratorError::InvalidInput("Malformed OTC yb".into()))?;
         let kem_ct = record
@@ -1359,6 +1525,35 @@ impl SessionDeps {
             .0;
         let ad = Sha256::digest(&kem_ct).to_vec();
         let responder_msg = labyrinth::otc::ResponderMessage { yb, kem_ct, ad };
+        Ok(OtcReplyPoll::Ready {
+            responder_msg,
+            sealed_payload,
+            kem_ct_len,
+        })
+    }
+
+    /// Phase 2 of OTC completion: finishes `initiator` against a responder reply and enrolls.
+    ///
+    /// A failure reports whether the caller may try the same reply again with a copy of
+    /// the initiator. That holds for a failure before the enrollment is committed that says
+    /// nothing about the code or the reply: this device's placement, signer or backends, and
+    /// a transport or backend error (`labyrinth::Error::Backend`). An authentication,
+    /// integrity or conflict failure, and anything after the commit, ends the session.
+    pub async fn complete_otc_session_with_reply(
+        self,
+        initiator: labyrinth::otc::Initiator,
+        session_id_hex: &str,
+        responder_msg: labyrinth::otc::ResponderMessage,
+        sealed_payload: Vec<u8>,
+        kem_ct_len: u32,
+    ) -> std::result::Result<(LabyrinthSession, u64, u32), OtcCompletionError> {
+        let placement = self
+            .probe_placement()
+            .await
+            .map_err(OtcCompletionError::retryable)?;
+        let backends = self
+            .backends(placement)
+            .map_err(OtcCompletionError::retryable)?;
         let fault = SignerFault::default();
         let enrolled = Labyrinth::enroll_via_otc_session(
             &self.did,
@@ -1370,21 +1565,94 @@ impl SessionDeps {
             backends,
         )
         .await;
-        surface(&fault)?;
-        let (lab, enrollment) = enrolled.map_err(map_error)?;
-        self.save_placement(placement)?;
+        surface(&fault).map_err(OtcCompletionError::retryable)?;
+        let (lab, enrollment) = enrolled.map_err(|error| OtcCompletionError {
+            may_retry_same_reply: matches!(error, labyrinth::Error::Backend(_)),
+            error: map_error(error),
+        })?;
+        self.save_placement(placement)
+            .map_err(OtcCompletionError::spent)?;
         let existing = self
             .vault
             .load_zeroizing(&self.did)
-            .map_err(OrchestratorError::Mls)?;
+            .map_err(|error| OtcCompletionError::spent(OrchestratorError::Mls(error)))?;
         let mut s = self.session(lab, fault, existing);
         if let Some(error) = enrollment.unfinished {
             s.note_directory_publication(&Err(error));
         }
         let new_epoch = s.latest_epoch();
-        s.save()?;
+        s.save().map_err(OtcCompletionError::spent)?;
         Ok((s, new_epoch, kem_ct_len))
     }
+
+    /// Completes a live 2-device OTC session on the new device once an already
+    /// enrolled device has written the responder half into `OwnerMailbox`.
+    pub async fn complete_otc_session(
+        self,
+        initiator: labyrinth::otc::Initiator,
+        session_id_hex: &str,
+        now_ms: u64,
+    ) -> Result<(LabyrinthSession, u64, u32)> {
+        match self
+            .fetch_otc_responder_reply(session_id_hex, now_ms)
+            .await?
+        {
+            OtcReplyPoll::Expired => Err(OrchestratorError::InvalidInput(
+                "OTC session expired".into(),
+            )),
+            OtcReplyPoll::Pending => Err(OrchestratorError::InvalidInput(
+                "OTC session awaiting responder completion from enrolled device".into(),
+            )),
+            OtcReplyPoll::Ready {
+                responder_msg,
+                sealed_payload,
+                kem_ct_len,
+            } => self
+                .complete_otc_session_with_reply(
+                    initiator,
+                    session_id_hex,
+                    responder_msg,
+                    sealed_payload,
+                    kem_ct_len,
+                )
+                .await
+                .map_err(|failure| failure.error),
+        }
+    }
+}
+
+/// Why completing a live OTC session failed, and whether the same responder reply may be
+/// tried again.
+pub struct OtcCompletionError {
+    pub error: OrchestratorError,
+    pub may_retry_same_reply: bool,
+}
+
+impl OtcCompletionError {
+    fn retryable(error: OrchestratorError) -> Self {
+        Self {
+            error,
+            may_retry_same_reply: true,
+        }
+    }
+
+    fn spent(error: OrchestratorError) -> Self {
+        Self {
+            error,
+            may_retry_same_reply: false,
+        }
+    }
+}
+
+/// Non-destructive poll state for a live 2-device OTC handshake in `OwnerMailbox`.
+pub enum OtcReplyPoll {
+    Pending,
+    Expired,
+    Ready {
+        responder_msg: labyrinth::otc::ResponderMessage,
+        sealed_payload: Vec<u8>,
+        kem_ct_len: u32,
+    },
 }
 
 struct VaultStateSink {
@@ -2382,6 +2650,11 @@ impl LabyrinthSession {
         if now_ms >= expires_at_ms {
             return Err(OrchestratorError::InvalidInput(
                 "OTC session expired".into(),
+            ));
+        }
+        if record.yb.is_some() || record.kem_ct.is_some() || record.sealed_payload.is_some() {
+            return Err(OrchestratorError::InvalidInput(
+                "OTC session already answered".into(),
             ));
         }
         let sid_bytes = hex::decode(session_id_hex)

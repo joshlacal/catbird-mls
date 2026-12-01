@@ -815,6 +815,28 @@ impl NativeArchiveAuthFixture {
                 }
                 Ok(reply(200, json!({"space": space})))
             }
+            "com.atproto.space.deleteSpace" => {
+                let body = parse(
+                    request
+                        .body
+                        .as_deref()
+                        .ok_or_else(|| failure("deleteSpace body missing"))?,
+                )?;
+                let Some(raw_space) = body["space"].as_str() else {
+                    return Ok(reply(400, json!({"error": "InvalidRequest"})));
+                };
+                let space = SpaceUri::parse_hedged(raw_space).map_err(failure)?;
+                let mut world = self.world.lock().unwrap();
+                let had_created = world.created_spaces.remove(&space.raw);
+                let had_records = world.records.keys().any(|(s, _, _, _)| s == &space.raw);
+                if !had_created && !had_records {
+                    return Ok(reply(404, json!({"error": "SpaceNotFound"})));
+                }
+                world.records.retain(|(s, _, _, _), _| s != &space.raw);
+                world.ops.retain(|(s, _), _| s != &space.raw);
+                world.repo_revisions.retain(|(s, _), _| s != &space.raw);
+                Ok(reply(200, json!({})))
+            }
             "com.atproto.space.deleteRecord" => {
                 let body = parse(
                     request

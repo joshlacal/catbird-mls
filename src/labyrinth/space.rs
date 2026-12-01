@@ -507,6 +507,9 @@ impl MailboxStore for SpaceMailbox {
     async fn get_otc_session(&self, session_id: &str) -> labyrinth::Result<Option<OtcSession>> {
         self.space.get_otc_session(session_id).await
     }
+    async fn list_otc_sessions(&self) -> labyrinth::Result<Vec<OtcSession>> {
+        self.space.list_otc_sessions().await
+    }
     async fn get_read_state(
         &self,
         conversation_id: &str,

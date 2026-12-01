@@ -650,6 +650,26 @@ fn native_archive_error(error: crate::orchestrator::error::OrchestratorError) ->
     }
 }
 
+/// Identifies one responder reply to a live OTC session, so a retry can be held to it.
+#[cfg(feature = "labyrinth")]
+fn otc_reply_digest(
+    responder_msg: &labyrinth::otc::ResponderMessage,
+    sealed_payload: &[u8],
+) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"catbird-mls-otc-reply-v1\0");
+    hasher.update(responder_msg.yb);
+    for part in [
+        responder_msg.kem_ct.as_slice(),
+        responder_msg.ad.as_slice(),
+        sealed_payload,
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
 /// Maps an owner-archive failure: invalid evidence for the messages themselves
 /// (frame, nonce, receipt, attestation) is `Cryptography`; a transport, directory
 /// or store failure keeps its retryable class.
@@ -1560,6 +1580,7 @@ fn retain_unerased_copies(
     Ok(kept)
 }
 
+#[cfg(feature = "labyrinth")]
 fn native_restore_copies(
     conversation_id: &str,
     self_did: &str,
@@ -2065,6 +2086,13 @@ impl CatbirdMlsClient {
 
     /// Prepare this device's verified archive, returning `None` when it must be unlocked.
     pub fn prepare_labyrinth_archive(&self) -> Result<Option<LabyrinthBackupStatus>, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return self.labyrinth_status().map(Some);
+        }
         let _guard = self
             .outbox_flush_lock
             .lock()
@@ -2080,19 +2108,190 @@ impl CatbirdMlsClient {
         })
     }
 
-    /// Discover conversations from the archive, including left conversations. A partial
-    /// directory listing carries the unavailable sequencers in `ThreadList::incomplete`.
-    pub fn list_archived_threads(&self) -> Result<labyrinth::client::ThreadList, MLSError> {
+    /// Destructively clears the account's old Labyrinth backup mailbox and head chain ("Start fresh"),
+    /// wipes local backup state, and initializes a new unchained genesis backup at the server's
+    /// monotonic `restartEpochNumber`.
+    pub fn start_fresh_labyrinth_backup(&self) -> Result<LabyrinthBackupStatus, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let _receipt_guard = self.lock_recovery_receipts()?;
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return self.db.write_tx(|tx| {
+                let status = LabyrinthBackupStatus {
+                    backup_enabled: true,
+                    archive_established: true,
+                    mailbox_space_uri: super::personal_mailbox_space_uri(&self.normalized_did),
+                    has_recovery_code: false,
+                    has_passkey_prf: false,
+                    recovery_needs_attention: false,
+                    recovery_generation: 0,
+                    epoch_seq: 0,
+                    active_device_ids: vec![self.config.device_id.clone()],
+                    recovery_method_stale: false,
+                    rotation_exclusions: Vec::new(),
+                    pending_directory_epoch: None,
+                    directory_publication_stalled: false,
+                    directory_publication_retry_count: 0,
+                    directory_publication_error: None,
+                };
+                tx.put_labyrinth_state(
+                    "status_json",
+                    &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                    self.hooks.now_ms(),
+                )?;
+                Ok(status)
+            });
+        }
         let _guard = self
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-        self.native_archive_run(async {
+        let invalidate_local_backup_metadata = || -> crate::orchestrator::Result<()> {
+            self.clear_space_auth_cache();
+            if let Ok(mut pending) = self.pending_otc_initiator.lock() {
+                *pending = None;
+            }
+            if let Ok(mut digits) = self.pending_otc_offer_digits.lock() {
+                *digits = None;
+            }
+            self.db
+                .write_tx(|tx| {
+                    let now_ms = self.hooks.now_ms();
+                    let mut backup_enabled = true;
+                    if let Some(raw) = tx.get_labyrinth_state("status_json")? {
+                        if let Ok(prev) = serde_json::from_slice::<LabyrinthBackupStatus>(&raw) {
+                            backup_enabled = prev.backup_enabled;
+                        }
+                    }
+                    let invalidated = LabyrinthBackupStatus {
+                        backup_enabled,
+                        archive_established: false,
+                        mailbox_space_uri: super::personal_mailbox_space_uri(&self.normalized_did),
+                        epoch_seq: 0,
+                        active_device_ids: Vec::new(),
+                        has_recovery_code: false,
+                        has_passkey_prf: false,
+                        recovery_needs_attention: false,
+                        recovery_method_stale: false,
+                        recovery_generation: 0,
+                        pending_directory_epoch: None,
+                        directory_publication_retry_count: 0,
+                        directory_publication_error: None,
+                        directory_publication_stalled: false,
+                        rotation_exclusions: Vec::new(),
+                    };
+                    for key in [
+                        "pending_otc_offer",
+                        "pending_otc_digits",
+                        IDLE_ARCHIVE_REFRESH_STATE,
+                    ] {
+                        tx.conn()
+                            .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key])
+                            .map_err(|e| {
+                                MLSError::Internal(format!("clear {key} on start fresh: {e}"))
+                            })?;
+                    }
+                    tx.put_labyrinth_state(
+                        "status_json",
+                        &serde_json::to_vec(&invalidated)
+                            .map_err(|e| MLSError::Internal(e.to_string()))?,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })
+                .map_err(crate::orchestrator::OrchestratorError::Mls)?;
+            self.notify(PlatformChangeEvent::LabyrinthStatusChanged { epoch_seq: 0 });
+            Ok(())
+        };
+        let session = self.native_archive_run(async {
+            self.native_archive_deps()?
+                .start_fresh_with_hook(invalidate_local_backup_metadata)
+                .await
+                .map_err(native_archive_error)
+        })?;
+        let (status, activation_refresh_due) = self.db.write_tx(|tx| {
+            let now_ms = self.hooks.now_ms();
+            let mut status = LabyrinthBackupStatus {
+                backup_enabled: true,
+                archive_established: true,
+                mailbox_space_uri: super::personal_mailbox_space_uri(&self.normalized_did),
+                epoch_seq: session.latest_epoch(),
+                active_device_ids: vec![self.config.device_id.clone()],
+                has_recovery_code: false,
+                has_passkey_prf: false,
+                recovery_needs_attention: false,
+                recovery_method_stale: false,
+                recovery_generation: 0,
+                pending_directory_epoch: session.pending_directory_epoch(),
+                directory_publication_retry_count: u64::from(session.directory_publish_attempted()),
+                directory_publication_error: session.directory_publish_error().map(str::to_owned),
+                directory_publication_stalled: session.pending_directory_epoch().is_some()
+                    && session.directory_publish_error().is_some(),
+                rotation_exclusions: Vec::new(),
+            };
+            // Preserve the account's backup_enabled flag if explicitly set off.
+            if let Some(raw) = tx.get_labyrinth_state("status_json")? {
+                if let Ok(prev) = serde_json::from_slice::<LabyrinthBackupStatus>(&raw) {
+                    status.backup_enabled = prev.backup_enabled;
+                }
+            }
+            // A pending_approval device whose restarted genesis published cleanly was just
+            // promoted to `active` by mls-ds; trigger an immediate device-status refresh.
+            let activation_refresh_due = status.pending_directory_epoch.is_none();
+            if activation_refresh_due {
+                tx.put_labyrinth_state(PENDING_DEVICE_ACTIVATION_REFRESH_STATE, b"1", now_ms)?;
+            }
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
+                now_ms,
+            )?;
+            Ok((status, activation_refresh_due))
+        })?;
+        self.notify(PlatformChangeEvent::LabyrinthStatusChanged {
+            epoch_seq: status.epoch_seq,
+        });
+        self.finish_pending_approval_after_archive_promotion(activation_refresh_due);
+        Ok(status)
+    }
+
+    /// Discover conversations from the archive, including left conversations. A partial
+    /// directory listing carries the unavailable sequencers in `incomplete_sequencer_dids`.
+    pub fn list_archived_threads(&self) -> Result<ArchivedThreadList, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return Ok(ArchivedThreadList {
+                threads: Vec::new(),
+                incomplete_sequencer_dids: Vec::new(),
+            });
+        }
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        let list = self.native_archive_run(async {
             self.open_archive_session()
                 .await?
                 .list_threads()
                 .await
                 .map_err(native_archive_error)
+        })?;
+        Ok(ArchivedThreadList {
+            threads: list
+                .threads
+                .into_iter()
+                .map(|entry| ArchivedThreadSummary {
+                    conversation_id: entry.thread_id,
+                    sender_history: entry.sender_history,
+                    owner_archive: entry.owner_archive,
+                })
+                .collect(),
+            incomplete_sequencer_dids: list.incomplete,
         })
     }
 
@@ -2896,9 +3095,14 @@ impl CatbirdMlsClient {
     }
 
     pub fn flush_labyrinth_queue(&self) -> Result<u32, MLSError> {
+        self.flush_labyrinth_queue_report()
+            .map(|report| report.flushed_count)
+    }
+
+    pub fn flush_labyrinth_queue_report(&self) -> Result<LabyrinthFlushReport, MLSError> {
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         if self.offline_archive_for_test {
-            return self.offline_flush_labyrinth_queue();
+            return self.offline_flush_labyrinth_queue_report();
         }
         let _guard = self
             .outbox_flush_lock
@@ -2908,7 +3112,10 @@ impl CatbirdMlsClient {
             return Err(MLSError::ContextClosed);
         }
         if !self.labyrinth_status()?.backup_enabled {
-            return Ok(0);
+            return Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::Disabled,
+                flushed_count: 0,
+            });
         }
         let conversations = self
             .db
@@ -2924,7 +3131,10 @@ impl CatbirdMlsClient {
                 })?
                 .is_none()
         {
-            return Ok(0);
+            return Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::NotEstablished,
+                flushed_count: 0,
+            });
         }
         // Nothing queued and nothing held: opening the session would only re-read the mailbox,
         // epoch heads and device keys (15-20 round trips) under the archive lifecycle lock.
@@ -2932,7 +3142,10 @@ impl CatbirdMlsClient {
             && pending_deletes.is_empty()
             && self.idle_archive_refresh_is_fresh()?
         {
-            return Ok(0);
+            return Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::IdleFresh,
+                flushed_count: 0,
+            });
         }
         if crate::buggify!("between_labyrinth_enqueue_and_flush") {
             return Err(MLSError::Internal(
@@ -3128,7 +3341,10 @@ impl CatbirdMlsClient {
             }
         });
         self.record_idle_archive_refresh(flushed.is_ok());
-        flushed
+        flushed.map(|flushed_count| LabyrinthFlushReport {
+            state: LabyrinthFlushState::Flushed,
+            flushed_count,
+        })
     }
 
     /// Hide the sender's local timeline row and, when the frame was eligible for backup,
@@ -4853,7 +5069,13 @@ impl CatbirdMlsClient {
             .pending_otc_initiator
             .lock()
             .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-        *guard = Some((session_id_hex.clone(), initiator, ek_len, code_digest));
+        *guard = Some(PendingOtcInitiator {
+            session_id_hex: session_id_hex.clone(),
+            initiator,
+            initiator_mlkem768_ek_len: ek_len,
+            code_digest,
+            finished_reply_digest: None,
+        });
         Ok(OtcInitiatedSession {
             session_id_hex,
             expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
@@ -4970,6 +5192,7 @@ impl CatbirdMlsClient {
                 return Err(err);
             }
         };
+        self.ensure_native_archive_ready_for_otc_offer()?;
         let _guard = self
             .outbox_flush_lock
             .lock()
@@ -5007,28 +5230,166 @@ impl CatbirdMlsClient {
         Ok(())
     }
 
-    pub(super) fn complete_live_otc_pairing(
+    /// Lists unanswered, unexpired remote OTC pairing sessions in `OwnerMailbox`, excluding
+    /// any session initiated by this device's own signing key, sorted newest first.
+    pub fn list_pending_otc_sessions(&self) -> Result<Vec<PendingOtcSessionInfo>, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return Ok(Vec::new());
+        }
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        let now_ms = self.hooks.now_ms().max(0) as u64;
+        self.native_archive_run(async {
+            let deps = self.native_archive_deps()?;
+            let own_pubkey = deps.signer.public_key();
+            let sessions = deps
+                .list_pending_otc_sessions(now_ms)
+                .await
+                .map_err(native_archive_error)?;
+            let mut out = Vec::new();
+            for session in sessions {
+                if session.initiator_device_key_pubkey.0.as_slice() == own_pubkey.as_slice() {
+                    continue;
+                }
+                let created_at_ms = labyrinth::records::ms_from_datetime(&session.created_at)
+                    .map_err(|_| MLSError::Internal("Malformed OTC createdAt".into()))?;
+                let expires_at_ms = labyrinth::records::ms_from_datetime(&session.expires_at)
+                    .map_err(|_| MLSError::Internal("Malformed OTC expiresAt".into()))?;
+                out.push(PendingOtcSessionInfo {
+                    session_id_hex: session.session_id,
+                    initiator_device_key_pubkey: session.initiator_device_key_pubkey.0,
+                    created_at_ms: i64::try_from(created_at_ms).unwrap_or(i64::MAX),
+                    expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Generates a fresh 6-digit OTC code and starts a live 2-device OTC session in `OwnerMailbox`.
+    pub fn start_otc_pairing_with_generated_code(&self) -> Result<OtcInitiatedPairing, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return Err(MLSError::InvalidState(
+                "Live OTC pairing is unavailable in offline test archive mode".into(),
+            ));
+        }
+        let code = self
+            .hooks
+            .with_labyrinth_rng(labyrinth::otc::OneTimeCode::generate)
+            .map_err(|e| MLSError::Cryptography(format!("generate OneTimeCode: {e}")))?;
+        let six_digit_code = code.as_str().to_owned();
+        let formatted_code = code.format_grouped();
+        let initiated = self.start_live_otc_pairing(&six_digit_code)?;
+        Ok(OtcInitiatedPairing {
+            session_id_hex: initiated.session_id_hex,
+            six_digit_code,
+            formatted_code,
+            expires_at_ms: initiated.expires_at_ms,
+            initiator_mlkem768_ek_len: initiated.initiator_mlkem768_ek_len,
+        })
+    }
+
+    /// Polls `OwnerMailbox` for a responder reply to the active live OTC session.
+    ///
+    /// The pending session survives `WaitingForApproval`, a wrong code typed on this device,
+    /// and a transport or backend failure at any point, including after the reply has
+    /// arrived: the next poll retries the same reply. It ends on completion, expiry,
+    /// cancellation, a reply that fails authentication, and a reply that differs from the
+    /// one already tried.
+    pub fn poll_otc_pairing(
         &self,
         six_digit_code: &str,
-    ) -> Result<OtcPairingCompletion, MLSError> {
+    ) -> Result<OtcPairingPollOutcome, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return Err(MLSError::InvalidState(
+                "Live OTC pairing is unavailable in offline test archive mode".into(),
+            ));
+        }
+        let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
+            .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
+        self.poll_live_otc_pairing(parsed.as_str())
+    }
+
+    /// Clears any local pending OTC initiator state and any local pending responder offer.
+    pub fn cancel_otc_pairing(&self) -> Result<(), MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            *self
+                .pending_otc_initiator
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))? = None;
+            *self
+                .pending_otc_offer_digits
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("pending_otc_offer_digits"))? = None;
+            self.db.write_tx(|tx| {
+                let _ = tx.conn().execute(
+                    "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits')",
+                    [],
+                );
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        *self
+            .pending_otc_initiator
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))? = None;
+        *self
+            .pending_otc_offer_digits
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("pending_otc_offer_digits"))? = None;
+        self.db.write_tx(|tx| {
+            let _ = tx.conn().execute(
+                "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits')",
+                [],
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn poll_live_otc_pairing(
+        &self,
+        six_digit_code: &str,
+    ) -> Result<OtcPairingPollOutcome, MLSError> {
         let provided_digest: [u8; 32] = sha2::Sha256::digest(six_digit_code.as_bytes()).into();
-        let (session_id_hex, initiator, ek_len) = {
-            let mut guard = self
+        let (session_id_hex, ek_len) = {
+            let guard = self
                 .pending_otc_initiator
                 .lock()
                 .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-            let Some((_, _, _, expected_digest)) = guard.as_ref() else {
+            let Some(pending) = guard.as_ref() else {
                 return Err(MLSError::InvalidState(
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            if *expected_digest != provided_digest {
+            if pending.code_digest != provided_digest {
                 return Err(MLSError::insufficient_permissions(
                     "OTC code does not match initiated session",
                 ));
             }
-            let (sid, init, ek, _) = guard.take().expect("checked Some");
-            (sid, init, ek)
+            (
+                pending.session_id_hex.clone(),
+                pending.initiator_mlkem768_ek_len,
+            )
         };
         let session_id = hex::decode(&session_id_hex)
             .map_err(|_| MLSError::Internal("invalid OTC session_id_hex".into()))?;
@@ -5038,19 +5399,104 @@ impl CatbirdMlsClient {
                 .lock()
                 .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
             let now_ms = self.hooks.now_ms().max(0) as u64;
-            self.native_archive_run(async {
-                let (session, new_epoch, kem_ct_len) = self
-                    .native_archive_deps()?
-                    .complete_otc_session(initiator, &session_id_hex, now_ms)
+            let reply = self.native_archive_run(async {
+                self.native_archive_deps()?
+                    .fetch_otc_responder_reply(&session_id_hex, now_ms)
                     .await
-                    .map_err(native_archive_error)?;
-                let status = self.save_native_archive_status(&session, false)?;
-                Ok::<_, MLSError>((
+                    .map_err(native_archive_error)
+            })?;
+            let (responder_msg, sealed_payload, kem_ct_len) = match reply {
+                crate::labyrinth::OtcReplyPoll::Pending => {
+                    return Ok(OtcPairingPollOutcome::WaitingForApproval);
+                }
+                crate::labyrinth::OtcReplyPoll::Expired => {
+                    let mut guard = self
+                        .pending_otc_initiator
+                        .lock()
+                        .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
+                    if guard
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id_hex == session_id_hex)
+                    {
+                        *guard = None;
+                    }
+                    return Ok(OtcPairingPollOutcome::Expired);
+                }
+                crate::labyrinth::OtcReplyPoll::Ready {
+                    responder_msg,
+                    sealed_payload,
+                    kem_ct_len,
+                } => (responder_msg, sealed_payload, kem_ct_len),
+            };
+            let reply_digest = otc_reply_digest(&responder_msg, &sealed_payload);
+            // The pending session keeps its own copy until completion succeeds, so a
+            // transport failure below can be retried against this same reply.
+            let initiator = {
+                let mut guard = self
+                    .pending_otc_initiator
+                    .lock()
+                    .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
+                let Some(pending) = guard.as_mut().filter(|pending| {
+                    pending.session_id_hex == session_id_hex
+                        && pending.code_digest == provided_digest
+                }) else {
+                    return Err(MLSError::InvalidState(
+                        "No pending live OTC initiator session".into(),
+                    ));
+                };
+                match pending.finished_reply_digest {
+                    Some(tried) if tried != reply_digest => {
+                        *guard = None;
+                        return Err(MLSError::InvalidState(
+                            "OTC responder reply changed after it was first read; start pairing again"
+                                .into(),
+                        ));
+                    }
+                    _ => pending.finished_reply_digest = Some(reply_digest),
+                }
+                pending.initiator.clone()
+            };
+            // The flag on a failure says whether the same reply may be tried again.
+            let completed = self.native_archive_run(async {
+                let (session, new_epoch, kem_ct_len) = self
+                    .native_archive_deps()
+                    .map_err(|error| (error, true))?
+                    .complete_otc_session_with_reply(
+                        initiator,
+                        &session_id_hex,
+                        responder_msg,
+                        sealed_payload,
+                        kem_ct_len,
+                    )
+                    .await
+                    .map_err(|failure| {
+                        (
+                            native_archive_error(failure.error),
+                            failure.may_retry_same_reply,
+                        )
+                    })?;
+                // The enrollment is committed on the server from here on.
+                let status = self
+                    .save_native_archive_status(&session, false)
+                    .map_err(|error| (error, false))?;
+                Ok::<_, (MLSError, bool)>((
                     status.epoch_seq.max(new_epoch),
                     kem_ct_len,
                     status.pending_directory_epoch.is_none(),
                 ))
-            })?
+            });
+            match completed {
+                Ok(completed) => {
+                    self.clear_pending_otc_initiator(&session_id_hex)?;
+                    completed
+                }
+                Err((error, may_retry_same_reply)) => {
+                    if !may_retry_same_reply {
+                        self.clear_pending_otc_initiator(&session_id_hex)?;
+                    }
+                    return Err(error);
+                }
+            }
         };
         let ts = self.hooks.now_ms();
         self.db.write_tx(|tx| {
@@ -5086,12 +5532,42 @@ impl CatbirdMlsClient {
         self.notify(PlatformChangeEvent::LabyrinthStatusChanged {
             epoch_seq: new_epoch_seq,
         });
-        Ok(OtcPairingCompletion {
-            session_id,
-            initiator_mlkem768_ek_len: ek_len,
-            responder_mlkem768_ct_len: kem_ct_len,
-            new_epoch_seq,
+        Ok(OtcPairingPollOutcome::Completed {
+            completion: OtcPairingCompletion {
+                session_id,
+                initiator_mlkem768_ek_len: ek_len,
+                responder_mlkem768_ct_len: kem_ct_len,
+                new_epoch_seq,
+            },
         })
+    }
+
+    /// Drops the pending live OTC session if it is still `session_id_hex`.
+    fn clear_pending_otc_initiator(&self, session_id_hex: &str) -> Result<(), MLSError> {
+        let mut guard = self
+            .pending_otc_initiator
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
+        if guard
+            .as_ref()
+            .is_some_and(|pending| pending.session_id_hex == session_id_hex)
+        {
+            *guard = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn complete_live_otc_pairing(
+        &self,
+        six_digit_code: &str,
+    ) -> Result<OtcPairingCompletion, MLSError> {
+        match self.poll_live_otc_pairing(six_digit_code)? {
+            OtcPairingPollOutcome::Completed { completion } => Ok(completion),
+            OtcPairingPollOutcome::WaitingForApproval => Err(MLSError::invalid_input(
+                "OTC session awaiting responder completion from enrolled device",
+            )),
+            OtcPairingPollOutcome::Expired => Err(MLSError::invalid_input("OTC session expired")),
+        }
     }
 
     /// Re-verifies local history rows for `conversation_id` against authenticated Space and
@@ -6137,6 +6613,7 @@ impl CatbirdMlsClient {
             &signer,
         ) {
             Ok(response) => Some(response),
+            Err(error) if super::live_plane::is_chat_ds_auth_error(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(%error, "home DS device inventory unavailable; showing verified PDS records");
                 None
