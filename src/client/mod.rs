@@ -644,6 +644,10 @@ pub(crate) mod native_client {
         /// Short-TTL (`60s`) in-memory cache of verified `I4` PDS device keys `(fetched_at_ms, keys)`.
         pub(crate) cached_pds_device_keys:
             Arc<Mutex<std::collections::HashMap<String, (i64, Vec<AuthorizedPeerDeviceKey>)>>>,
+        // Serialize a signed inventory read with recording its server-directed retry deadline.
+        pub(super) inventory_read_lock: Mutex<()>,
+        // A simultaneous wake or manual refresh can share an in-flight deferred entry pass.
+        pub(super) deferred_entries_lock: Mutex<()>,
         outbox_flush_lock: Mutex<()>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
@@ -849,6 +853,8 @@ pub(crate) mod native_client {
                 cached_group_rosters,
                 cached_enrolled_signer,
                 cached_pds_device_keys,
+                inventory_read_lock: Mutex::new(()),
+                deferred_entries_lock: Mutex::new(()),
                 outbox_flush_lock: Mutex::new(()),
                 pending_otc_offer_digits: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
@@ -1262,9 +1268,10 @@ pub(crate) mod native_client {
                 guard.clear();
             }
             self.clear_cached_groups();
-            let _ = self.sync();
+            let synced = self.sync();
+            // The push extension may already have committed rows even when discovery is deferred.
             self.notify(PlatformChangeEvent::ConversationsUpdated);
-            Ok(())
+            synced.map(|_| ())
         }
 
         /// Decrypts a push notification wake payload (`OpenMode::PushExtension` semantics)

@@ -797,6 +797,17 @@ impl CatbirdMlsClient {
         device_id: &str,
         signer: &SignatureKeyPair,
     ) -> Result<Option<Value>, MLSError> {
+        let (url, resp) = self.signed_chat_query_response(nsid, params, device_id, signer)?;
+        Self::decode_signed_chat_query(nsid, &url, &resp)
+    }
+
+    fn signed_chat_query_response(
+        &self,
+        nsid: &str,
+        params: &[(&str, &str)],
+        device_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<(String, PlatformHttpResponse), MLSError> {
         let canonical_query = chat_wire::canonical_query_string(params);
         let headers = chat_wire::build_chat_read_headers(
             nsid,
@@ -817,8 +828,16 @@ impl CatbirdMlsClient {
             headers,
             body: None,
         })?;
+        Ok((url, resp))
+    }
+
+    fn decode_signed_chat_query(
+        nsid: &str,
+        url: &str,
+        resp: &PlatformHttpResponse,
+    ) -> Result<Option<Value>, MLSError> {
         if resp.status >= 400 {
-            let error = chat_response_error(format_args!("GET {url}"), &resp);
+            let error = chat_response_error(format_args!("GET {url}"), resp);
             if resp.status == 400
                 && matches!(&error, MLSError::InvalidState(code) if code == "InvalidRequest")
             {
@@ -835,6 +854,70 @@ impl CatbirdMlsClient {
         serde_json::from_slice(&resp.body)
             .map(Some)
             .map_err(|e| MLSError::Internal(format!("parse {nsid} JSON: {e}")))
+    }
+
+    /// A missing page means that this exact device's inventory is rate-limited. The deadline
+    /// survives reopening the account database and is shared by foreground and Darwin wakeups.
+    pub(super) fn query_inventory_page(
+        &self,
+        params: &[(&str, &str)],
+        device_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<Option<Value>, MLSError> {
+        const NSID: &str = "blue.catbird.chat.getConversations";
+        let _read = self
+            .inventory_read_lock
+            .lock()
+            .map_err(|_| MLSError::LockPoisoned {
+                message: "inventory read".into(),
+            })?;
+        let key = format!(
+            "inventory_retry_at_ms:{}:{device_id}",
+            self.config.home_ds_did
+        );
+        let stored_deadline = |tx: &crate::storage::SqlReadTx<'_>| {
+            tx.get_account_meta(&key)?
+                .map(|value| value.parse::<i64>().map_err(|_| MLSError::StorageError))
+                .transpose()
+        };
+        if self
+            .db
+            .read_tx(stored_deadline)?
+            .is_some_and(|at| self.hooks.now_ms() < at)
+        {
+            return Ok(None);
+        }
+        let (url, resp) = self.signed_chat_query_response(NSID, params, device_id, signer)?;
+        if resp.status == 429
+            && serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body)
+                .is_ok_and(|failure| failure.error == "RateLimited")
+        {
+            // Inventory snapshots can live for fifteen minutes. The shorter preparation-lease
+            // retry bound for signed mutations does not apply to this read.
+            let now = self.hooks.now_ms();
+            let deadline = resp
+                .header("retry-after")
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .and_then(|seconds| seconds.checked_mul(1_000))
+                .and_then(|ms| now.checked_add(ms));
+            if let Some(deadline) = deadline {
+                self.db.write_tx(|tx| {
+                    // Another process using the same account database may have received a longer
+                    // deferral. Only extend it; an expired value never blocks a new read.
+                    if stored_deadline(tx)?.is_none_or(|previous| previous < deadline) {
+                        tx.put_account_meta(&key, &deadline.to_string(), now)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(None);
+        }
+        let page = Self::decode_signed_chat_query(NSID, &url, &resp)?
+            .ok_or_else(|| MLSError::InvalidState("InvalidRequest".into()))?;
+        Ok(Some(page))
     }
 
     /// Resolve `did`'s DID document through the crate's one strict resolver

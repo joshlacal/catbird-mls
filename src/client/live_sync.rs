@@ -1089,8 +1089,8 @@ impl CatbirdMlsClient {
     /// Every conversation-scoped step is isolated: a conversation that fails stops at its failing
     /// step, its cursor and acknowledgement still below a failing entry, and every other
     /// conversation still syncs. The failures are returned together as
-    /// [`MLSError::SyncIncomplete`], never dropped; only a failure of the whole account's reads
-    /// (no inventory, no Welcome list) stops `sync` outright.
+    /// [`MLSError::SyncIncomplete`]. A rate-limited account inventory permits only independently
+    /// authorized entries for local active groups. Other account-read failures stop the pass.
     pub fn sync(&self) -> Result<u32, MLSError> {
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
@@ -1123,7 +1123,7 @@ impl CatbirdMlsClient {
         // Phase 1: `getConversations` -> C33 incoming direct requests + group invitation
         // acceptance, and the conversations whose leaf recovery this device owes.
         let mut owed = Vec::new();
-        let (conv_applied, inventory_session_id) = match self.sync_conversations_list(
+        let inventory = match self.sync_conversations_list(
             &canonical_dev_id,
             &signer,
             auth_generation,
@@ -1145,48 +1145,74 @@ impl CatbirdMlsClient {
                 });
             }
         };
-        total_applied = total_applied.saturating_add(conv_applied);
-
-        // Phase 2: `getPendingWelcomes` -> StagedWelcome join + acknowledgeWelcome.
         let mut welcomed = BTreeSet::new();
-        total_applied = total_applied.saturating_add(self.sync_pending_welcomes(
-            &canonical_dev_id,
-            &signer,
-            auth_generation,
-            inventory_session_id.as_deref(),
-            &mut welcomed,
-            &mut failures,
-        )?);
+        let entries_only = inventory.is_none();
+        let deferred_entries = if let Some((conv_applied, inventory_session_id)) = inventory {
+            total_applied = total_applied.saturating_add(conv_applied);
 
-        // Owed leaf recoveries, once the Welcomes are in: a conversation with a Welcome pending
-        // for this device requests nothing (a just-fulfilled device already holds a leaf).
-        for (cid, state) in owed {
-            if pending_creations.contains(&cid) || welcomed.contains(&cid) {
-                continue;
-            }
-            if let Err(error) = self.ensure_own_leaf_recovery(
+            // Phase 2: `getPendingWelcomes` -> StagedWelcome join + acknowledgeWelcome.
+            total_applied = total_applied.saturating_add(self.sync_pending_welcomes(
                 &canonical_dev_id,
                 &signer,
                 auth_generation,
-                &cid,
-                &state,
-            ) {
-                failures.push(ConversationSyncFailure {
-                    conversation_id: cid,
-                    error: Box::new(error),
-                });
-            }
-        }
+                inventory_session_id.as_deref(),
+                &mut welcomed,
+                &mut failures,
+            )?);
 
-        // Journaled own closes whose answer was lost, refused or unverifiable: exact replay.
-        let (closed, close_failures) = self.complete_pending_closes()?;
-        total_applied = total_applied.saturating_add(closed);
-        failures.extend(close_failures.into_iter().map(|(conversation_id, error)| {
-            ConversationSyncFailure {
-                conversation_id,
-                error: Box::new(error),
+            // Owed leaf recoveries, once the Welcomes are in: a conversation with a Welcome pending
+            // for this device requests nothing (a just-fulfilled device already holds a leaf).
+            for (cid, state) in owed {
+                if pending_creations.contains(&cid) || welcomed.contains(&cid) {
+                    continue;
+                }
+                if let Err(error) = self.ensure_own_leaf_recovery(
+                    &canonical_dev_id,
+                    &signer,
+                    auth_generation,
+                    &cid,
+                    &state,
+                ) {
+                    failures.push(ConversationSyncFailure {
+                        conversation_id: cid,
+                        error: Box::new(error),
+                    });
+                }
             }
-        }));
+
+            // Journaled own closes whose answer was lost, refused or unverifiable: exact replay.
+            let (closed, close_failures) = self.complete_pending_closes()?;
+            total_applied = total_applied.saturating_add(closed);
+            failures.extend(close_failures.into_iter().map(|(conversation_id, error)| {
+                ConversationSyncFailure {
+                    conversation_id,
+                    error: Box::new(error),
+                }
+            }));
+            None
+        } else {
+            failures.push(ConversationSyncFailure {
+                conversation_id: "<conversation-inventory>".into(),
+                error: Box::new(MLSError::InvalidState("RateLimited".into())),
+            });
+            // Foreground sync, push notifications and periodic polling can overlap on one client.
+            // An in-flight pass already reads the joined groups. The new caller still receives
+            // the inventory failure and may retry through its ordinary sync entry point.
+            match self.deferred_entries_lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(MLSError::SyncIncomplete {
+                        applied: total_applied,
+                        failures,
+                    });
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(MLSError::LockPoisoned {
+                        message: "deferred entry sync".into(),
+                    });
+                }
+            }
+        };
         // Phase 3: every known conversation's entries, then its owed and authorized work.
         // Keyset pagination includes the conversation-id tiebreaker, so more than 200 rows
         // sharing one timestamp cannot disappear between pages.
@@ -1219,14 +1245,18 @@ impl CatbirdMlsClient {
             }
             let has_more = convos.len() == 200;
             for convo in convos {
-                let welcome_pending = welcomed.contains(&convo.conversation_id);
-                match self.sync_one_conversation(
-                    &canonical_dev_id,
-                    &signer,
-                    auth_generation,
-                    &convo,
-                    welcome_pending,
-                ) {
+                let outcome = if entries_only {
+                    self.sync_joined_entries(&canonical_dev_id, &signer, &convo)
+                } else {
+                    self.sync_one_conversation(
+                        &canonical_dev_id,
+                        &signer,
+                        auth_generation,
+                        &convo,
+                        welcomed.contains(&convo.conversation_id),
+                    )
+                };
+                match outcome {
                     Ok(applied) => total_applied = total_applied.saturating_add(applied),
                     Err(error) => failures.push(ConversationSyncFailure {
                         conversation_id: convo.conversation_id,
@@ -1240,6 +1270,7 @@ impl CatbirdMlsClient {
             local_cursor = Some(next_cursor);
         }
 
+        drop(deferred_entries);
         // A failed conversation may still have applied the entries before its failing one.
         if total_applied > 0 || !failures.is_empty() {
             self.notify_change(PlatformChangeEvent::ConversationsUpdated);
@@ -1251,6 +1282,31 @@ impl CatbirdMlsClient {
                 applied: total_applied,
                 failures,
             })
+        }
+    }
+
+    /// Only a persisted, active MLS leaf for this device can attempt a scoped entry read
+    /// during an inventory pause. The DS still authorizes every signed request independently.
+    fn sync_joined_entries(
+        &self,
+        device_id: &str,
+        signer: &SignatureKeyPair,
+        convo: &ConversationRow,
+    ) -> Result<u32, MLSError> {
+        let joined = self.db.read_tx(|tx| {
+            Ok(self
+                .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
+                .is_some_and(|roster| {
+                    roster.is_active
+                        && roster.leaves.iter().any(|(did, device, _)| {
+                            did == &self.normalized_did && device == device_id
+                        })
+                }))
+        })?;
+        if joined {
+            self.sync_conversation_entries(device_id, signer, convo)
+        } else {
+            Ok(0)
         }
     }
 
@@ -1343,7 +1399,7 @@ impl CatbirdMlsClient {
         auth_generation: i64,
         owed: &mut Vec<(String, Value)>,
         failures: &mut Vec<ConversationSyncFailure>,
-    ) -> Result<(u32, Option<String>), MLSError> {
+    ) -> Result<Option<(u32, Option<String>)>, MLSError> {
         let mut page_cursor: Option<String> = None;
         let mut inventory_session_id: Option<String> = None;
         let mut first_page = true;
@@ -1361,12 +1417,10 @@ impl CatbirdMlsClient {
             if let Some(cursor) = page_cursor.as_deref() {
                 params.push(("pageCursor", cursor));
             }
-            let mut resp = self.query_signed_chat_ds(
-                "blue.catbird.chat.getConversations",
-                &params,
-                canonical_dev_id,
-                signer,
-            )?;
+            let Some(mut resp) = self.query_inventory_page(&params, canonical_dev_id, signer)?
+            else {
+                return Ok(None);
+            };
             let page_session_id = match resp.get("inventorySessionId") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
@@ -1458,6 +1512,29 @@ impl CatbirdMlsClient {
             states.push((cid, state));
         }
 
+        // Older responses sometimes lack the session id. Acquire it before applying any item
+        // so even a rate-limit on this secondary read leaves discovery and Welcomes untouched.
+        if inventory_session_id.is_none() {
+            let Some(page) = self.query_inventory_page(
+                &[
+                    ("actorDeviceId", canonical_dev_id),
+                    ("limit", "1"),
+                    ("supportedProtocolVersions", "1"),
+                    ("supportedProtocolVersions", "2"),
+                ],
+                canonical_dev_id,
+                signer,
+            )?
+            else {
+                return Ok(None);
+            };
+            inventory_session_id = page
+                .get("inventorySessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+
         let mut count = 0u32;
         for (cid, state) in states {
             match self.sync_inventory_item(
@@ -1475,7 +1552,7 @@ impl CatbirdMlsClient {
                 }),
             }
         }
-        Ok((count, inventory_session_id))
+        Ok(Some((count, inventory_session_id)))
     }
 
     /// One inventory conversation: pin an unknown group authority, import an incoming `C33`
@@ -2380,29 +2457,6 @@ impl CatbirdMlsClient {
         Ok(false)
     }
 
-    fn acquire_inventory_session_id(
-        &self,
-        canonical_dev_id: &str,
-        signer: &SignatureKeyPair,
-    ) -> Result<Option<String>, MLSError> {
-        let resp = self.query_signed_chat_ds(
-            "blue.catbird.chat.getConversations",
-            &[
-                ("actorDeviceId", canonical_dev_id),
-                ("limit", "1"),
-                ("supportedProtocolVersions", "1"),
-                ("supportedProtocolVersions", "2"),
-            ],
-            canonical_dev_id,
-            signer,
-        )?;
-        Ok(resp
-            .get("inventorySessionId")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned))
-    }
-
     /// This device's pending Welcomes ([`Self::join_pending_welcome`]); `welcomed` collects the
     /// conversation of every one listed, joined or not.
     fn sync_pending_welcomes(
@@ -2414,13 +2468,8 @@ impl CatbirdMlsClient {
         welcomed: &mut BTreeSet<String>,
         failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<u32, MLSError> {
-        let owned_sid = if inventory_session_id.is_none() {
-            self.acquire_inventory_session_id(canonical_dev_id, signer)?
-        } else {
-            None
-        };
         let mut q_pairs: Vec<(&str, &str)> = vec![("actorDeviceId", canonical_dev_id)];
-        if let Some(sid) = inventory_session_id.or(owned_sid.as_deref()) {
+        if let Some(sid) = inventory_session_id {
             q_pairs.push(("inventorySessionId", sid));
         }
         q_pairs.extend_from_slice(&[
