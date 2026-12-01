@@ -1938,3 +1938,48 @@ fn start_fresh_labyrinth_backup_promotes_pending_approval_device_to_active() {
         "publishing the restarted genesis head must promote pending_approval to active"
     );
 }
+
+#[test]
+fn start_fresh_labyrinth_backup_invalidates_local_status_when_recreate_fails_after_delete() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .prepare_labyrinth_archive()
+        .unwrap()
+        .expect("initial archive");
+    alice.setup_recovery_code().unwrap();
+    let _otc = alice.start_otc_pairing_with_generated_code().unwrap();
+    let before = alice.labyrinth_status().unwrap();
+    assert!(before.archive_established);
+    assert!(before.has_recovery_code);
+
+    // Fail createSpace AFTER purgeMailbox + deleteSpace have already destroyed the old mailbox.
+    world.push_json_fault(
+        "com.atproto.space.createSpace",
+        503,
+        json!({ "error": "Unavailable", "message": "pds restarting" }),
+    );
+    let err = alice
+        .start_fresh_labyrinth_backup()
+        .expect_err("503 on createSpace should propagate");
+    assert!(format!("{err:?}").contains("503") || format!("{err}").contains("Unavailable"));
+
+    // Local backup status and pending OTC state must already be invalidated so the UI never
+    // claims the destroyed backup or its recovery methods still exist.
+    let interrupted = alice.labyrinth_status().unwrap();
+    assert!(!interrupted.archive_established);
+    assert!(!interrupted.has_recovery_code);
+    assert!(!interrupted.has_passkey_prf);
+    assert!(!interrupted.recovery_needs_attention);
+    assert_eq!(interrupted.epoch_seq, 0);
+    assert!(interrupted.active_device_ids.is_empty());
+
+    // Retrying Start fresh after the PDS comes back completes cleanly at restartEpochNumber = 1.
+    let recovered = alice
+        .start_fresh_labyrinth_backup()
+        .expect("retry after interrupted start fresh must succeed");
+    assert!(recovered.archive_established);
+    assert_eq!(recovered.epoch_seq, 1);
+}

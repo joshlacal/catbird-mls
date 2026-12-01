@@ -2115,6 +2115,7 @@ impl CatbirdMlsClient {
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
+        let _receipt_guard = self.lock_recovery_receipts()?;
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         if self.offline_archive_for_test {
             return self.db.write_tx(|tx| {
@@ -2147,19 +2148,69 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        let invalidate_local_backup_metadata = || -> crate::orchestrator::Result<()> {
+            self.clear_space_auth_cache();
+            if let Ok(mut pending) = self.pending_otc_initiator.lock() {
+                *pending = None;
+            }
+            if let Ok(mut digits) = self.pending_otc_offer_digits.lock() {
+                *digits = None;
+            }
+            self.db
+                .write_tx(|tx| {
+                    let now_ms = self.hooks.now_ms();
+                    let mut backup_enabled = true;
+                    if let Some(raw) = tx.get_labyrinth_state("status_json")? {
+                        if let Ok(prev) = serde_json::from_slice::<LabyrinthBackupStatus>(&raw) {
+                            backup_enabled = prev.backup_enabled;
+                        }
+                    }
+                    let invalidated = LabyrinthBackupStatus {
+                        backup_enabled,
+                        archive_established: false,
+                        mailbox_space_uri: super::personal_mailbox_space_uri(&self.normalized_did),
+                        epoch_seq: 0,
+                        active_device_ids: Vec::new(),
+                        has_recovery_code: false,
+                        has_passkey_prf: false,
+                        recovery_needs_attention: false,
+                        recovery_method_stale: false,
+                        recovery_generation: 0,
+                        pending_directory_epoch: None,
+                        directory_publication_retry_count: 0,
+                        directory_publication_error: None,
+                        directory_publication_stalled: false,
+                        rotation_exclusions: Vec::new(),
+                    };
+                    for key in [
+                        "pending_otc_offer",
+                        "pending_otc_digits",
+                        IDLE_ARCHIVE_REFRESH_STATE,
+                    ] {
+                        tx.conn()
+                            .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key])
+                            .map_err(|e| {
+                                MLSError::Internal(format!("clear {key} on start fresh: {e}"))
+                            })?;
+                    }
+                    tx.put_labyrinth_state(
+                        "status_json",
+                        &serde_json::to_vec(&invalidated)
+                            .map_err(|e| MLSError::Internal(e.to_string()))?,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })
+                .map_err(crate::orchestrator::OrchestratorError::Mls)?;
+            self.notify(PlatformChangeEvent::LabyrinthStatusChanged { epoch_seq: 0 });
+            Ok(())
+        };
         let session = self.native_archive_run(async {
             self.native_archive_deps()?
-                .start_fresh_with_hook(|| self.clear_space_auth_cache())
+                .start_fresh_with_hook(invalidate_local_backup_metadata)
                 .await
                 .map_err(native_archive_error)
         })?;
-        // Clear any in-memory pairing offer/initiator tied to the deleted mailbox.
-        if let Ok(mut pending) = self.pending_otc_initiator.lock() {
-            *pending = None;
-        }
-        if let Ok(mut digits) = self.pending_otc_offer_digits.lock() {
-            *digits = None;
-        }
         let (status, activation_refresh_due) = self.db.write_tx(|tx| {
             let now_ms = self.hooks.now_ms();
             let mut status = LabyrinthBackupStatus {
@@ -2185,15 +2236,6 @@ impl CatbirdMlsClient {
                 if let Ok(prev) = serde_json::from_slice::<LabyrinthBackupStatus>(&raw) {
                     status.backup_enabled = prev.backup_enabled;
                 }
-            }
-            for key in [
-                "pending_otc_offer",
-                "pending_otc_digits",
-                IDLE_ARCHIVE_REFRESH_STATE,
-            ] {
-                tx.conn()
-                    .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key])
-                    .map_err(|e| MLSError::Internal(format!("clear {key} on start fresh: {e}")))?;
             }
             // A pending_approval device whose restarted genesis published cleanly was just
             // promoted to `active` by mls-ds; trigger an immediate device-status refresh.

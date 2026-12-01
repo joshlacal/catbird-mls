@@ -1251,12 +1251,12 @@ impl SessionDeps {
     /// 5. `Labyrinth::initialize_at_with_report` creates an unchained genesis at `restartEpochNumber`
     ///    and publishes it to `mls-ds` (promoting a `pending_approval` caller) and PDS `mailboxKeys`.
     pub async fn start_fresh(self) -> Result<LabyrinthSession> {
-        self.start_fresh_with_hook(|| {}).await
+        self.start_fresh_with_hook(|| Ok(())).await
     }
 
-    pub async fn start_fresh_with_hook<F: FnOnce()>(
+    pub async fn start_fresh_with_hook<F: FnOnce() -> Result<()>>(
         self,
-        on_space_deleted: F,
+        on_destructive_boundary: F,
     ) -> Result<LabyrinthSession> {
         let restart_epoch = self
             .ds_directory()
@@ -1264,7 +1264,6 @@ impl SessionDeps {
             .await
             .map_err(map_error)?;
         self.delete_mailbox_space().await?;
-        on_space_deleted();
         self.vault
             .delete(&self.did)
             .map_err(OrchestratorError::Mls)?;
@@ -1272,6 +1271,7 @@ impl SessionDeps {
             .delete(&self.did)
             .map_err(OrchestratorError::Mls)?;
         self.clear_mailbox_writer_rev_floors()?;
+        on_destructive_boundary()?;
         self.ensure_mailbox_space().await?;
         let placement = self.probe_placement().await?;
         let fault = SignerFault::default();
