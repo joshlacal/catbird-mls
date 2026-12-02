@@ -5063,11 +5063,9 @@ fn staged_commit_journal_recovers_deferred_add_and_accepted_remove_after_restart
             "uncertain 5xx must retain recovery material"
         );
         if remove {
-            for (client, target) in [(&bob, EVE_DID), (&eve, BOB_DID)] {
+            for client in [&bob, &eve] {
                 ds.inner.lock().unwrap().fail_next_commit_status = Some(503);
-                assert!(client
-                    .remove_group_member(MemberRole::Admin, &cid, target)
-                    .is_err());
+                assert!(client.self_update(&cid).is_err());
                 assert_eq!(pending_count(client), 1);
             }
         }

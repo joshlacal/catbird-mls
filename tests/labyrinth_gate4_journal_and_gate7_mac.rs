@@ -36,8 +36,10 @@ use labyrinth::mek::Mek;
 
 struct MockRotationTransport {
     fail_publish_head_once: AtomicBool,
+    fail_swap_once: AtomicBool,
     swap_calls: AtomicUsize,
     publish_head_calls: AtomicUsize,
+    order: std::sync::Mutex<Vec<&'static str>>,
     current_cid: std::sync::Mutex<String>,
 }
 
@@ -50,6 +52,12 @@ impl RotationCommitTransport for MockRotationTransport {
         _record_cbor: &[u8],
     ) -> Result<String, catbird_mls::MLSError> {
         self.swap_calls.fetch_add(1, Ordering::SeqCst);
+        self.order.lock().unwrap().push("pds_swap");
+        if self.fail_swap_once.swap(false, Ordering::SeqCst) {
+            return Err(catbird_mls::MLSError::Internal(
+                "simulated crash during mailboxKeys swapRecord".into(),
+            ));
+        }
         let mut guard = self.current_cid.lock().unwrap();
         let new_cid = format!("bafyreimailboxkeys-e{next_epoch_seq}");
         if *guard == new_cid {
@@ -74,6 +82,7 @@ impl RotationCommitTransport for MockRotationTransport {
         _epoch_head: &[u8; 32],
     ) -> Result<(), catbird_mls::MLSError> {
         self.publish_head_calls.fetch_add(1, Ordering::SeqCst);
+        self.order.lock().unwrap().push("ds_publish");
         if self.fail_publish_head_once.swap(false, Ordering::SeqCst) {
             return Err(catbird_mls::MLSError::Internal(
                 "simulated crash before publishEpochHead(E+1)".into(),
@@ -91,13 +100,15 @@ async fn gate4_crash_mid_rotation_rolls_forward_from_mutation_journal_on_reopen(
 
     let transport = Arc::new(MockRotationTransport {
         fail_publish_head_once: AtomicBool::new(true),
+        fail_swap_once: AtomicBool::new(true),
         swap_calls: AtomicUsize::new(0),
         publish_head_calls: AtomicUsize::new(0),
+        order: std::sync::Mutex::new(Vec::new()),
         current_cid: std::sync::Mutex::new("bafyreimailboxkeys-e1".into()),
     });
 
-    // 1. Write pending Gate 4 rotation intent to `mutation_journal` and simulate crash
-    // right after `mailboxKeys/self` CAS swap succeeded, while `publishEpochHead(E+1)` fails.
+    // 1. Write pending Gate 4 rotation intent: `publishEpochHead` runs FIRST (`acf_00019fc8`),
+    // so if `publishEpochHead` fails, public PDS `swap_mailbox_keys_cas` is NEVER touched.
     {
         let db = MlsAccountDb::open_native(&db_path, &key, OpenMode::App).unwrap();
         let payload = RotationJournalPayload {
@@ -107,7 +118,7 @@ async fn gate4_crash_mid_rotation_rolls_forward_from_mutation_journal_on_reopen(
             expected_swap_cid: Some("bafyreimailboxkeys-e1".into()),
             committed_swap_cid: None,
             mailbox_keys_cbor: b"cbor-epoch-2-keys".to_vec(),
-            stage: RotationJournalStage::PendingMailboxSwap,
+            stage: RotationJournalStage::PendingHeadPublish,
         };
         db.write_tx(|tx| {
             tx.upsert_mutation_journal(&MutationJournalRow {
@@ -126,20 +137,26 @@ async fn gate4_crash_mid_rotation_rolls_forward_from_mutation_journal_on_reopen(
             .await
             .expect_err("simulated crash during publishEpochHead must surface error");
         assert!(err.to_string().contains("publishEpochHead"));
+        assert_eq!(
+            transport.swap_calls.load(Ordering::SeqCst),
+            0,
+            "public PDS mailboxKeys must not be written before mls-ds publishEpochHead commits"
+        );
 
-        // Verify journal persisted intermediate `MailboxSwapped` state so CAS isn't lost.
+        // Next attempt: `publishEpochHead` succeeds and persists `HeadPublished`, then `swapRecord` fails.
+        let err2 = recover_pending_labyrinth_rotations(&db, transport.as_ref())
+            .await
+            .expect_err("simulated crash during swapRecord must surface error");
+        assert!(err2.to_string().contains("swapRecord"));
+
         let pending = db.read_tx(|tx| tx.list_mutation_journal_pending()).unwrap();
         assert_eq!(pending.len(), 1);
         let saved: RotationJournalPayload = serde_json::from_str(&pending[0].state_json).unwrap();
-        assert_eq!(saved.stage, RotationJournalStage::MailboxSwapped);
-        assert_eq!(
-            saved.committed_swap_cid.as_deref(),
-            Some("bafyreimailboxkeys-e2")
-        );
+        assert_eq!(saved.stage, RotationJournalStage::HeadPublished);
     }
 
-    // 2. Reopen `<did_hash>.db` cold: journal rolls forward cleanly, `publishEpochHead(2)`
-    // succeeds, and the journal entry is deleted!
+    // 2. Reopen `<did_hash>.db` cold: journal rolls forward cleanly, `swap_mailbox_keys_cas`
+    // succeeds without re-running `publishEpochHead`, and the journal entry is deleted!
     {
         let db = MlsAccountDb::open_native(&db_path, &key, OpenMode::App).unwrap();
         let completed = recover_pending_labyrinth_rotations(&db, transport.as_ref())
@@ -152,8 +169,12 @@ async fn gate4_crash_mid_rotation_rolls_forward_from_mutation_journal_on_reopen(
             pending.is_empty(),
             "completed rotation journal entry must be removed"
         );
-        assert_eq!(transport.swap_calls.load(Ordering::SeqCst), 1);
         assert_eq!(transport.publish_head_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.swap_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *transport.order.lock().unwrap(),
+            vec!["ds_publish", "ds_publish", "pds_swap", "pds_swap"]
+        );
     }
 }
 

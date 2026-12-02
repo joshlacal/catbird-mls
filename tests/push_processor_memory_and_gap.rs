@@ -323,7 +323,10 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
                     .map_err(|e| MLSError::Internal(format!("merge add bob: {e:?}")))?;
 
                 let epoch_now = group.epoch().as_u64() as i64;
-                let now_ms = 1_700_000_000_000;
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64;
                 tx.put_account_meta(
                     &format!("conversation_coords:{conversation_id}"),
                     &push_coordinates(&group, &provider, &conversation_id, 7).to_string(), now_ms,

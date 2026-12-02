@@ -36,6 +36,17 @@ pub trait MLSAPIClient: MLSAPIClientBounds {
     /// Submit a prepared, device-signed XRPC request to the delivery service.
     async fn submit_prepared_request(&self, request: PreparedRequest) -> Result<GatewayResponse>;
 
+    /// Submit a prepared XRPC request carrying additional signed request headers
+    /// (e.g. `catbird-chat-read` + `catbird-chat-read-signature` on `POST getSubscriptionTicket`).
+    async fn submit_prepared_request_with_headers(
+        &self,
+        request: PreparedRequest,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<GatewayResponse> {
+        let _ = extra_headers;
+        self.submit_prepared_request(request).await
+    }
+
     // -- Canonical Reads --
 
     /// Fetch conversations from the server with pagination.

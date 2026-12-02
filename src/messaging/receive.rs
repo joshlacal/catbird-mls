@@ -102,16 +102,26 @@ impl OriginalSenderArchiveAttestationEnvelope {
         let key = ed25519_dalek::VerifyingKey::from_bytes(&public).map_err(|_| {
             MLSError::Cryptography("invalid original sender archive public key".into())
         })?;
-        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+        let sig = ed25519_dalek::Signature::from_bytes(&signature);
+        let transcript_v2 = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            &self.sender_did,
+            &self.sender_device_id,
+            &public,
             thread_id,
             message_id,
             archive_commitment,
         );
-        key.verify_strict(
-            &transcript,
-            &ed25519_dalek::Signature::from_bytes(&signature),
-        )
-        .map_err(|_| MLSError::Cryptography("invalid original sender archive attestation".into()))
+        if key.verify_strict(&transcript_v2, &sig).is_ok() {
+            return Ok(());
+        }
+        let transcript_v1 = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+            thread_id,
+            message_id,
+            archive_commitment,
+        );
+        key.verify_strict(&transcript_v1, &sig).map_err(|_| {
+            MLSError::Cryptography("invalid original sender archive attestation".into())
+        })
     }
 
     pub fn to_aad_json(&self) -> serde_json::Value {

@@ -34,30 +34,85 @@ pub struct PreCutoverWipeReport {
     pub removed_files: Vec<String>,
 }
 
-/// Canonicalize an ATProto DID (`did:plc:...` or `did:web:...`) before hashing (`I8`).
+/// Canonicalize an ATProto DID (`did:plc:...` or host-only `did:web:...`) before hashing (`I8`).
+///
+/// Enforces ATProto `BareDid` canonicalization identically across Rust and Swift:
+/// - Rejects `#` fragments, `?` queries, `%` percent-encoding, and internal whitespace/control bytes;
+/// - Rejects uppercase characters in `did:plc:` method-specific identifiers;
+/// - Rejects path-based or port-bearing `did:web:` (`:` or `%` in method-specific ID) so case-sensitive
+///   URL paths can never be case-folded into colliding local SQLCipher/Keychain hashes;
+/// - Lowercases only `did:web:<hostname>`.
 pub fn normalize_account_did(did: &str) -> Result<String, MLSError> {
     let trimmed = did.trim();
-    let bare = trimmed.split('#').next().unwrap_or("").trim();
-    if !bare.starts_with("did:") || bare.split(':').count() < 3 {
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return Err(MLSError::invalid_input(format!(
             "invalid ATProto account DID `{did}`"
         )));
     }
-    let mut parts = bare.splitn(3, ':');
-    let scheme = parts.next().unwrap_or("did").to_ascii_lowercase();
-    let method = parts.next().unwrap_or("").to_ascii_lowercase();
+    if trimmed.contains('#') || trimmed.contains('?') || trimmed.contains('%') {
+        return Err(MLSError::invalid_input(format!(
+            "DID URL components or percent-encoding are not allowed in bare account DID `{did}`"
+        )));
+    }
+    let mut parts = trimmed.splitn(3, ':');
+    let scheme = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("");
     let method_specific = parts.next().unwrap_or("");
-    if method.is_empty() || method_specific.is_empty() {
+    if !scheme.eq_ignore_ascii_case("did") || method_specific.is_empty() {
         return Err(MLSError::invalid_input(format!(
             "invalid ATProto account DID `{did}`"
         )));
     }
-    let normalized_id = if method == "web" {
-        method_specific.to_ascii_lowercase()
-    } else {
-        method_specific.to_string()
-    };
-    Ok(format!("{scheme}:{method}:{normalized_id}"))
+    let method_lower = method.to_ascii_lowercase();
+    match method_lower.as_str() {
+        "plc" => {
+            if !scheme.bytes().all(|b| !b.is_ascii_uppercase())
+                || !method.bytes().all(|b| !b.is_ascii_uppercase())
+                || !method_specific
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return Err(MLSError::invalid_input(format!(
+                    "did:plc account DID must be canonical lowercase ASCII: `{did}`"
+                )));
+            }
+            Ok(format!("did:plc:{method_specific}"))
+        }
+        "web" => {
+            if method_specific.contains(':') || method_specific.contains('/') {
+                return Err(MLSError::invalid_input(format!(
+                    "path-based or port-bearing did:web is not supported in ATProto: `{did}`"
+                )));
+            }
+            let host_lower = method_specific.to_ascii_lowercase();
+            let labels: Vec<&str> = host_lower.split('.').collect();
+            if labels.is_empty()
+                || host_lower.len() > 253
+                || labels.iter().any(|l| {
+                    l.is_empty()
+                        || l.len() > 63
+                        || l.starts_with('-')
+                        || l.ends_with('-')
+                        || !l
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+            {
+                return Err(MLSError::invalid_input(format!(
+                    "invalid did:web hostname in account DID `{did}`"
+                )));
+            }
+            Ok(format!("did:web:{host_lower}"))
+        }
+        _ => Err(MLSError::invalid_input(format!(
+            "unsupported ATProto DID method in `{did}`"
+        ))),
+    }
 }
 
 /// Compute the 64-character lowercase hex `SHA-256(normalized_did)` used for `<did_hash>.db`

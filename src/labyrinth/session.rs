@@ -558,6 +558,35 @@ impl KeyPublisher for MailboxSpaceKeyPublisher {
     }
 }
 
+/// Publishes `mls-ds` `publishEpochHead` strictly BEFORE public PDS `mailboxKeys` (`acf_00019fc8`)
+/// so `(head, prevSig)` are never exposed publicly before the delivery service commits `E+1`.
+struct OrderedTwoPhaseKeyPublisher {
+    ds: DsDirectoryStore,
+    pds: Option<MailboxSpaceKeyPublisher>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl KeyPublisher for OrderedTwoPhaseKeyPublisher {
+    async fn publish(
+        &self,
+        record: &labyrinth::records::MailboxKeysRecord,
+    ) -> labyrinth::Result<()> {
+        self.ds.publish(record).await?;
+        if let Some(ref pds) = self.pds {
+            pds.publish(record).await?;
+        }
+        Ok(())
+    }
+
+    async fn retract(&self) -> labyrinth::Result<()> {
+        match &self.pds {
+            Some(pds) => pds.retract().await,
+            None => self.ds.retract().await,
+        }
+    }
+}
+
 struct TransportClock(Arc<GatewayXrpcTransport>);
 
 impl labyrinth::client::Clock for TransportClock {
@@ -657,13 +686,14 @@ impl SessionDeps {
 
     fn space_store(&self) -> Option<SpaceMailboxStore> {
         let space = self.space.as_ref()?.clone();
-        let publisher: Box<dyn KeyPublisher> = match &self.pds {
-            Some(pds) => Box::new(MailboxSpaceKeyPublisher(PdsPublisher::new(
-                pds.clone(),
-                &self.did,
-            ))),
-            None => Box::new(self.ds_directory()),
-        };
+        let pds = self
+            .pds
+            .as_ref()
+            .map(|pds| MailboxSpaceKeyPublisher(PdsPublisher::new(pds.clone(), &self.did)));
+        let publisher: Box<dyn KeyPublisher> = Box::new(OrderedTwoPhaseKeyPublisher {
+            ds: self.ds_directory(),
+            pds,
+        });
         let transport = self.transport.clone();
         Some(
             SpaceMailboxStore::for_owner(&self.did, space, publisher)
@@ -696,10 +726,7 @@ impl SessionDeps {
         let ds_arc = Arc::new(self.ds_directory());
 
         let directory = self.directory();
-        let publishers: Vec<Box<dyn KeyPublisher>> = match &self.pds {
-            Some(_) => vec![Box::new(self.ds_directory())],
-            None => Vec::new(),
-        };
+        let publishers: Vec<Box<dyn KeyPublisher>> = Vec::new();
 
         let persisted_floors = Self::load_writer_rev_floors(&*self.placements, &self.did);
         let mailbox: Box<dyn MailboxStore> = Box::new(SpaceMailbox::new(space_mb, Some(ds_arc)));

@@ -27,6 +27,8 @@ use crate::storage::{MlsAccountDb, SqlReadTx};
 pub(crate) const MAX_DID_DOCUMENT_BYTES: usize = 64 * 1024;
 /// How long a cached document may stand in for an unreachable resolver (7 days).
 pub(crate) const DID_DOC_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Online cache freshness window for sequencer receipt keys before re-checking DID document rotation (60s).
+pub(crate) const ONLINE_SEQUENCER_DID_CACHE_TTL_MS: i64 = 60_000;
 /// Provenance tag for cache rows written by [`resolve_did_document_strict`].
 pub(crate) const DID_DOC_CACHE_SOURCE: &str = "strict-v1";
 
@@ -118,13 +120,31 @@ pub(crate) fn fresh_cached_did_document(
     did: &str,
     now_ms: i64,
 ) -> Result<Option<Vec<u8>>, MLSError> {
-    db.read_tx(|tx| fresh_cached_did_document_in_tx(tx, did, now_ms))
+    fresh_cached_did_document_within(db, did, now_ms, DID_DOC_CACHE_TTL_MS)
+}
+
+pub(crate) fn fresh_cached_did_document_within(
+    db: &MlsAccountDb,
+    did: &str,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<Option<Vec<u8>>, MLSError> {
+    db.read_tx(|tx| fresh_cached_did_document_in_tx_within(tx, did, now_ms, max_age_ms))
 }
 
 pub(crate) fn fresh_cached_did_document_in_tx(
     tx: &SqlReadTx<'_>,
     did: &str,
     now_ms: i64,
+) -> Result<Option<Vec<u8>>, MLSError> {
+    fresh_cached_did_document_in_tx_within(tx, did, now_ms, DID_DOC_CACHE_TTL_MS)
+}
+
+pub(crate) fn fresh_cached_did_document_in_tx_within(
+    tx: &SqlReadTx<'_>,
+    did: &str,
+    now_ms: i64,
+    max_age_ms: i64,
 ) -> Result<Option<Vec<u8>>, MLSError> {
     let did = bare_did(did);
     let doc = tx.get_account_meta(&did_doc_cache_key(did))?;
@@ -136,7 +156,7 @@ pub(crate) fn fresh_cached_did_document_in_tx(
         return Ok(None);
     };
     let age = now_ms.saturating_sub(meta.fetched_at_ms);
-    if meta.source != DID_DOC_CACHE_SOURCE || !(0..=DID_DOC_CACHE_TTL_MS).contains(&age) {
+    if meta.source != DID_DOC_CACHE_SOURCE || !(0..=max_age_ms).contains(&age) {
         return Ok(None);
     }
     Ok(Some(doc.into_bytes()))

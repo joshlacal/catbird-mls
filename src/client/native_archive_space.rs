@@ -869,21 +869,33 @@ mod native_archive_space_auth {
                 .map_err(|_| "native_space_credential_failure_cache_poisoned")?;
             match &result {
                 Err(error) if is_credential_refusal(error) => {
-                    if failures.len() >= MAX_CREDENTIAL_FAILURES
-                        && !failures.contains_key(&cache_key)
+                    failures.retain(|_, (retry_at, _)| *retry_at > now);
+                    let entry_bytes = cache_key.len().saturating_add(error.len());
+                    let mut cached_bytes: usize = failures
+                        .iter()
+                        .filter(|(k, _)| *k != &cache_key)
+                        .map(|(k, (_, v))| k.len().saturating_add(v.len()))
+                        .sum();
+                    while (failures.len() >= MAX_CREDENTIAL_FAILURES
+                        && !failures.contains_key(&cache_key))
+                        || cached_bytes.saturating_add(entry_bytes)
+                            > MAX_CREDENTIAL_FAILURE_CACHE_BYTES
                     {
-                        failures.retain(|_, (retry_at, _)| *retry_at > now);
-                        if failures.len() >= MAX_CREDENTIAL_FAILURES {
-                            failures.pop_first();
-                        }
+                        let Some((evicted_k, (_, evicted_v))) = failures.pop_first() else {
+                            break;
+                        };
+                        cached_bytes = cached_bytes
+                            .saturating_sub(evicted_k.len().saturating_add(evicted_v.len()));
                     }
-                    failures.insert(
-                        cache_key,
-                        (
-                            now.saturating_add(CREDENTIAL_FAILURE_BACKOFF_SECS),
-                            error.clone(),
-                        ),
-                    );
+                    if entry_bytes <= MAX_CREDENTIAL_FAILURE_CACHE_BYTES {
+                        failures.insert(
+                            cache_key,
+                            (
+                                now.saturating_add(CREDENTIAL_FAILURE_BACKOFF_SECS),
+                                error.clone(),
+                            ),
+                        );
+                    }
                 }
                 Ok(Ok(cred)) => {
                     failures.remove(&cache_key);
@@ -944,7 +956,7 @@ mod native_archive_space_auth {
                 "/xrpc/com.atproto.space.getDelegationToken?space={}",
                 encode(&space.raw)
             );
-            let delegation_response = bounded(self.execute(
+            let delegation_response = bounded_credential(self.execute(
                 &self.config.pds_endpoint,
                 "GET".into(),
                 delegation_path,
@@ -985,7 +997,7 @@ mod native_archive_space_auth {
                 .map_err(|e| format!("native_space_encode_credential_exchange: {e}"))?;
             // No Authorization header here: the existing transport callback supplies
             // PDS OAuth or endpoint-specific home-DS service auth, never a foreign DS.
-            let response = bounded(self.execute(
+            let response = bounded_credential(self.execute(
                 base,
                 "POST".into(),
                 format!("/xrpc/{nsid}"),
@@ -2522,8 +2534,20 @@ mod native_archive_space_auth {
         Ok(map)
     }
 
+    const MAX_CREDENTIAL_RESPONSE_BYTES: usize = 64 * 1024;
+    const MAX_ERROR_BODY_PARSE_BYTES: usize = 8 * 1024;
+    const MAX_CACHED_ERROR_CODE_BYTES: usize = 128;
+    const MAX_CREDENTIAL_FAILURE_CACHE_BYTES: usize = 64 * 1024;
+
     fn bounded(response: PlatformHttpResponse) -> Result<PlatformHttpResponse, String> {
         if response.body.len() > MAX_BODY {
+            return Err("native_space_response_too_large".into());
+        }
+        Ok(response)
+    }
+
+    fn bounded_credential(response: PlatformHttpResponse) -> Result<PlatformHttpResponse, String> {
+        if response.body.len() > MAX_CREDENTIAL_RESPONSE_BYTES {
             return Err("native_space_response_too_large".into());
         }
         Ok(response)
@@ -2541,16 +2565,39 @@ mod native_archive_space_auth {
             && !error.contains(": HTTP 401 ")
     }
 
+    fn sanitize_error_code(raw: &str) -> String {
+        let mut out = String::new();
+        for ch in raw.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if out.len().saturating_add(ch.len_utf8()) > MAX_CACHED_ERROR_CODE_BYTES {
+                break;
+            }
+            out.push(ch);
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            "UnknownError".into()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
     fn require_success(response: &PlatformHttpResponse, operation: &str) -> Result<(), String> {
         if !(200..300).contains(&response.status) {
             #[derive(Deserialize)]
             struct XrpcError {
                 error: String,
             }
-            let code = serde_json::from_slice::<XrpcError>(&response.body)
-                .ok()
-                .map(|e| e.error)
-                .unwrap_or_else(|| "UnknownError".into());
+            let code = if response.body.len() <= MAX_ERROR_BODY_PARSE_BYTES {
+                serde_json::from_slice::<XrpcError>(&response.body)
+                    .ok()
+                    .map(|e| sanitize_error_code(&e.error))
+                    .unwrap_or_else(|| "UnknownError".into())
+            } else {
+                "UnknownError".into()
+            };
             return Err(format!(
                 "native_space_{operation}: HTTP {} {code}",
                 response.status

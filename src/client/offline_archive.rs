@@ -218,14 +218,14 @@ fn percent_encode_query_component(raw: &str) -> String {
 
 #[cfg(feature = "labyrinth")]
 fn is_space_write_committed(resp: &PlatformHttpResponse) -> bool {
-    if (200..300).contains(&resp.status) || resp.status == 409 {
-        return true;
-    }
-    if resp.status == 400 {
+    (200..300).contains(&resp.status)
+}
+
+#[cfg(feature = "labyrinth")]
+fn is_record_already_exists_conflict(resp: &PlatformHttpResponse) -> bool {
+    if matches!(resp.status, 400 | 409) {
         if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
-            if parsed.get("error").and_then(|v| v.as_str()) == Some("RecordAlreadyExists") {
-                return true;
-            }
+            return parsed.get("error").and_then(|v| v.as_str()) == Some("RecordAlreadyExists");
         }
     }
     false
@@ -953,15 +953,16 @@ impl CatbirdMlsClient {
         let (vdev_bundle, member_rec) = self
             .hooks
             .with_labyrinth_rng(|| {
-                labyrinth::virtual_device::create(
+                labyrinth::virtual_device::create_at(
                     &self.normalized_did,
                     &code,
                     &me_secrets,
                     &current_epoch,
                     mechanism,
+                    &created_at,
                 )
             })
-            .map_err(|e| MLSError::Cryptography(format!("virtual_device::create: {e}")))?;
+            .map_err(|e| MLSError::Cryptography(format!("virtual_device::create_at: {e}")))?;
 
         let passkey_wrap = passkey
             .map(|(prf, credential_id)| {
@@ -1548,6 +1549,44 @@ impl CatbirdMlsClient {
         })
     }
 
+    fn verify_existing_space_record_matches(
+        &self,
+        space_uri: &str,
+        collection: &str,
+        rkey: &str,
+        expected_value: &serde_json::Value,
+    ) -> bool {
+        if self.is_handle_closed() {
+            return false;
+        }
+        let base = self.config.pds_endpoint.trim_end_matches('/');
+        let url = format!(
+            "{base}/xrpc/com.atproto.space.getRecord?space={}&repo={}&collection={}&rkey={}",
+            percent_encode_query_component(space_uri),
+            percent_encode_query_component(&self.normalized_did),
+            percent_encode_query_component(collection),
+            percent_encode_query_component(rkey),
+        );
+        let Ok(resp) = self.transport.execute_http(PlatformHttpRequest {
+            method: "GET".to_string(),
+            url,
+            headers: Vec::new(),
+            body: None,
+        }) else {
+            return false;
+        };
+        if !(200..300).contains(&resp.status) {
+            return false;
+        }
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
+            return false;
+        };
+        parsed
+            .get("value")
+            .unwrap_or(&parsed)
+            == expected_value
+    }
+
     fn list_space_records_if_supported(
         &self,
         space_uri: &str,
@@ -1863,7 +1902,15 @@ impl CatbirdMlsClient {
                         }
                     };
 
-                    if is_space_write_committed(&primary_resp) {
+                    if is_space_write_committed(&primary_resp)
+                        || (is_record_already_exists_conflict(&primary_resp)
+                            && self.verify_existing_space_record_matches(
+                                &convo_space,
+                                labyrinth::records::nsid::BATCH,
+                                &rkey,
+                                &batch_val,
+                            ))
+                    {
                         committed_ids.push(row.item_id.clone());
                         continue;
                     }
@@ -1927,7 +1974,16 @@ impl CatbirdMlsClient {
                                 "value": owner_batch_val,
                             })],
                         ) {
-                            Ok(fb_resp) if is_space_write_committed(&fb_resp) => {
+                            Ok(fb_resp)
+                                if is_space_write_committed(&fb_resp)
+                                    || (is_record_already_exists_conflict(&fb_resp)
+                                        && self.verify_existing_space_record_matches(
+                                            &status.mailbox_space_uri,
+                                            labyrinth::records::nsid::OWNER_BATCH,
+                                            &fb_rkey,
+                                            &owner_batch_val,
+                                        )) =>
+                            {
                                 committed_ids.push(row.item_id.clone());
                             }
                             Ok(fb_resp) => {
@@ -2222,7 +2278,18 @@ impl CatbirdMlsClient {
                     "value": batch_val,
                 })],
             ) {
-                Ok(response) if is_space_write_committed(&response) => true,
+                Ok(response)
+                    if is_space_write_committed(&response)
+                        || (is_record_already_exists_conflict(&response)
+                            && self.verify_existing_space_record_matches(
+                                &status.mailbox_space_uri,
+                                labyrinth::records::nsid::OWNER_BATCH,
+                                &rkey,
+                                &batch_val,
+                            )) =>
+                {
+                    true
+                }
                 Ok(response) => {
                     tracing::warn!(
                         conversation_id,
