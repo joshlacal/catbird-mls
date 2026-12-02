@@ -1397,6 +1397,9 @@ impl CatbirdMlsClient {
         }
 
         drop(deferred_entries);
+        if let Err(error) = self.retry_pending_invite_secret_uploads() {
+            tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
+        }
         // A failed conversation may still have applied the entries before its failing one.
         if total_applied > 0 || !failures.is_empty() {
             self.notify_change(PlatformChangeEvent::ConversationsUpdated);
@@ -3133,6 +3136,44 @@ impl CatbirdMlsClient {
         auth_generation: i64,
         prefetched_state: Option<Value>,
     ) -> Result<u32, MLSError> {
+        self.fulfill_matching_leaf_recoveries(
+            cid,
+            canonical_dev_id,
+            signer,
+            auth_generation,
+            prefetched_state,
+            None,
+        )
+    }
+
+    pub(super) fn fulfill_approved_invite_request(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_generation: i64,
+        recovery_request_id: &str,
+    ) -> Result<bool, MLSError> {
+        self.fulfill_matching_leaf_recoveries(
+            cid,
+            canonical_dev_id,
+            signer,
+            auth_generation,
+            None,
+            Some(recovery_request_id),
+        )
+        .map(|count| count > 0)
+    }
+
+    fn fulfill_matching_leaf_recoveries(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_generation: i64,
+        prefetched_state: Option<Value>,
+        recovery_request_id: Option<&str>,
+    ) -> Result<u32, MLSError> {
         const MAX_SEQUENTIAL_JOIN_ADDS: usize = 20;
         let mut total_fulfilled = 0u32;
         let mut next_state = prefetched_state;
@@ -3143,8 +3184,12 @@ impl CatbirdMlsClient {
                 signer,
                 auth_generation,
                 next_state.take(),
+                recovery_request_id,
             )?;
             total_fulfilled = total_fulfilled.saturating_add(count);
+            if recovery_request_id.is_some() && count > 0 {
+                break;
+            }
             let has_more_join_adds = self
                 .db
                 .read_tx(|tx| Ok(!stored_invite_links(tx, cid)?.pending_join_adds.is_empty()))?;
@@ -3179,6 +3224,7 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
         auth_generation: i64,
         prefetched_state: Option<Value>,
+        recovery_request_id: Option<&str>,
     ) -> Result<(u32, bool), MLSError> {
         let refused = |what: &str| MLSError::Cryptography(format!("leaf recovery: {what}"));
         let authorization_key = chat_wire::leaf_recovery_authorization_key(cid);
@@ -3261,6 +3307,11 @@ impl CatbirdMlsClient {
             .as_array()
             .map(|requests| requests.iter().collect())
             .unwrap_or_default();
+        if let Some(recovery_request_id) = recovery_request_id {
+            requests.retain(|request| {
+                request["recoveryRequestId"].as_str() == Some(recovery_request_id)
+            });
+        }
         requests.sort_by_key(|request| request["requestedAt"].as_str());
         let mut unentitled = None;
         let mut cached_own_devices: Option<Value> = None;
@@ -3476,6 +3527,9 @@ impl CatbirdMlsClient {
             None
         };
         let Some((authorization, verified_key, kp_bytes, kp_ref)) = found else {
+            if recovery_request_id.is_some() {
+                return Ok((0, false));
+            }
             return match unentitled {
                 Some(participant_did) => Err(MLSError::AdmissionProofUnavailable {
                     conversation_id: cid.to_owned(),
@@ -5092,17 +5146,44 @@ impl CatbirdMlsClient {
                                     )?;
                                 let replace_id =
                                     verified.get("replaceInviteLinkId").and_then(Value::as_str);
-                                let created_ts = entry
-                                    .get("receivedAt")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| verified.get("signedAt").and_then(Value::as_str));
-                                table.apply_link_created_at(link, replace_id, created_ts)?;
+                                let received_at =
+                                    super::invite_link::invite_entry_received_at(entry)?;
+                                let invite_link_id = link.invite_link_id.clone();
+                                table.apply_link_created_at(link, replace_id, Some(received_at))?;
                                 if actor_did == self.normalized_did {
-                                    if let Some(old_id) = replace_id {
-                                        tx.delete_account_meta(
+                                    let pending_key =
+                                        super::invite_link::pending_invite_link_create_key(cid);
+                                    if tx
+                                        .get_account_meta(&pending_key)?
+                                        .and_then(|raw| {
+                                            serde_json::from_str::<
+                                                super::invite_link::PendingInviteLinkCreate,
+                                            >(&raw)
+                                            .ok()
+                                        })
+                                        .is_some_and(|pending| {
+                                            pending.invite_link_id == invite_link_id
+                                        })
+                                    {
+                                        tx.delete_account_meta(&pending_key)?;
+                                    }
+                                    if tx
+                                        .get_account_meta(
                                             &super::invite_link::local_invite_link_secret_key(
-                                                old_id,
+                                                &invite_link_id,
                                             ),
+                                        )?
+                                        .is_some()
+                                    {
+                                        super::live_invite_links::queue_invite_secret_upload(
+                                            tx,
+                                            &invite_link_id,
+                                            now_ms,
+                                        )?;
+                                    }
+                                    if let Some(old_id) = replace_id {
+                                        super::live_invite_links::forget_local_invite_secret(
+                                            tx, old_id,
                                         )?;
                                     }
                                 }
@@ -5115,12 +5196,10 @@ impl CatbirdMlsClient {
                                         )
                                     })?;
                                 table.apply_link_revoked(link_id);
+                                super::live_invite_links::forget_local_invite_secret(tx, link_id)?;
                             }
                             _ => unreachable!(),
                         }
-                        tx.delete_account_meta(
-                            &super::invite_link::pending_invite_link_create_key(cid),
-                        )?;
                         store_invite_links(tx, cid, &table, now_ms)?;
                         tx.put_account_meta(
                             &format!("conversation_coords:{cid}"),
@@ -5184,15 +5263,7 @@ impl CatbirdMlsClient {
                     }
                     None => true,
                 };
-                let received_at =
-                    entry
-                        .get("receivedAt")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "inviteLinkRedemptionEntry missing receivedAt".into(),
-                            )
-                        })?;
+                let received_at = super::invite_link::invite_entry_received_at(entry)?;
                 let next_gen = entry_next["generation"].as_i64().ok_or_else(|| {
                     MLSError::Cryptography(
                         "inviteLinkRedemptionEntry missing next.generation".into(),
@@ -5350,15 +5421,7 @@ impl CatbirdMlsClient {
                         "O8: joinRequestApprovedEntry joinRequestDigest mismatch".into(),
                     ));
                 }
-                let received_at =
-                    entry
-                        .get("receivedAt")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            MLSError::Cryptography(
-                                "joinRequestApprovedEntry missing receivedAt".into(),
-                            )
-                        })?;
+                let received_at = super::invite_link::invite_entry_received_at(entry)?;
                 let next_gen = next["generation"].as_i64().ok_or_else(|| {
                     MLSError::Cryptography(
                         "joinRequestApprovedEntry missing next.generation".into(),

@@ -1241,6 +1241,26 @@ pub struct VerifiedJoinAddAuthorization {
     pub admitted_seq: u64,
 }
 
+/// Return the canonical receipt time for invite-link policy after the caller has
+/// verified the entry's sequencer receipt. The delivery service places the same
+/// sequencing instant in `receivedAt` and the receipt's signed `issuedAtMs`.
+pub fn invite_entry_received_at(entry: &serde_json::Value) -> Result<&str, MLSError> {
+    let received_at = entry["receivedAt"]
+        .as_str()
+        .ok_or_else(|| MLSError::Cryptography("invite entry missing receivedAt".into()))?;
+    CanonicalTimestamp::parse(received_at)
+        .map_err(|e| MLSError::Cryptography(format!("invalid invite entry receivedAt: {e}")))?;
+    let received_at_ms = chrono::DateTime::parse_from_rfc3339(received_at)
+        .map_err(|e| MLSError::Cryptography(format!("invalid invite entry receivedAt: {e}")))?
+        .timestamp_millis();
+    if entry["sequencerReceipt"]["issuedAtMs"].as_i64() != Some(received_at_ms) {
+        return Err(MLSError::Cryptography(
+            "invite entry receivedAt differs from sequencer receipt time".into(),
+        ));
+    }
+    Ok(received_at)
+}
+
 impl VerifiedInviteLinkTable {
     pub fn from_baseline(links: Vec<VerifiedActiveInviteLink>) -> Result<Self, MLSError> {
         validate_active_invite_links(&links)?;

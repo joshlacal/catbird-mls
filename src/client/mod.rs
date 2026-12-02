@@ -3734,13 +3734,11 @@ pub(crate) mod native_client {
         }
 
         #[cfg(not(feature = "labyrinth"))]
-        pub(crate) fn put_owner_mailbox_invite_link_secret(
+        pub(crate) fn upload_pending_owner_mailbox_invite_link_secret(
             &self,
-            _record: &super::invite_link::AdminInviteLinkSecretRecord,
+            _invite_link_id: &str,
         ) -> Result<(), MLSError> {
-            Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".to_string(),
-            ))
+            Ok(())
         }
 
         #[cfg(not(feature = "labyrinth"))]

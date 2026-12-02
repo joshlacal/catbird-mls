@@ -40,6 +40,30 @@ use crate::storage::{OpenMlsKvStorage, RusqliteKvBackend};
 
 const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
+const INVITE_SECRET_UPLOAD_PREFIX: &str = "invite-secret-upload:";
+
+pub(super) fn invite_secret_upload_key(invite_link_id: &str) -> String {
+    format!("{INVITE_SECRET_UPLOAD_PREFIX}{invite_link_id}")
+}
+
+pub(super) fn queue_invite_secret_upload(
+    tx: &crate::storage::SqlTx<'_>,
+    invite_link_id: &str,
+    now_ms: i64,
+) -> Result<(), MLSError> {
+    if cfg!(feature = "labyrinth") {
+        tx.put_account_meta(&invite_secret_upload_key(invite_link_id), "true", now_ms)?;
+    }
+    Ok(())
+}
+
+pub(super) fn forget_local_invite_secret(
+    tx: &crate::storage::SqlTx<'_>,
+    invite_link_id: &str,
+) -> Result<(), MLSError> {
+    tx.delete_account_meta(&invite_link::local_invite_link_secret_key(invite_link_id))?;
+    tx.delete_account_meta(&invite_secret_upload_key(invite_link_id))
+}
 
 fn parse_url_or_fragment(raw: &str) -> Result<InviteLinkUrlPayload, MLSError> {
     let trimmed = raw.trim();
@@ -265,6 +289,20 @@ fn inactive_reason_to_error(reason: Option<&str>) -> MLSError {
 }
 
 impl CatbirdMlsClient {
+    pub(super) fn retry_pending_invite_secret_uploads(&self) -> Result<(), MLSError> {
+        let pending = self
+            .db
+            .read_tx(|tx| tx.list_account_meta_prefix(INVITE_SECRET_UPLOAD_PREFIX))?;
+        for (key, _) in pending {
+            if let Some(id) = key.strip_prefix(INVITE_SECRET_UPLOAD_PREFIX) {
+                if let Err(error) = self.upload_pending_owner_mailbox_invite_secret(id) {
+                    tracing::warn!(%error, "OwnerMailbox invite secret upload remains pending");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn require_active_enrolled_device(
         &self,
     ) -> Result<(String, openmls_basic_credential::SignatureKeyPair, i64), MLSError> {
@@ -563,15 +601,12 @@ impl CatbirdMlsClient {
         let next_str = serde_json::to_string(&next)?;
         let verified_link =
             VerifiedActiveInviteLink::from_create_body(&verified_body, seq.max(0) as u64)?;
-        let created_ts = answer["entry"]
-            .get("receivedAt")
-            .and_then(Value::as_str)
-            .or_else(|| verified_body.get("signedAt").and_then(Value::as_str));
+        let received_at = invite_link::invite_entry_received_at(&answer["entry"])?;
         let now_ms = self.hooks.now_ms();
         let secret_json = serde_json::to_string(&secret_record)?;
         let gap_convo = self.db.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
-            table.apply_link_created_at(verified_link, replace_id.as_deref(), created_ts)?;
+            table.apply_link_created_at(verified_link, replace_id.as_deref(), Some(received_at))?;
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             tx.put_account_meta(
@@ -579,9 +614,10 @@ impl CatbirdMlsClient {
                 &secret_json,
                 now_ms,
             )?;
+            queue_invite_secret_upload(tx, &invite_link_id, now_ms)?;
             tx.delete_account_meta(&pending_key)?;
             if let Some(ref old_id) = replace_id {
-                tx.delete_account_meta(&invite_link::local_invite_link_secret_key(old_id))?;
+                forget_local_invite_secret(tx, old_id)?;
             }
             let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
@@ -599,7 +635,7 @@ impl CatbirdMlsClient {
             let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
         }
 
-        if let Err(err) = self.put_owner_mailbox_invite_link_secret(&secret_record) {
+        if let Err(err) = self.upload_pending_owner_mailbox_invite_secret(&invite_link_id) {
             tracing::warn!(
                 %err,
                 invite_link_id = %invite_link_id,
@@ -673,7 +709,7 @@ impl CatbirdMlsClient {
             table.apply_link_revoked(&link_id);
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
-            tx.delete_account_meta(&invite_link::local_invite_link_secret_key(&link_id))?;
+            forget_local_invite_secret(tx, &link_id)?;
             let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
                 if seq == c.last_seq.saturating_add(1) {
@@ -1322,7 +1358,7 @@ impl CatbirdMlsClient {
             Some(&sequencer_did),
         )?;
         let seq = verify_own_answer(&answer, &sent, cid, JOIN_REQUEST_APPROVED_ENTRY_KIND)?;
-        let received_at = answer["entry"]["receivedAt"].as_str().unwrap_or(&signed_at);
+        let received_at = invite_link::invite_entry_received_at(&answer["entry"])?;
         let recovery_opt = answer
             .get("recovery")
             .or_else(|| answer["entry"].get("recovery"))
@@ -1381,9 +1417,17 @@ impl CatbirdMlsClient {
         }
 
         // Immediately fulfill the promoted joinAdd recovery in the same operation (`Spec §5.5`).
-        let fulfilled_welcome = if recovery_opt.is_some() {
-            match self.fulfill_leaf_recovery(cid, &canonical_dev_id, &signer, auth_generation) {
-                Ok(n) => n > 0,
+        let fulfilled_welcome = if let Some(recovery_request_id) =
+            recovery_opt.and_then(|recovery| recovery["recoveryRequestId"].as_str())
+        {
+            match self.fulfill_approved_invite_request(
+                cid,
+                &canonical_dev_id,
+                &signer,
+                auth_generation,
+                recovery_request_id,
+            ) {
+                Ok(fulfilled) => fulfilled,
                 Err(err) => {
                     tracing::warn!(
                         %err,

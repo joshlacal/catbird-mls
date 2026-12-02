@@ -6240,26 +6240,52 @@ impl CatbirdMlsClient {
         })
     }
 
-    pub(crate) fn put_owner_mailbox_invite_link_secret(
+    pub(crate) fn upload_pending_owner_mailbox_invite_link_secret(
         &self,
-        record: &super::invite_link::AdminInviteLinkSecretRecord,
+        invite_link_id: &str,
     ) -> Result<(), MLSError> {
         let now = labyrinth::records::datetime_from_ms(self.hooks.now_ms().max(0) as u64);
         let _guard = self
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-        self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            session
-                .put_invite_link_secret(record, &now)
-                .await
-                .map_err(native_archive_error)
-        })
+        let pending_key = super::live_invite_links::invite_secret_upload_key(invite_link_id);
+        let (pending, record) = self.db.read_tx(|tx| {
+            if tx.get_account_meta(&pending_key)?.is_none() {
+                return Ok((false, None));
+            }
+            let Some(raw) = tx.get_account_meta(
+                &super::invite_link::local_invite_link_secret_key(invite_link_id),
+            )?
+            else {
+                return Ok((true, None));
+            };
+            let record: super::invite_link::AdminInviteLinkSecretRecord =
+                serde_json::from_str(&raw)?;
+            let links = super::live_sync::stored_invite_links(tx, &record.conversation_id)?;
+            Ok((
+                true,
+                links.active.contains_key(invite_link_id).then_some(record),
+            ))
+        })?;
+        if let Some(record) = record {
+            self.native_archive_run(async {
+                let mut session = self
+                    .native_archive_deps()?
+                    .enable()
+                    .await
+                    .map_err(native_archive_error)?;
+                session
+                    .put_invite_link_secret(&record, &now)
+                    .await
+                    .map_err(native_archive_error)
+            })?;
+        }
+        if pending {
+            self.db
+                .write_tx(|tx| tx.delete_account_meta(&pending_key))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn get_owner_mailbox_invite_link_secret(
