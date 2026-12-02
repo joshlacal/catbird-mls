@@ -257,6 +257,11 @@ class ReceiptIntegrityTests(unittest.TestCase):
         self.assertEqual((revision, tree), ("a" * 40, "b" * 40))
         self.assertEqual(diagnostics["vcs"], "jj")
         self.assertIn(
+            ("jj", "log", "--no-graph", "-r", "heads(::@ & (~empty() | merges()))",
+             "-T", "commit_id"),
+            calls,
+        )
+        self.assertIn(
             ("git", "--git-dir", str(backend), "rev-parse", f'{"a" * 40}^{{tree}}'),
             calls,
         )

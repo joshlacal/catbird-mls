@@ -64,8 +64,11 @@ def exact_source_identity(diagnostics):
         if shutil.which("jj") is None:
             raise ValueError("Jujutsu workspace requires jj to resolve its exact source identity")
         try:
+            # Jujutsu can mark a Git merge commit empty when its tree matches
+            # the merged parents. Retain the merge for exact Git provenance.
             revision = run(
-                "jj", "log", "--no-graph", "-r", "latest(::@ & ~empty())", "-T", "commit_id"
+                "jj", "log", "--no-graph", "-r", "heads(::@ & (~empty() | merges()))",
+                "-T", "commit_id",
             )
             git_dir = Path(run("jj", "git", "root"))
             if not git_dir.is_absolute():
