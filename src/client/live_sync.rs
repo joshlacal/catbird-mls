@@ -5090,10 +5090,22 @@ impl CatbirdMlsClient {
                                         &verified,
                                         entry_seq.max(0) as u64,
                                     )?;
-                                table.apply_link_created(
-                                    link,
-                                    verified.get("replaceInviteLinkId").and_then(Value::as_str),
-                                )?;
+                                let replace_id =
+                                    verified.get("replaceInviteLinkId").and_then(Value::as_str);
+                                let created_ts = entry
+                                    .get("receivedAt")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| verified.get("signedAt").and_then(Value::as_str));
+                                table.apply_link_created_at(link, replace_id, created_ts)?;
+                                if actor_did == self.normalized_did {
+                                    if let Some(old_id) = replace_id {
+                                        tx.delete_account_meta(
+                                            &super::invite_link::local_invite_link_secret_key(
+                                                old_id,
+                                            ),
+                                        )?;
+                                    }
+                                }
                             }
                             SignedMutationKind::InviteLinkRevoke => {
                                 let link_id =
@@ -5106,6 +5118,9 @@ impl CatbirdMlsClient {
                             }
                             _ => unreachable!(),
                         }
+                        tx.delete_account_meta(
+                            &super::invite_link::pending_invite_link_create_key(cid),
+                        )?;
                         store_invite_links(tx, cid, &table, now_ms)?;
                         tx.put_account_meta(
                             &format!("conversation_coords:{cid}"),

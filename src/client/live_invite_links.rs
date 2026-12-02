@@ -393,92 +393,161 @@ impl CatbirdMlsClient {
             .or(default_desc);
         let inviter_handle = input.inviter_handle.filter(|s| !s.trim().is_empty());
 
-        let invite_secret: [u8; 32] = self.hooks.random_array::<32>();
-        let preview_nonce: [u8; 12] = self.hooks.random_array::<12>();
-        let invite_link_id = self.hooks.uuid_v4().to_string();
-        let transition_id = self.hooks.uuid_v4().to_string();
-        let signed_at = self.hooks.now_rfc3339_millis();
-
-        let keys = invite_link::derive_invite_link_keys(&invite_secret);
-        let preview_plaintext = InviteLinkPreviewPlaintext {
-            conversation_id: cid.to_owned(),
-            title,
-            description,
-            inviter_handle,
-        };
-        let encrypted_preview = invite_link::encrypt_invite_preview(
-            &keys.preview_key,
-            &preview_nonce,
-            &invite_link_id,
-            &sequencer_did,
-            &preview_plaintext,
-        )?;
         let mode: InviteLinkMode = input.mode.into();
+        let mode_str = mode.as_wire_str();
+        let signer_key_id = derive_key_id(signer.public());
+        let pending_key = invite_link::pending_invite_link_create_key(cid);
 
-        let mut body = json!({
-            "$type": "blue.catbird.chat.defs#inviteLinkCreateBody",
-            "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-CREATE\0",
-            "conversationId": cid,
-            "transitionId": transition_id,
-            "actorDid": self.normalized_did,
-            "actorDeviceId": canonical_dev_id,
-            "keyId": derive_key_id(signer.public()),
-            "authGeneration": auth_generation,
-            "prior": prior,
-            "next": next,
-            "inviteLinkId": invite_link_id,
-            "invitePublicKey": STANDARD.encode(keys.public_key),
-            "inviteKeyId": keys.key_id,
-            "mode": mode.as_wire_str(),
-            "previewSha256": STANDARD.encode(encrypted_preview.sha256),
-            "previewNonce": STANDARD.encode(encrypted_preview.nonce),
-            "idempotencyKey": transition_id,
-            "signedAt": signed_at,
-        });
-        if let Some(ref dids) = allowed_dids {
-            body["allowedDids"] = json!(dids);
-        }
-        if let Some(max_uses) = input.max_uses {
-            body["maxUses"] = json!(max_uses);
-        }
-        if let Some(ref exp) = input.expires_at {
-            body["expiresAt"] = json!(exp);
-        }
-        if let Some(ref replace) = replace_id {
-            body["replaceInviteLinkId"] = json!(replace);
-        }
+        let existing_pending = self
+            .db
+            .read_tx(|tx| tx.get_account_meta(&pending_key))?
+            .and_then(|raw| serde_json::from_str::<invite_link::PendingInviteLinkCreate>(&raw).ok())
+            .filter(|p| {
+                p.matches_request(
+                    &prior,
+                    &self.normalized_did,
+                    &canonical_dev_id,
+                    auth_generation,
+                    &signer_key_id,
+                    mode_str,
+                    &allowed_dids,
+                    input.max_uses,
+                    &input.expires_at,
+                    &replace_id,
+                    &title,
+                    &description,
+                    &inviter_handle,
+                )
+            });
 
-        let signed_request = chat_wire::sign_clean_chat_wrapper(
-            &self.normalized_did,
-            &canonical_dev_id,
-            Some(auth_generation),
-            CanonicalOperation::CreateInviteLink,
-            &body,
-            &signer,
-        )?;
+        let (invite_link_id, secret_record, submitted) = if let Some(pending) = existing_pending {
+            (
+                pending.invite_link_id,
+                pending.secret_record,
+                pending.submitted,
+            )
+        } else {
+            let invite_secret: [u8; 32] = self.hooks.random_array::<32>();
+            let preview_nonce: [u8; 12] = self.hooks.random_array::<12>();
+            let invite_link_id = self.hooks.uuid_v4().to_string();
+            let transition_id = self.hooks.uuid_v4().to_string();
+            let signed_at = self.hooks.now_rfc3339_millis();
+
+            let keys = invite_link::derive_invite_link_keys(&invite_secret);
+            let preview_plaintext = InviteLinkPreviewPlaintext {
+                conversation_id: cid.to_owned(),
+                title: title.clone(),
+                description: description.clone(),
+                inviter_handle: inviter_handle.clone(),
+            };
+            let encrypted_preview = invite_link::encrypt_invite_preview(
+                &keys.preview_key,
+                &preview_nonce,
+                &invite_link_id,
+                &sequencer_did,
+                &preview_plaintext,
+            )?;
+
+            let mut body = json!({
+                "$type": "blue.catbird.chat.defs#inviteLinkCreateBody",
+                "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-CREATE\0",
+                "conversationId": cid,
+                "transitionId": transition_id,
+                "actorDid": self.normalized_did,
+                "actorDeviceId": canonical_dev_id,
+                "keyId": signer_key_id,
+                "authGeneration": auth_generation,
+                "prior": prior,
+                "next": next,
+                "inviteLinkId": invite_link_id,
+                "invitePublicKey": STANDARD.encode(keys.public_key),
+                "inviteKeyId": keys.key_id,
+                "mode": mode_str,
+                "previewSha256": STANDARD.encode(encrypted_preview.sha256),
+                "previewNonce": STANDARD.encode(encrypted_preview.nonce),
+                "idempotencyKey": transition_id,
+                "signedAt": signed_at,
+            });
+            if let Some(ref dids) = allowed_dids {
+                body["allowedDids"] = json!(dids);
+            }
+            if let Some(max_uses) = input.max_uses {
+                body["maxUses"] = json!(max_uses);
+            }
+            if let Some(ref exp) = input.expires_at {
+                body["expiresAt"] = json!(exp);
+            }
+            if let Some(ref replace) = replace_id {
+                body["replaceInviteLinkId"] = json!(replace);
+            }
+
+            let signed_request = chat_wire::sign_clean_chat_wrapper(
+                &self.normalized_did,
+                &canonical_dev_id,
+                Some(auth_generation),
+                CanonicalOperation::CreateInviteLink,
+                &body,
+                &signer,
+            )?;
+            let submitted = json!({
+                "signedRequest": signed_request,
+                "encryptedPreview": { "$bytes": STANDARD.encode(&encrypted_preview.ciphertext) },
+            });
+            let secret_record = AdminInviteLinkSecretRecord::new(
+                invite_link_id.clone(),
+                cid.to_owned(),
+                sequencer_did.clone(),
+                &invite_secret,
+                signed_at,
+            )?;
+            let pending = invite_link::PendingInviteLinkCreate {
+                prior: prior.clone(),
+                next: next.clone(),
+                actor_did: self.normalized_did.clone(),
+                actor_device_id: canonical_dev_id.clone(),
+                auth_generation,
+                key_id: signer_key_id,
+                mode: mode_str.to_owned(),
+                allowed_dids: allowed_dids.clone(),
+                max_uses: input.max_uses,
+                expires_at: input.expires_at.clone(),
+                replace_id: replace_id.clone(),
+                title,
+                description,
+                inviter_handle,
+                invite_link_id: invite_link_id.clone(),
+                secret_record: secret_record.clone(),
+                submitted: submitted.clone(),
+            };
+            let stage_ms = self.hooks.now_ms();
+            let secret_json = serde_json::to_string(&secret_record)?;
+            let pending_json = serde_json::to_string(&pending)?;
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &invite_link::local_invite_link_secret_key(&invite_link_id),
+                    &secret_json,
+                    stage_ms,
+                )?;
+                tx.put_account_meta(&pending_key, &pending_json, stage_ms)
+            })?;
+            (invite_link_id, secret_record, submitted)
+        };
+
+        let signed_request = &submitted["signedRequest"];
         let (verified_body, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
-            &signed_request,
+            signed_request,
             SignedMutationKind::InviteLinkCreate,
             signer.public(),
         )?;
-
-        let wire_body = serde_json::to_vec(&json!({
-            "signedRequest": signed_request,
-            "encryptedPreview": { "$bytes": STANDARD.encode(&encrypted_preview.ciphertext) },
-        }))
-        .map_err(|e| MLSError::Internal(format!("serialize createInviteLink body: {e}")))?;
+        let wire_body = serde_json::to_vec(&submitted)
+            .map_err(|e| MLSError::Internal(format!("serialize createInviteLink body: {e}")))?;
 
         let url = format!("{}/xrpc/blue.catbird.chat.createInviteLink", self.ds_base());
         let resp = self.execute_json_post(url, wire_body)?;
         let answer: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| MLSError::Internal(format!("parse createInviteLink response: {e}")))?;
 
-        let seq = verify_own_answer(
-            &answer,
-            &signed_request,
-            cid,
-            INVITE_LINK_CREATED_ENTRY_KIND,
-        )?;
+        let seq = verify_own_answer(&answer, signed_request, cid, INVITE_LINK_CREATED_ENTRY_KIND)?;
         self.verify_control_entry_receipt(
             &sequencer_did,
             cid,
@@ -488,29 +557,29 @@ impl CatbirdMlsClient {
             &request_digest,
         )?;
 
+        let secret_bytes = secret_record.invite_secret_bytes()?;
         let invite_url =
-            invite_link::encode_invite_link_url(&invite_link_id, &invite_secret, &sequencer_did)?;
-        let secret_record = AdminInviteLinkSecretRecord::new(
-            invite_link_id.clone(),
-            cid.to_owned(),
-            sequencer_did.clone(),
-            &invite_secret,
-            signed_at,
-        )?;
+            invite_link::encode_invite_link_url(&invite_link_id, &secret_bytes, &sequencer_did)?;
         let next_str = serde_json::to_string(&next)?;
         let verified_link =
             VerifiedActiveInviteLink::from_create_body(&verified_body, seq.max(0) as u64)?;
+        let created_ts = answer["entry"]
+            .get("receivedAt")
+            .and_then(Value::as_str)
+            .or_else(|| verified_body.get("signedAt").and_then(Value::as_str));
         let now_ms = self.hooks.now_ms();
+        let secret_json = serde_json::to_string(&secret_record)?;
         let gap_convo = self.db.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
-            table.apply_link_created(verified_link, replace_id.as_deref())?;
+            table.apply_link_created_at(verified_link, replace_id.as_deref(), created_ts)?;
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             tx.put_account_meta(
                 &invite_link::local_invite_link_secret_key(&invite_link_id),
-                &serde_json::to_string(&secret_record)?,
+                &secret_json,
                 now_ms,
             )?;
+            tx.delete_account_meta(&pending_key)?;
             if let Some(ref old_id) = replace_id {
                 tx.delete_account_meta(&invite_link::local_invite_link_secret_key(old_id))?;
             }

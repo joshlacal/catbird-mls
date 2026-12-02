@@ -1258,13 +1258,53 @@ impl VerifiedInviteLinkTable {
         self.active.values().cloned().collect()
     }
 
+    /// Prune links in `self.active` whose `expiresAt` is `<= at_rfc3339` (`Spec §5.6`).
+    ///
+    /// Uses the sequenced creation entry's timestamp (never local wall-clock time) so historical
+    /// transcript replay remains deterministic while matching the delivery service's
+    /// `expires_at <= now` active-count check.
+    pub fn prune_expired_at(&mut self, at_rfc3339: &str) -> Result<(), MLSError> {
+        let at_ms = chrono::DateTime::parse_from_rfc3339(at_rfc3339)
+            .map_err(|_| MLSError::Cryptography("invalid inviteLinkCreated timestamp".into()))?
+            .timestamp_millis();
+        let mut expired_ids = Vec::new();
+        for (id, existing) in &self.active {
+            if let Some(exp) = &existing.expires_at {
+                let exp_ms = chrono::DateTime::parse_from_rfc3339(exp)
+                    .map_err(|_| MLSError::Cryptography("invalid link expiresAt".into()))?
+                    .timestamp_millis();
+                if exp_ms <= at_ms {
+                    expired_ids.push(id.clone());
+                }
+            }
+        }
+        for id in expired_ids {
+            self.active.remove(&id);
+        }
+        Ok(())
+    }
+
     /// Apply a verified `#inviteLinkCreatedEntry`.
     pub fn apply_link_created(
         &mut self,
         link: VerifiedActiveInviteLink,
         replace_invite_link_id: Option<&str>,
     ) -> Result<(), MLSError> {
+        self.apply_link_created_at(link, replace_invite_link_id, None)
+    }
+
+    /// Apply a verified `#inviteLinkCreatedEntry` sequenced at `created_at` (when available),
+    /// pruning links that have already expired by `created_at` before enforcing the 10-link cap.
+    pub fn apply_link_created_at(
+        &mut self,
+        link: VerifiedActiveInviteLink,
+        replace_invite_link_id: Option<&str>,
+        created_at: Option<&str>,
+    ) -> Result<(), MLSError> {
         link.validate()?;
+        if let Some(ts) = created_at {
+            self.prune_expired_at(ts)?;
+        }
         if let Some(replace_id) = replace_invite_link_id {
             self.active.remove(replace_id);
         }
@@ -1551,6 +1591,70 @@ pub fn verified_invite_links_key(cid: &str) -> String {
 /// record (`Spec §5.3`).
 pub fn local_invite_link_secret_key(invite_link_id: &str) -> String {
     format!("invite_link_secret:{invite_link_id}")
+}
+
+/// `account_meta` key staging an in-flight `createInviteLink` request before HTTP submission so
+/// an interrupted response, receipt fetch, or worker restart retains `inviteSecret` and replays
+/// the exact `idempotencyKey`.
+pub fn pending_invite_link_create_key(cid: &str) -> String {
+    format!("pending_invite_link_create:{cid}")
+}
+
+/// Staged `createInviteLink` request persisted prior to network submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingInviteLinkCreate {
+    pub prior: serde_json::Value,
+    pub next: serde_json::Value,
+    pub actor_did: String,
+    pub actor_device_id: String,
+    pub auth_generation: i64,
+    pub key_id: String,
+    pub mode: String,
+    pub allowed_dids: Option<Vec<String>>,
+    pub max_uses: Option<u32>,
+    pub expires_at: Option<String>,
+    pub replace_id: Option<String>,
+    pub title: String,
+    pub description: Option<String>,
+    pub inviter_handle: Option<String>,
+    pub invite_link_id: String,
+    pub secret_record: AdminInviteLinkSecretRecord,
+    pub submitted: serde_json::Value,
+}
+
+impl PendingInviteLinkCreate {
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_request(
+        &self,
+        prior: &serde_json::Value,
+        actor_did: &str,
+        actor_device_id: &str,
+        auth_generation: i64,
+        key_id: &str,
+        mode: &str,
+        allowed_dids: &Option<Vec<String>>,
+        max_uses: Option<u32>,
+        expires_at: &Option<String>,
+        replace_id: &Option<String>,
+        title: &str,
+        description: &Option<String>,
+        inviter_handle: &Option<String>,
+    ) -> bool {
+        &self.prior == prior
+            && self.actor_did == actor_did
+            && self.actor_device_id == actor_device_id
+            && self.auth_generation == auth_generation
+            && self.key_id == key_id
+            && self.mode == mode
+            && &self.allowed_dids == allowed_dids
+            && self.max_uses == max_uses
+            && &self.expires_at == expires_at
+            && &self.replace_id == replace_id
+            && self.title == title
+            && &self.description == description
+            && &self.inviter_handle == inviter_handle
+    }
 }
 
 /// Record stored in admin `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`,
@@ -2132,5 +2236,74 @@ mod tests {
             .unwrap();
             assert_eq!(hex::encode(hash), vec["deniedDidHashHex"].as_str().unwrap());
         }
+    }
+
+    #[test]
+    fn verified_invite_link_table_prunes_expired_links_before_active_limit() {
+        let mut table = VerifiedInviteLinkTable::default();
+        for idx in 0..MAX_ACTIVE_INVITE_LINKS {
+            let link = VerifiedActiveInviteLink {
+                invite_link_id: format!("00000000-0000-4000-8000-{idx:012}"),
+                invite_public_key: [idx as u8 + 1; 32],
+                mode: InviteLinkMode::Open,
+                allowed_dids: None,
+                max_uses: None,
+                use_count: 0,
+                expires_at: Some("2026-12-02T10:00:00.000Z".into()),
+                created_seq: idx as u64 + 1,
+                denied_did_hashes_after_created_seq: Vec::new(),
+            };
+            table
+                .apply_link_created_at(link, None, Some("2026-12-02T09:00:00.000Z"))
+                .unwrap();
+        }
+        assert_eq!(table.active.len(), MAX_ACTIVE_INVITE_LINKS);
+
+        // Before 10:00Z, an 11th link still fails the cap (historical replay safety).
+        let early_eleventh = VerifiedActiveInviteLink {
+            invite_link_id: "00000000-0000-4000-8000-000000000098".into(),
+            invite_public_key: [98u8; 32],
+            mode: InviteLinkMode::Open,
+            allowed_dids: None,
+            max_uses: None,
+            use_count: 0,
+            expires_at: Some("2026-12-02T12:00:00.000Z".into()),
+            created_seq: 11,
+            denied_did_hashes_after_created_seq: Vec::new(),
+        };
+        assert!(table
+            .apply_link_created_at(early_eleventh, None, Some("2026-12-02T09:30:00.000Z"))
+            .is_err());
+
+        // Historical redemptions before 10:00Z still succeed against the 10 unpruned links.
+        table
+            .apply_verified_redemption(
+                "00000000-0000-4000-8000-000000000000",
+                Some(InviteLinkMode::Open),
+                "did:plc:redeemer2222222222222222",
+                "2026-12-02T09:45:00.000Z",
+                None,
+            )
+            .unwrap();
+
+        // At or after 10:00Z, all 10 expired links are pruned and the 11th creation succeeds.
+        let post_expiry_eleventh = VerifiedActiveInviteLink {
+            invite_link_id: "00000000-0000-4000-8000-000000000099".into(),
+            invite_public_key: [99u8; 32],
+            mode: InviteLinkMode::Open,
+            allowed_dids: None,
+            max_uses: None,
+            use_count: 0,
+            expires_at: Some("2026-12-02T12:00:00.000Z".into()),
+            created_seq: 12,
+            denied_did_hashes_after_created_seq: Vec::new(),
+        };
+        table
+            .apply_link_created_at(post_expiry_eleventh, None, Some("2026-12-02T10:00:00.000Z"))
+            .unwrap();
+        assert_eq!(table.active.len(), 1);
+        assert!(table
+            .active
+            .contains_key("00000000-0000-4000-8000-000000000099"));
     }
 }
