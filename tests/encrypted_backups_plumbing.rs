@@ -1949,7 +1949,19 @@ fn start_fresh_labyrinth_backup_invalidates_local_status_when_recreate_fails_aft
         .prepare_labyrinth_archive()
         .unwrap()
         .expect("initial archive");
-    alice.setup_recovery_code().unwrap();
+    let previous = alice.setup_recovery_code_with_receipt().unwrap();
+    // Older databases have a current receipt in status_json but no separate counter.
+    open_account_db(dir.path(), ALICE)
+        .write_tx(|tx| {
+            tx.conn()
+                .execute(
+                    "DELETE FROM labyrinth_state WHERE state_key = ?1",
+                    ["recovery_generation_high_water"],
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
     let _otc = alice.start_otc_pairing_with_generated_code().unwrap();
     let before = alice.labyrinth_status().unwrap();
     assert!(before.archive_established);
@@ -1982,4 +1994,16 @@ fn start_fresh_labyrinth_backup_invalidates_local_status_when_recreate_fails_aft
         .expect("retry after interrupted start fresh must succeed");
     assert!(recovered.archive_established);
     assert_eq!(recovered.epoch_seq, 1);
+    assert_eq!(recovered.recovery_generation, 0);
+    let next = alice.setup_recovery_code_with_receipt().unwrap();
+    assert_eq!(next.recovery_generation, previous.recovery_generation + 1);
+    assert!(matches!(
+        alice.acknowledge_recovery_generation(previous.recovery_generation),
+        Err(MLSError::InvalidState(reason)) if reason == "StaleRecoveryReceipt"
+    ));
+    assert!(alice.labyrinth_status().unwrap().recovery_needs_attention);
+    let acknowledged = alice
+        .acknowledge_recovery_generation(next.recovery_generation)
+        .unwrap();
+    assert!(!acknowledged.recovery_needs_attention);
 }

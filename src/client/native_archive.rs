@@ -6,6 +6,9 @@ const PENDING_DEVICE_ACTIVATION_REFRESH_STATE: &str = "pending_device_activation
 /// failed pass. Read only to decide whether an empty-queue pass may stay local.
 #[cfg(feature = "labyrinth")]
 const IDLE_ARCHIVE_REFRESH_STATE: &str = "idle_archive_refresh_at_ms";
+/// Per-database receipt high-water mark retained when the archive status resets.
+#[cfg(feature = "labyrinth")]
+const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
 /// An empty-queue pass reopens the session against the servers at most this often. The reopen
 /// is what adopts another device's epoch rotation, heals a PDS/mls-ds head split or a squatted
 /// epoch, and notices this device's revocation while nothing is queued; every pass with queued
@@ -2116,6 +2119,26 @@ impl CatbirdMlsClient {
             return Err(MLSError::ContextClosed);
         }
         let _receipt_guard = self.lock_recovery_receipts()?;
+        // An older installation may have issued receipts before this counter existed. Preserve
+        // its current generation before any remote mutation or local status invalidation.
+        self.db.write_tx(|tx| {
+            if let Some(raw) = tx.get_labyrinth_state("status_json")? {
+                let status: LabyrinthBackupStatus = serde_json::from_slice(&raw)?;
+                let stored = tx
+                    .get_labyrinth_state(RECOVERY_GENERATION_HIGH_WATER)?
+                    .map(|value| serde_json::from_slice::<u64>(&value))
+                    .transpose()?
+                    .unwrap_or_default();
+                if status.recovery_generation > stored {
+                    tx.put_labyrinth_state(
+                        RECOVERY_GENERATION_HIGH_WATER,
+                        &serde_json::to_vec(&status.recovery_generation)?,
+                        self.hooks.now_ms(),
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         if self.offline_archive_for_test {
             return self.db.write_tx(|tx| {
@@ -2604,12 +2627,22 @@ impl CatbirdMlsClient {
                 .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
             let mut status: LabyrinthBackupStatus = serde_json::from_slice(&raw)?;
             let previous_attention = status.recovery_needs_attention;
-            status.recovery_generation = match status.recovery_generation {
-                0 => (self.hooks.uuid_v4().as_u128() as u64) >> 1,
+            let high_water = tx
+                .get_labyrinth_state(RECOVERY_GENERATION_HIGH_WATER)?
+                .map(|value| serde_json::from_slice::<u64>(&value))
+                .transpose()?
+                .unwrap_or_default();
+            status.recovery_generation = match high_water.max(status.recovery_generation) {
+                0 => ((self.hooks.uuid_v4().as_u128() as u64) >> 1).max(1),
                 old => old
                     .checked_add(1)
                     .ok_or_else(|| MLSError::InvalidState("RecoveryGenerationExhausted".into()))?,
             };
+            tx.put_labyrinth_state(
+                RECOVERY_GENERATION_HIGH_WATER,
+                &serde_json::to_vec(&status.recovery_generation)?,
+                self.hooks.now_ms(),
+            )?;
             status.recovery_needs_attention = true;
             tx.put_labyrinth_state(
                 "status_json",
