@@ -25,7 +25,8 @@ use crate::client::invite_link::{
 };
 use crate::client::live_plane::{chat_response_error, verify_own_answer};
 use crate::client::live_sync::{
-    apply_verified_invite_admission, store_invite_links, stored_invite_links, stored_roster,
+    apply_verified_invite_admission, store_invite_links, stored_coordinate, stored_invite_links,
+    stored_roster,
 };
 use crate::client::native_client::CatbirdMlsClient;
 use crate::client::traits::{PlatformChangeEvent, PlatformHttpHeader, PlatformHttpRequest};
@@ -36,7 +37,7 @@ use crate::client::{
 };
 use crate::error::MLSError;
 use crate::orchestrator::canonical_transport::{derive_key_id, encode_query, CanonicalOperation};
-use crate::storage::{OpenMlsKvStorage, RusqliteKvBackend};
+use crate::storage::{ConversationRow, OpenMlsKvStorage, RusqliteKvBackend, SqlTx};
 
 const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
 const INVITE_JOIN_KP_LIFETIME_SECS: u64 = 29 * 86_400;
@@ -63,6 +64,44 @@ pub(super) fn forget_local_invite_secret(
 ) -> Result<(), MLSError> {
     tx.delete_account_meta(&invite_link::local_invite_link_secret_key(invite_link_id))?;
     tx.delete_account_meta(&invite_secret_upload_key(invite_link_id))
+}
+
+/// Read the cursor and coordinate under the same write transaction as the response effects.
+/// Sync may have applied the verified entry and further changes while the response was in flight.
+fn invite_answer_conversation(
+    tx: &SqlTx<'_>,
+    cid: &str,
+    seq: i64,
+    prior: &Value,
+    next: &Value,
+) -> Result<Option<ConversationRow>, MLSError> {
+    let Some(conversation) = tx.get_conversation(cid)? else {
+        return Ok(None);
+    };
+    if seq <= conversation.last_seq {
+        return Ok(None);
+    }
+    let local = stored_coordinate(tx, cid)?.ok_or_else(|| {
+        MLSError::Cryptography("invite answer missing local conversation coordinate".into())
+    })?;
+    let applies = chat_wire::steps_from_local(prior, next, Some(&local), true, cid)?;
+    Ok(applies.then_some(conversation))
+}
+
+fn record_invite_answer_cursor(
+    tx: &SqlTx<'_>,
+    mut conversation: ConversationRow,
+    seq: i64,
+    now_ms: i64,
+) -> Result<Option<ConversationRow>, MLSError> {
+    let next_seq = conversation.last_seq.saturating_add(1);
+    let gap = (seq > next_seq).then(|| conversation.clone());
+    if seq == next_seq {
+        conversation.last_seq = seq;
+    }
+    conversation.updated_at_ms = now_ms;
+    tx.upsert_conversation(&conversation)?;
+    Ok(gap)
 }
 
 fn parse_url_or_fragment(raw: &str) -> Result<InviteLinkUrlPayload, MLSError> {
@@ -630,6 +669,10 @@ impl CatbirdMlsClient {
         let now_ms = self.hooks.now_ms();
         let secret_json = serde_json::to_string(&secret_record)?;
         let gap_convo = self.db.write_tx(|tx| {
+            let Some(conversation) = invite_answer_conversation(tx, cid, seq, &prior, &next)?
+            else {
+                return Ok(None);
+            };
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_created_at(verified_link, replace_id.as_deref(), Some(received_at))?;
             store_invite_links(tx, cid, &table, now_ms)?;
@@ -640,21 +683,16 @@ impl CatbirdMlsClient {
                 now_ms,
             )?;
             queue_invite_secret_upload(tx, &invite_link_id, now_ms)?;
-            tx.delete_account_meta(&pending_key)?;
+            let pending = tx.get_account_meta(&pending_key)?.and_then(|raw| {
+                serde_json::from_str::<invite_link::PendingInviteLinkCreate>(&raw).ok()
+            });
+            if pending.is_some_and(|pending| pending.invite_link_id == invite_link_id) {
+                tx.delete_account_meta(&pending_key)?;
+            }
             if let Some(ref old_id) = replace_id {
                 forget_local_invite_secret(tx, old_id)?;
             }
-            let mut gap = None;
-            if let Some(mut c) = tx.get_conversation(cid)? {
-                if seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = seq;
-                } else if seq > c.last_seq.saturating_add(1) {
-                    gap = Some(c.clone());
-                }
-                c.updated_at_ms = now_ms;
-                tx.upsert_conversation(&c)?;
-            }
-            Ok(gap)
+            record_invite_answer_cursor(tx, conversation, seq, now_ms)
         })?;
         if let Some(convo) = gap_convo {
             let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
@@ -730,22 +768,16 @@ impl CatbirdMlsClient {
         let next_str = serde_json::to_string(&next)?;
         let now_ms = self.hooks.now_ms();
         let gap_convo = self.db.write_tx(|tx| {
+            let Some(conversation) = invite_answer_conversation(tx, cid, seq, &prior, &next)?
+            else {
+                return Ok(None);
+            };
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_revoked(&link_id);
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             forget_local_invite_secret(tx, &link_id)?;
-            let mut gap = None;
-            if let Some(mut c) = tx.get_conversation(cid)? {
-                if seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = seq;
-                } else if seq > c.last_seq.saturating_add(1) {
-                    gap = Some(c.clone());
-                }
-                c.updated_at_ms = now_ms;
-                tx.upsert_conversation(&c)?;
-            }
-            Ok(gap)
+            record_invite_answer_cursor(tx, conversation, seq, now_ms)
         })?;
         if let Some(convo) = gap_convo {
             let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
@@ -1384,14 +1416,33 @@ impl CatbirdMlsClient {
         )?;
         let seq = verify_own_answer(&answer, &sent, cid, JOIN_REQUEST_APPROVED_ENTRY_KIND)?;
         let received_at = invite_link::invite_entry_received_at(&answer["entry"])?;
-        let recovery_opt = answer
+        let authorization = answer
             .get("recovery")
             .or_else(|| answer["entry"].get("recovery"))
-            .filter(|v| !v.is_null());
+            .filter(|v| !v.is_null())
+            .map(|recovery| {
+                invite_link::verified_join_add_from_entry(
+                    cid,
+                    &verified_redemption,
+                    recovery,
+                    kp_ref,
+                    next_gen,
+                    Some(&jr_id),
+                    seq.max(0) as u64,
+                )
+            })
+            .transpose()?;
+        let recovery_request_id = authorization
+            .as_ref()
+            .map(|auth| auth.recovery_request_id.clone());
 
         let next_str = serde_json::to_string(&next)?;
         let now_ms = self.hooks.now_ms();
         let gap_convo = self.db.write_tx(|tx| {
+            let Some(conversation) = invite_answer_conversation(tx, cid, seq, &prior, &next)?
+            else {
+                return Ok(None);
+            };
             let mut table = stored_invite_links(tx, cid)?;
             let already_pending = stored_roster(tx, cid)?
                 .as_ref()
@@ -1402,49 +1453,24 @@ impl CatbirdMlsClient {
             } else {
                 Some(InviteLinkMode::ApprovalRequired)
             };
-            let auth = recovery_opt
-                .map(|recovery| {
-                    invite_link::verified_join_add_from_entry(
-                        cid,
-                        &verified_redemption,
-                        recovery,
-                        kp_ref,
-                        next_gen,
-                        Some(&jr_id),
-                        seq.max(0) as u64,
-                    )
-                })
-                .transpose()?;
             table.apply_verified_redemption(
                 invite_link_id,
                 expected_mode,
                 req_did,
                 received_at,
-                auth,
+                authorization,
             )?;
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             apply_verified_invite_admission(tx, cid, req_did, seq, now_ms)?;
-            let mut gap = None;
-            if let Some(mut c) = tx.get_conversation(cid)? {
-                if seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = seq;
-                } else if seq > c.last_seq.saturating_add(1) {
-                    gap = Some(c.clone());
-                }
-                c.updated_at_ms = now_ms;
-                tx.upsert_conversation(&c)?;
-            }
-            Ok(gap)
+            record_invite_answer_cursor(tx, conversation, seq, now_ms)
         })?;
         if let Some(convo) = gap_convo {
             let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
         }
 
         // Immediately fulfill the promoted joinAdd recovery in the same operation (`Spec §5.5`).
-        let fulfilled_welcome = if let Some(recovery_request_id) =
-            recovery_opt.and_then(|recovery| recovery["recoveryRequestId"].as_str())
-        {
+        let fulfilled_welcome = if let Some(recovery_request_id) = recovery_request_id.as_deref() {
             match self.fulfill_approved_invite_request(
                 cid,
                 &canonical_dev_id,
