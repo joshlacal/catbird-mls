@@ -49,5 +49,5 @@ jobs:
       - name: Verify native Rust MLS
         run: |
           cargo fmt --check
-          cargo test --locked --test client_live_chat_data_plane delayed_invite_ -- --nocapture
+          cargo test --locked --test client_live_chat_data_plane invite_links:: -- --nocapture
           python3 -B scripts/test-native-artifact-manifest.py
