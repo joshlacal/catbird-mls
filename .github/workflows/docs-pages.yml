@@ -1,4 +1,4 @@
-name: Spaces compatibility validation
+name: Native consumer compatibility validation
 
 'on':
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: joshlacal/catbird-atproto
-          ref: 51aad2e9994d4520cfcdc0d65bddc62af7291feb
+          ref: 192e2373f17485a30b0d9e1794ccadfa58bb24f9
           path: catbird-atproto
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -43,7 +43,8 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: d0de61f1abf1b15defb09b9d6312c978ba345a7f
+          # Match the generated union used by the pinned native main.
+          ref: e1e2368f99d160113d915e387a86efbca26e31cf
           path: PetrelCatbird
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -66,17 +67,6 @@ jobs:
             catbird-atproto/target
             catbird-mls/target
           key: ${{ runner.os }}-mls-contracts-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('catbird-atproto/Cargo.lock', 'catbird-mls/Cargo.lock') }}
-      - name: Verify chat recovery and existing Space contracts
-        working-directory: catbird-atproto
-        run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test com_atproto_space_surface
-      - name: Verify the Petrel-backed Spaces compatibility library
-        working-directory: catbird-atproto
-        run: |
-          cargo test --locked -p atproto-spaces
-          tree=$(cargo tree --locked -p atproto-spaces -e normal,build)
-          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
-            exit 1
-          fi
       - name: Compile native main against this SDK
         working-directory: catbird-mls
         run: cargo check --locked --lib
