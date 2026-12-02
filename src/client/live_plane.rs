@@ -626,7 +626,11 @@ impl CatbirdMlsClient {
 
     /// POST JSON outside `write_tx` (`I6`; planted `P3` moves it inside) and return the raw
     /// response.
-    fn post_json_raw(&self, url: &str, body: Vec<u8>) -> Result<PlatformHttpResponse, MLSError> {
+    pub(super) fn post_json_raw(
+        &self,
+        url: &str,
+        body: Vec<u8>,
+    ) -> Result<PlatformHttpResponse, MLSError> {
         let req = PlatformHttpRequest {
             method: "POST".to_string(),
             url: url.to_string(),
