@@ -542,3 +542,68 @@ async fn c17_invalid_welcome_final_tree_provenance_rolls_back_every_native_row()
         DirectRequestIntroductionResult::Ready { .. }
     ));
 }
+
+/// The sender's second device sees the same signed opening as the recipient.
+#[tokio::test(flavor = "multi_thread")]
+async fn sender_other_device_verifies_receipt_against_pair_coordinator() {
+    const SENDER_AUTHORITY: &str = "did:web:chat-z.catbird.blue";
+    const RECIPIENT_AUTHORITY: &str = "did:web:chat-a.catbird.blue";
+    let mut world = world().await;
+    let alice_did = world.client("Alice").did.clone();
+    let bob_did = world.client("Bob").did.clone();
+    world.add_client_with_did("AliceOther", &alice_did).await;
+    world.register_device("AliceOther").await.unwrap();
+
+    let mut proof = proof(&world).await;
+    let mut body = proof.entry["publicationReceipt"]["body"].clone();
+    let key = proof.authority.verifying_key().to_encoded_point(true);
+    let method =
+        protocol::direct_request_receipt_key_id_for_authority(RECIPIENT_AUTHORITY, key.as_bytes())
+            .unwrap();
+    let sequencer_receipt =
+        direct_request_i13::receipt(&proof.authority, &proof.body, 1, RECIPIENT_AUTHORITY);
+    proof.entry["sequencerReceipt"] = sequencer_receipt.clone();
+    body["receipt"]["sequencerReceipt"] = sequencer_receipt;
+    body["authorityDid"] = json!(RECIPIENT_AUTHORITY);
+    body["keyId"] = json!(method);
+    let signature: p256::ecdsa::Signature = proof.authority.sign(
+        &protocol::direct_request_signing_bytes(
+            protocol::DirectRequestKind::Outcome,
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap(),
+    );
+    let signature = signature.normalize_s().unwrap_or(signature);
+    proof.entry["publicationReceipt"]["body"] = body;
+    proof.entry["publicationReceipt"]["signature"] = json!(STANDARD.encode(signature.to_bytes()));
+
+    let other = world.client("AliceOther");
+    other
+        .credentials
+        .set_chat_declaration_authority(&alice_did, Some(SENDER_AUTHORITY));
+    other
+        .credentials
+        .set_chat_declaration_authority(&bob_did, Some(RECIPIENT_AUTHORITY));
+    other
+        .credentials
+        .set_request_authority_document(direct_request_i13::authority_document(
+            &proof.authority,
+            &method,
+            RECIPIENT_AUTHORITY,
+        ));
+    proof.queue(&world);
+    let view = other
+        .orchestrator
+        .refresh_request_preview(proof.cid())
+        .await
+        .expect("sender's other device accepts the pair coordinator's receipt");
+    assert_eq!(view.consent, RequestConsent::OutgoingPending);
+    assert_eq!(view.crypto, RequestCrypto::Unavailable);
+    assert_eq!(
+        view.preview,
+        Some(RequestPreview::Unavailable {
+            code: "DeviceNotAddressed".into(),
+        })
+    );
+    assert_eq!(view.introduction.unwrap().sender_did, alice_did);
+}

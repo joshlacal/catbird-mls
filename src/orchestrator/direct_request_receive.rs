@@ -485,8 +485,11 @@ where
             )
             .map_err(|_| invalid())?;
             let actor_did = verified.body()["actorDid"].as_str().ok_or_else(invalid)?;
+            let recipient_did = verified.body()["recipientDid"]
+                .as_str()
+                .ok_or_else(invalid)?;
             let document =
-                Box::pin(self.request_receipt_authority(actor_did, &owner, false)).await?;
+                Box::pin(self.request_receipt_authority(actor_did, recipient_did, false)).await?;
             let projection = DirectRequestProjection {
                 authorization_version: super::projection::REQUEST_AUTHORIZATION_VERSION,
                 owner_did: owner.clone(),
