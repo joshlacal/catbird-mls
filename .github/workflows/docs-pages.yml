@@ -1,132 +1,53 @@
-name: Docs
-
-# Builds the Catbird MLS book (docs/book, mdBook) and the rustdoc API
-# reference, and publishes them together with GitHub Pages at
-# https://joshlacal.github.io/catbird-mls/ (the API under /api/).
-#
-# Pull requests build the site to catch broken pages but never deploy, so
-# nothing from a fork can publish. Deploys run only for pushes to main and by
-# hand.
-#
-# Needs Settings > Pages > Build and deployment > Source set to "GitHub
-# Actions".
+name: Native invite candidate validation
 
 'on':
-  push:
-    branches: [main]
-  pull_request:
-    paths:
-      - 'docs/book/**'
-      - 'src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/docs-pages.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: docs-pages-${{ github.ref }}
-  cancel-in-progress: false
-
-env:
-  CARGO_TERM_COLOR: always
-  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  MDBOOK_VERSION: 0.4.52
-  # Sibling repositories that Cargo.toml takes by path. These are the at:space/
-  # commits the next CatbirdMLSCore release is built from
-  # (Scripts/ffi-release-inputs.json); move them together with it.
-  CATBIRD_ATPROTO_REV: 43472b041bc2de6dd3d8e85079bc176bc0136981
-  # Petrel Rust (AT Protocol types) and its Catbird overlay.
-  PETREL_REV: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
-  PETREL_CATBIRD_REV: d0de61f1abf1b15defb09b9d6312c978ba345a7f
-  LABYRINTH_REV: e1feeec7ba04448f0ca50481f585ce1b71ff8250
-
 jobs:
-  build-site:
-    name: Build book and API reference
+  native:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CATBIRD_ATPROTO_REV: 51aad2e9994d4520cfcdc0d65bddc62af7291feb
+      PETREL_REV: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
+      PETREL_CATBIRD_REV: d0de61f1abf1b15defb09b9d6312c978ba345a7f
+      LABYRINTH_REV: e1feeec7ba04448f0ca50481f585ce1b71ff8250
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_NET_RETRY: '5'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: http.version
+      GIT_CONFIG_VALUE_0: HTTP/1.1
+      RUSTUP_TOOLCHAIN: '1.97.1'
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - name: Check out sibling repositories
+      - name: Check out the pinned siblings
         run: |
           set -euo pipefail
           for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
+            name="${pair%%:*}"
+            rev="${pair#*:}"
             git init -q "../$name"
             git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
             git -C "../$name" checkout -q FETCH_HEAD
+            test "$(git -C "../$name" rev-parse HEAD)" = "$rev"
           done
-      - name: Install build dependencies
+      - name: Install dependencies
         run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install mdBook
+      - name: Verify native Rust MLS
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bin"
-          curl -sSfL "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/bin"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Build the book
-        run: mdbook build docs/book
-      - name: Verify the Petrel dependency graph
-        run: |
-          cargo tree --locked --target all -e normal,build --prefix none --format '{p}' > dependencies.txt
-          if grep -E '^(jacquard([_-][^ ]*)?|catbird-atproto) v' dependencies.txt; then exit 1; fi
-      - name: Build the API reference
-        env:
-          # A transitive git dependency stalls under libgit2; use the git CLI.
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          GIT_CONFIG_COUNT: '1'
-          GIT_CONFIG_KEY_0: http.version
-          GIT_CONFIG_VALUE_0: HTTP/1.1
-          CARGO_NET_RETRY: '5'
-        run: cargo doc --no-deps --locked
-      - name: Assemble the site
-        run: |
-          set -euo pipefail
-          site=target/book
-          test -f "$site/index.html"
-          rm -rf "$site/api"
-          cp -R target/doc "$site/api"
-          test -f "$site/api/catbird_mls/index.html"
-          # rustdoc has no page at its root; send it to the crate.
-          cat > "$site/api/index.html" <<'HTML'
-          <!doctype html>
-          <html lang="en">
-          <head>
-          <meta charset="utf-8">
-          <title>Catbird MLS API reference</title>
-          <link rel="canonical" href="catbird_mls/">
-          <meta http-equiv="refresh" content="0; url=catbird_mls/">
-          </head>
-          <body>
-          <p><a href="catbird_mls/">Catbird MLS API reference</a></p>
-          </body>
-          </html>
-          HTML
-          touch "$site/.nojekyll"
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
-        with:
-          path: target/book
-
-  deploy:
-    name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build-site
-    runs-on: ubuntu-24.04
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+          cargo fmt --check
+          cargo test --locked --lib --test client_live_chat_data_plane
+          python3 -B scripts/test-native-artifact-manifest.py
