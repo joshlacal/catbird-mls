@@ -14,17 +14,22 @@ use crate::atproto::chat::{
     acknowledge_welcome::AcknowledgeWelcome, activate_reset::ActivateReset,
     approve_device::ApproveDevice, cancel_leaf_recovery::CancelLeafRecovery,
     cancel_leave::CancelLeave, close_conversation::CloseConversation,
-    create_conversation::CreateConversation, enroll_device::EnrollDevice,
-    get_conversation_state::GetConversationState, get_conversations::GetConversations,
-    get_device_key::GetDeviceKey, get_devices::GetDevices, get_entries::GetEntries,
+    create_conversation::CreateConversation, create_invite_link::CreateInviteLink,
+    enroll_device::EnrollDevice, get_conversation_state::GetConversationState,
+    get_conversations::GetConversations, get_device_key::GetDeviceKey, get_devices::GetDevices,
+    get_entries::GetEntries, get_invite_link_preview::GetInviteLinkPreview,
     get_leaf_recovery_inbox::GetLeafRecoveryInbox, get_own_devices::GetOwnDevices,
     get_pending_welcomes::GetPendingWelcomes, get_subscription_ticket::GetSubscriptionTicket,
-    publish_typing::PublishTyping, register_push_gateway::RegisterPushGateway,
+    list_invite_links::ListInviteLinks, list_join_requests::ListJoinRequests,
+    list_own_join_requests::ListOwnJoinRequests, publish_typing::PublishTyping,
+    redeem_invite_link::RedeemInviteLink, register_push_gateway::RegisterPushGateway,
     reject_welcome::RejectWelcome, relay_space_credential::RelaySpaceCredential,
     relay_space_read::RelaySpaceRead, replenish_key_packages::ReplenishKeyPackages,
     request_leaf_recovery::RequestLeafRecovery, request_leave::RequestLeave,
-    request_reset::RequestReset, revoke_device::RevokeDevice, send_message::SendMessage,
+    request_reset::RequestReset, resolve_join_request::ResolveJoinRequest,
+    revoke_device::RevokeDevice, revoke_invite_link::RevokeInviteLink, send_message::SendMessage,
     submit_transition::SubmitTransition, subscribe_events::SubscribeEvents,
+    withdraw_join_request::WithdrawJoinRequest,
 };
 use openmls::prelude::SignatureScheme;
 use openmls_basic_credential::SignatureKeyPair;
@@ -222,6 +227,15 @@ pub enum CleanChatRequest {
     SubmitTransition(SubmitTransitionRequestBody),
     SubscribeEvents(SubscribeEventsRequestBody),
     ApproveDevice(ApproveDeviceRequestBody),
+    CreateInviteLink(CreateInviteLinkRequestBody),
+    RevokeInviteLink(RevokeInviteLinkRequestBody),
+    GetInviteLinkPreview(GetInviteLinkPreviewRequestBody),
+    ListInviteLinks(ListInviteLinksRequestBody),
+    RedeemInviteLink(RedeemInviteLinkRequestBody),
+    ResolveJoinRequest(ResolveJoinRequestRequestBody),
+    WithdrawJoinRequest(WithdrawJoinRequestRequestBody),
+    ListJoinRequests(ListJoinRequestsRequestBody),
+    ListOwnJoinRequests(ListOwnJoinRequestsRequestBody),
 }
 
 pub type AcceptConversationRequestBody = crate::atproto::chat::accept_conversation::Input;
@@ -255,6 +269,16 @@ pub type RevokeDeviceRequestBody = crate::atproto::chat::revoke_device::Input;
 pub type ApproveDeviceRequestBody = crate::atproto::chat::approve_device::Input;
 pub type SubmitTransitionRequestBody = crate::atproto::chat::submit_transition::Input;
 pub type SubscribeEventsRequestBody = crate::atproto::chat::subscribe_events::Parameters;
+pub type CreateInviteLinkRequestBody = crate::atproto::chat::create_invite_link::Input;
+pub type RevokeInviteLinkRequestBody = crate::atproto::chat::revoke_invite_link::Input;
+pub type GetInviteLinkPreviewRequestBody =
+    crate::atproto::chat::get_invite_link_preview::Parameters;
+pub type ListInviteLinksRequestBody = crate::atproto::chat::list_invite_links::Parameters;
+pub type RedeemInviteLinkRequestBody = crate::atproto::chat::redeem_invite_link::Input;
+pub type ResolveJoinRequestRequestBody = crate::atproto::chat::resolve_join_request::Input;
+pub type WithdrawJoinRequestRequestBody = crate::atproto::chat::withdraw_join_request::Input;
+pub type ListJoinRequestsRequestBody = crate::atproto::chat::list_join_requests::Parameters;
+pub type ListOwnJoinRequestsRequestBody = crate::atproto::chat::list_own_join_requests::Parameters;
 
 /// The binary body of a successful `relaySpaceRead`, returned verbatim.
 ///
@@ -306,6 +330,15 @@ pub enum CleanChatResponse {
     SubmitTransition(crate::atproto::chat::submit_transition::Output),
     SubscribeEvents(crate::atproto::chat::subscribe_events::Message),
     ApproveDevice(crate::atproto::chat::approve_device::Output),
+    CreateInviteLink(crate::atproto::chat::create_invite_link::Output),
+    RevokeInviteLink(crate::atproto::chat::revoke_invite_link::Output),
+    GetInviteLinkPreview(crate::atproto::chat::get_invite_link_preview::Output),
+    ListInviteLinks(crate::atproto::chat::list_invite_links::Output),
+    RedeemInviteLink(crate::atproto::chat::redeem_invite_link::Output),
+    ResolveJoinRequest(crate::atproto::chat::resolve_join_request::Output),
+    WithdrawJoinRequest(crate::atproto::chat::withdraw_join_request::Output),
+    ListJoinRequests(crate::atproto::chat::list_join_requests::Output),
+    ListOwnJoinRequests(crate::atproto::chat::list_own_join_requests::Output),
 }
 
 pub use crate::atproto::GeneratedXrpcError;
@@ -356,6 +389,15 @@ pub enum CleanChatError {
     SubmitTransition(GeneratedXrpcError<crate::atproto::chat::submit_transition::Error>),
     SubscribeEvents(GeneratedXrpcError<crate::atproto::chat::subscribe_events::Error>),
     ApproveDevice(GeneratedXrpcError<crate::atproto::chat::approve_device::Error>),
+    CreateInviteLink(GeneratedXrpcError<crate::atproto::chat::create_invite_link::Error>),
+    RevokeInviteLink(GeneratedXrpcError<crate::atproto::chat::revoke_invite_link::Error>),
+    GetInviteLinkPreview(GeneratedXrpcError<crate::atproto::chat::get_invite_link_preview::Error>),
+    ListInviteLinks(GeneratedXrpcError<crate::atproto::chat::list_invite_links::Error>),
+    RedeemInviteLink(GeneratedXrpcError<crate::atproto::chat::redeem_invite_link::Error>),
+    ResolveJoinRequest(GeneratedXrpcError<crate::atproto::chat::resolve_join_request::Error>),
+    WithdrawJoinRequest(GeneratedXrpcError<crate::atproto::chat::withdraw_join_request::Error>),
+    ListJoinRequests(GeneratedXrpcError<crate::atproto::chat::list_join_requests::Error>),
+    ListOwnJoinRequests(GeneratedXrpcError<crate::atproto::chat::list_own_join_requests::Error>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -398,6 +440,15 @@ pub enum CleanChatOperationFfi {
     SubmitTransition,
     SubscribeEvents,
     ApproveDevice,
+    CreateInviteLink,
+    RevokeInviteLink,
+    GetInviteLinkPreview,
+    ListInviteLinks,
+    RedeemInviteLink,
+    ResolveJoinRequest,
+    WithdrawJoinRequest,
+    ListJoinRequests,
+    ListOwnJoinRequests,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -443,6 +494,15 @@ impl From<CleanChatOperationFfi> for CanonicalOperation {
             CleanChatOperationFfi::SubmitTransition => Self::SubmitTransition,
             CleanChatOperationFfi::SubscribeEvents => Self::SubscribeEvents,
             CleanChatOperationFfi::ApproveDevice => Self::ApproveDevice,
+            CleanChatOperationFfi::CreateInviteLink => Self::CreateInviteLink,
+            CleanChatOperationFfi::RevokeInviteLink => Self::RevokeInviteLink,
+            CleanChatOperationFfi::GetInviteLinkPreview => Self::GetInviteLinkPreview,
+            CleanChatOperationFfi::ListInviteLinks => Self::ListInviteLinks,
+            CleanChatOperationFfi::RedeemInviteLink => Self::RedeemInviteLink,
+            CleanChatOperationFfi::ResolveJoinRequest => Self::ResolveJoinRequest,
+            CleanChatOperationFfi::WithdrawJoinRequest => Self::WithdrawJoinRequest,
+            CleanChatOperationFfi::ListJoinRequests => Self::ListJoinRequests,
+            CleanChatOperationFfi::ListOwnJoinRequests => Self::ListOwnJoinRequests,
         }
     }
 }
@@ -490,6 +550,15 @@ impl From<CanonicalOperation> for CleanChatOperationFfi {
             CanonicalOperation::SubmitTransition => Self::SubmitTransition,
             CanonicalOperation::SubscribeEvents => Self::SubscribeEvents,
             CanonicalOperation::ApproveDevice => Self::ApproveDevice,
+            CanonicalOperation::CreateInviteLink => Self::CreateInviteLink,
+            CanonicalOperation::RevokeInviteLink => Self::RevokeInviteLink,
+            CanonicalOperation::GetInviteLinkPreview => Self::GetInviteLinkPreview,
+            CanonicalOperation::ListInviteLinks => Self::ListInviteLinks,
+            CanonicalOperation::RedeemInviteLink => Self::RedeemInviteLink,
+            CanonicalOperation::ResolveJoinRequest => Self::ResolveJoinRequest,
+            CanonicalOperation::WithdrawJoinRequest => Self::WithdrawJoinRequest,
+            CanonicalOperation::ListJoinRequests => Self::ListJoinRequests,
+            CanonicalOperation::ListOwnJoinRequests => Self::ListOwnJoinRequests,
         }
     }
 }
@@ -710,6 +779,33 @@ fn parse_ffi_request(
             parse_query_req(body, CleanChatRequest::SubscribeEvents)
         }
         CanonicalOperation::ApproveDevice => parse_json_req(body, CleanChatRequest::ApproveDevice),
+        CanonicalOperation::CreateInviteLink => {
+            parse_json_req(body, CleanChatRequest::CreateInviteLink)
+        }
+        CanonicalOperation::RevokeInviteLink => {
+            parse_json_req(body, CleanChatRequest::RevokeInviteLink)
+        }
+        CanonicalOperation::GetInviteLinkPreview => {
+            parse_query_req(body, CleanChatRequest::GetInviteLinkPreview)
+        }
+        CanonicalOperation::ListInviteLinks => {
+            parse_query_req(body, CleanChatRequest::ListInviteLinks)
+        }
+        CanonicalOperation::RedeemInviteLink => {
+            parse_json_req(body, CleanChatRequest::RedeemInviteLink)
+        }
+        CanonicalOperation::ResolveJoinRequest => {
+            parse_json_req(body, CleanChatRequest::ResolveJoinRequest)
+        }
+        CanonicalOperation::WithdrawJoinRequest => {
+            parse_json_req(body, CleanChatRequest::WithdrawJoinRequest)
+        }
+        CanonicalOperation::ListJoinRequests => {
+            parse_query_req(body, CleanChatRequest::ListJoinRequests)
+        }
+        CanonicalOperation::ListOwnJoinRequests => {
+            parse_query_req(body, CleanChatRequest::ListOwnJoinRequests)
+        }
     }
 }
 
@@ -863,6 +959,33 @@ pub fn decode_clean_chat_response(
         CleanChatResponse::ApproveDevice(value) => {
             crate::atproto::json::to_vec(&value).map_err(ffi_error)
         }
+        CleanChatResponse::CreateInviteLink(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::RevokeInviteLink(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::GetInviteLinkPreview(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::ListInviteLinks(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::RedeemInviteLink(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::ResolveJoinRequest(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::WithdrawJoinRequest(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::ListJoinRequests(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatResponse::ListOwnJoinRequests(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
     }
 }
 
@@ -987,6 +1110,33 @@ pub fn decode_clean_chat_error(
         CleanChatError::ApproveDevice(value) => {
             crate::atproto::json::to_vec(&value).map_err(ffi_error)
         }
+        CleanChatError::CreateInviteLink(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::RevokeInviteLink(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::GetInviteLinkPreview(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::ListInviteLinks(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::RedeemInviteLink(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::ResolveJoinRequest(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::WithdrawJoinRequest(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::ListJoinRequests(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
+        CleanChatError::ListOwnJoinRequests(value) => {
+            crate::atproto::json::to_vec(&value).map_err(ffi_error)
+        }
     }
 }
 
@@ -1032,6 +1182,15 @@ impl CleanChatRequest {
             Self::SubmitTransition(_) => CanonicalOperation::SubmitTransition,
             Self::SubscribeEvents(_) => CanonicalOperation::SubscribeEvents,
             Self::ApproveDevice(_) => CanonicalOperation::ApproveDevice,
+            Self::CreateInviteLink(_) => CanonicalOperation::CreateInviteLink,
+            Self::RevokeInviteLink(_) => CanonicalOperation::RevokeInviteLink,
+            Self::GetInviteLinkPreview(_) => CanonicalOperation::GetInviteLinkPreview,
+            Self::ListInviteLinks(_) => CanonicalOperation::ListInviteLinks,
+            Self::RedeemInviteLink(_) => CanonicalOperation::RedeemInviteLink,
+            Self::ResolveJoinRequest(_) => CanonicalOperation::ResolveJoinRequest,
+            Self::WithdrawJoinRequest(_) => CanonicalOperation::WithdrawJoinRequest,
+            Self::ListJoinRequests(_) => CanonicalOperation::ListJoinRequests,
+            Self::ListOwnJoinRequests(_) => CanonicalOperation::ListOwnJoinRequests,
         }
     }
 
@@ -1088,6 +1247,15 @@ impl CleanChatRequest {
             Self::RevokeDevice(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
             Self::SubmitTransition(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
             Self::ApproveDevice(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
+            Self::CreateInviteLink(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
+            Self::RevokeInviteLink(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
+            Self::GetInviteLinkPreview(request) => public_query_request(self.operation(), request),
+            Self::ListInviteLinks(request) => query_request(&internal, self.operation(), request),
+            Self::RedeemInviteLink(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
+            Self::ResolveJoinRequest(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
+            Self::WithdrawJoinRequest(request) => prepare_json_request(&internal, auth.auth_generation, self.operation(), request),
+            Self::ListJoinRequests(request) => query_request(&internal, self.operation(), request),
+            Self::ListOwnJoinRequests(request) => query_request(&internal, self.operation(), request),
         }
     }
 }
@@ -1236,6 +1404,42 @@ impl CleanChatResponse {
             CanonicalOperation::ApproveDevice => {
                 decode!(crate::atproto::chat::approve_device::Output, ApproveDevice)
             }
+            CanonicalOperation::CreateInviteLink => decode!(
+                crate::atproto::chat::create_invite_link::Output,
+                CreateInviteLink
+            ),
+            CanonicalOperation::RevokeInviteLink => decode!(
+                crate::atproto::chat::revoke_invite_link::Output,
+                RevokeInviteLink
+            ),
+            CanonicalOperation::GetInviteLinkPreview => decode!(
+                crate::atproto::chat::get_invite_link_preview::Output,
+                GetInviteLinkPreview
+            ),
+            CanonicalOperation::ListInviteLinks => decode!(
+                crate::atproto::chat::list_invite_links::Output,
+                ListInviteLinks
+            ),
+            CanonicalOperation::RedeemInviteLink => decode!(
+                crate::atproto::chat::redeem_invite_link::Output,
+                RedeemInviteLink
+            ),
+            CanonicalOperation::ResolveJoinRequest => decode!(
+                crate::atproto::chat::resolve_join_request::Output,
+                ResolveJoinRequest
+            ),
+            CanonicalOperation::WithdrawJoinRequest => decode!(
+                crate::atproto::chat::withdraw_join_request::Output,
+                WithdrawJoinRequest
+            ),
+            CanonicalOperation::ListJoinRequests => decode!(
+                crate::atproto::chat::list_join_requests::Output,
+                ListJoinRequests
+            ),
+            CanonicalOperation::ListOwnJoinRequests => decode!(
+                crate::atproto::chat::list_own_join_requests::Output,
+                ListOwnJoinRequests
+            ),
         }
     }
 }
@@ -1383,6 +1587,42 @@ impl CleanChatError {
             CanonicalOperation::ApproveDevice => {
                 decode!(crate::atproto::chat::approve_device::Error, ApproveDevice)
             }
+            CanonicalOperation::CreateInviteLink => decode!(
+                crate::atproto::chat::create_invite_link::Error,
+                CreateInviteLink
+            ),
+            CanonicalOperation::RevokeInviteLink => decode!(
+                crate::atproto::chat::revoke_invite_link::Error,
+                RevokeInviteLink
+            ),
+            CanonicalOperation::GetInviteLinkPreview => decode!(
+                crate::atproto::chat::get_invite_link_preview::Error,
+                GetInviteLinkPreview
+            ),
+            CanonicalOperation::ListInviteLinks => decode!(
+                crate::atproto::chat::list_invite_links::Error,
+                ListInviteLinks
+            ),
+            CanonicalOperation::RedeemInviteLink => decode!(
+                crate::atproto::chat::redeem_invite_link::Error,
+                RedeemInviteLink
+            ),
+            CanonicalOperation::ResolveJoinRequest => decode!(
+                crate::atproto::chat::resolve_join_request::Error,
+                ResolveJoinRequest
+            ),
+            CanonicalOperation::WithdrawJoinRequest => decode!(
+                crate::atproto::chat::withdraw_join_request::Error,
+                WithdrawJoinRequest
+            ),
+            CanonicalOperation::ListJoinRequests => decode!(
+                crate::atproto::chat::list_join_requests::Error,
+                ListJoinRequests
+            ),
+            CanonicalOperation::ListOwnJoinRequests => decode!(
+                crate::atproto::chat::list_own_join_requests::Error,
+                ListOwnJoinRequests
+            ),
         }
     }
 }
@@ -1576,6 +1816,12 @@ const LEAVE_CANCEL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-CANCEL\0";
 const LEAVE_FULFILL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-FULFILL-COMMIT\0";
 const WELCOME_ACK_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-WELCOME-ACK\0";
 const WELCOME_REJECT_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-WELCOME-REJECT\0";
+const INVITE_LINK_CREATE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-INVITE-LINK-CREATE\0";
+const INVITE_LINK_REVOKE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-INVITE-LINK-REVOKE\0";
+const INVITE_LINK_REDEEM_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-INVITE-LINK-REDEEM\0";
+const JOIN_REQUEST_APPROVE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-JOIN-REQUEST-APPROVE\0";
+const JOIN_REQUEST_REJECT_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-JOIN-REQUEST-REJECT\0";
+const JOIN_REQUEST_WITHDRAW_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-JOIN-REQUEST-WITHDRAW\0";
 #[derive(Debug, Clone, Copy)]
 struct SignedRequestSpec {
     domain: &'static str,
@@ -1667,6 +1913,43 @@ fn signed_request_spec(
             domain: DEVICE_APPROVE_SIGNATURE_DOMAIN,
             body_type: "blue.catbird.chat.defs#deviceApprovalBody",
             variant: None,
+        },
+        CanonicalOperation::CreateInviteLink => SignedRequestSpec {
+            domain: INVITE_LINK_CREATE_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#inviteLinkCreateBody",
+            variant: None,
+        },
+        CanonicalOperation::RevokeInviteLink => SignedRequestSpec {
+            domain: INVITE_LINK_REVOKE_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#inviteLinkRevokeBody",
+            variant: None,
+        },
+        CanonicalOperation::RedeemInviteLink => SignedRequestSpec {
+            domain: INVITE_LINK_REDEEM_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#inviteLinkRedemptionBody",
+            variant: None,
+        },
+        CanonicalOperation::WithdrawJoinRequest => SignedRequestSpec {
+            domain: JOIN_REQUEST_WITHDRAW_SIGNATURE_DOMAIN,
+            body_type: "blue.catbird.chat.defs#joinRequestWithdrawBody",
+            variant: None,
+        },
+        CanonicalOperation::ResolveJoinRequest => match variant {
+            Some("blue.catbird.chat.defs#signedJoinRequestApprove") => SignedRequestSpec {
+                domain: JOIN_REQUEST_APPROVE_SIGNATURE_DOMAIN,
+                body_type: "blue.catbird.chat.defs#joinRequestApproveBody",
+                variant: Some("blue.catbird.chat.defs#signedJoinRequestApprove"),
+            },
+            Some("blue.catbird.chat.defs#signedJoinRequestReject") => SignedRequestSpec {
+                domain: JOIN_REQUEST_REJECT_SIGNATURE_DOMAIN,
+                body_type: "blue.catbird.chat.defs#joinRequestRejectBody",
+                variant: Some("blue.catbird.chat.defs#signedJoinRequestReject"),
+            },
+            _ => {
+                return Err(TransportError::Serialization(
+                    "resolveJoinRequest signedRequest requires a known union $type".into(),
+                ))
+            }
         },
         CanonicalOperation::RequestLeave => match variant {
             Some("blue.catbird.chat.defs#signedLeaveRequest") => SignedRequestSpec {
@@ -2331,6 +2614,24 @@ fn enforce_contract_order(
                 ));
             }
             previous = Some((did, device, operation_rank));
+        }
+    }
+    if definition_name == "inviteLinkCreateBody" {
+        if let Some(CanonicalValue::Array(values)) = object.get("allowedDids") {
+            let mut previous: Option<&[u8]> = None;
+            for value in values {
+                let CanonicalValue::Text(did) = value else {
+                    return Err(TransportError::Serialization(
+                        "allowedDids entries must be DID strings".into(),
+                    ));
+                };
+                if previous.is_some_and(|prior| prior >= did.as_bytes()) {
+                    return Err(TransportError::Serialization(
+                        "allowedDids values must be strictly increasing".into(),
+                    ));
+                }
+                previous = Some(did.as_bytes());
+            }
         }
     }
     Ok(())
@@ -3287,6 +3588,19 @@ fn signed_spec_for_body(
                 ))
             }
         },
+        CanonicalOperation::ResolveJoinRequest => match body_type {
+            "blue.catbird.chat.defs#joinRequestApproveBody" => {
+                "blue.catbird.chat.defs#signedJoinRequestApprove"
+            }
+            "blue.catbird.chat.defs#joinRequestRejectBody" => {
+                "blue.catbird.chat.defs#signedJoinRequestReject"
+            }
+            _ => {
+                return Err(TransportError::Serialization(
+                    "resolveJoinRequest body type is invalid".into(),
+                ))
+            }
+        },
         _ => {
             if outer_variant.is_some() {
                 return Err(TransportError::Serialization(
@@ -3577,6 +3891,40 @@ pub fn prepare_signed_request_with(
         auth_generation: binding.auth_generation,
     };
     prepare_signed_request_with_authority(prepared, authority)
+}
+
+/// Sign a canonical body into a strict 2-field `{"body": ..., "signature": "<std-b64>"}`
+/// `signedRequest` JSON value, for endpoints whose top-level HTTP body carries sibling fields
+/// alongside `signedRequest` (such as `createInviteLink.encryptedPreview` or
+/// `redeemInviteLink.keyPackage`).
+pub(crate) fn sign_clean_chat_wrapper_with_signer(
+    binding: &CleanChatSigningContext,
+    operation: CanonicalOperation,
+    body_json: Vec<u8>,
+    signer: &SignatureKeyPair,
+) -> Result<serde_json::Value, TransportError> {
+    if signer.signature_scheme() != SignatureScheme::ED25519 || signer.public().len() != 32 {
+        return Err(TransportError::UnsupportedSigningScheme);
+    }
+    let prepared = prepare_signed_body(binding, operation, &body_json)?;
+    if derive_key_id(signer.public()) != prepared.key_id {
+        return Err(TransportError::SigningAuthorityMismatch { field: "keyId" });
+    }
+    let signature = signer
+        .sign(&prepared.transcript)
+        .map_err(|_| TransportError::Signing)?;
+    let authority = crate::orchestrator::credentials::CleanChatSigningAuthority {
+        public_key: signer.public().to_vec(),
+        signature: signature.clone(),
+        device_id: binding.device_id.clone(),
+        auth_generation: binding.auth_generation,
+    };
+    verify_authority(&prepared, &authority)?;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    Ok(serde_json::json!({
+        "body": prepared.body_json,
+        "signature": STANDARD.encode(&signature),
+    }))
 }
 
 /// Rust-only test/legacy helper. The public orchestrator uses the
@@ -4063,6 +4411,27 @@ pub(crate) fn encode_query(value: &str) -> String {
         .collect()
 }
 
+fn public_query_request<T: petrel_core::ToQueryParams>(
+    operation: CanonicalOperation,
+    request: &T,
+) -> Result<PreparedRequest, TransportError> {
+    let mut pairs = Vec::new();
+    request.to_query_params(&mut pairs);
+    let query = encode_query_pairs(&pairs);
+    let route = canonical_route(operation);
+    let path = if query.is_empty() {
+        route.path.to_owned()
+    } else {
+        format!("{}?{}", route.path, query)
+    };
+    Ok(PreparedRequest {
+        operation,
+        method: "GET".into(),
+        path,
+        body: None,
+    })
+}
+
 fn query_request<T: petrel_core::ToQueryParams>(
     auth: &TransportAuth,
     operation: CanonicalOperation,
@@ -4248,6 +4617,15 @@ pub enum CanonicalOperation {
     SubmitTransition,
     SubscribeEvents,
     ApproveDevice,
+    CreateInviteLink,
+    RevokeInviteLink,
+    GetInviteLinkPreview,
+    ListInviteLinks,
+    RedeemInviteLink,
+    ResolveJoinRequest,
+    WithdrawJoinRequest,
+    ListJoinRequests,
+    ListOwnJoinRequests,
 }
 
 impl CanonicalOperation {
@@ -4290,6 +4668,15 @@ impl CanonicalOperation {
         Self::SubmitTransition,
         Self::SubscribeEvents,
         Self::ApproveDevice,
+        Self::CreateInviteLink,
+        Self::RevokeInviteLink,
+        Self::GetInviteLinkPreview,
+        Self::ListInviteLinks,
+        Self::RedeemInviteLink,
+        Self::ResolveJoinRequest,
+        Self::WithdrawJoinRequest,
+        Self::ListJoinRequests,
+        Self::ListOwnJoinRequests,
     ];
 
     pub fn route(self) -> CanonicalRoute {
@@ -4368,6 +4755,21 @@ pub fn canonical_route(operation: CanonicalOperation) -> CanonicalRoute {
         CanonicalOperation::SubmitTransition => route(<SubmitTransition as XrpcRequest>::NSID),
         CanonicalOperation::SubscribeEvents => route(<SubscribeEvents as XrpcSubscription>::NSID),
         CanonicalOperation::ApproveDevice => route(<ApproveDevice as XrpcRequest>::NSID),
+        CanonicalOperation::CreateInviteLink => route(<CreateInviteLink as XrpcRequest>::NSID),
+        CanonicalOperation::RevokeInviteLink => route(<RevokeInviteLink as XrpcRequest>::NSID),
+        CanonicalOperation::GetInviteLinkPreview => {
+            route(<GetInviteLinkPreview as XrpcRequest>::NSID)
+        }
+        CanonicalOperation::ListInviteLinks => route(<ListInviteLinks as XrpcRequest>::NSID),
+        CanonicalOperation::RedeemInviteLink => route(<RedeemInviteLink as XrpcRequest>::NSID),
+        CanonicalOperation::ResolveJoinRequest => route(<ResolveJoinRequest as XrpcRequest>::NSID),
+        CanonicalOperation::WithdrawJoinRequest => {
+            route(<WithdrawJoinRequest as XrpcRequest>::NSID)
+        }
+        CanonicalOperation::ListJoinRequests => route(<ListJoinRequests as XrpcRequest>::NSID),
+        CanonicalOperation::ListOwnJoinRequests => {
+            route(<ListOwnJoinRequests as XrpcRequest>::NSID)
+        }
     }
 }
 

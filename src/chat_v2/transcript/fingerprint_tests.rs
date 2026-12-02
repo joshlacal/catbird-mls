@@ -212,9 +212,17 @@ fn every_control_fingerprint_vector_reproduces_exactly() {
         seen.push(kind);
     }
 
-    // Every declared kind was actually exercised, so the sweep cannot pass by
-    // covering the same kind thirteen times.
+    // Every original 13 control kind in the frozen fixture was actually exercised.
     for kind in ControlEntryKind::ALL {
+        if matches!(
+            kind,
+            ControlEntryKind::InviteLinkCreated
+                | ControlEntryKind::InviteLinkRevoked
+                | ControlEntryKind::InviteLinkRedemption
+                | ControlEntryKind::JoinRequestApproved
+        ) {
+            continue;
+        }
         assert!(seen.contains(kind), "{kind:?} was never exercised");
     }
 }
@@ -324,8 +332,14 @@ fn this_fixture_pins_fourteen_of_the_twenty_four_domains_and_names_the_rest() {
             "leafRecoveryCancellationBody",
             "welcomeAcknowledgementBody",
             "welcomeRejectionBody",
+            "inviteLinkCreateBody",
+            "inviteLinkRevokeBody",
+            "inviteLinkRedemptionBody",
+            "joinRequestApproveBody",
+            "joinRequestRejectBody",
+            "joinRequestWithdrawBody",
         ],
-        "these eleven are pinned by the signing-domain vectors or device-approval tests, not this fixture"
+        "these seventeen are pinned by signing-domain vectors, device-approval tests, or invite-link contract tests, not this legacy fixture"
     );
     assert_eq!(
         pinned.len() + elsewhere.len(),
@@ -398,6 +412,15 @@ fn exactly_two_kinds_carry_server_fields_and_the_fixture_agrees() {
 
     let mut special = Vec::new();
     for kind in ControlEntryKind::ALL {
+        if matches!(
+            kind,
+            ControlEntryKind::InviteLinkCreated
+                | ControlEntryKind::InviteLinkRevoked
+                | ControlEntryKind::InviteLinkRedemption
+                | ControlEntryKind::JoinRequestApproved
+        ) {
+            continue;
+        }
         match kind.server_field() {
             Some(field) => {
                 let listed = declared
@@ -530,7 +553,7 @@ fn control_type_ids_round_trip_and_fail_closed() {
         assert!(!seen.contains(&kind.type_id()), "duplicate type ID");
         seen.push(kind.type_id());
     }
-    assert_eq!(seen.len(), 13);
+    assert_eq!(seen.len(), 17);
     for unknown in [
         "blue.catbird.chat.defs#applicationEntry",
         "blue.catbird.mlsChat.defs#commitEntry",
@@ -592,7 +615,7 @@ fn the_kind_table_agrees_with_the_wire_module() {
 
     let mut special: Vec<&str> = ControlEntryKind::ALL
         .iter()
-        .filter(|k| k.server_field().is_some())
+        .filter(|k| !k.allowed_server_fields().is_empty())
         .map(|k| k.type_id())
         .collect();
     special.sort_unstable();

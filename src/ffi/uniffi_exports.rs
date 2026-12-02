@@ -4,17 +4,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::client::{
-    account_did_hash_hex, evaluate_spaces_eligibility, wipe_pre_cutover_local_artifacts,
-    ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto,
-    DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode, LabyrinthBackupStatus,
-    LabyrinthFlushReport, LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence,
-    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
-    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    OtcPairingPollOutcome, PeerRepinProposalInfo, PendingGroupCreationStatus,
-    PendingOtcSessionInfo, PlatformChangeObserver, PlatformKeyStore, PlatformTransport,
-    PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RegisteredDeviceInfo,
-    SignedPushGatewayRegistration, SpacesEligibilityInput, SpacesEligibilityStatus,
-    UploadedConversationAttachment,
+    account_did_hash_hex, evaluate_spaces_eligibility, parse_invite_link_url,
+    wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig,
+    CircleOwnerStateDto, CreateInviteLinkInput, DeviceRevocationReport, EnrollmentReceipt,
+    GeneratedRecoveryCode, InviteLinkInfo, InviteLinkPreviewInfo, JoinRequestInfo,
+    LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthRecoveryMethodInfo,
+    LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
+    PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
+    PlatformChangeObserver, PlatformKeyStore, PlatformTransport, PreCutoverWipeReport,
+    QueuedLabyrinthArchivePayload, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    ResolveJoinRequestResult, SignedPushGatewayRegistration, SpacesEligibilityInput,
+    SpacesEligibilityStatus, UploadedConversationAttachment,
 };
 use crate::error::MLSError;
 use crate::groups::lifecycle::MemberRole;
@@ -40,6 +42,14 @@ pub fn ffi_wipe_pre_cutover_local_artifacts(
     storage_root: String,
 ) -> Result<PreCutoverWipeReport, MLSError> {
     wipe_pre_cutover_local_artifacts(Path::new(&storage_root))
+}
+
+/// Parse and strictly validate a `#fragment` invite link URL or bare fragment (`Spec §5.1`).
+#[uniffi::export(name = "parse_invite_link_url")]
+pub fn ffi_parse_invite_link_url(
+    raw_url_or_fragment: String,
+) -> Result<ParsedInviteLinkDto, MLSError> {
+    parse_invite_link_url(&raw_url_or_fragment)
 }
 
 /// Pure deterministic check of `I15` Spaces capability + OAuth scopes.
@@ -732,6 +742,84 @@ impl CatbirdMlsClient {
     #[uniffi::method(name = "list_circle_owner_states")]
     pub fn ffi_list_circle_owner_states(&self) -> Result<Vec<CircleOwnerStateDto>, MLSError> {
         self.list_circle_owner_states()
+    }
+
+    #[uniffi::method(name = "create_invite_link")]
+    pub fn ffi_create_invite_link(
+        &self,
+        input: CreateInviteLinkInput,
+    ) -> Result<InviteLinkInfo, MLSError> {
+        self.create_invite_link(input)
+    }
+
+    #[uniffi::method(name = "revoke_invite_link")]
+    pub fn ffi_revoke_invite_link(
+        &self,
+        conversation_id: String,
+        invite_link_id: String,
+    ) -> Result<(), MLSError> {
+        self.revoke_invite_link(&conversation_id, &invite_link_id)
+    }
+
+    #[uniffi::method(name = "preview_invite_link")]
+    pub fn ffi_preview_invite_link(
+        &self,
+        raw_url_or_fragment: String,
+    ) -> Result<InviteLinkPreviewInfo, MLSError> {
+        self.preview_invite_link(&raw_url_or_fragment)
+    }
+
+    #[uniffi::method(name = "list_invite_links")]
+    pub fn ffi_list_invite_links(
+        &self,
+        conversation_id: String,
+        include_revoked: bool,
+    ) -> Result<Vec<InviteLinkInfo>, MLSError> {
+        self.list_invite_links(&conversation_id, include_revoked)
+    }
+
+    #[uniffi::method(name = "redeem_invite_link")]
+    pub fn ffi_redeem_invite_link(
+        &self,
+        raw_url_or_fragment: String,
+    ) -> Result<RedeemInviteLinkResult, MLSError> {
+        self.redeem_invite_link(&raw_url_or_fragment)
+    }
+
+    #[uniffi::method(name = "resolve_join_request")]
+    pub fn ffi_resolve_join_request(
+        &self,
+        conversation_id: String,
+        join_request_id: String,
+        approve: bool,
+    ) -> Result<ResolveJoinRequestResult, MLSError> {
+        self.resolve_join_request(&conversation_id, &join_request_id, approve)
+    }
+
+    #[uniffi::method(name = "withdraw_join_request")]
+    pub fn ffi_withdraw_join_request(
+        &self,
+        conversation_id: String,
+        sequencer_did: String,
+        join_request_id: String,
+    ) -> Result<OwnJoinRequestInfo, MLSError> {
+        self.withdraw_join_request(&conversation_id, &sequencer_did, &join_request_id)
+    }
+
+    #[uniffi::method(name = "list_join_requests")]
+    pub fn ffi_list_join_requests(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<JoinRequestInfo>, MLSError> {
+        self.list_join_requests(&conversation_id)
+    }
+
+    #[uniffi::method(name = "list_own_join_requests")]
+    pub fn ffi_list_own_join_requests(
+        &self,
+        include_resolved: bool,
+    ) -> Result<Vec<OwnJoinRequestInfo>, MLSError> {
+        self.list_own_join_requests(include_resolved)
     }
 }
 

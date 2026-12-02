@@ -100,11 +100,23 @@ fn every_signing_domain_is_now_pinned_by_a_server_vector() {
     pinned.sort();
     pinned.dedup();
 
-    assert_eq!(pinned.len(), 25, "one vector per kind, none counted twice");
+    assert_eq!(
+        pinned.len(),
+        25,
+        "one vector per legacy kind, none counted twice"
+    );
     let unpinned: Vec<&str> = SignedMutationKind::ALL
         .iter()
         .filter(|kind| {
-            !pinned
+            !matches!(
+                kind,
+                SignedMutationKind::InviteLinkCreate
+                    | SignedMutationKind::InviteLinkRevoke
+                    | SignedMutationKind::InviteLinkRedemption
+                    | SignedMutationKind::JoinRequestApprove
+                    | SignedMutationKind::JoinRequestReject
+                    | SignedMutationKind::JoinRequestWithdraw
+            ) && !pinned
                 .iter()
                 .any(|domain| domain.as_bytes() == kind.domain())
         })
@@ -112,9 +124,9 @@ fn every_signing_domain_is_now_pinned_by_a_server_vector() {
         .collect();
     assert!(
         unpinned.is_empty(),
-        "every signing domain must have a server vector; unpinned: {unpinned:?}"
+        "every legacy signing domain must have a server vector; unpinned: {unpinned:?}"
     );
-    assert_eq!(pinned.len(), SignedMutationKind::ALL.len());
+    assert_eq!(pinned.len() + 6, SignedMutationKind::ALL.len());
 }
 
 #[test]
@@ -123,7 +135,15 @@ fn the_ten_cases_are_exactly_the_kinds_no_other_fixture_covers() {
     let expected: Vec<&str> = SignedMutationKind::ALL
         .iter()
         .filter(|kind| {
-            !already
+            !matches!(
+                kind,
+                SignedMutationKind::InviteLinkCreate
+                    | SignedMutationKind::InviteLinkRevoke
+                    | SignedMutationKind::InviteLinkRedemption
+                    | SignedMutationKind::JoinRequestApprove
+                    | SignedMutationKind::JoinRequestReject
+                    | SignedMutationKind::JoinRequestWithdraw
+            ) && !already
                 .iter()
                 .any(|domain| domain.as_bytes() == kind.domain())
         })

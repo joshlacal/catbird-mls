@@ -356,11 +356,15 @@ pub fn outer_actor_of(body: &CanonicalBody) -> Result<BasicCredential, EntryErro
 
 /// Kinds that carry `conversationId` directly rather than under `prior`.
 ///
-/// A creation has no prior coordinate to reference, and a leave cancellation
-/// names its conversation without binding to one.
-pub const DIRECT_CONVERSATION_KINDS: [SignedMutationKind; 2] = [
+/// A creation has no prior coordinate to reference, a leave cancellation names
+/// its conversation without binding to one, and invite-link redemption /
+/// off-coordinate join-request reject & withdraw intentionally omit `prior`.
+pub const DIRECT_CONVERSATION_KINDS: [SignedMutationKind; 5] = [
     SignedMutationKind::Creation,
     SignedMutationKind::LeaveCancellation,
+    SignedMutationKind::InviteLinkRedemption,
+    SignedMutationKind::JoinRequestReject,
+    SignedMutationKind::JoinRequestWithdraw,
 ];
 
 /// The conversation a signed body is bound to.

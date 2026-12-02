@@ -542,7 +542,7 @@ impl CatbirdMlsClient {
     }
 
     /// The device ID a live mutation acts as; there is no local-only fallback.
-    fn live_device_id(&self) -> Result<String, MLSError> {
+    pub(super) fn live_device_id(&self) -> Result<String, MLSError> {
         self.canonical_uuid_v4_device_id()
             .ok_or_else(|| MLSError::invalid_input("device_id must be a UUIDv4"))
     }
@@ -4619,6 +4619,17 @@ impl CatbirdMlsClient {
                 &sent["body"],
                 now_ms,
             )?;
+            let removed_dids = chat_wire::removed_participants(
+                SignedMutationKind::PolicyTransition,
+                &sent["body"],
+            );
+            super::live_sync::record_invite_link_removals(
+                tx,
+                conversation_id,
+                &removed_dids,
+                new_seq,
+                now_ms,
+            )?;
             Ok((row, gap))
         })?;
 
@@ -6159,6 +6170,17 @@ impl CatbirdMlsClient {
                     &sent["signedRequest"]["body"],
                     now_ms,
                 )?;
+                let removed_dids = chat_wire::removed_participants(
+                    SignedMutationKind::PolicyTransition,
+                    &sent["signedRequest"]["body"],
+                );
+                super::live_sync::record_invite_link_removals(
+                    tx,
+                    conversation_id,
+                    &removed_dids,
+                    new_seq,
+                    now_ms,
+                )?;
                 Ok(false)
             })?;
         }
@@ -7302,6 +7324,7 @@ impl CatbirdMlsClient {
                 )
                 .map_err(|e| map_rusqlite_err("erase closed pending journals", &e))?;
             tx.delete_account_meta(&format!("c33_pending_opening:{cid}"))?;
+            tx.delete_account_meta(&super::invite_link::verified_invite_links_key(cid))?;
             tx.conn()
                 .execute(
                     "DELETE FROM labyrinth_queue WHERE conversation_id = ?1",
@@ -8579,6 +8602,14 @@ impl CatbirdMlsClient {
                 conversation_id,
                 SignedMutationKind::LeaveCommitFulfillment,
                 &body,
+                now_ms,
+            )?;
+            let removed_dids =
+                chat_wire::removed_participants(SignedMutationKind::LeaveCommitFulfillment, &body);
+            super::live_sync::purge_pending_join_adds_for_dids(
+                tx,
+                conversation_id,
+                &removed_dids,
                 now_ms,
             )?;
             Self::prune_pending_commit_transitions(

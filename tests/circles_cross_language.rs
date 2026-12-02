@@ -109,9 +109,7 @@ fn fixtures_use_canonical_tids_and_space_uri() {
     let space = m["space_uri"].as_str().unwrap();
     let owner = m["owner_did"].as_str().unwrap();
     assert_eq!(
-        space.strip_prefix(&format!(
-            "at:space/{owner}/blue.catbird.circle.encrypted/"
-        )),
+        space.strip_prefix(&format!("at:space/{owner}/blue.catbird.circle.encrypted/")),
         Some(space.rsplit('/').next().unwrap()),
         "{space}"
     );

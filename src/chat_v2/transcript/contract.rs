@@ -565,6 +565,20 @@ fn enforce_contract_order(
             prior = Some(reference);
         }
     }
+    if definition_name == "inviteLinkCreateBody" {
+        if let Some(allowed) = object.get("allowedDids") {
+            let mut prior: Option<Vec<u8>> = None;
+            for value in as_array(allowed)? {
+                let did = as_did(value)?.as_bytes().to_vec();
+                if prior.as_ref().is_some_and(|previous| *previous >= did) {
+                    return Err(ProjectionError::NotStrictlyOrdered {
+                        what: "allowedDids",
+                    });
+                }
+                prior = Some(did);
+            }
+        }
+    }
     Ok(())
 }
 

@@ -14,6 +14,9 @@ pub mod deletion_authority;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod did_resolution;
 pub mod did_url;
+pub mod invite_link;
+#[cfg(not(target_arch = "wasm32"))]
+mod live_invite_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_plane;
 #[cfg(not(target_arch = "wasm32"))]
@@ -44,6 +47,204 @@ pub use traits::{
     PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
     PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
 };
+
+/// Invite-link admission mode (`open` vs `approvalRequired`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum InviteLinkModeDto {
+    Open,
+    ApprovalRequired,
+}
+
+impl From<invite_link::InviteLinkMode> for InviteLinkModeDto {
+    fn from(mode: invite_link::InviteLinkMode) -> Self {
+        match mode {
+            invite_link::InviteLinkMode::Open => Self::Open,
+            invite_link::InviteLinkMode::ApprovalRequired => Self::ApprovalRequired,
+        }
+    }
+}
+
+impl From<InviteLinkModeDto> for invite_link::InviteLinkMode {
+    fn from(mode: InviteLinkModeDto) -> Self {
+        match mode {
+            InviteLinkModeDto::Open => Self::Open,
+            InviteLinkModeDto::ApprovalRequired => Self::ApprovalRequired,
+        }
+    }
+}
+
+/// Validated metadata extracted from a `#fragment` invite link URL without exposing `inviteSecret`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedInviteLinkDto {
+    pub invite_link_id: String,
+    pub sequencer_did: String,
+    pub canonical_url: String,
+}
+
+/// Parse and strictly validate a `#fragment` invite link URL or raw fragment (`Spec §5.1`).
+///
+/// Accepts `https://catbird.blue/join#...`, `https://catmos.catbird.blue/join#...`,
+/// `blue.catbird://join#...`, or a bare canonical base64url fragment. Fails closed on any
+/// malformed input.
+pub fn parse_invite_link_url(
+    raw_url_or_fragment: &str,
+) -> Result<ParsedInviteLinkDto, crate::error::MLSError> {
+    let trimmed = raw_url_or_fragment.trim();
+    let payload = if trimmed.contains("://") {
+        invite_link::decode_invite_link_url(trimmed)?
+    } else {
+        invite_link::decode_invite_link_fragment(trimmed)?
+    };
+    let canonical_url = invite_link::encode_invite_link_url(
+        &payload.invite_link_id,
+        &payload.invite_secret,
+        &payload.sequencer_did,
+    )?;
+    Ok(ParsedInviteLinkDto {
+        invite_link_id: payload.invite_link_id,
+        sequencer_did: payload.sequencer_did,
+        canonical_url,
+    })
+}
+
+/// Input parameters for creating a zero-trust group invite link (`Spec §5.2`, `§5.4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInviteLinkInput {
+    pub conversation_id: String,
+    pub mode: InviteLinkModeDto,
+    #[serde(default)]
+    pub allowed_dids: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub replace_invite_link_id: Option<String>,
+    #[serde(default)]
+    pub preview_title: Option<String>,
+    #[serde(default)]
+    pub preview_description: Option<String>,
+    #[serde(default)]
+    pub inviter_handle: Option<String>,
+}
+
+/// Active-admin view of a group invite link, enriched with `invite_url` when the admin's
+/// `inviteSecret` is available locally or via `OwnerMailbox` (`Spec §5.3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct InviteLinkInfo {
+    pub invite_link_id: String,
+    pub conversation_id: String,
+    pub sequencer_did: String,
+    pub generation: i64,
+    pub created_seq: i64,
+    pub created_by_did: String,
+    pub created_by_device_id: String,
+    pub invite_key_id: String,
+    pub mode: InviteLinkModeDto,
+    pub allowed_dids: Option<Vec<String>>,
+    pub max_uses: Option<u32>,
+    pub use_count: u32,
+    pub expires_at: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub revoked_at: Option<String>,
+    pub revoked_by_did: Option<String>,
+    pub replaced_by_invite_link_id: Option<String>,
+    pub invite_url: Option<String>,
+}
+
+/// Decrypted invite-link preview returned by `preview_invite_link` (`Spec §5.2`, `I14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct InviteLinkPreviewInfo {
+    pub invite_link_id: String,
+    pub sequencer_did: String,
+    pub active: bool,
+    pub inactive_reason: Option<String>,
+    pub mode: Option<InviteLinkModeDto>,
+    pub conversation_id: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub inviter_handle: Option<String>,
+    pub member_count: Option<u32>,
+    pub expires_at: Option<String>,
+    pub restricted_by_allowlist: bool,
+}
+
+/// Outcome of `redeem_invite_link` (`blue.catbird.chat.defs#redeemInviteLinkOutcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum RedeemInviteLinkOutcomeDto {
+    JoinedAwaitingLeaf,
+    JoinRequested,
+    AlreadyParticipant,
+}
+
+/// Admin view of an off-coordinate `approvalRequired` join request (`Spec §5.4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct JoinRequestInfo {
+    pub join_request_id: String,
+    pub conversation_id: String,
+    pub invite_link_id: String,
+    pub requester_did: String,
+    pub requester_device_id: String,
+    pub recovery_request_id: String,
+    pub status: String,
+    pub requested_at: String,
+    pub expires_at: String,
+    pub resolved_at: Option<String>,
+    pub resolved_by_did: Option<String>,
+    pub verified_redemption: bool,
+}
+
+/// Requester's home-DS view of their own `approvalRequired` join request (`D1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct OwnJoinRequestInfo {
+    pub join_request_id: String,
+    pub conversation_id: String,
+    pub sequencer_did: String,
+    pub invite_link_id: String,
+    pub status: String,
+    pub requested_at: String,
+    pub resolved_at: Option<String>,
+}
+
+/// Result returned by `redeem_invite_link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct RedeemInviteLinkResult {
+    pub outcome: RedeemInviteLinkOutcomeDto,
+    pub conversation_id: String,
+    pub sequencer_did: String,
+    pub invite_link_id: String,
+    pub recovery_request_id: Option<String>,
+    pub join_request: Option<JoinRequestInfo>,
+}
+
+/// Result returned by `resolve_join_request` (`approve` or `reject`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveJoinRequestResult {
+    pub join_request: JoinRequestInfo,
+    pub approved: bool,
+    pub fulfilled_welcome: bool,
+}
 
 /// Enrollment receipt returned when a device enrolls on its home `mls-ds` + Spaces (`D4`, `I15`, `I16`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3527,6 +3728,43 @@ pub(crate) mod native_client {
 
         #[cfg(not(feature = "labyrinth"))]
         pub fn list_circle_owner_states(&self) -> Result<Vec<CircleOwnerStateDto>, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".to_string(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub(crate) fn upload_pending_owner_mailbox_invite_link_secret(
+            &self,
+            _invite_link_id: &str,
+        ) -> Result<(), MLSError> {
+            Ok(())
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub(crate) fn get_owner_mailbox_invite_link_secret(
+            &self,
+            _invite_link_id: &str,
+        ) -> Result<Option<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".to_string(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub(crate) fn list_owner_mailbox_invite_link_secrets(
+            &self,
+        ) -> Result<Vec<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".to_string(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub(crate) fn delete_owner_mailbox_invite_link_secret(
+            &self,
+            _invite_link_id: &str,
+        ) -> Result<(), MLSError> {
             Err(MLSError::InvalidState(
                 "Labyrinth feature is disabled".to_string(),
             ))

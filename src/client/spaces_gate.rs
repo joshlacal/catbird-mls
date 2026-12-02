@@ -19,7 +19,7 @@ pub const REQUIRED_LABYRINTH_OAUTH_SCOPES: &[&str; 7] = &[
     "repo:blue.catbird.labyrinth.mailboxKeys",
     "repo:blue.catbird.chat.device?action=create",
     "repo:blue.catbird.chat.deviceRevocation?action=create",
-    "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
+    "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
     "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek",
 ];
 
@@ -380,6 +380,16 @@ mod tests {
         // A server's canonical grant: `self` resolved to the form-encoded DID
         // and the default `action` set omitted (Swan / upstream `format`).
         let mailbox = REQUIRED_LABYRINTH_OAUTH_SCOPES[5];
+        assert!(
+            mailbox.contains("collection=blue.catbird.labyrinth.inviteLinkSecret"),
+            "3a: mailbox scope must require blue.catbird.labyrinth.inviteLinkSecret"
+        );
+        let without_invite_link_secret =
+            mailbox.replace("&collection=blue.catbird.labyrinth.inviteLinkSecret", "");
+        assert!(
+            !scope_granted(&[without_invite_link_secret], mailbox, did),
+            "grant missing blue.catbird.labyrinth.inviteLinkSecret must be rejected"
+        );
         let (family, query) = mailbox.split_once('?').unwrap();
         let canonical = format!(
             "{family}?authority=did%3Aplc%3Ascopeuser&{}",

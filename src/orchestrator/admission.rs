@@ -898,7 +898,7 @@ mod tests {
         else {
             panic!("state variant changed");
         };
-        assert_eq!(item.state, state);
+        assert_eq!(*item.state, state);
     }
 
     #[test]
