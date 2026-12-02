@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: 43472b041bc2de6dd3d8e85079bc176bc0136981
+          ref: bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f
           path: catbird-atproto
           persist-credentials: false
       # Sibling repos, referenced by relative path dependencies: Petrel Rust

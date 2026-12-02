@@ -37,7 +37,7 @@ env:
   # Sibling repositories that Cargo.toml takes by path. These are the at:space/
   # commits the next CatbirdMLSCore release is built from
   # (Scripts/ffi-release-inputs.json); move them together with it.
-  CATBIRD_ATPROTO_REV: 43472b041bc2de6dd3d8e85079bc176bc0136981
+  CATBIRD_ATPROTO_REV: bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f
   # Petrel Rust (AT Protocol types) and its Catbird overlay.
   PETREL_REV: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
   PETREL_CATBIRD_REV: d0de61f1abf1b15defb09b9d6312c978ba345a7f
