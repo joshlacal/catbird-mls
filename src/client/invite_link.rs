@@ -1496,6 +1496,52 @@ pub fn verified_join_add_from_entry(
     })
 }
 
+/// Bind every outer `joinRequestView` field (`conversationId`, `inviteLinkId`, `requesterDid`,
+/// `requesterDeviceId`, `recoveryRequestId`, and `keyPackageRef`) strictly to the verified
+/// `signedRedemption.body` (`O8`), preventing Byzantine UI-spoofing or confused-deputy approvals.
+pub fn verify_join_request_view_binding(
+    cid: &str,
+    view: &serde_json::Value,
+    verified_redemption: &serde_json::Value,
+    expected_kp_ref: [u8; 32],
+) -> Result<(), MLSError> {
+    let refused = |what: &str| MLSError::Cryptography(format!("O8 joinRequestView: {what}"));
+    let body_cid = verified_redemption["conversationId"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing conversationId"))?;
+    let body_link_id = verified_redemption["inviteLinkId"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing inviteLinkId"))?;
+    let body_actor_did = verified_redemption["actorDid"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing actorDid"))?;
+    let body_actor_dev = verified_redemption["actorDeviceId"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing actorDeviceId"))?;
+    let body_recovery_id = verified_redemption["recoveryRequestId"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing recoveryRequestId"))?;
+
+    if body_cid != cid
+        || view["conversationId"].as_str() != Some(cid)
+        || view["inviteLinkId"].as_str() != Some(body_link_id)
+        || view["requesterDid"].as_str() != Some(body_actor_did)
+        || view["requesterDeviceId"].as_str() != Some(body_actor_dev)
+        || view["recoveryRequestId"].as_str() != Some(body_recovery_id)
+    {
+        return Err(refused("outer view fields do not match signedRedemption"));
+    }
+    if let Some(raw_kp) = view.get("keyPackageRef").filter(|v| !v.is_null()) {
+        let view_kp = crate::client::chat_wire::json_bytes(raw_kp)?;
+        if view_kp.as_slice() != expected_kp_ref {
+            return Err(refused("keyPackageRef does not match signedRedemption"));
+        }
+    } else {
+        return Err(refused("missing keyPackageRef"));
+    }
+    Ok(())
+}
+
 /// `account_meta` key storing a conversation's [`VerifiedInviteLinkTable`].
 pub fn verified_invite_links_key(cid: &str) -> String {
     format!("verified_invite_links:{cid}")

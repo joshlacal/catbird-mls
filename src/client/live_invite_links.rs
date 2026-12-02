@@ -501,7 +501,7 @@ impl CatbirdMlsClient {
         let verified_link =
             VerifiedActiveInviteLink::from_create_body(&verified_body, seq.max(0) as u64)?;
         let now_ms = self.hooks.now_ms();
-        self.db.write_tx(|tx| {
+        let gap_convo = self.db.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_created(verified_link, replace_id.as_deref())?;
             store_invite_links(tx, cid, &table, now_ms)?;
@@ -514,13 +514,21 @@ impl CatbirdMlsClient {
             if let Some(ref old_id) = replace_id {
                 tx.delete_account_meta(&invite_link::local_invite_link_secret_key(old_id))?;
             }
+            let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
-                c.last_seq = c.last_seq.max(seq);
+                if seq == c.last_seq.saturating_add(1) {
+                    c.last_seq = seq;
+                } else if seq > c.last_seq.saturating_add(1) {
+                    gap = Some(c.clone());
+                }
                 c.updated_at_ms = now_ms;
                 tx.upsert_conversation(&c)?;
             }
-            Ok(())
+            Ok(gap)
         })?;
+        if let Some(convo) = gap_convo {
+            let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
+        }
 
         if let Err(err) = self.put_owner_mailbox_invite_link_secret(&secret_record) {
             tracing::warn!(
@@ -591,19 +599,27 @@ impl CatbirdMlsClient {
         let seq = verify_own_answer(&answer, &sent, cid, INVITE_LINK_REVOKED_ENTRY_KIND)?;
         let next_str = serde_json::to_string(&next)?;
         let now_ms = self.hooks.now_ms();
-        self.db.write_tx(|tx| {
+        let gap_convo = self.db.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
             table.apply_link_revoked(&link_id);
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             tx.delete_account_meta(&invite_link::local_invite_link_secret_key(&link_id))?;
+            let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
-                c.last_seq = c.last_seq.max(seq);
+                if seq == c.last_seq.saturating_add(1) {
+                    c.last_seq = seq;
+                } else if seq > c.last_seq.saturating_add(1) {
+                    gap = Some(c.clone());
+                }
                 c.updated_at_ms = now_ms;
                 tx.upsert_conversation(&c)?;
             }
-            Ok(())
+            Ok(gap)
         })?;
+        if let Some(convo) = gap_convo {
+            let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
+        }
 
         if let Err(err) = self.delete_owner_mailbox_invite_link_secret(&link_id) {
             tracing::warn!(%err, invite_link_id = %link_id, "OwnerMailbox inviteLinkSecret delete skipped");
@@ -1182,6 +1198,12 @@ impl CatbirdMlsClient {
                 &verified_redemption,
                 link,
             )?;
+            invite_link::verify_join_request_view_binding(
+                cid,
+                target_req,
+                &verified_redemption,
+                kp_ref,
+            )?;
             let already_pending = stored_roster(tx, cid)?
                 .as_ref()
                 .and_then(|r| r.get(req_did))
@@ -1239,7 +1261,7 @@ impl CatbirdMlsClient {
 
         let next_str = serde_json::to_string(&next)?;
         let now_ms = self.hooks.now_ms();
-        self.db.write_tx(|tx| {
+        let gap_convo = self.db.write_tx(|tx| {
             let mut table = stored_invite_links(tx, cid)?;
             let already_pending = stored_roster(tx, cid)?
                 .as_ref()
@@ -1273,13 +1295,21 @@ impl CatbirdMlsClient {
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             apply_verified_invite_admission(tx, cid, req_did, seq, now_ms)?;
+            let mut gap = None;
             if let Some(mut c) = tx.get_conversation(cid)? {
-                c.last_seq = c.last_seq.max(seq);
+                if seq == c.last_seq.saturating_add(1) {
+                    c.last_seq = seq;
+                } else if seq > c.last_seq.saturating_add(1) {
+                    gap = Some(c.clone());
+                }
                 c.updated_at_ms = now_ms;
                 tx.upsert_conversation(&c)?;
             }
-            Ok(())
+            Ok(gap)
         })?;
+        if let Some(convo) = gap_convo {
+            let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
+        }
 
         // Immediately fulfill the promoted joinAdd recovery in the same operation (`Spec §5.5`).
         let fulfilled_welcome = if recovery_opt.is_some() {
@@ -1396,7 +1426,10 @@ impl CatbirdMlsClient {
         let requests = resp["requests"].as_array().ok_or_else(|| {
             MLSError::Cryptography("listJoinRequests missing requests array".into())
         })?;
-        let table = self.db.read_tx(|tx| stored_invite_links(tx, &cid))?;
+        let (table, roster) = self
+            .db
+            .read_tx(|tx| Ok((stored_invite_links(tx, &cid)?, stored_roster(tx, &cid)?)))?;
+        let now_rfc3339 = self.hooks.now_rfc3339_millis();
         let empty_keys = BTreeMap::new();
         let mut out = Vec::with_capacity(requests.len());
         for view in requests {
@@ -1429,12 +1462,23 @@ impl CatbirdMlsClient {
                     .active
                     .get(link_id)
                     .ok_or_else(|| MLSError::Cryptography("invite link not active".into()))?;
-                invite_link::verify_redemption_proof_against_link(
+                let kp_ref = invite_link::verify_redemption_proof_against_link(
                     &cid,
                     &sequencer_did,
                     &verified_body,
                     link,
                 )?;
+                invite_link::verify_join_request_view_binding(&cid, view, &verified_body, kp_ref)?;
+                let already_pending = roster
+                    .as_ref()
+                    .and_then(|r| r.get(req_did))
+                    .is_some_and(|row| row["status"] == "pending");
+                let expected_mode = if already_pending {
+                    None
+                } else {
+                    Some(InviteLinkMode::ApprovalRequired)
+                };
+                link.check_redemption_policy(req_did, &now_rfc3339, expected_mode)?;
                 Ok(())
             })()
             .is_ok();

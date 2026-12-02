@@ -2963,6 +2963,7 @@ impl SharedMockDs {
                     "requesterDid": actor_did,
                     "requesterDeviceId": actor_dev,
                     "recoveryRequestId": rec_id,
+                    "keyPackageRef": kp["keyPackageRef"],
                     "status": "pending",
                     "requestedAt": b["signedAt"],
                     "expiresAt": expires_at,

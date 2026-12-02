@@ -579,3 +579,176 @@ fn pending_approval_device_refused_o13_and_join_request_realtime_event_dispatch(
         } if conversation_id == &cid && join_request_id == &jr_id && kind == "requested"
     )));
 }
+
+fn join_invited_group(creator: &CatbirdMlsClient, invitees: &[&CatbirdMlsClient]) {
+    for _ in 0..invitees.len().max(1) {
+        for invitee in invitees {
+            invitee.sync().expect("invitee accepts group invitation");
+        }
+        creator.sync().expect("creator fulfills invitee recovery");
+        for invitee in invitees {
+            invitee.sync().expect("invitee joins pending group Welcome");
+        }
+    }
+    creator.sync().expect("creator reaches group head");
+}
+
+#[test]
+fn own_invite_link_mutation_preserves_unseen_app_message_on_seq_gap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice", ALICE_DID, &new_id());
+    let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
+
+    let group = alice
+        .create_group(
+            &new_id(),
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Gap Test".into()),
+            None,
+        )
+        .unwrap();
+    let cid = group.conversation_id.clone();
+    join_invited_group(&alice, &[&bob]);
+
+    // Bob sends msg 1; Alice has NOT synced yet so msg 1 sits at `alice.last_seq + 1`.
+    let msg1_id = new_id();
+    bob.send_message(&cid, &msg1_id, "message before create_invite_link")
+        .unwrap();
+
+    // Alice creates an invite link -> lands at `alice.last_seq + 2`.
+    // Must NOT jump `last_seq` over Bob's message; must gap-sync and preserve msg 1.
+    let created = alice
+        .create_invite_link(CreateInviteLinkInput {
+            conversation_id: cid.clone(),
+            mode: InviteLinkModeDto::Open,
+            allowed_dids: None,
+            max_uses: Some(3),
+            expires_at: None,
+            replace_invite_link_id: None,
+            preview_title: Some("Gap Test".into()),
+            preview_description: None,
+            inviter_handle: None,
+        })
+        .unwrap();
+    let msgs_after_create = alice.list_messages(&cid, None, 20).unwrap();
+    assert!(
+        msgs_after_create.iter().any(|m| m.message_id == msg1_id),
+        "unseen app message at seq-1 must be preserved across own create_invite_link"
+    );
+
+    // Bob sends msg 2; Alice revokes the invite link before syncing -> must preserve msg 2 too.
+    let msg2_id = new_id();
+    bob.send_message(&cid, &msg2_id, "message before revoke_invite_link")
+        .unwrap();
+    alice
+        .revoke_invite_link(&cid, &created.invite_link_id)
+        .unwrap();
+    let msgs_after_revoke = alice.list_messages(&cid, None, 20).unwrap();
+    assert!(
+        msgs_after_revoke.iter().any(|m| m.message_id == msg2_id),
+        "unseen app message at seq-1 must be preserved across own revoke_invite_link"
+    );
+}
+
+#[test]
+fn byzantine_join_request_view_spoof_rejected_by_list_and_resolve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice", ALICE_DID, &new_id());
+    let eve = enrolled(&tmp, &ds, "eve", EVE_DID, &new_id());
+
+    let group = alice
+        .create_group(&new_id(), DS_DID, vec![], Some("Spoof Test".into()), None)
+        .unwrap();
+    let cid = group.conversation_id.clone();
+
+    let link = alice
+        .create_invite_link(CreateInviteLinkInput {
+            conversation_id: cid.clone(),
+            mode: InviteLinkModeDto::ApprovalRequired,
+            allowed_dids: None,
+            max_uses: Some(5),
+            expires_at: None,
+            replace_invite_link_id: None,
+            preview_title: Some("Spoof Test".into()),
+            preview_description: None,
+            inviter_handle: None,
+        })
+        .unwrap();
+    let url = link.invite_url.unwrap();
+
+    let res = eve.redeem_invite_link(&url).unwrap();
+    let jr_id = res.join_request.expect("joinRequest").join_request_id;
+
+    // Byzantine DS spoofs outer `joinRequestView.requesterDid` to CAROL_DID while keeping
+    // Eve's valid `signedRedemption` and `redemptionDigest`.
+    {
+        let mut g = ds.inner.lock().unwrap();
+        let entry = g.join_requests.get_mut(&jr_id).unwrap();
+        entry["view"]["requesterDid"] = json!(CAROL_DID);
+    }
+
+    let listed = alice.list_join_requests(&cid).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(
+        !listed[0].verified_redemption,
+        "spoofed outer requesterDid must fail O8 verification in list_join_requests"
+    );
+
+    let err = alice.resolve_join_request(&cid, &jr_id, true).expect_err(
+        "approve must fail closed when outer joinRequestView disagrees with signedRedemption",
+    );
+    assert!(
+        err.to_string()
+            .contains("outer view fields do not match signedRedemption"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn missing_verified_roster_fails_closed_on_invite_link_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice", ALICE_DID, &new_id());
+    let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
+
+    let group = alice
+        .create_group(
+            &new_id(),
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Roster Gate".into()),
+            None,
+        )
+        .unwrap();
+    let cid = group.conversation_id.clone();
+    join_invited_group(&alice, &[&bob]);
+
+    alice
+        .create_invite_link(CreateInviteLinkInput {
+            conversation_id: cid.clone(),
+            mode: InviteLinkModeDto::Open,
+            allowed_dids: None,
+            max_uses: Some(3),
+            expires_at: None,
+            replace_invite_link_id: None,
+            preview_title: Some("Roster Gate".into()),
+            preview_description: None,
+            inviter_handle: None,
+        })
+        .unwrap();
+
+    // Erase Bob's local verified roster baseline: syncing #inviteLinkCreatedEntry MUST fail closed.
+    bob.db()
+        .write_tx(|tx| tx.delete_account_meta(&chat_wire::conversation_roster_key(&cid)))
+        .unwrap();
+    let err = bob
+        .sync()
+        .expect_err("missing verified roster must fail closed on #inviteLinkCreatedEntry");
+    assert!(
+        err.to_string().contains("RosterUnverified") || err.to_string().contains("verified roster"),
+        "expected fail-closed roster error, got: {err}"
+    );
+}
