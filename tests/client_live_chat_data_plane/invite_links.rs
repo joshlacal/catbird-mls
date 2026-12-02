@@ -18,6 +18,95 @@ fn stored_table(client: &CatbirdMlsClient, cid: &str) -> VerifiedInviteLinkTable
 }
 
 #[test]
+fn create_invite_link_can_restart_after_a_terminal_expiry() {
+    assert_invite_create_can_restart_after_expiry(false);
+}
+
+#[test]
+fn expired_create_preserves_a_secret_in_the_verified_welcome_baseline() {
+    assert_invite_create_can_restart_after_expiry(true);
+}
+
+fn assert_invite_create_can_restart_after_expiry(verified_baseline: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice", ALICE_DID, &new_id());
+    let cid = alice
+        .create_group(&new_id(), DS_DID, vec![], Some("Book Club".into()), None)
+        .unwrap()
+        .conversation_id;
+    let input = CreateInviteLinkInput {
+        conversation_id: cid.clone(),
+        mode: InviteLinkModeDto::Open,
+        allowed_dids: None,
+        max_uses: None,
+        expires_at: None,
+        replace_invite_link_id: None,
+        preview_title: None,
+        preview_description: None,
+        inviter_handle: None,
+    };
+    let pending_key = invite_link::pending_invite_link_create_key(&cid);
+    let account_meta = |key: &str| alice.db().read_tx(|tx| tx.get_account_meta(key)).unwrap();
+
+    ds.inner.lock().unwrap().xrpc_failures.push((
+        "/blue.catbird.chat.createInviteLink",
+        503,
+        "CapacityUnavailable",
+        None,
+    ));
+    assert!(matches!(
+        alice.create_invite_link(input.clone()),
+        Err(MLSError::InvalidState(code)) if code == "CapacityUnavailable"
+    ));
+    let staged: invite_link::PendingInviteLinkCreate =
+        serde_json::from_str(&account_meta(&pending_key).expect("retained staged submission"))
+            .unwrap();
+    let staged_secret = invite_link::local_invite_link_secret_key(&staged.invite_link_id);
+    assert!(account_meta(&staged_secret).is_some());
+
+    if verified_baseline {
+        // A verified Welcome can install this link before its create echo.
+        let link = invite_link::VerifiedActiveInviteLink::from_create_body(
+            &staged.submitted["signedRequest"]["body"],
+            2,
+        )
+        .unwrap();
+        let table = VerifiedInviteLinkTable::from_baseline(vec![link]).unwrap();
+        alice
+            .db()
+            .write_tx(|tx| {
+                tx.put_account_meta(
+                    &invite_link::verified_invite_links_key(&cid),
+                    &serde_json::to_string(&table)?,
+                    0,
+                )
+            })
+            .unwrap();
+    }
+
+    ds.inner.lock().unwrap().xrpc_failures.push((
+        "/blue.catbird.chat.createInviteLink",
+        400,
+        "SignedOperationExpired",
+        None,
+    ));
+    assert!(matches!(
+        alice.create_invite_link(input.clone()),
+        Err(MLSError::InvalidState(code)) if code == "SignedOperationExpired"
+    ));
+    assert!(
+        account_meta(&pending_key).is_none(),
+        "retire the expired stage"
+    );
+    assert_eq!(account_meta(&staged_secret).is_some(), verified_baseline);
+
+    let created = alice.create_invite_link(input).unwrap();
+    assert_ne!(created.invite_link_id, staged.invite_link_id);
+    assert!(created.invite_url.is_some());
+}
+
+#[test]
 fn open_invite_link_full_lifecycle_preview_redeem_sync_join_add_and_message() {
     let tmp = tempfile::tempdir().unwrap();
     let ds = SharedMockDs::new();

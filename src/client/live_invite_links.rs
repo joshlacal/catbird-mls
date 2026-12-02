@@ -581,7 +581,32 @@ impl CatbirdMlsClient {
             .map_err(|e| MLSError::Internal(format!("serialize createInviteLink body: {e}")))?;
 
         let url = format!("{}/xrpc/blue.catbird.chat.createInviteLink", self.ds_base());
-        let resp = self.execute_json_post(url, wire_body)?;
+        let resp = self.post_json_raw(&url, wire_body)?;
+        if resp.status >= 400 {
+            let error = chat_response_error(format_args!("POST {url}"), &resp);
+            // The delivery service checks for completed replays before reporting expiry.
+            if resp.status == 400
+                && matches!(&error, MLSError::InvalidState(code) if code == "SignedOperationExpired")
+            {
+                self.db.write_tx(|tx| {
+                    let pending = tx.get_account_meta(&pending_key)?.and_then(|raw| {
+                        serde_json::from_str::<invite_link::PendingInviteLinkCreate>(&raw).ok()
+                    });
+                    if pending.is_some_and(|pending| pending.invite_link_id == invite_link_id) {
+                        tx.delete_account_meta(&pending_key)?;
+                        // A verified Welcome can install the link independently of its create echo.
+                        if !stored_invite_links(tx, cid)?
+                            .active
+                            .contains_key(&invite_link_id)
+                        {
+                            forget_local_invite_secret(tx, &invite_link_id)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            return Err(error);
+        }
         let answer: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| MLSError::Internal(format!("parse createInviteLink response: {e}")))?;
 
