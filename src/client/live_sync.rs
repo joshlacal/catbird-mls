@@ -127,6 +127,15 @@ pub(super) fn stored_invite_links(
     }
 }
 
+pub(super) fn stored_coordinate(
+    tx: &crate::storage::SqlReadTx<'_>,
+    cid: &str,
+) -> Result<Option<Value>, MLSError> {
+    tx.get_account_meta(&format!("conversation_coords:{cid}"))?
+        .map(|raw| chat_wire::canonicalize_wire_coordinate(&serde_json::from_str(&raw)?, Some(cid)))
+        .transpose()
+}
+
 pub(super) fn store_invite_links(
     tx: &crate::storage::SqlTx<'_>,
     cid: &str,
@@ -511,13 +520,7 @@ impl CatbirdMlsClient {
     /// `cid`'s current coordinate as this device last verified and recorded it, canonical; `None`
     /// before any was recorded.
     pub(super) fn local_coordinates(&self, cid: &str) -> Result<Option<Value>, MLSError> {
-        let raw = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&format!("conversation_coords:{cid}")))?;
-        raw.map(|raw| {
-            chat_wire::canonicalize_wire_coordinate(&serde_json::from_str(&raw)?, Some(cid))
-        })
-        .transpose()
+        self.db.read_tx(|tx| stored_coordinate(tx, cid))
     }
 
     /// A verified reset activation moves `cid` to its `successor` generation in one transaction
@@ -5119,23 +5122,24 @@ impl CatbirdMlsClient {
                     &request_digest,
                 )?;
                 let next = chat_wire::verify_state_version_step(&verified, cid)?;
-                let steps = chat_wire::steps_from_local(
-                    &verified["prior"],
-                    &next,
-                    self.local_coordinates(cid)?.as_ref(),
-                    actor_did == self.normalized_did && actor_dev == canonical_dev_id,
-                    cid,
-                )?;
-                if steps {
-                    let roster = self.db.read_tx(|tx| stored_roster(tx, cid))?;
-                    chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
-                }
                 let next_str = serde_json::to_string(&next)?;
                 self.db.write_tx(|tx| {
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok(());
                     };
+                    if entry_seq <= c.last_seq {
+                        return Ok(());
+                    }
+                    let steps = chat_wire::steps_from_local(
+                        &verified["prior"],
+                        &next,
+                        stored_coordinate(tx, cid)?.as_ref(),
+                        actor_did == self.normalized_did && actor_dev == canonical_dev_id,
+                        cid,
+                    )?;
                     if steps {
+                        let roster = stored_roster(tx, cid)?;
+                        chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
                         let mut table = stored_invite_links(tx, cid)?;
                         match kind {
                             SignedMutationKind::InviteLinkCreate => {
@@ -5368,17 +5372,6 @@ impl CatbirdMlsClient {
                     &approve_digest,
                 )?;
                 let next = chat_wire::verify_state_version_step(&verified_approve, cid)?;
-                let steps = chat_wire::steps_from_local(
-                    &verified_approve["prior"],
-                    &next,
-                    self.local_coordinates(cid)?.as_ref(),
-                    actor_did == self.normalized_did && actor_dev == canonical_dev_id,
-                    cid,
-                )?;
-                if steps {
-                    let roster = self.db.read_tx(|tx| stored_roster(tx, cid))?;
-                    chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
-                }
                 let redemption_req = entry.get("redemptionRequest").ok_or_else(|| {
                     MLSError::Cryptography(
                         "O8: joinRequestApprovedEntry missing embedded redemptionRequest".into(),
@@ -5445,7 +5438,19 @@ impl CatbirdMlsClient {
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok(());
                     };
+                    if entry_seq <= c.last_seq {
+                        return Ok(());
+                    }
+                    let steps = chat_wire::steps_from_local(
+                        &verified_approve["prior"],
+                        &next,
+                        stored_coordinate(tx, cid)?.as_ref(),
+                        actor_did == self.normalized_did && actor_dev == canonical_dev_id,
+                        cid,
+                    )?;
                     if steps {
+                        let roster = stored_roster(tx, cid)?;
+                        chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
                         let mut table = stored_invite_links(tx, cid)?;
                         let link = table.active.get(invite_link_id).ok_or_else(|| {
                             MLSError::Cryptography(format!(

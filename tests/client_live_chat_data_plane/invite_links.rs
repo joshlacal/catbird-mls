@@ -17,6 +17,163 @@ fn stored_table(client: &CatbirdMlsClient, cid: &str) -> VerifiedInviteLinkTable
         .unwrap_or_default()
 }
 
+struct DeferredInviteAnswer {
+    endpoint: &'static str,
+    after_acceptance: Box<dyn FnOnce() + Send>,
+}
+
+struct InviteAnswerTransport {
+    inner: Arc<dyn PlatformTransport>,
+    deferred: Mutex<Option<DeferredInviteAnswer>>,
+}
+
+impl PlatformTransport for InviteAnswerTransport {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        let deferred = {
+            let mut pending = self.deferred.lock().unwrap();
+            if pending
+                .as_ref()
+                .is_some_and(|answer| request.url.ends_with(answer.endpoint))
+            {
+                pending.take()
+            } else {
+                None
+            }
+        };
+        let response = self.inner.execute_http(request)?;
+        if let Some(answer) = deferred {
+            assert_eq!(response.status, 200);
+            (answer.after_acceptance)();
+        }
+        Ok(response)
+    }
+
+    fn connect_realtime_stream(&self, url: String, cursor: Option<i64>) -> Result<(), MLSError> {
+        self.inner.connect_realtime_stream(url, cursor)
+    }
+
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        self.inner.disconnect_realtime_stream()
+    }
+}
+
+#[test]
+fn delayed_invite_creation_answer_keeps_newer_synced_state() {
+    assert_delayed_invite_answer_keeps_synced_state("createInviteLink");
+}
+
+#[test]
+fn delayed_invite_revocation_answer_keeps_newer_synced_state() {
+    assert_delayed_invite_answer_keeps_synced_state("revokeInviteLink");
+}
+
+#[test]
+fn delayed_invite_approval_answer_keeps_newer_synced_state() {
+    assert_delayed_invite_answer_keeps_synced_state("resolveJoinRequest");
+}
+
+fn assert_delayed_invite_answer_keeps_synced_state(endpoint: &'static str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let transport = Arc::new(InviteAnswerTransport {
+        inner: ds.for_account(ALICE_DID),
+        deferred: Mutex::new(None),
+    });
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("alice").to_string_lossy().into_owned(),
+            account_did: ALICE_DID.into(),
+            device_id: new_id(),
+            home_ds_did: DS_DID.into(),
+            home_ds_endpoint: DS_URL.into(),
+            pds_endpoint: PDS_URL.into(),
+        },
+        Arc::new(MemKeyStore::new()),
+        transport.clone(),
+        None,
+    )
+    .unwrap();
+    alice.enroll_device(&oauth_scopes()).unwrap();
+    let cid = alice
+        .create_group(&new_id(), DS_DID, vec![], Some("Book Club".into()), None)
+        .unwrap()
+        .conversation_id;
+    let input = CreateInviteLinkInput {
+        conversation_id: cid.clone(),
+        mode: InviteLinkModeDto::ApprovalRequired,
+        allowed_dids: None,
+        max_uses: Some(5),
+        expires_at: None,
+        replace_invite_link_id: None,
+        preview_title: None,
+        preview_description: None,
+        inviter_handle: None,
+    };
+    let link =
+        (endpoint != "createInviteLink").then(|| alice.create_invite_link(input.clone()).unwrap());
+    let request = (endpoint == "resolveJoinRequest").then(|| {
+        let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
+        bob.redeem_invite_link(link.as_ref().unwrap().invite_url.as_deref().unwrap())
+            .unwrap()
+            .join_request
+            .unwrap()
+    });
+    let after_sync = Arc::new(Mutex::new(None));
+    let synced = after_sync.clone();
+    let client = Arc::downgrade(&alice);
+    let sync_cid = cid.clone();
+    *transport.deferred.lock().unwrap() = Some(DeferredInviteAnswer {
+        endpoint,
+        after_acceptance: Box::new(move || {
+            let client = client.upgrade().unwrap();
+            client.sync().unwrap();
+            client
+                .update_group_metadata(&sync_cid, "After sync".into(), String::new(), None)
+                .unwrap();
+            *synced.lock().unwrap() = Some(invite_projection(&client, &sync_cid));
+        }),
+    });
+
+    match endpoint {
+        "createInviteLink" => assert!(alice
+            .create_invite_link(input)
+            .unwrap()
+            .invite_url
+            .is_some()),
+        "revokeInviteLink" => alice
+            .revoke_invite_link(&cid, &link.unwrap().invite_link_id)
+            .unwrap(),
+        "resolveJoinRequest" => assert!(
+            alice
+                .resolve_join_request(&cid, &request.unwrap().join_request_id, true)
+                .unwrap()
+                .approved
+        ),
+        _ => unreachable!(),
+    }
+
+    assert_eq!(
+        invite_projection(&alice, &cid),
+        after_sync.lock().unwrap().take().expect("deferred answer was delivered"),
+        "an accepted invite response cannot overwrite the newer verified coordinate or replay its effects",
+    );
+}
+
+fn invite_projection(client: &CatbirdMlsClient, cid: &str) -> (String, String, i64) {
+    client
+        .db()
+        .read_tx(|tx| {
+            Ok((
+                tx.get_account_meta(&format!("conversation_coords:{cid}"))?
+                    .unwrap(),
+                tx.get_account_meta(&invite_link::verified_invite_links_key(cid))?
+                    .unwrap(),
+                tx.get_conversation(cid)?.unwrap().last_seq,
+            ))
+        })
+        .unwrap()
+}
+
 #[test]
 fn create_invite_link_can_restart_after_a_terminal_expiry() {
     assert_invite_create_can_restart_after_expiry(false);
