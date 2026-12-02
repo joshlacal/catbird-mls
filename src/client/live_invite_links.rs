@@ -295,7 +295,7 @@ impl CatbirdMlsClient {
             .read_tx(|tx| tx.list_account_meta_prefix(INVITE_SECRET_UPLOAD_PREFIX))?;
         for (key, _) in pending {
             if let Some(id) = key.strip_prefix(INVITE_SECRET_UPLOAD_PREFIX) {
-                if let Err(error) = self.upload_pending_owner_mailbox_invite_secret(id) {
+                if let Err(error) = self.upload_pending_owner_mailbox_invite_link_secret(id) {
                     tracing::warn!(%error, "OwnerMailbox invite secret upload remains pending");
                 }
             }
@@ -635,7 +635,7 @@ impl CatbirdMlsClient {
             let _ = self.sync_conversation_entries(&canonical_dev_id, &signer, &convo);
         }
 
-        if let Err(err) = self.upload_pending_owner_mailbox_invite_secret(&invite_link_id) {
+        if let Err(err) = self.upload_pending_owner_mailbox_invite_link_secret(&invite_link_id) {
             tracing::warn!(
                 %err,
                 invite_link_id = %invite_link_id,
