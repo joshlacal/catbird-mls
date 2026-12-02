@@ -1091,6 +1091,7 @@ impl SessionDeps {
             transport_key: self.signer.public_key(),
             lab,
             directory,
+            space: self.space.clone(),
             fault,
             vault: self.vault,
             placements: self.placements,
@@ -1700,6 +1701,7 @@ pub struct LabyrinthSession {
     transport_key: [u8; 32],
     lab: Labyrinth,
     directory: Arc<dyn MailboxDirectory>,
+    space: Option<Arc<dyn SpaceRpc>>,
     fault: SignerFault,
     vault: Arc<dyn StateVault>,
     placements: Arc<dyn StateVault>,
@@ -2774,6 +2776,319 @@ impl LabyrinthSession {
     ) -> Result<Vec<labyrinth::client::CircleOwnerState>> {
         let out = self.lab.list_circle_owner_states().await;
         self.finish(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Admin invite-link secret storage in personal OwnerMailbox (`Spec §5.3`)
+    // Collection: `blue.catbird.labyrinth.inviteLinkSecret`, `rkey = inviteLinkId`
+    // -----------------------------------------------------------------------
+
+    fn invite_link_secret_key(
+        epoch_sig_secret: &[u8; 32],
+        did: &str,
+        epoch_seq: u64,
+    ) -> Zeroizing<[u8; 32]> {
+        let mut info = Vec::with_capacity(64 + did.len() + 8);
+        info.extend_from_slice(b"catbird.labyrinth.invite_link_secret.v1\0");
+        info.extend_from_slice(did.as_bytes());
+        info.push(0);
+        info.extend_from_slice(&epoch_seq.to_be_bytes());
+        Zeroizing::new(labyrinth::encoding::kdf32(
+            epoch_sig_secret,
+            Some(&labyrinth::encoding::minos_salt()),
+            &info,
+        ))
+    }
+
+    fn invite_link_secret_aad(did: &str, rkey: &str, epoch_seq: u64) -> Vec<u8> {
+        const PREFIX: &[u8] = b"catbird.labyrinth.invite_link_secret_aad.v1\0";
+        const COLLECTION: &str = "blue.catbird.labyrinth.inviteLinkSecret";
+        let mut aad =
+            Vec::with_capacity(PREFIX.len() + 12 + did.len() + COLLECTION.len() + rkey.len() + 8);
+        aad.extend_from_slice(PREFIX);
+        for part in [did.as_bytes(), COLLECTION.as_bytes(), rkey.as_bytes()] {
+            let len = u32::try_from(part.len()).expect("identifier fits in u32");
+            aad.extend_from_slice(&len.to_be_bytes());
+            aad.extend_from_slice(part);
+        }
+        aad.extend_from_slice(&epoch_seq.to_be_bytes());
+        aad
+    }
+
+    async fn seal_invite_link_secret(
+        &mut self,
+        record: &crate::client::invite_link::AdminInviteLinkSecretRecord,
+        updated_at: &str,
+    ) -> Result<serde_json::Value> {
+        let _ = self.lab.sync_epochs().await;
+        let epoch_seq = self.lab.latest_epoch();
+        let keys = self
+            .lab
+            .mailbox_keys_for(epoch_seq)
+            .await
+            .map_err(map_error)?;
+        let secret_bytes = Zeroizing::new(keys.sig_secret.to_bytes());
+        let aead_key = Self::invite_link_secret_key(&secret_bytes, &self.did, epoch_seq);
+        let aad = Self::invite_link_secret_aad(&self.did, &record.invite_link_id, epoch_seq);
+        let plain_json =
+            Zeroizing::new(serde_json::to_vec(record).map_err(|e| {
+                OrchestratorError::Storage(format!("encode inviteLinkSecret: {e}"))
+            })?);
+        let padded = Zeroizing::new(labyrinth::padding::pad(&plain_json));
+        let ciphertext = labyrinth::aead::seal(&aead_key, &aad, &padded).map_err(map_error)?;
+        if ciphertext.is_empty() || ciphertext.len() > 16_384 {
+            return Err(OrchestratorError::Storage(
+                "inviteLinkSecret ciphertext out of bounds".into(),
+            ));
+        }
+        use base64::Engine as _;
+        Ok(serde_json::json!({
+            "$type": "blue.catbird.labyrinth.inviteLinkSecret",
+            "ciphertext": { "$bytes": base64::engine::general_purpose::STANDARD.encode(&ciphertext) },
+            "epoch": epoch_seq,
+            "updatedAt": updated_at,
+        }))
+    }
+
+    async fn open_invite_link_secret(
+        &mut self,
+        rkey: &str,
+        value: &serde_json::Value,
+    ) -> Result<crate::client::invite_link::AdminInviteLinkSecretRecord> {
+        let epoch_seq = value["epoch"].as_u64().ok_or_else(|| {
+            OrchestratorError::Storage("inviteLinkSecret missing integer epoch".into())
+        })?;
+        let ct_bytes = crate::client::chat_wire::json_bytes(&value["ciphertext"])
+            .map_err(|e| OrchestratorError::Storage(format!("inviteLinkSecret ciphertext: {e}")))?;
+        if epoch_seq > self.lab.latest_epoch() {
+            let _ = self.lab.sync_epochs().await;
+        }
+        let keys = self
+            .lab
+            .mailbox_keys_for(epoch_seq)
+            .await
+            .map_err(map_error)?;
+        let secret_bytes = Zeroizing::new(keys.sig_secret.to_bytes());
+        let aead_key = Self::invite_link_secret_key(&secret_bytes, &self.did, epoch_seq);
+        let aad = Self::invite_link_secret_aad(&self.did, rkey, epoch_seq);
+        let padded = Zeroizing::new(
+            labyrinth::aead::decrypt_suite(
+                labyrinth::aead::Suite::DndkGcm,
+                &aead_key,
+                &aad,
+                &ct_bytes,
+            )
+            .map_err(map_error)?,
+        );
+        let plain = Zeroizing::new(labyrinth::padding::unpad(&padded).map_err(map_error)?);
+        let parsed: crate::client::invite_link::AdminInviteLinkSecretRecord =
+            serde_json::from_slice(&plain).map_err(|e| {
+                OrchestratorError::Storage(format!("decode inviteLinkSecret plaintext: {e}"))
+            })?;
+        if parsed.invite_link_id != rkey {
+            return Err(OrchestratorError::Storage(
+                "inviteLinkSecret rkey mismatch".into(),
+            ));
+        }
+        let _ = parsed
+            .invite_secret_bytes()
+            .map_err(|e| OrchestratorError::Storage(format!("invalid inviteSecret: {e}")))?;
+        Ok(parsed)
+    }
+
+    /// Persist an encrypted `blue.catbird.labyrinth.inviteLinkSecret` record into the admin's
+    /// personal `OwnerMailbox` Space (`Spec §5.3`).
+    pub async fn put_invite_link_secret(
+        &mut self,
+        record: &crate::client::invite_link::AdminInviteLinkSecretRecord,
+        updated_at: &str,
+    ) -> Result<()> {
+        let space_rpc = self.space.clone().ok_or_else(space_unreachable)?;
+        let space_uri = SpaceRef::mailbox(&self.did).to_string();
+        let envelope = self.seal_invite_link_secret(record, updated_at).await?;
+        let build_payload = |write_type: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "space": space_uri,
+                "repo": self.did,
+                "validate": false,
+                "writes": [{
+                    "$type": write_type,
+                    "collection": "blue.catbird.labyrinth.inviteLinkSecret",
+                    "rkey": record.invite_link_id,
+                    "value": envelope,
+                }],
+            }))
+            .map_err(|e| OrchestratorError::Storage(format!("encode applyWrites: {e}")))
+        };
+        let create_payload = build_payload("com.atproto.space.applyWrites#create")?;
+        match space_rpc
+            .procedure("com.atproto.space.applyWrites", &create_payload)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.error.as_deref(),
+                    Some("RecordAlreadyExists" | "AlreadyExists")
+                ) =>
+            {
+                let update_payload = build_payload("com.atproto.space.applyWrites#update")?;
+                space_rpc
+                    .procedure("com.atproto.space.applyWrites", &update_payload)
+                    .await
+                    .map_err(|e| {
+                        OrchestratorError::Api(format!(
+                            "applyWrites update inviteLinkSecret: {e:?}"
+                        ))
+                    })?;
+                Ok(())
+            }
+            Err(e) => Err(OrchestratorError::Api(format!(
+                "applyWrites create inviteLinkSecret: {e:?}"
+            ))),
+        }
+    }
+
+    /// Fetch and decrypt one `blue.catbird.labyrinth.inviteLinkSecret` record by `inviteLinkId`.
+    pub async fn get_invite_link_secret(
+        &mut self,
+        invite_link_id: &str,
+    ) -> Result<Option<crate::client::invite_link::AdminInviteLinkSecretRecord>> {
+        let space_rpc = self.space.clone().ok_or_else(space_unreachable)?;
+        let space_uri = SpaceRef::mailbox(&self.did).to_string();
+        let resp = match space_rpc
+            .query(
+                "com.atproto.space.getRecord",
+                &[
+                    ("space", space_uri),
+                    ("repo", self.did.clone()),
+                    (
+                        "collection",
+                        "blue.catbird.labyrinth.inviteLinkSecret".to_owned(),
+                    ),
+                    ("rkey", invite_link_id.to_owned()),
+                ],
+            )
+            .await
+        {
+            Ok(body) => body,
+            Err(err)
+                if err.status == 404
+                    || matches!(
+                        err.error.as_deref(),
+                        Some("RecordNotFound" | "NotFound" | "RepoNotFound")
+                    ) =>
+            {
+                return Ok(None)
+            }
+            Err(err) => {
+                return Err(OrchestratorError::Api(format!(
+                    "getRecord inviteLinkSecret: {err:?}"
+                )))
+            }
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&resp)
+            .map_err(|e| OrchestratorError::Api(format!("decode getRecord: {e}")))?;
+        let value = parsed.get("value").unwrap_or(&parsed);
+        self.open_invite_link_secret(invite_link_id, value)
+            .await
+            .map(Some)
+    }
+
+    /// List and decrypt all `blue.catbird.labyrinth.inviteLinkSecret` records in `OwnerMailbox`.
+    pub async fn list_invite_link_secrets(
+        &mut self,
+    ) -> Result<Vec<crate::client::invite_link::AdminInviteLinkSecretRecord>> {
+        let space_rpc = self.space.clone().ok_or_else(space_unreachable)?;
+        let space_uri = SpaceRef::mailbox(&self.did).to_string();
+        let mut cursor: Option<String> = None;
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            let mut params = vec![
+                ("space", space_uri.clone()),
+                ("repo", self.did.clone()),
+                (
+                    "collection",
+                    "blue.catbird.labyrinth.inviteLinkSecret".to_owned(),
+                ),
+                ("limit", "100".to_owned()),
+            ];
+            if let Some(c) = &cursor {
+                params.push(("cursor", c.clone()));
+            }
+            let body = match space_rpc
+                .query("com.atproto.space.listRecords", &params)
+                .await
+            {
+                Ok(b) => b,
+                Err(err)
+                    if err.status == 404
+                        || matches!(err.error.as_deref(), Some("RepoNotFound" | "NotFound")) =>
+                {
+                    break
+                }
+                Err(err) => {
+                    return Err(OrchestratorError::Api(format!(
+                        "listRecords inviteLinkSecret: {err:?}"
+                    )))
+                }
+            };
+            let page: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|e| OrchestratorError::Api(format!("decode listRecords: {e}")))?;
+            if let Some(records) = page["records"].as_array() {
+                for item in records {
+                    let rkey = item["rkey"]
+                        .as_str()
+                        .or_else(|| item["uri"].as_str().and_then(|u| u.rsplit('/').next()))
+                        .unwrap_or_default();
+                    if rkey.is_empty() {
+                        continue;
+                    }
+                    let Some(val) = item.get("value").filter(|v| v.is_object()) else {
+                        continue;
+                    };
+                    if let Ok(rec) = self.open_invite_link_secret(rkey, val).await {
+                        out.push(rec);
+                    }
+                }
+            }
+            match page["cursor"].as_str().filter(|s| !s.is_empty()) {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete one `blue.catbird.labyrinth.inviteLinkSecret` record from `OwnerMailbox` (idempotent).
+    pub async fn delete_invite_link_secret(&mut self, invite_link_id: &str) -> Result<()> {
+        let space_rpc = self.space.clone().ok_or_else(space_unreachable)?;
+        let space_uri = SpaceRef::mailbox(&self.did).to_string();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "space": space_uri,
+            "repo": self.did,
+            "collection": "blue.catbird.labyrinth.inviteLinkSecret",
+            "rkey": invite_link_id,
+        }))
+        .map_err(|e| OrchestratorError::Storage(format!("encode deleteRecord: {e}")))?;
+        match space_rpc
+            .procedure("com.atproto.space.deleteRecord", &payload)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err)
+                if err.status == 404
+                    || matches!(
+                        err.error.as_deref(),
+                        Some("RecordNotFound" | "NotFound" | "RepoNotFound")
+                    ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(OrchestratorError::Api(format!(
+                "deleteRecord inviteLinkSecret: {err:?}"
+            ))),
+        }
     }
 }
 

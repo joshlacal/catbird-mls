@@ -49,11 +49,27 @@ impl PlatformHttpResponse {
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
 pub enum PlatformChangeEvent {
     ConversationsUpdated,
-    MessagesUpdated { conversation_id: String },
+    MessagesUpdated {
+        conversation_id: String,
+    },
     RequestsUpdated,
-    GroupMetadataUpdated { conversation_id: String },
-    SpacesEligibilityChanged { eligible: bool },
-    LabyrinthStatusChanged { epoch_seq: u64 },
+    GroupMetadataUpdated {
+        conversation_id: String,
+    },
+    InviteLinksUpdated {
+        conversation_id: String,
+    },
+    JoinRequestsUpdated {
+        conversation_id: String,
+        kind: String,
+        join_request_id: String,
+    },
+    SpacesEligibilityChanged {
+        eligible: bool,
+    },
+    LabyrinthStatusChanged {
+        epoch_seq: u64,
+    },
     Backgrounded,
     Resumed,
 }

@@ -25,6 +25,8 @@ mod delete_scrub;
 mod direct_request_i13;
 #[path = "client_live_chat_data_plane/idle_flush.rs"]
 mod idle_flush;
+#[path = "client_live_chat_data_plane/invite_links.rs"]
+mod invite_links;
 #[path = "client_live_chat_data_plane/leaf_recovery_signed.rs"]
 mod leaf_recovery_signed;
 #[allow(dead_code)]
@@ -288,6 +290,8 @@ struct MockDsState {
     dormant_devices: BTreeSet<(String, String)>,
     revoked_device_at: BTreeMap<(String, String), String>,
     leave_requests: BTreeMap<String, Vec<Value>>,
+    invite_links: BTreeMap<String, Value>,
+    join_requests: BTreeMap<String, Value>,
     pds_repo_status_for: BTreeMap<String, (u16, String)>,
     mock_clock_ms: Option<i64>,
 }
@@ -384,6 +388,8 @@ impl SharedMockDs {
                 dormant_devices: BTreeSet::new(),
                 revoked_device_at: BTreeMap::new(),
                 leave_requests: BTreeMap::new(),
+                invite_links: BTreeMap::new(),
+                join_requests: BTreeMap::new(),
                 pds_repo_status_for: BTreeMap::new(),
                 mock_clock_ms: None,
             }),
@@ -2230,9 +2236,13 @@ impl SharedMockDs {
             for request in g.leaf_recoveries.get_mut(&cid).into_iter().flatten() {
                 if request["status"] == "open" {
                     let fulfilled = request["recoveryRequestId"] == b["recoveryRequestId"];
-                    request["status"] = json!(if fulfilled { "fulfilled" } else { "superseded" });
-                    request["reservation"]["status"] =
-                        json!(if fulfilled { "consumed" } else { "released" });
+                    if fulfilled {
+                        request["status"] = json!("fulfilled");
+                        request["reservation"]["status"] = json!("consumed");
+                    } else if request["recoveryKind"] != "joinAdd" {
+                        request["status"] = json!("superseded");
+                        request["reservation"]["status"] = json!("released");
+                    }
                 }
             }
             for leave_req in g.leave_requests.get_mut(&cid).into_iter().flatten() {
@@ -2761,6 +2771,469 @@ impl SharedMockDs {
                     json!(uuid::Uuid::new_v4().to_string());
             }
             return ok_json(answer);
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.createInviteLink") {
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["conversationId"].as_str().unwrap().to_string();
+            let link_id = b["inviteLinkId"].as_str().unwrap().to_string();
+            let next_coords = b["next"].clone();
+            let next_seq = (g.entries.get(&cid).map(Vec::len).unwrap_or(0) as i64) + 1;
+            let mut entry = json!({
+                "$type": "blue.catbird.chat.defs#inviteLinkCreatedEntry",
+                "entryId": b["transitionId"],
+                "conversationId": cid,
+                "seq": next_seq,
+                "receivedAt": b["signedAt"],
+                "signedRequest": sr,
+            });
+            entry["sequencerReceipt"] = control_sequencer_receipt(&g, &entry, &next_coords);
+            g.entries
+                .entry(cid.clone())
+                .or_default()
+                .push(entry.clone());
+            if let Some(st) = g.conversations.get_mut(&cid) {
+                st["coordinates"] = next_coords.clone();
+                st["snapshotSeq"] = json!(next_seq);
+            }
+            if let Some(old_id) = b.get("replaceInviteLinkId").and_then(Value::as_str) {
+                if let Some(old) = g.invite_links.get_mut(old_id) {
+                    old["view"]["status"] = json!("revoked");
+                    old["view"]["revokedAt"] = b["signedAt"].clone();
+                    old["view"]["revokedByDid"] = b["actorDid"].clone();
+                    old["view"]["replacedByInviteLinkId"] = json!(link_id);
+                }
+            }
+            let pk_bytes = chat_wire::json_bytes(&b["invitePublicKey"]).unwrap();
+            let mut view = json!({
+                "inviteLinkId": link_id,
+                "conversationId": cid,
+                "generation": next_coords["generation"],
+                "createdSeq": next_seq,
+                "createdByDid": b["actorDid"],
+                "createdByDeviceId": b["actorDeviceId"],
+                "invitePublicKey": { "$bytes": STANDARD.encode(&pk_bytes) },
+                "inviteKeyId": b["inviteKeyId"],
+                "mode": b["mode"],
+                "useCount": 0,
+                "status": "active",
+                "createdAt": b["signedAt"],
+            });
+            if let Some(allowed) = b.get("allowedDids") {
+                view["allowedDids"] = allowed.clone();
+            }
+            if let Some(max_uses) = b.get("maxUses") {
+                view["maxUses"] = max_uses.clone();
+            }
+            if let Some(exp) = b.get("expiresAt") {
+                view["expiresAt"] = exp.clone();
+            }
+            g.invite_links.insert(
+                link_id,
+                json!({
+                    "view": view,
+                    "encryptedPreview": body_json["encryptedPreview"],
+                    "previewNonce": { "$bytes": b["previewNonce"] },
+                    "sequencerDid": DS_DID,
+                }),
+            );
+            return ok_json(json!({
+                "inviteLink": view,
+                "coordinates": next_coords,
+                "entry": entry,
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.revokeInviteLink") {
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["conversationId"].as_str().unwrap().to_string();
+            let link_id = b["inviteLinkId"].as_str().unwrap().to_string();
+            let next_coords = b["next"].clone();
+            let next_seq = (g.entries.get(&cid).map(Vec::len).unwrap_or(0) as i64) + 1;
+            let mut entry = json!({
+                "$type": "blue.catbird.chat.defs#inviteLinkRevokedEntry",
+                "entryId": b["transitionId"],
+                "conversationId": cid,
+                "seq": next_seq,
+                "receivedAt": b["signedAt"],
+                "signedRequest": sr,
+            });
+            entry["sequencerReceipt"] = control_sequencer_receipt(&g, &entry, &next_coords);
+            g.entries
+                .entry(cid.clone())
+                .or_default()
+                .push(entry.clone());
+            if let Some(st) = g.conversations.get_mut(&cid) {
+                st["coordinates"] = next_coords.clone();
+                st["snapshotSeq"] = json!(next_seq);
+            }
+            if let Some(rec) = g.invite_links.get_mut(&link_id) {
+                rec["view"]["status"] = json!("revoked");
+                rec["view"]["revokedAt"] = b["signedAt"].clone();
+                rec["view"]["revokedByDid"] = b["actorDid"].clone();
+            }
+            return ok_json(json!({
+                "coordinates": next_coords,
+                "entry": entry,
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.getInviteLinkPreview") {
+            let link_id = q.get("inviteLinkId").cloned().unwrap_or_default();
+            let Some(rec) = g.invite_links.get(&link_id) else {
+                return ok_json(json!({ "active": false, "inactiveReason": "notFound" }));
+            };
+            let view = &rec["view"];
+            if view["status"].as_str() != Some("active") {
+                return ok_json(json!({
+                    "active": false,
+                    "inactiveReason": view["status"].as_str().unwrap_or("revoked"),
+                }));
+            }
+            let cid = view["conversationId"].as_str().unwrap_or_default();
+            let member_count = g
+                .conversations
+                .get(cid)
+                .and_then(|st| st["participants"].as_array())
+                .map(|a| a.len())
+                .unwrap_or(1);
+            let mut out = json!({
+                "active": true,
+                "mode": view["mode"],
+                "encryptedPreview": rec["encryptedPreview"],
+                "previewNonce": rec["previewNonce"],
+                "memberCount": member_count,
+                "restrictedByAllowlist": view.get("allowedDids").is_some(),
+            });
+            if let Some(exp) = view.get("expiresAt") {
+                out["expiresAt"] = exp.clone();
+            }
+            return ok_json(out);
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.listInviteLinks") {
+            let cid = q.get("conversationId").cloned().unwrap_or_default();
+            let include_revoked = q.get("includeRevoked").map(String::as_str) == Some("true");
+            let links: Vec<Value> = g
+                .invite_links
+                .values()
+                .filter(|rec| rec["view"]["conversationId"].as_str() == Some(cid.as_str()))
+                .filter(|rec| include_revoked || rec["view"]["status"] == "active")
+                .map(|rec| rec["view"].clone())
+                .collect();
+            return ok_json(json!({ "links": links }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.redeemInviteLink") {
+            let sr = body_json["signedRequest"].clone();
+            let kp = body_json["keyPackage"].clone();
+            let b = &sr["body"];
+            let cid = b["conversationId"].as_str().unwrap().to_string();
+            let link_id = b["inviteLinkId"].as_str().unwrap().to_string();
+            let actor_did = b["actorDid"].as_str().unwrap().to_string();
+            let actor_dev = b["actorDeviceId"].as_str().unwrap().to_string();
+            let rec_id = b["recoveryRequestId"].as_str().unwrap().to_string();
+            let Some(link_rec) = g.invite_links.get(&link_id).cloned() else {
+                return xrpc_error(400, "InviteLinkNotFound", "InviteLinkNotFound");
+            };
+            let mode = link_rec["view"]["mode"].as_str().unwrap_or("open");
+            let expires_at =
+                (chrono::DateTime::parse_from_rfc3339(b["signedAt"].as_str().unwrap()).unwrap()
+                    + chrono::Duration::days(7))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            if mode == "approvalRequired" {
+                let jr_id = new_id();
+                let actor_key = g
+                    .device_keys
+                    .get(&(actor_did.clone(), actor_dev.clone()))
+                    .copied()
+                    .unwrap();
+                let (_, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &sr,
+                    SignedMutationKind::InviteLinkRedemption,
+                    &actor_key,
+                )
+                .unwrap();
+                let jr_view = json!({
+                    "joinRequestId": jr_id,
+                    "conversationId": cid,
+                    "inviteLinkId": link_id,
+                    "requesterDid": actor_did,
+                    "requesterDeviceId": actor_dev,
+                    "recoveryRequestId": rec_id,
+                    "status": "pending",
+                    "requestedAt": b["signedAt"],
+                    "expiresAt": expires_at,
+                    "signedRedemption": sr,
+                    "redemptionDigest": { "$bytes": STANDARD.encode(digest) },
+                });
+                g.join_requests.insert(
+                    jr_id,
+                    json!({
+                        "view": jr_view,
+                        "keyPackage": kp,
+                        "sequencerDid": DS_DID,
+                    }),
+                );
+                return ok_json(json!({
+                    "outcome": "joinRequested",
+                    "joinRequest": jr_view,
+                }));
+            }
+
+            let cur_coords = g.conversations[&cid]["coordinates"].clone();
+            let mut next_coords = cur_coords.clone();
+            next_coords["stateVersion"] =
+                json!(cur_coords["stateVersion"].as_i64().unwrap_or(0) + 1);
+            let next_seq = (g.entries.get(&cid).map(Vec::len).unwrap_or(0) as i64) + 1;
+            let recovery_view = json!({
+                "conversationId": cid,
+                "recoveryRequestId": rec_id,
+                "requesterDid": actor_did,
+                "requesterDeviceId": actor_dev,
+                "recoveryKind": "joinAdd",
+                "inviteLinkId": link_id,
+                "boundGeneration": next_coords["generation"],
+                "boundCoordinate": next_coords,
+                "status": "open",
+                "requestedAt": b["signedAt"],
+                "expiresAt": expires_at,
+                "reservation": {
+                    "conversationId": cid,
+                    "recoveryRequestId": rec_id,
+                    "boundGeneration": next_coords["generation"],
+                    "boundCoordinate": next_coords,
+                    "requesterDid": actor_did,
+                    "requesterDeviceId": actor_dev,
+                    "requesterKeyId": b["keyId"],
+                    "requesterAuthGeneration": b["authGeneration"],
+                    "keyPackageRef": kp["keyPackageRef"],
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
+                    "purpose": "leafRecovery",
+                    "status": "active",
+                    "expiresAt": expires_at,
+                    "keyPackage": kp,
+                },
+            });
+            let mut entry = json!({
+                "$type": "blue.catbird.chat.defs#inviteLinkRedemptionEntry",
+                "entryId": b["transitionId"],
+                "conversationId": cid,
+                "seq": next_seq,
+                "receivedAt": b["signedAt"],
+                "signedRequest": sr,
+                "next": next_coords,
+                "recovery": recovery_view,
+            });
+            entry["sequencerReceipt"] = control_sequencer_receipt(&g, &entry, &next_coords);
+            g.entries
+                .entry(cid.clone())
+                .or_default()
+                .push(entry.clone());
+            g.leaf_recoveries
+                .entry(cid.clone())
+                .or_default()
+                .push(recovery_view.clone());
+            if let Some(st) = g.conversations.get_mut(&cid) {
+                st["coordinates"] = next_coords.clone();
+                st["snapshotSeq"] = json!(next_seq);
+                if let Some(parts) = st["participants"].as_array_mut() {
+                    if !parts.iter().any(|p| p["userDid"] == actor_did) {
+                        parts.push(json!({
+                            "userDid": actor_did,
+                            "role": "member",
+                            "status": "active",
+                            "leafCount": 0,
+                        }));
+                    }
+                }
+            }
+            if let Some(l) = g.invite_links.get_mut(&link_id) {
+                let next_uses = l["view"]["useCount"].as_u64().unwrap_or(0) + 1;
+                l["view"]["useCount"] = json!(next_uses);
+                if l["view"]["maxUses"]
+                    .as_u64()
+                    .is_some_and(|max| next_uses >= max)
+                {
+                    l["view"]["status"] = json!("exhausted");
+                }
+            }
+            return ok_json(json!({
+                "outcome": "joinedAwaitingLeaf",
+                "coordinates": next_coords,
+                "entry": entry,
+                "recovery": recovery_view,
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.resolveJoinRequest") {
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["conversationId"].as_str().unwrap().to_string();
+            let jr_id = b["joinRequestId"].as_str().unwrap().to_string();
+            let decision = b["decision"].as_str().unwrap_or("reject");
+            let Some(mut jr_rec) = g.join_requests.get(&jr_id).cloned() else {
+                return xrpc_error(400, "JoinRequestNotFound", "JoinRequestNotFound");
+            };
+            if decision == "reject" {
+                jr_rec["view"]["status"] = json!("rejected");
+                jr_rec["view"]["resolvedAt"] = b["signedAt"].clone();
+                jr_rec["view"]["resolvedByDid"] = b["actorDid"].clone();
+                g.join_requests.insert(jr_id, jr_rec.clone());
+                return ok_json(json!({ "joinRequest": jr_rec["view"] }));
+            }
+            let next_coords = b["next"].clone();
+            let next_seq = (g.entries.get(&cid).map(Vec::len).unwrap_or(0) as i64) + 1;
+            let red_sr = jr_rec["view"]["signedRedemption"].clone();
+            let red_b = &red_sr["body"];
+            let req_did = red_b["actorDid"].as_str().unwrap().to_string();
+            let req_dev = red_b["actorDeviceId"].as_str().unwrap().to_string();
+            let rec_id = red_b["recoveryRequestId"].as_str().unwrap().to_string();
+            let link_id = red_b["inviteLinkId"].as_str().unwrap().to_string();
+            let kp = jr_rec["keyPackage"].clone();
+            let expires_at = jr_rec["view"]["expiresAt"].clone();
+            let recovery_view = json!({
+                "conversationId": cid,
+                "recoveryRequestId": rec_id,
+                "requesterDid": req_did,
+                "requesterDeviceId": req_dev,
+                "recoveryKind": "joinAdd",
+                "inviteLinkId": link_id,
+                "joinRequestId": jr_id,
+                "boundGeneration": next_coords["generation"],
+                "boundCoordinate": next_coords,
+                "status": "open",
+                "requestedAt": b["signedAt"],
+                "expiresAt": expires_at,
+                "reservation": {
+                    "conversationId": cid,
+                    "recoveryRequestId": rec_id,
+                    "boundGeneration": next_coords["generation"],
+                    "boundCoordinate": next_coords,
+                    "requesterDid": req_did,
+                    "requesterDeviceId": req_dev,
+                    "requesterKeyId": red_b["keyId"],
+                    "requesterAuthGeneration": red_b["authGeneration"],
+                    "keyPackageRef": kp["keyPackageRef"],
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
+                    "purpose": "leafRecovery",
+                    "status": "active",
+                    "expiresAt": expires_at,
+                    "keyPackage": kp,
+                },
+            });
+            let mut entry = json!({
+                "$type": "blue.catbird.chat.defs#joinRequestApprovedEntry",
+                "entryId": b["transitionId"],
+                "conversationId": cid,
+                "seq": next_seq,
+                "receivedAt": b["signedAt"],
+                "signedRequest": sr,
+                "redemptionRequest": red_sr,
+                "recovery": recovery_view,
+            });
+            entry["sequencerReceipt"] = control_sequencer_receipt(&g, &entry, &next_coords);
+            g.entries
+                .entry(cid.clone())
+                .or_default()
+                .push(entry.clone());
+            g.leaf_recoveries
+                .entry(cid.clone())
+                .or_default()
+                .push(recovery_view.clone());
+            if let Some(st) = g.conversations.get_mut(&cid) {
+                st["coordinates"] = next_coords.clone();
+                st["snapshotSeq"] = json!(next_seq);
+                if let Some(parts) = st["participants"].as_array_mut() {
+                    if !parts.iter().any(|p| p["userDid"] == req_did) {
+                        parts.push(json!({
+                            "userDid": req_did,
+                            "role": "member",
+                            "status": "active",
+                            "leafCount": 0,
+                        }));
+                    }
+                }
+            }
+            if let Some(l) = g.invite_links.get_mut(&link_id) {
+                let next_uses = l["view"]["useCount"].as_u64().unwrap_or(0) + 1;
+                l["view"]["useCount"] = json!(next_uses);
+            }
+            jr_rec["view"]["status"] = json!("approved");
+            jr_rec["view"]["resolvedAt"] = b["signedAt"].clone();
+            jr_rec["view"]["resolvedByDid"] = b["actorDid"].clone();
+            g.join_requests.insert(jr_id, jr_rec.clone());
+            return ok_json(json!({
+                "joinRequest": jr_rec["view"],
+                "coordinates": next_coords,
+                "entry": entry,
+                "recovery": recovery_view,
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.withdrawJoinRequest") {
+            let b = &body_json["signedRequest"]["body"];
+            let jr_id = b["joinRequestId"].as_str().unwrap().to_string();
+            let Some(mut jr_rec) = g.join_requests.get(&jr_id).cloned() else {
+                return xrpc_error(400, "JoinRequestNotFound", "JoinRequestNotFound");
+            };
+            jr_rec["view"]["status"] = json!("withdrawn");
+            jr_rec["view"]["resolvedAt"] = b["signedAt"].clone();
+            g.join_requests.insert(jr_id, jr_rec.clone());
+            let v = &jr_rec["view"];
+            return ok_json(json!({
+                "joinRequest": {
+                    "joinRequestId": v["joinRequestId"],
+                    "conversationId": v["conversationId"],
+                    "sequencerDid": jr_rec["sequencerDid"],
+                    "inviteLinkId": v["inviteLinkId"],
+                    "status": v["status"],
+                    "requestedAt": v["requestedAt"],
+                    "resolvedAt": v["resolvedAt"],
+                }
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.listJoinRequests") {
+            let cid = q.get("conversationId").cloned().unwrap_or_default();
+            let reqs: Vec<Value> = g
+                .join_requests
+                .values()
+                .filter(|r| {
+                    r["view"]["conversationId"].as_str() == Some(cid.as_str())
+                        && r["view"]["status"].as_str() == Some("pending")
+                })
+                .map(|r| r["view"].clone())
+                .collect();
+            return ok_json(json!({ "requests": reqs }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.listOwnJoinRequests") {
+            let include_resolved = q.get("includeResolved").map(String::as_str) == Some("true");
+            let reqs: Vec<Value> = g
+                .join_requests
+                .values()
+                .filter(|r| r["view"]["requesterDid"].as_str() == Some(account))
+                .filter(|r| include_resolved || r["view"]["status"].as_str() == Some("pending"))
+                .map(|r| {
+                    let v = &r["view"];
+                    let mut own = json!({
+                        "joinRequestId": v["joinRequestId"],
+                        "conversationId": v["conversationId"],
+                        "sequencerDid": r["sequencerDid"],
+                        "inviteLinkId": v["inviteLinkId"],
+                        "status": v["status"],
+                        "requestedAt": v["requestedAt"],
+                    });
+                    if let Some(res) = v.get("resolvedAt") {
+                        own["resolvedAt"] = res.clone();
+                    }
+                    own
+                })
+                .collect();
+            return ok_json(json!({ "requests": reqs }));
         }
 
         ok_json(json!({}))
@@ -8805,6 +9278,15 @@ fn control_sequencer_receipt_for(
     )
     .expect("control timestamp")
     .timestamp_millis();
+    let commitment = if body_type == "blue.catbird.chat.defs#inviteLinkRedemptionBody" {
+        catbird_mls::client::invite_link::compute_invite_redeem_commitment_from_coordinate(
+            &request_digest,
+            coordinate,
+        )
+        .expect("invite redeem commitment")
+    } else {
+        request_digest
+    };
     let payload = SequencerReceiptPayload {
         sequencer_did: sequencer_did.to_owned(),
         conversation_id: conversation_id.to_string(),
@@ -8812,7 +9294,7 @@ fn control_sequencer_receipt_for(
         epoch,
         sender_device_did_url: format!("{actor_did}#{actor_device_id}"),
         entry_id: entry_id.to_string(),
-        archive_commitment: request_digest,
+        archive_commitment: commitment,
         seq,
         issued_at_ms,
     };
@@ -15577,7 +16059,10 @@ fn mark_conversation_read_recounts_unread_above_read_point() {
     }
     bob.sync().expect("bob receives two messages");
     let before = unread(&bob, &cid);
-    assert!(before >= 2, "received messages count as unread, got {before}");
+    assert!(
+        before >= 2,
+        "received messages count as unread, got {before}"
+    );
 
     let read_through = max_peer_seq(&bob, &cid);
     assert_eq!(bob.mark_conversation_read(&cid, read_through).unwrap(), 0);
@@ -15585,14 +16070,19 @@ fn mark_conversation_read_recounts_unread_above_read_point() {
 
     alice.send_message(&cid, &new_id(), "three").unwrap();
     bob.sync().expect("bob receives a later message");
-    assert_eq!(unread(&bob, &cid), 1, "a message after the read point is unread");
+    assert_eq!(
+        unread(&bob, &cid),
+        1,
+        "a message after the read point is unread"
+    );
     assert_eq!(
         bob.mark_conversation_read(&cid, read_through).unwrap(),
         1,
         "reading only through the earlier point leaves the newer message unread"
     );
     assert_eq!(
-        bob.mark_conversation_read(&cid, max_peer_seq(&bob, &cid)).unwrap(),
+        bob.mark_conversation_read(&cid, max_peer_seq(&bob, &cid))
+            .unwrap(),
         0
     );
 

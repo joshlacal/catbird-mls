@@ -38,6 +38,10 @@ macro_rules! with_entry {
             ConversationEntry::ZeroLeafLeaveEntry($entry) => $body,
             ConversationEntry::LeaveCancellationEntry($entry) => $body,
             ConversationEntry::LeaveCommitFulfillmentEntry($entry) => $body,
+            ConversationEntry::InviteLinkCreatedEntry($entry) => $body,
+            ConversationEntry::InviteLinkRevokedEntry($entry) => $body,
+            ConversationEntry::InviteLinkRedemptionEntry($entry) => $body,
+            ConversationEntry::JoinRequestApprovedEntry($entry) => $body,
         }
     };
 }
@@ -83,10 +87,20 @@ pub const LEAVE_CANCELLATION_ENTRY_KIND: &str = "blue.catbird.chat.defs#leaveCan
 /// `#leaveCommitFulfillmentEntry`, signed by `#signedLeaveCommitFulfillment`.
 pub const LEAVE_COMMIT_FULFILLMENT_ENTRY_KIND: &str =
     "blue.catbird.chat.defs#leaveCommitFulfillmentEntry";
+/// `#inviteLinkCreatedEntry`, signed by `#signedInviteLinkCreate`.
+pub const INVITE_LINK_CREATED_ENTRY_KIND: &str = "blue.catbird.chat.defs#inviteLinkCreatedEntry";
+/// `#inviteLinkRevokedEntry`, signed by `#signedInviteLinkRevoke`.
+pub const INVITE_LINK_REVOKED_ENTRY_KIND: &str = "blue.catbird.chat.defs#inviteLinkRevokedEntry";
+/// `#inviteLinkRedemptionEntry`, signed by `#signedInviteLinkRedemption`. Carries `{next, recovery}`.
+pub const INVITE_LINK_REDEMPTION_ENTRY_KIND: &str =
+    "blue.catbird.chat.defs#inviteLinkRedemptionEntry";
+/// `#joinRequestApprovedEntry`, signed by `#signedJoinRequestApprove`. Carries optional `{recovery}`.
+pub const JOIN_REQUEST_APPROVED_ENTRY_KIND: &str =
+    "blue.catbird.chat.defs#joinRequestApprovedEntry";
 
 /// Every arm of the closed `#conversationEntry` union: the application entry
-/// plus the thirteen control kinds.
-pub const ENTRY_KINDS: [&str; 14] = [
+/// plus the seventeen control kinds.
+pub const ENTRY_KINDS: [&str; 18] = [
     APPLICATION_ENTRY_KIND,
     COMMIT_ENTRY_KIND,
     POLICY_ENTRY_KIND,
@@ -101,16 +115,23 @@ pub const ENTRY_KINDS: [&str; 14] = [
     ZERO_LEAF_LEAVE_ENTRY_KIND,
     LEAVE_CANCELLATION_ENTRY_KIND,
     LEAVE_COMMIT_FULFILLMENT_ENTRY_KIND,
+    INVITE_LINK_CREATED_ENTRY_KIND,
+    INVITE_LINK_REVOKED_ENTRY_KIND,
+    INVITE_LINK_REDEMPTION_ENTRY_KIND,
+    JOIN_REQUEST_APPROVED_ENTRY_KIND,
 ];
 
-/// The two control arms whose mandatory `serverFields` is not `{}`.
+/// The control arms whose `serverFields` may be non-empty.
 ///
-/// Acceptance carries `{recovery}` and close carries `{tombstone}`; every other
-/// control arm carries exactly `{}`. The fingerprint projection depends on this
-/// pairing, so it is declared rather than rediscovered at each call site.
-pub const ENTRY_KINDS_WITH_SERVER_FIELDS: [&str; 2] = [
+/// Acceptance carries `{recovery}`, close carries `{tombstone}`, invite-link
+/// redemption carries `{next, recovery}`, and join-request approval carries
+/// `{recovery}` when recovery is present (or `{}` when absent); every other
+/// control arm carries exactly `{}`.
+pub const ENTRY_KINDS_WITH_SERVER_FIELDS: [&str; 4] = [
     PARTICIPANT_ACCEPTANCE_ENTRY_KIND,
     CONVERSATION_CLOSE_ENTRY_KIND,
+    INVITE_LINK_REDEMPTION_ENTRY_KIND,
+    JOIN_REQUEST_APPROVED_ENTRY_KIND,
 ];
 
 /// Reads the kind of a wire entry.
@@ -147,6 +168,10 @@ impl WireEntry for ConversationEntry {
             Self::ZeroLeafLeaveEntry(_) => ZERO_LEAF_LEAVE_ENTRY_KIND,
             Self::LeaveCancellationEntry(_) => LEAVE_CANCELLATION_ENTRY_KIND,
             Self::LeaveCommitFulfillmentEntry(_) => LEAVE_COMMIT_FULFILLMENT_ENTRY_KIND,
+            Self::InviteLinkCreatedEntry(_) => INVITE_LINK_CREATED_ENTRY_KIND,
+            Self::InviteLinkRevokedEntry(_) => INVITE_LINK_REVOKED_ENTRY_KIND,
+            Self::InviteLinkRedemptionEntry(_) => INVITE_LINK_REDEMPTION_ENTRY_KIND,
+            Self::JoinRequestApprovedEntry(_) => JOIN_REQUEST_APPROVED_ENTRY_KIND,
         }
     }
 }
@@ -181,6 +206,10 @@ impl AppendLogEntry for ConversationEntry {
             Self::ZeroLeafLeaveEntry(entry) => entry.conversation_id.as_ref(),
             Self::LeaveCancellationEntry(entry) => entry.conversation_id.as_ref(),
             Self::LeaveCommitFulfillmentEntry(entry) => entry.conversation_id.as_ref(),
+            Self::InviteLinkCreatedEntry(entry) => entry.conversation_id.as_ref(),
+            Self::InviteLinkRevokedEntry(entry) => entry.conversation_id.as_ref(),
+            Self::InviteLinkRedemptionEntry(entry) => entry.conversation_id.as_ref(),
+            Self::JoinRequestApprovedEntry(entry) => entry.conversation_id.as_ref(),
         }
     }
 }
@@ -191,12 +220,12 @@ mod tests {
 
     #[test]
     fn the_union_has_the_application_arm_plus_thirteen_control_kinds() {
-        assert_eq!(ENTRY_KINDS.len(), 14);
+        assert_eq!(ENTRY_KINDS.len(), 18);
         let control_kinds = ENTRY_KINDS
             .iter()
             .filter(|kind| **kind != APPLICATION_ENTRY_KIND)
             .count();
-        assert_eq!(control_kinds, 13);
+        assert_eq!(control_kinds, 17);
     }
 
     #[test]
@@ -228,7 +257,7 @@ mod tests {
     #[test]
     fn only_acceptance_and_close_carry_server_fields() {
         // Every other control arm's mandatory serverFields is exactly `{}`.
-        assert_eq!(ENTRY_KINDS_WITH_SERVER_FIELDS.len(), 2);
+        assert_eq!(ENTRY_KINDS_WITH_SERVER_FIELDS.len(), 4);
         for kind in ENTRY_KINDS_WITH_SERVER_FIELDS {
             assert!(
                 ENTRY_KINDS.contains(&kind),

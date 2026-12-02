@@ -233,6 +233,36 @@ signed_mutation_kinds!(
         "welcomeRejectionBody",
         "CATBIRD-CHAT-WELCOME-REJECT\0"
     ),
+    (
+        InviteLinkCreate,
+        "inviteLinkCreateBody",
+        "CATBIRD-CHAT-INVITE-LINK-CREATE\0"
+    ),
+    (
+        InviteLinkRevoke,
+        "inviteLinkRevokeBody",
+        "CATBIRD-CHAT-INVITE-LINK-REVOKE\0"
+    ),
+    (
+        InviteLinkRedemption,
+        "inviteLinkRedemptionBody",
+        "CATBIRD-CHAT-INVITE-LINK-REDEEM\0"
+    ),
+    (
+        JoinRequestApprove,
+        "joinRequestApproveBody",
+        "CATBIRD-CHAT-JOIN-REQUEST-APPROVE\0"
+    ),
+    (
+        JoinRequestReject,
+        "joinRequestRejectBody",
+        "CATBIRD-CHAT-JOIN-REQUEST-REJECT\0"
+    ),
+    (
+        JoinRequestWithdraw,
+        "joinRequestWithdrawBody",
+        "CATBIRD-CHAT-JOIN-REQUEST-WITHDRAW\0"
+    ),
 );
 
 /// Why a transcript could not be built.

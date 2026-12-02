@@ -6240,6 +6240,90 @@ impl CatbirdMlsClient {
         })
     }
 
+    pub(crate) fn put_owner_mailbox_invite_link_secret(
+        &self,
+        record: &super::invite_link::AdminInviteLinkSecretRecord,
+    ) -> Result<(), MLSError> {
+        let now = labyrinth::records::datetime_from_ms(self.hooks.now_ms().max(0) as u64);
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            session
+                .put_invite_link_secret(record, &now)
+                .await
+                .map_err(native_archive_error)
+        })
+    }
+
+    pub(crate) fn get_owner_mailbox_invite_link_secret(
+        &self,
+        invite_link_id: &str,
+    ) -> Result<Option<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            session
+                .get_invite_link_secret(invite_link_id)
+                .await
+                .map_err(native_archive_error)
+        })
+    }
+
+    pub(crate) fn list_owner_mailbox_invite_link_secrets(
+        &self,
+    ) -> Result<Vec<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            session
+                .list_invite_link_secrets()
+                .await
+                .map_err(native_archive_error)
+        })
+    }
+
+    pub(crate) fn delete_owner_mailbox_invite_link_secret(
+        &self,
+        invite_link_id: &str,
+    ) -> Result<(), MLSError> {
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            session
+                .delete_invite_link_secret(invite_link_id)
+                .await
+                .map_err(native_archive_error)
+        })
+    }
+
     /// Fail-closed full account deletion (`D-3`): persists retry state, publishes a self-signed
     /// `blue.catbird.chat.deviceRevocation/{own_device_id}` record on PDS (aborting before DS call
     /// if a sibling device already revoked this device), fetches and locally verifies CARv1 proofs

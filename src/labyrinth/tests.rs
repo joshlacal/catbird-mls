@@ -1470,3 +1470,125 @@ async fn enable_reports_a_refused_mailbox_space_creation_and_writes_nothing() {
         refusing.early_calls.lock().unwrap()
     );
 }
+
+#[tokio::test]
+async fn owner_mailbox_invite_link_secret_roundtrip_and_delete() {
+    let did = "did:plc:invitelinkowner0000000000000";
+    let (mut deps, rpc) = mailbox_space_deps(did, 64);
+    deps.space = Some(rpc.clone());
+
+    let mut session = deps.enable().await.expect("enable mailbox session");
+    let link_id_1 = "11111111-1111-4111-8111-111111111111";
+    let link_id_2 = "22222222-2222-4222-8222-222222222222";
+    let cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let sequencer = "did:web:chat.catbird.blue";
+    let secret_1 = [0x42u8; 32];
+    let secret_2 = [0x99u8; 32];
+
+    let rec_1 = crate::client::invite_link::AdminInviteLinkSecretRecord::new(
+        link_id_1.to_owned(),
+        cid.to_owned(),
+        sequencer.to_owned(),
+        &secret_1,
+        "2026-12-02T00:00:00.000Z".to_owned(),
+    )
+    .expect("construct secret record 1");
+    let rec_2 = crate::client::invite_link::AdminInviteLinkSecretRecord::new(
+        link_id_2.to_owned(),
+        cid.to_owned(),
+        sequencer.to_owned(),
+        &secret_2,
+        "2026-12-02T00:01:00.000Z".to_owned(),
+    )
+    .expect("construct secret record 2");
+
+    session
+        .put_invite_link_secret(&rec_1, "2026-12-02T00:00:00.000Z")
+        .await
+        .expect("put inviteLinkSecret 1");
+    session
+        .put_invite_link_secret(&rec_2, "2026-12-02T00:01:00.000Z")
+        .await
+        .expect("put inviteLinkSecret 2");
+
+    let fetched = session
+        .get_invite_link_secret(link_id_1)
+        .await
+        .expect("get inviteLinkSecret 1")
+        .expect("record 1 present");
+    assert_eq!(fetched.invite_link_id, link_id_1);
+    assert_eq!(fetched.conversation_id, cid);
+    assert_eq!(fetched.sequencer_did, sequencer);
+    assert_eq!(*fetched.invite_secret_bytes().unwrap(), secret_1);
+    assert_eq!(fetched.invite_url().unwrap(), rec_1.invite_url().unwrap());
+
+    let listed = session
+        .list_invite_link_secrets()
+        .await
+        .expect("list inviteLinkSecrets");
+    assert_eq!(listed.len(), 2);
+
+    // Tampering with rkey/AAD binding must fail closed: putting rec_1's envelope under another
+    // rkey cannot decrypt because rkey is authenticated in DNDK-GCM AAD.
+    let space_uri = labyrinth::store::space::SpaceRef::mailbox(did).to_string();
+    let raw_bytes = rpc
+        .inner
+        .query(
+            "com.atproto.space.getRecord",
+            &[
+                ("space", space_uri.clone()),
+                ("repo", did.to_owned()),
+                (
+                    "collection",
+                    "blue.catbird.labyrinth.inviteLinkSecret".to_owned(),
+                ),
+                ("rkey", link_id_1.to_owned()),
+            ],
+        )
+        .await
+        .expect("fetch raw encrypted envelope");
+    let raw_json: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap();
+    let envelope = raw_json.get("value").unwrap_or(&raw_json);
+    let swapped_rkey = "33333333-3333-4333-8333-333333333333";
+    // Updating an existing inviteLinkSecret rkey succeeds via applyWrites#update fallback.
+    session
+        .put_invite_link_secret(&rec_1, "2026-12-02T00:02:00.000Z")
+        .await
+        .expect("upsert inviteLinkSecret 1");
+
+    let put_swapped = serde_json::to_vec(&serde_json::json!({
+        "space": space_uri,
+        "repo": did,
+        "validate": false,
+        "writes": [{
+            "$type": "com.atproto.space.applyWrites#create",
+            "collection": "blue.catbird.labyrinth.inviteLinkSecret",
+            "rkey": swapped_rkey,
+            "value": envelope,
+        }],
+    }))
+    .unwrap();
+    rpc.inner
+        .procedure("com.atproto.space.applyWrites", &put_swapped)
+        .await
+        .unwrap();
+    assert!(
+        session.get_invite_link_secret(swapped_rkey).await.is_err(),
+        "swapped rkey must fail DNDK-GCM AAD verification"
+    );
+
+    // Delete is idempotent and removes the record.
+    session
+        .delete_invite_link_secret(link_id_1)
+        .await
+        .expect("delete inviteLinkSecret 1");
+    session
+        .delete_invite_link_secret(link_id_1)
+        .await
+        .expect("idempotent second delete");
+    assert!(session
+        .get_invite_link_secret(link_id_1)
+        .await
+        .expect("get deleted record")
+        .is_none());
+}

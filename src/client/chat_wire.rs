@@ -597,6 +597,12 @@ fn signed_wrapper_name(kind: SignedMutationKind) -> Option<&'static str> {
         K::LeaveCommitFulfillment => "signedLeaveCommitFulfillment",
         K::DeviceApproval => "signedDeviceApproval",
         K::DeviceRevocation => "signedDeviceRevocation",
+        K::InviteLinkCreate => "signedInviteLinkCreate",
+        K::InviteLinkRevoke => "signedInviteLinkRevoke",
+        K::InviteLinkRedemption => "signedInviteLinkRedemption",
+        K::JoinRequestApprove => "signedJoinRequestApprove",
+        K::JoinRequestReject => "signedJoinRequestReject",
+        K::JoinRequestWithdraw => "signedJoinRequestWithdraw",
         _ => return None,
     })
 }
@@ -620,6 +626,10 @@ pub fn entry_kind_of(kind: SignedMutationKind) -> Option<&'static str> {
         K::ZeroLeafLeave => w::ZERO_LEAF_LEAVE_ENTRY_KIND,
         K::LeaveCancellation => w::LEAVE_CANCELLATION_ENTRY_KIND,
         K::LeaveCommitFulfillment => w::LEAVE_COMMIT_FULFILLMENT_ENTRY_KIND,
+        K::InviteLinkCreate => w::INVITE_LINK_CREATED_ENTRY_KIND,
+        K::InviteLinkRevoke => w::INVITE_LINK_REVOKED_ENTRY_KIND,
+        K::InviteLinkRedemption => w::INVITE_LINK_REDEMPTION_ENTRY_KIND,
+        K::JoinRequestApprove => w::JOIN_REQUEST_APPROVED_ENTRY_KIND,
         _ => return None,
     })
 }
@@ -870,6 +880,24 @@ pub fn recovery_request_entitled(
     }
 }
 
+/// Convert a [`crate::client::invite_link::VerifiedJoinAddAuthorization`] into the canonical
+/// JSON authorization shape consumed by [`authorized_recovery_reservation`],
+/// [`require_recovery_key_package`], and [`recovery_leaf_changes`].
+pub fn join_add_authorization(
+    auth: &crate::client::invite_link::VerifiedJoinAddAuthorization,
+) -> Value {
+    json!({
+        "recoveryRequestId": auth.recovery_request_id,
+        "requesterDid": auth.requester_did,
+        "requesterDeviceId": auth.requester_device_id,
+        "keyId": auth.key_id,
+        "authGeneration": auth.auth_generation,
+        "recoveryKind": "joinAdd",
+        "boundGeneration": auth.bound_generation,
+        "keyPackageRef": { "$bytes": STANDARD.encode(auth.key_package_ref) },
+    })
+}
+
 /// The `leafChanges` of the fulfillment of `authorization` with the reserved KeyPackage
 /// `key_package_ref`: its `addLeafByRecovery`, preceded for a `replace` by the `removeLeaf` of
 /// the same device (`removeLeaf` ranks before `addLeafByRecovery` for one device).
@@ -955,32 +983,58 @@ pub fn own_leaf_recovery_record(
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
         .map(|at| at.timestamp_millis())
         .ok_or_else(refused)?;
+    let recovery_kind = view["recoveryKind"].as_str().unwrap_or("add");
+    let bound_generation = view
+        .get("boundGeneration")
+        .and_then(Value::as_i64)
+        .or_else(|| bound["generation"].as_i64())
+        .ok_or_else(refused)?;
     Ok(json!({
         "recoveryRequestId": view["recoveryRequestId"],
+        "recoveryKind": recovery_kind,
         "boundCoordinate": bound,
+        "boundGeneration": bound_generation,
         "expiresAtMs": expires_at_ms,
     }))
 }
 
 /// Whether the recorded own request `record` is still open at `current` (`cid`'s coordinate as
-/// mls-ds now presents it) at `now_ms`: bound to exactly that coordinate and unexpired. Every
-/// coordinate-changing transition supersedes an open request (`CHAT_PROTOCOL` §5), so any other
-/// record is renewed with a request bound to `current`.
+/// mls-ds now presents it) at `now_ms`:
+/// - For `add` / `replace`: bound to the exact coordinate and unexpired (every coordinate-changing
+///   transition supersedes it per `CHAT_PROTOCOL` §5).
+/// - For `joinAdd`: bound to `(cid, generation)` and unexpired (immune to sibling
+///   `stateVersion`/`epoch` steps within the same generation per `Spec §5.5`).
 pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms: i64) -> bool {
-    canonicalize_wire_coordinate(current, Some(cid))
-        .is_ok_and(|current| record["boundCoordinate"] == current)
-        && record["expiresAtMs"]
-            .as_i64()
-            .is_some_and(|expires| now_ms < expires)
+    let unexpired = record["expiresAtMs"]
+        .as_i64()
+        .is_some_and(|expires| now_ms < expires);
+    if !unexpired {
+        return false;
+    }
+    let Ok(current) = canonicalize_wire_coordinate(current, Some(cid)) else {
+        return false;
+    };
+    if record["recoveryKind"].as_str() == Some("joinAdd") {
+        let bound_gen = record
+            .get("boundGeneration")
+            .and_then(Value::as_i64)
+            .or_else(|| record["boundCoordinate"]["generation"].as_i64());
+        return bound_gen.is_some() && bound_gen == current["generation"].as_i64();
+    }
+    record["boundCoordinate"] == current
 }
 
 /// The recovery `authorization` permits, as mls-ds presents it in `request` (a
 /// `leafRecoveryView`): the open recovery of exactly the authorized request and kind, by exactly
-/// its device, key ID and auth generation, in `cid`, with the request, its reservation and
-/// mls-ds's `state` coordinate all bound to `coordinate` — the conversation's current coordinate
-/// as this device verified it, which must still be the authorization's. Returns the
-/// reservation's KeyPackage bytes and reference, which [`require_recovery_key_package`] binds to
-/// the requester device.
+/// its device, key ID and auth generation, in `cid`, with `state` matching `coordinate` (this
+/// device's verified current coordinate) and:
+/// - For `add` / `replace`: `authorization`, `request`, and `reservation` all bound to exact
+///   `coordinate`.
+/// - For `joinAdd`: `authorization`, `request`, and `reservation` bound to `(cid, generation)`
+///   matching `coordinate.generation` (immune to sibling `stateVersion`/`epoch` steps in the same
+///   generation), AND `reservation.keyPackageRef` matching the signed `authorization.keyPackageRef`.
+/// Returns the reservation's KeyPackage bytes and reference, which [`require_recovery_key_package`]
+/// binds to the requester device.
 pub fn authorized_recovery_reservation(
     authorization: &Value,
     request: &Value,
@@ -995,16 +1049,62 @@ pub fn authorized_recovery_reservation(
         bound["conversationId"] == cid
             && canonicalize_wire_coordinate(bound, None).is_ok_and(|bound| bound == current)
     };
-    if ![
-        &authorization["boundCoordinate"],
-        &request["boundCoordinate"],
-        &reservation["boundCoordinate"],
-        state,
-    ]
-    .into_iter()
-    .all(bound_to_current)
-    {
+    if !bound_to_current(state) {
         return Err(refused("not bound to the current coordinate"));
+    }
+    let kind = authorization["recoveryKind"].as_str();
+    match kind {
+        Some("add" | "replace") => {
+            if ![
+                &authorization["boundCoordinate"],
+                &request["boundCoordinate"],
+                &reservation["boundCoordinate"],
+            ]
+            .into_iter()
+            .all(bound_to_current)
+            {
+                return Err(refused("not bound to the current coordinate"));
+            }
+        }
+        Some("joinAdd") => {
+            let current_gen = current["generation"]
+                .as_i64()
+                .ok_or_else(|| refused("current coordinate missing generation"))?;
+            let auth_gen = authorization
+                .get("boundGeneration")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| refused("joinAdd authorization missing boundGeneration"))?;
+            if auth_gen != current_gen {
+                return Err(refused("joinAdd not bound to current generation"));
+            }
+            let req_bound_coord =
+                canonicalize_wire_coordinate(&request["boundCoordinate"], Some(cid))?;
+            if req_bound_coord["generation"].as_i64() != Some(current_gen) {
+                return Err(refused(
+                    "joinAdd request boundCoordinate generation mismatch",
+                ));
+            }
+            if let Some(req_bound_gen) = request.get("boundGeneration").and_then(Value::as_i64) {
+                if req_bound_gen != current_gen {
+                    return Err(refused("joinAdd request boundGeneration mismatch"));
+                }
+            }
+            let res_bound_coord =
+                canonicalize_wire_coordinate(&reservation["boundCoordinate"], Some(cid))?;
+            if res_bound_coord["generation"].as_i64() != Some(current_gen) {
+                return Err(refused(
+                    "joinAdd reservation boundCoordinate generation mismatch",
+                ));
+            }
+            let expected_kp_ref = json_bytes(&authorization["keyPackageRef"])?;
+            let actual_kp_ref = json_bytes(&reservation["keyPackageRef"])?;
+            if expected_kp_ref != actual_kp_ref {
+                return Err(refused(
+                    "joinAdd reservation keyPackageRef does not match signed proof",
+                ));
+            }
+        }
+        _ => return Err(refused("not the authorized request")),
     }
     let id = &authorization["recoveryRequestId"];
     let did = &authorization["requesterDid"];
@@ -1018,10 +1118,6 @@ pub fn authorized_recovery_reservation(
                 || view["requesterDid"] != *did
                 || view["requesterDeviceId"] != *device
         })
-        || !matches!(
-            authorization["recoveryKind"].as_str(),
-            Some("add" | "replace")
-        )
         || request["recoveryKind"] != authorization["recoveryKind"]
         || request["status"] != "open"
         || reservation["requesterKeyId"] != authorization["keyId"]
@@ -1115,6 +1211,22 @@ pub fn roster_from_participants(participants: &Value) -> Result<Value, MLSError>
 /// `changeParticipantRole`; an acceptance activates its actor; a zero-leaf leave removes its
 /// actor. A reset replaces the roster with its manifest's ([`roster_from_participants`]); every
 /// other kind leaves it as it is.
+/// Admit or upgrade `did` to an active participant inside a mutable verified roster map,
+/// preserving an existing role if already present or assigning `"member"` otherwise.
+pub fn apply_active_member_admission(roster: &mut serde_json::Map<String, Value>, did: &str) {
+    if let Some(row) = roster.get_mut(did) {
+        row["status"] = json!("active");
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("invitationProvenance");
+        }
+    } else {
+        roster.insert(
+            did.to_owned(),
+            json!({ "role": "member", "status": "active" }),
+        );
+    }
+}
+
 pub fn apply_roster_effects(roster: &mut Value, kind: SignedMutationKind, body: &Value) {
     use SignedMutationKind as K;
     let Some(roster) = roster.as_object_mut() else {
@@ -1138,6 +1250,12 @@ pub fn apply_roster_effects(roster: &mut Value, kind: SignedMutationKind, body: 
         K::ZeroLeafLeave => {
             if let Some(did) = body["actorDid"].as_str() {
                 roster.remove(did);
+            }
+            return;
+        }
+        K::InviteLinkRedemption => {
+            if let Some(did) = body["actorDid"].as_str() {
+                apply_active_member_admission(roster, did);
             }
             return;
         }
@@ -1227,8 +1345,9 @@ pub fn require_active_admin(roster: Option<&Value>, did: &str, cid: &str) -> Res
 pub const ROSTER_ATTESTATION_EXTENSION_TYPE: u16 = 0xff01;
 
 /// The state a fulfiller puts in the GroupInfo of its recovery Welcome: `cid`, joined
-/// `generation`, its effective history-backup policy, and its verified roster when one is
-/// available. The GroupInfo is signed by the fulfiller's leaf and encrypted to the joiner.
+/// `generation`, its effective history-backup policy, its verified roster when available, and
+/// optionally its verified `activeInviteLinks` snapshot (`Spec §5.5`, `O8` late-joiner guard).
+/// The GroupInfo is signed by the fulfiller's leaf and encrypted to the joiner.
 ///
 /// Policy is present even when the fulfiller has no verified roster. This lets a replacement
 /// device inherit an authenticated opt-out without rewriting the prior metadata snapshot during
@@ -1239,6 +1358,18 @@ pub fn recovery_attestation_extension(
     roster: Option<&Value>,
     history_backup: bool,
 ) -> Result<Extension, MLSError> {
+    recovery_attestation_extension_with_invite_links(cid, generation, roster, history_backup, None)
+}
+
+/// Extended `0xff01` GroupInfo attestation including the fulfiller's verified `activeInviteLinks`
+/// snapshot as of `openingSeq` (≤10 entries, canonical order, hashed post-creation removals).
+pub fn recovery_attestation_extension_with_invite_links(
+    cid: &str,
+    generation: i64,
+    roster: Option<&Value>,
+    history_backup: bool,
+    active_invite_links: Option<&[crate::client::invite_link::VerifiedActiveInviteLink]>,
+) -> Result<Extension, MLSError> {
     let mut attestation = json!({
         "conversationId": cid,
         "generation": generation,
@@ -1247,10 +1378,51 @@ pub fn recovery_attestation_extension(
     if let Some(roster) = roster {
         attestation["roster"] = roster.clone();
     }
+    if let Some(links) = active_invite_links {
+        crate::client::invite_link::validate_active_invite_links(links)?;
+        let mut sorted = links.to_vec();
+        sorted.sort_by(|a, b| a.invite_link_id.cmp(&b.invite_link_id));
+        let encoded: Vec<Value> = sorted
+            .iter()
+            .map(crate::client::invite_link::VerifiedActiveInviteLink::to_attestation_json)
+            .collect::<Result<Vec<_>, _>>()?;
+        attestation["activeInviteLinks"] = Value::Array(encoded);
+    }
     Ok(Extension::Unknown(
         ROSTER_ATTESTATION_EXTENSION_TYPE,
         UnknownExtension(serde_json::to_vec(&attestation)?),
     ))
+}
+
+/// Verified `activeInviteLinks` snapshot carried in a recovery Welcome's `0xff01` attestation
+/// (`Spec §5.5`, `O8`). Returns `Ok(None)` when an older Welcome omitted the field (callers treat
+/// absence as an empty baseline, failing closed against any pre-join link). Fails closed on any
+/// malformed entry, duplicate `inviteLinkId`, or >10 links.
+pub fn attested_active_invite_links(
+    attestation: &[u8],
+    cid: &str,
+    generation: i64,
+) -> Result<Option<Vec<crate::client::invite_link::VerifiedActiveInviteLink>>, MLSError> {
+    let attestation = recovery_attestation_value(attestation, cid, generation)?;
+    let Some(raw_links) = attestation.get("activeInviteLinks") else {
+        return Ok(None);
+    };
+    let arr = raw_links.as_array().ok_or_else(|| {
+        MLSError::Cryptography("recovery attestation: activeInviteLinks must be an array".into())
+    })?;
+    if arr.len() > crate::client::invite_link::MAX_ACTIVE_INVITE_LINKS {
+        return Err(MLSError::Cryptography(
+            "recovery attestation: activeInviteLinks exceeds cap of 10".into(),
+        ));
+    }
+    let mut parsed = Vec::with_capacity(arr.len());
+    for item in arr {
+        parsed.push(
+            crate::client::invite_link::VerifiedActiveInviteLink::from_attestation_json(item)?,
+        );
+    }
+    crate::client::invite_link::validate_active_invite_links(&parsed)?;
+    Ok(Some(parsed))
 }
 
 fn recovery_attestation_value(
@@ -3077,6 +3249,33 @@ pub fn try_decrypt_group_metadata_snapshot<P: OpenMlsProvider>(
     )
     .ok()?;
     Some((snap_epoch as i64, metadata_version as i64, meta))
+}
+
+/// Sign a canonical `blue.catbird.chat.*` body into a strict 2-field `signedRequest` JSON object
+/// for endpoints with sibling fields (`createInviteLink.encryptedPreview`, `redeemInviteLink.keyPackage`).
+pub fn sign_clean_chat_wrapper(
+    actor_did: &str,
+    device_id: &str,
+    auth_generation: Option<i64>,
+    operation: CanonicalOperation,
+    body_value: &Value,
+    signer: &SignatureKeyPair,
+) -> Result<Value, MLSError> {
+    let binding = CleanChatSigningContext {
+        actor_did: actor_did.to_string(),
+        device_id: device_id.to_string(),
+        auth_generation,
+    };
+    let raw_body = serde_json::to_vec(body_value)
+        .map_err(|e| MLSError::Internal(format!("serialize signed body JSON: {e}")))?;
+    crate::orchestrator::canonical_transport::sign_clean_chat_wrapper_with_signer(
+        &binding, operation, raw_body, signer,
+    )
+    .map_err(|e| {
+        MLSError::Cryptography(format!(
+            "sign_clean_chat_wrapper_with_signer({operation:?}): {e}"
+        ))
+    })
 }
 
 /// Sign a canonical `blue.catbird.chat.*` request body using `prepare_signed_request_with_signer`.

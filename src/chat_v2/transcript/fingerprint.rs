@@ -56,10 +56,10 @@ pub const APPLICATION_FINGERPRINT_DOMAIN: &[u8] = b"CATBIRD-CHAT-APPLICATION-ENT
 /// The control entry fingerprint domain, including its trailing NUL.
 pub const CONTROL_FINGERPRINT_DOMAIN: &[u8] = b"CATBIRD-CHAT-CONTROL-ENTRY-FINGERPRINT\0";
 
-/// Every control entry kind, with its type ID and server-authored field.
+/// Every control entry kind, with its type ID and server-authored fields.
 macro_rules! control_entry_kinds {
-    ($(($variant:ident, $entry:literal, $server_field:expr)),+ $(,)?) => {
-        /// One of the thirteen control entry kinds.
+    ($(($variant:ident, $entry:literal, $server_field:expr, $allowed_fields:expr, $allows_empty:expr)),+ $(,)?) => {
+        /// One of the seventeen control entry kinds.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum ControlEntryKind { $($variant),+ }
 
@@ -74,10 +74,20 @@ macro_rules! control_entry_kinds {
 
             /// The single server-authored field this kind carries, if any.
             ///
-            /// `None` means `serverFields` must be an **empty map** — not
-            /// absent, and not populated.
+            /// `None` means either no server-authored fields or a multi-field
+            /// kind (check [`Self::allowed_server_fields`]).
             pub const fn server_field(self) -> Option<&'static str> {
                 match self { $(Self::$variant => $server_field),+ }
+            }
+
+            /// All server-authored fields permitted on this control kind.
+            pub const fn allowed_server_fields(self) -> &'static [&'static str] {
+                match self { $(Self::$variant => $allowed_fields),+ }
+            }
+
+            /// Whether `serverFields: {}` is permitted for this control kind.
+            pub const fn allows_empty_server_fields(self) -> bool {
+                match self { $(Self::$variant => $allows_empty),+ }
             }
 
             /// Resolves a type ID to its kind, failing closed on anything else.
@@ -92,31 +102,59 @@ macro_rules! control_entry_kinds {
 }
 
 control_entry_kinds!(
-    (Commit, "commitEntry", None),
-    (Policy, "policyEntry", None),
-    (Metadata, "metadataEntry", None),
-    (Creation, "creationEntry", None),
+    (Commit, "commitEntry", None, &[], true),
+    (Policy, "policyEntry", None, &[], true),
+    (Metadata, "metadataEntry", None, &[], true),
+    (Creation, "creationEntry", None, &[], true),
     (
         ParticipantAcceptance,
         "participantAcceptanceEntry",
-        Some("recovery")
+        Some("recovery"),
+        &["recovery"],
+        false
     ),
     (
         ConversationClose,
         "conversationCloseEntry",
-        Some("tombstone")
+        Some("tombstone"),
+        &["tombstone"],
+        false
     ),
-    (ResetRequest, "resetRequestEntry", None),
-    (ResetActivation, "resetActivationEntry", None),
+    (ResetRequest, "resetRequestEntry", None, &[], true),
+    (ResetActivation, "resetActivationEntry", None, &[], true),
     (
         LeafRecoveryFulfillment,
         "leafRecoveryFulfillmentEntry",
-        None
+        None,
+        &[],
+        true
     ),
-    (LeaveRequest, "leaveRequestEntry", None),
-    (ZeroLeafLeave, "zeroLeafLeaveEntry", None),
-    (LeaveCancellation, "leaveCancellationEntry", None),
-    (LeaveCommitFulfillment, "leaveCommitFulfillmentEntry", None),
+    (LeaveRequest, "leaveRequestEntry", None, &[], true),
+    (ZeroLeafLeave, "zeroLeafLeaveEntry", None, &[], true),
+    (LeaveCancellation, "leaveCancellationEntry", None, &[], true),
+    (
+        LeaveCommitFulfillment,
+        "leaveCommitFulfillmentEntry",
+        None,
+        &[],
+        true
+    ),
+    (InviteLinkCreated, "inviteLinkCreatedEntry", None, &[], true),
+    (InviteLinkRevoked, "inviteLinkRevokedEntry", None, &[], true),
+    (
+        InviteLinkRedemption,
+        "inviteLinkRedemptionEntry",
+        None,
+        &["next", "recovery"],
+        false
+    ),
+    (
+        JoinRequestApproved,
+        "joinRequestApprovedEntry",
+        Some("recovery"),
+        &["recovery"],
+        true
+    ),
 );
 
 /// Why a fingerprint could not be computed.
@@ -226,45 +264,54 @@ pub struct ControlServerFields {
 }
 
 impl ControlServerFields {
-    /// The empty `serverFields` of an ordinary control kind.
+    /// The empty `serverFields` of an ordinary control kind (or a kind whose
+    /// server-authored field is optional, such as `joinRequestApprovedEntry`).
     ///
-    /// Refuses the two kinds that require content, so "I forgot to attach the
-    /// tombstone" cannot silently produce a well-formed fingerprint over the
-    /// wrong bytes.
+    /// Refuses kinds that require server-authored fields (`participantAcceptanceEntry`,
+    /// `conversationCloseEntry`, `inviteLinkRedemptionEntry`).
     pub fn empty(kind: ControlEntryKind) -> Result<Self, FingerprintError> {
-        match kind.server_field() {
-            None => Ok(Self {
+        if kind.allows_empty_server_fields() {
+            Ok(Self {
                 kind,
                 fields: BTreeMap::new(),
-            }),
-            Some(expected) => Err(FingerprintError::SpecialServerFieldsSet { kind, expected }),
+            })
+        } else {
+            Err(FingerprintError::SpecialServerFieldsSet {
+                kind,
+                expected: kind.server_field().unwrap_or("next,recovery"),
+            })
         }
     }
 
-    /// The single server-authored field of one of the two special kinds.
-    ///
-    /// Refuses ordinary kinds, and refuses a field name its kind does not
-    /// declare.
-    ///
-    /// The **value** is not checked and cannot be: a tombstone or recovery
-    /// object is server-authored content this layer has no schema opinion
-    /// about. So the gate here is "the right kind carries the right field
-    /// name", which is what stops an acceptance's `recovery` being presented as
-    /// a close's `tombstone`. It is not "this content is genuine", and the
-    /// caller — the wire projection that decoded the row — is what that rests
-    /// on.
+    /// The single server-authored field of a single-field control kind
+    /// (`participantAcceptanceEntry`, `conversationCloseEntry`, or
+    /// `joinRequestApprovedEntry` with `recovery`).
     pub fn single(
         kind: ControlEntryKind,
         field: &str,
         value: CanonicalValue,
     ) -> Result<Self, FingerprintError> {
+        if kind.allowed_server_fields().is_empty() {
+            return Err(FingerprintError::OrdinaryServerFieldsMustBeEmpty { kind });
+        }
         match kind.server_field() {
-            None => Err(FingerprintError::OrdinaryServerFieldsMustBeEmpty { kind }),
             Some(expected) if expected == field => Ok(Self {
                 kind,
                 fields: BTreeMap::from([(expected.to_owned(), value)]),
             }),
             Some(expected) => Err(FingerprintError::SpecialServerFieldsSet { kind, expected }),
+            None => Err(FingerprintError::SpecialServerFieldsSet {
+                kind,
+                expected: "next,recovery",
+            }),
+        }
+    }
+
+    /// The mandatory `{next, recovery}` `serverFields` of `#inviteLinkRedemptionEntry`.
+    pub fn invite_link_redemption(next: CanonicalValue, recovery: CanonicalValue) -> Self {
+        Self {
+            kind: ControlEntryKind::InviteLinkRedemption,
+            fields: BTreeMap::from([("next".to_owned(), next), ("recovery".to_owned(), recovery)]),
         }
     }
 
@@ -334,9 +381,13 @@ pub fn control_entry_fingerprint(
     server_fields: &ControlServerFields,
 ) -> Result<FingerprintProducts, FingerprintError> {
     if server_fields.kind != kind {
-        return Err(match kind.server_field() {
-            Some(expected) => FingerprintError::SpecialServerFieldsSet { kind, expected },
-            None => FingerprintError::OrdinaryServerFieldsMustBeEmpty { kind },
+        return Err(match kind.allowed_server_fields() {
+            [] => FingerprintError::OrdinaryServerFieldsMustBeEmpty { kind },
+            [expected] => FingerprintError::SpecialServerFieldsSet { kind, expected },
+            _ => FingerprintError::SpecialServerFieldsSet {
+                kind,
+                expected: "next,recovery",
+            },
         });
     }
     let mut projection = row.common_projection()?;
