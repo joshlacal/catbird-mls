@@ -2,7 +2,7 @@
 
 `catbird-mls` is the client library behind Catbird's end-to-end encrypted chat. It implements the client side of Catbird's chat protocol on AT Protocol: [Messaging Layer Security](https://www.rfc-editor.org/rfc/rfc9420) (MLS) groups with a post-quantum ciphersuite, a delivery service that orders messages and signs receipts for them, and encrypted, recoverable history through [Labyrinth](https://joshlacal.github.io/labyrinth/). One Rust crate serves iOS, macOS, Android and the web.
 
-> **Status: pre-release.** The protocol and this library have not been independently audited. The wire formats, lexicons and storage formats may still change, and the local database has no migrations between format versions. The archive contract with Labyrinth is not sealed; the repository's own notes (dated 2026-11-07) record a failed review round and a fix round in progress. Treat every security property on these pages as a design goal that the code implements and tests, not as an audited guarantee.
+> **Status: Catbird 1.0 baseline (unaudited).** `catbird-mls` powers shipped Catbird 1.0 encrypted messaging on OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), encrypted group invite links, and Labyrinth AT Protocol Space backups. It has not yet undergone an independent third-party cryptographic audit; treat every security property on these pages as an implemented and simulation-tested engineering contract rather than an externally audited guarantee.
 
 ## Who this is for
 
