@@ -382,6 +382,8 @@ mod entry_tests;
 #[cfg(test)]
 mod fingerprint_tests;
 #[cfg(test)]
+mod invite_link_vector_tests;
+#[cfg(test)]
 mod signed_tests;
 #[cfg(test)]
 mod tests;

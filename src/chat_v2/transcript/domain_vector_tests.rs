@@ -26,14 +26,14 @@ fn vectors() -> Value {
     serde_json::from_str(VECTORS).expect("vendored signing-domain vectors must parse")
 }
 
-fn cases() -> Vec<Value> {
+pub(super) fn cases() -> Vec<Value> {
     vectors()["cases"]
         .as_array()
         .expect("the fixture carries a case array")
         .clone()
 }
 
-fn kind_of(case: &Value) -> SignedMutationKind {
+pub(super) fn kind_of(case: &Value) -> SignedMutationKind {
     let name = case["bodyName"]
         .as_str()
         .expect("every case names its body");
@@ -44,7 +44,7 @@ fn kind_of(case: &Value) -> SignedMutationKind {
 }
 
 /// Wire JSON in, projected canonical body out — no fixture scaffold.
-fn projected(case: &Value, body: &Value) -> CanonicalBody {
+pub(super) fn projected(case: &Value, body: &Value) -> CanonicalBody {
     let raw = serde_json::to_vec(body).expect("re-serializing a fixture body");
     let strict = decode_strict_json(&raw)
         .unwrap_or_else(|error| panic!("{} must be strict JSON: {error:?}", case["bodyName"]));
@@ -52,11 +52,11 @@ fn projected(case: &Value, body: &Value) -> CanonicalBody {
         .unwrap_or_else(|error| panic!("{} must project: {error:?}", case["bodyName"]))
 }
 
-fn public_key(case: &Value) -> Vec<u8> {
+pub(super) fn public_key(case: &Value) -> Vec<u8> {
     hex::decode(case["publicKeyHex"].as_str().unwrap()).expect("public key is hex")
 }
 
-fn signature(case: &Value) -> [u8; ED25519_SIGNATURE_LEN] {
+pub(super) fn signature(case: &Value) -> [u8; ED25519_SIGNATURE_LEN] {
     hex::decode(case["signatureHex"].as_str().unwrap())
         .expect("signature is hex")
         .try_into()
@@ -69,7 +69,7 @@ fn signature(case: &Value) -> [u8; ED25519_SIGNATURE_LEN] {
 /// plus blob deletion. Read from the vendored server data rather than from a
 /// local kind mapping, so the two fixtures are compared on the server's own
 /// terms.
-fn previously_pinned_domains() -> Vec<String> {
+pub(super) fn previously_pinned_domains() -> Vec<String> {
     let fingerprints: Value =
         serde_json::from_str(include_str!("vectors/mls_ds_fingerprint_vectors.json"))
             .expect("the fingerprint vectors must parse");
@@ -157,12 +157,16 @@ fn the_ten_cases_are_exactly_the_kinds_no_other_fixture_covers() {
     assert_eq!(actual.len(), 11);
 }
 
-#[test]
-fn each_case_declares_the_domain_this_crate_holds_for_its_kind() {
+// ---- the byte-level checks, shared with `invite_link_vector_tests` ----------
+//
+// Each takes the case array it checks, so every vendored signing fixture runs
+// through the same comparisons rather than a copy of them.
+
+pub(super) fn assert_each_case_declares_its_kinds_domain(cases: &[Value]) {
     // The decisive comparison: the fixture's domain string is the server's, and
     // this crate's constant must equal it byte for byte, terminal NUL included.
-    for case in cases() {
-        let kind = kind_of(&case);
+    for case in cases {
+        let kind = kind_of(case);
         let declared = case["signingDomain"].as_str().unwrap();
         assert_eq!(
             kind.domain(),
@@ -174,11 +178,10 @@ fn each_case_declares_the_domain_this_crate_holds_for_its_kind() {
     }
 }
 
-#[test]
-fn the_projection_reproduces_every_servers_transcript_and_digest() {
-    for case in cases() {
+pub(super) fn assert_projection_reproduces_transcript_and_digest(cases: &[Value]) {
+    for case in cases {
         let name = case["bodyName"].as_str().unwrap().to_owned();
-        let body = projected(&case, &case["body"]);
+        let body = projected(case, &case["body"]);
         let transcript = SigningTranscript::build(&body)
             .unwrap_or_else(|error| panic!("{name} must build a transcript: {error:?}"));
 
@@ -197,24 +200,22 @@ fn the_projection_reproduces_every_servers_transcript_and_digest() {
             case["canonicalRequestDigestHex"].as_str().unwrap(),
             "{name}: request digest"
         );
-        assert_eq!(transcript.kind(), kind_of(&case));
+        assert_eq!(transcript.kind(), kind_of(case));
     }
 }
 
-#[test]
-fn the_servers_signature_verifies_over_every_locally_rebuilt_transcript() {
-    for case in cases() {
+pub(super) fn assert_signature_verifies_over_rebuilt_transcript(cases: &[Value]) {
+    for case in cases {
         let name = case["bodyName"].as_str().unwrap().to_owned();
-        let body = projected(&case, &case["body"]);
-        let verified = VerifiedMutation::verify(body, signature(&case), &public_key(&case))
+        let body = projected(case, &case["body"]);
+        let verified = VerifiedMutation::verify(body, signature(case), &public_key(case))
             .unwrap_or_else(|error| panic!("{name} must verify from wire JSON alone: {error:?}"));
-        assert_eq!(verified.kind(), kind_of(&case));
+        assert_eq!(verified.kind(), kind_of(case));
     }
 }
 
-#[test]
-fn the_declared_one_field_mutation_moves_the_transcript_and_breaks_the_signature() {
-    for case in cases() {
+pub(super) fn assert_mutation_moves_transcript_and_breaks_signature(cases: &[Value]) {
+    for case in cases {
         let name = case["bodyName"].as_str().unwrap().to_owned();
         let field = case["mutation"]["field"].as_str().unwrap();
         let mut mutated_json = case["body"].clone();
@@ -224,7 +225,7 @@ fn the_declared_one_field_mutation_moves_the_transcript_and_breaks_the_signature
             "{name}: the mutation must change the field"
         );
 
-        let mutated = projected(&case, &mutated_json);
+        let mutated = projected(case, &mutated_json);
         let transcript = SigningTranscript::build(&mutated)
             .unwrap_or_else(|error| panic!("{name}: the mutated body still builds: {error:?}"));
         assert_eq!(
@@ -238,7 +239,7 @@ fn the_declared_one_field_mutation_moves_the_transcript_and_breaks_the_signature
             "{name}: mutated request digest"
         );
         assert!(
-            VerifiedMutation::verify(mutated, signature(&case), &public_key(&case)).is_err(),
+            VerifiedMutation::verify(mutated, signature(case), &public_key(case)).is_err(),
             "{name}: a one-field mutation must break the signature"
         );
     }
@@ -246,15 +247,14 @@ fn the_declared_one_field_mutation_moves_the_transcript_and_breaks_the_signature
 
 // ---- the independent-sources cross-check ------------------------------------
 
-#[test]
-fn the_lexicon_projection_agrees_with_every_cases_uuid_byte_paths() {
+pub(super) fn assert_uuid_byte_paths_agree(cases: &[Value]) {
     // Two independent sources for one fact, as in [`super::contract_tests`]: the
     // server derived `uuidByteFields` by reading sixteen-byte strings back out
     // of the canonical CBOR it produced; this crate decides it structurally,
     // from a ref to `#operationId` or `#deviceId`. Neither consults the other.
-    for case in cases() {
+    for case in cases {
         let name = case["bodyName"].as_str().unwrap().to_owned();
-        let body = projected(&case, &case["body"]);
+        let body = projected(case, &case["body"]);
 
         let mut derived: Vec<String> = body
             .iter()
@@ -281,6 +281,33 @@ fn the_lexicon_projection_agrees_with_every_cases_uuid_byte_paths() {
             "{name}: a vacuous agreement proves nothing"
         );
     }
+}
+
+// ---- the eleven-case fixture through those checks --------------------------
+
+#[test]
+fn each_case_declares_the_domain_this_crate_holds_for_its_kind() {
+    assert_each_case_declares_its_kinds_domain(&cases());
+}
+
+#[test]
+fn the_projection_reproduces_every_servers_transcript_and_digest() {
+    assert_projection_reproduces_transcript_and_digest(&cases());
+}
+
+#[test]
+fn the_servers_signature_verifies_over_every_locally_rebuilt_transcript() {
+    assert_signature_verifies_over_rebuilt_transcript(&cases());
+}
+
+#[test]
+fn the_declared_one_field_mutation_moves_the_transcript_and_breaks_the_signature() {
+    assert_mutation_moves_transcript_and_breaks_signature(&cases());
+}
+
+#[test]
+fn the_lexicon_projection_agrees_with_every_cases_uuid_byte_paths() {
+    assert_uuid_byte_paths_agree(&cases());
 }
 
 #[test]
