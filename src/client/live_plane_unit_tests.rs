@@ -4061,3 +4061,29 @@ fn create_only_publication_reads_back_the_record_however_the_duplicate_is_refuse
         .publish_pds_record_create_only(COLLECTION, "self", b"{}".to_vec(), |_| true)
         .is_err());
 }
+
+/// The live-push path reuses the persisted device directory written by a full fetch. The
+/// row is read back from `account_meta.value_json`; reading a column that does not exist
+/// would fail every warm push instead of serving the cached directory.
+#[test]
+fn live_push_device_keys_reuse_the_persisted_directory_row() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let bob_key = Ed25519SigningKey::from_bytes(&[0x42; 32]);
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_key.verifying_key().as_bytes());
+    }
+    let fetched = client
+        .fetch_and_cache_authorized_pds_device_keys(BOB_DID)
+        .expect("full directory fetch");
+    assert!(fetched.iter().any(|k| k.device_id == DEV_B1));
+
+    // Drop the in-memory copy and the PDS records: only the persisted row can answer.
+    client.cached_pds_device_keys.lock().unwrap().clear();
+    state.lock().unwrap().pds_raw_records.clear();
+    let warm = client
+        .fresh_or_fetch_authorized_pds_device_keys(BOB_DID, DEV_B1)
+        .expect("persisted directory serves the live push path");
+    assert!(warm.iter().any(|k| k.device_id == DEV_B1));
+}
