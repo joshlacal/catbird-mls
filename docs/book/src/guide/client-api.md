@@ -31,6 +31,20 @@ Free functions: `account_did_hash_hex`, `wipe_pre_cutover_local_artifacts`, `eva
 | `leave_conversation`, `close_conversation`, `fulfill_pending_group_leaves` | Leaving and closing |
 | `export_conversation_integrity_evidence_json` | The receipts and evidence the client holds for a conversation, for diagnosis |
 
+## Group invite links and join requests
+
+| Method | Does |
+|---|---|
+| `create_invite_link(input)` | Creates or rotates an encrypted group invite link (`open`, `approvalRequired`, or `allowedDids`) |
+| `list_invite_links(conversation_id, include_revoked)` | Lists active (and optionally revoked) invite links for a group |
+| `revoke_invite_link(conversation_id, invite_link_id)` | Revokes an active invite link and purges its encrypted preview on the DS |
+| `preview_invite_link(raw_url_or_fragment)` | Fetches and locally decrypts the group preview from a `/join` link |
+| `redeem_invite_link(raw_url_or_fragment)` | Redeems an invite link (admitting directly on open/allowlisted links or filing a join request) |
+| `list_join_requests`, `list_own_join_requests` | Lists pending join requests for group admins or for the caller's own account |
+| `resolve_join_request`, `withdraw_join_request` | Approves/rejects a pending join request as admin, or withdraws the caller's own request |
+
+Free helper: `parse_invite_link_url(raw_url_or_fragment)`.
+
 ## Requests
 
 `list_requests(consent_filter)`, `accept_direct_request(request_id)`, `decline_direct_request(request_id)`.

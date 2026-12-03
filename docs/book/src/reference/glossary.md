@@ -32,4 +32,4 @@
 
 **Space.** AT Protocol permissioned data, used for history.
 
-**X-Wing.** A hybrid key encapsulation combining X25519 and ML-KEM-768.
+**Suite `0x0010` (`ML-KEM-768 + X25519`).** The IETF `draft-ietf-mls-pq-ciphersuites` hybrid post-quantum MLS ciphersuite (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`) combining `ML-KEM-768` and `X25519`.

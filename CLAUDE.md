@@ -2,7 +2,7 @@
 
 ## Overview
 
-`catbird-mls` is the core MLS (Messaging Layer Security) SDK for all Catbird clients. It implements OpenMLS group cryptography (pinned at `=0.9.0-rc.3`, rev `679bdc31ef44dc919f28aee9ce442ec8eb0682c0`; do not change the pin), the `CatbirdMlsClient` SDK with its Labyrinth history archive, a platform-agnostic orchestrator (sync, recovery, messaging policy), and UniFFI bindings, so Swift and Kotlin call one Rust library. It also contains voice encoding (Opus/OGG) and blob crypto (AES-256-GCM), which makes it a monolith that should eventually be split. The spec that governs all behavior is `docs/MLS_CLIENT_PROTOCOL.md` in the Catbird+Petrel workspace root, not in this repo.
+`catbird-mls` is the core MLS (Messaging Layer Security) SDK for all Catbird clients. It implements OpenMLS group cryptography (pinned at `=0.10.0-rc.1`, rev `8724162888dc9d9d71d84e997286cadfb1084d83`, hybrid PQ suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`; do not change the pin), the `CatbirdMlsClient` SDK with its Labyrinth history archive, a platform-agnostic orchestrator (sync, recovery, messaging policy), and UniFFI bindings, so Swift and Kotlin call one Rust library. It also contains voice encoding (Opus/OGG) and blob crypto (AES-256-GCM), which makes it a monolith that should eventually be split. The spec that governs all behavior is `docs/MLS_CLIENT_PROTOCOL.md` in the Catbird+Petrel workspace root, not in this repo.
 
 ## Build & Test Commands
 
@@ -237,7 +237,7 @@ can reserve a sender ratchet step.
 
 ### Native archive contract (Labyrinth over Spaces)
 
-**Status (2026-11-07).** This section describes the unsealed Task 4 contract on top of the bookmark.
+**Status (2026-12-03).** Shipped Catbird 1.0 contract on `main` (OpenMLS `0.10.0-rc.1` suite `0x0010`, Labyrinth Space backups, and encrypted group invite links).
 - The bookmark `clean-slate-2026-10-31` is R0 (`79a40b5f`). The latest reviewed cut is `bb43b958`, built against `labyrinth@276c0972` (path dependency `../labyrinth`).
 - The independent R3 review of that cut failed. Fix Round 4 is changing this contract as described below; nothing is sealed.
 

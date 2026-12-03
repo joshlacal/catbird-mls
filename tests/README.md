@@ -2,7 +2,7 @@
 
 Integration targets for `catbird-mls`. Run them from the repository root.
 
-The crate pins OpenMLS `=0.9.0-rc.3` (rev `679bdc31ef44dc919f28aee9ce442ec8eb0682c0`). It also depends on the sibling `labyrinth` crate through the default `labyrinth` feature, so the toolchain must build edition-2024 crates (Rust 1.85 or later).
+The crate pins OpenMLS `=0.10.0-rc.1` (rev `8724162888dc9d9d71d84e997286cadfb1084d83`, suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`). It also depends on the sibling `labyrinth` crate through the default `labyrinth` feature, so the toolchain must build edition-2024 crates (Rust 1.85 or later).
 
 ## Client and archive contract targets
 

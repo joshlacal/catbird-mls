@@ -52,4 +52,4 @@ Requests from people who haven't talked before use a separate set of longer-live
 
 ## Capabilities
 
-Every leaf advertises MLS 1.0, the one ciphersuite (`0x004D`), basic credentials, and no extensions or extra proposal types. The live path uses no GroupContext extensions. Each GroupInfo carries exactly the ratchet tree and the external public key; external commits are forbidden by protocol policy.
+Every leaf advertises MLS 1.0, the one ciphersuite (`0x0010`), basic credentials, and no extensions or extra proposal types. The live path uses no GroupContext extensions. Each GroupInfo carries exactly the ratchet tree and the external public key; external commits are forbidden by protocol policy.

@@ -8,7 +8,7 @@ This page says what Catbird's encrypted chat is meant to protect, against whom, 
 
 1. **Confidential messages.** Only the devices in a conversation's MLS group can read its messages. Servers relay and store ciphertext they cannot open.
 2. **Forward secrecy and post-compromise security**, as MLS provides them: old epoch keys are deleted, and a member that updates its keys heals after a compromise.
-3. **Post-quantum confidentiality.** The ciphersuite's key exchange is X-Wing (X25519 combined with ML-KEM-768), so recorded traffic stays confidential against a future quantum computer. Signatures (Ed25519) are not post-quantum; they matter only while messages are being sent.
+3. **Post-quantum confidentiality.** The ciphersuite (`0x0010`, `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`) uses hybrid `ML-KEM-768 + X25519` key encapsulation, so recorded traffic stays confidential against a future quantum computer. Signatures (Ed25519) are not post-quantum; they matter only while messages are being sent.
 4. **Authentic senders.** Every message is signed by the sender's device, and every device key must match a device the account published on its own PDS.
 5. **One agreed order.** The sequencer signs a receipt for every entry, and clients accept an entry only with a valid receipt.
 6. **Recoverable history** through Labyrinth, without giving any server the keys.
@@ -22,7 +22,7 @@ This page says what Catbird's encrypted chat is meant to protect, against whom, 
 | **A PDS** | serve a different set of device records | Device keys for other accounts are accepted only with a repository proof signed by the account's own DID key, and with a revision floor so an older repository can't be replayed. |
 | **A removed member** | keep what it already had | It keeps the messages it already decrypted. After the Commit that removes it, it cannot derive later epochs' keys. |
 | **A network attacker** | read and modify traffic | Everything travels over TLS, and everything secret is MLS-encrypted or signed in addition. |
-| **A future quantum computer** | break X25519 on recorded traffic | X-Wing key exchange. |
+| **A future quantum computer** | break X25519 on recorded traffic | Hybrid `ML-KEM-768 + X25519` key exchange (`0x0010`). |
 
 **Out of scope.** A compromised device that is still a member; malware on the user's phone; someone who controls the account itself (its DID and PDS) and enrolls a device of their own. On that last point: a new device for an existing account starts pending, and mls-ds requires an existing device to approve it, but that check is enforced by the server, not cryptographically by other members.
 

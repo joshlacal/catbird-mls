@@ -21,6 +21,14 @@ The Welcome's GroupInfo carries a private extension (`0xff01`) with a roster att
 
 `add_group_members` invites further accounts the same way.
 
+## Encrypted group invite links
+
+Active group admins can also create shareable invite links (`create_invite_link`) with optional expiration timestamps, maximum redemptions, and one of two admission modes, `open` or `approvalRequired`. Either mode can also carry an optional `allowedDids` list that limits which accounts may redeem the link:
+
+1. The client generates a fresh 32-byte `inviteSecret`, derives a signing seed (`sk_inv`) and an `AES-256-GCM` preview key, encrypts the group title/description preview locally, and places `inviteSecret` exclusively in the URL `#` fragment so neither `catbird.blue` nor `mls-ds` ever receives the secret.
+2. Anyone holding the link can call `preview_invite_link` (unauthenticated preview ciphertext + client-side decryption) and `redeem_invite_link` (signing a proof-of-possession under `sk_inv` alongside their PDS device key).
+3. `open` links immediately admit an eligible redeemer (one on the `allowedDids` list, when the link has one) into generation-scoped `joinAdd` leaf recovery so an active member fulfills a Welcome; `approvalRequired` links, allowlisted or not, record an off-coordinate join request until an admin calls `resolve_join_request` (or the requester calls `withdraw_join_request`). Removed members remain blocked on existing links via hashed denial records (`O8`), and `revoke_invite_link` immediately deactivates a link and purges its stored preview ciphertext.
+
 ## Removing, leaving and closing
 
 - **Removing a member** takes two steps: a Commit that removes all of the member's leaves, then a policy change that removes the participant.

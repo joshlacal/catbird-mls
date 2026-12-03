@@ -56,7 +56,7 @@ The service that created a conversation is its **sequencer**: it assigns every e
 | FFI | `src/ffi/` | The UniFFI exports |
 | Legacy engine | `src/orchestrator/`, `src/mls_engine_context.rs`, `src/engine.rs` | The previous generation of the client. Compiled only with the `legacy-orchestrator` feature and not used by the apps. |
 
-The ciphersuite is `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` (`0x004D`), using a fork of [OpenMLS](https://github.com/openmls/openmls) (`0.9.0-rc.3`) with libcrux providing the cryptography.
+The ciphersuite is `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (`0x0010`), using a fork of [OpenMLS](https://github.com/openmls/openmls) (`0.10.0-rc.1`) with libcrux providing the cryptography.
 
 ## What lives where
 
