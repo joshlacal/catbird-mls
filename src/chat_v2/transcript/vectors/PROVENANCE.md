@@ -3,7 +3,8 @@
 `mls_ds_transcript_vectors.json` is **not authored here**. It is a verbatim
 subset of a fixture owned by the `mls-ds` server, vendored so that this crate's
 tests cannot depend on a path that escapes the repository. The same is true of
-`mls_ds_fingerprint_vectors.json` and `mls_ds_signing_domain_vectors.json`.
+`mls_ds_fingerprint_vectors.json`, `mls_ds_signing_domain_vectors.json` and
+`mls_ds_invite_link_signing_vectors.json`.
 
 **mls-ds remains the authority for these bytes.** The hashes below are what let
 a future session *detect* server-side drift rather than argue about whether it
@@ -254,6 +255,62 @@ verifies the server's signature over the locally rebuilt bytes, replays the
 declared mutation to prove the signature covers that field, and cross-checks
 each case's `uuidByteFields` against the contract-derived UUID set — the same
 independent-sources check `contract_tests.rs` runs for blob-delete.
+
+### `mls_ds_invite_link_signing_vectors.json` (the six invite-link domains)
+
+Vendored **verbatim** on 2026-12-03 — the whole source file, byte for byte.
+
+| | |
+|---|---|
+| Source repo | `mls-ds` (`joshlacal/mls-ds`, merged to `main` in PR 88) |
+| Source path | `server/tests/fixtures/mls_chat_invite_link_signing_vectors.json` |
+| Source revision | `13a0c207f681b9e8478c7ea655ead463970ad5f0` |
+| Source SHA-256 (= vendored file) | `af66852159f522a1f117a4f68c13ea2095fdb35d709dad1d0808258f2738789d` |
+| Generator | `server/tests/common/invite_link_signing_vectors.rs` (`71a9ebb2f226de2ad943d8666671fb29aa5fd0d9685e3134a73752c64fd12930` at that revision) |
+| Encoder | `server/src/chat_protocol/transcript.rs` (`6547d67b4f4a6d832aaa4fb2452260d48b57646620b792af630dbde5e020730f` at that revision) |
+
+The fixture's own `provenance` block pins the lexicon it was built against:
+`PetrelCatbird` revision `d0de61f1abf1b15defb09b9d6312c978ba345a7f`,
+`blue.catbird.chat.defs.json` SHA-256
+`5468775fb3f8afdf9bc1de565e25b0150d3b2c4c04eb7890cd03d7a77904ae55`, corpus
+revision `bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f`. That SHA-256 equals the
+`blue.catbird.chat.defs.json` vendored here, and a test asserts it.
+
+Six cases, one per signed-mutation kind added for invite links:
+`inviteLinkCreateBody`, `inviteLinkRevokeBody`, `inviteLinkRedemptionBody`,
+`joinRequestApproveBody`, `joinRequestRejectBody`, `joinRequestWithdrawBody`.
+Each carries the same keys as the eleven-case fixture and was produced the same
+way (the server's `decode_canonical_signed_mutation`, signed with the same
+fixed test-only seed, re-entered through `decode_and_verify_signed_mutation`).
+
+**What the cases pin.** The signing preimage of each signed body: the domain
+constant, the canonical DAG-CBOR projection, the domain-prefixed transcript,
+the request digest, an Ed25519 signature over that transcript, and a declared
+one-field mutation that must change the transcript and break the signature.
+
+**What they do not pin.** Control-entry fingerprints for the four kinds that
+have a control entry (`inviteLinkCreate`, `inviteLinkRevoke`,
+`inviteLinkRedemption`, `joinRequestApprove`) — the thirteen-case fingerprint
+corpus was not extended. Nor the invite-link proof: `linkProofSignature` in the
+redemption body is fixed filler, and the proof's own domain
+(`CATBIRD-CHAT-INVITE-LINK-PROOF\0`) is tested elsewhere.
+
+**Why a sibling file.** mls-ds left the eleven-case fixture byte-identical
+because clients vendor it verbatim; extending it would have silently changed
+the bytes this crate already hashes above.
+
+`invite_link_vector_tests.rs` consumes them through the same check functions
+`domain_vector_tests.rs` uses, plus its own accounting: exactly these six body
+names in enum order, domains disjoint from every other vendored fixture (and,
+with them, covering every `SignedMutationKind`), the same test public key as
+the eleven, and the lexicon pin above.
+
+**Refreshing.** Regenerate on the server side
+(`CATBIRD_REGENERATE_INVITE_LINK_SIGNING_VECTORS=1 cargo test --test
+chat_protocol_signing_domain_vectors` in `mls-ds/server`), merge it, then copy
+the file verbatim from the new revision with `git show <rev>:<path>` and update
+the revision and hashes in this table. If a refreshed case fails here, report
+it: never edit the fixture or the encoder to make them agree.
 
 ## Re-lifting
 
