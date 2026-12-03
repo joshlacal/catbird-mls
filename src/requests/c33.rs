@@ -82,7 +82,9 @@ where
                 continue;
             }
             if let Some(first_msg_id) = req.first_message_id.as_deref() {
-                if let Some(msg) = rx.get_conversation_message(&req.conversation_id, first_msg_id)? {
+                if let Some(msg) =
+                    rx.get_conversation_message(&req.conversation_id, first_msg_id)?
+                {
                     out.push((
                         req.request_id.clone(),
                         req.conversation_id.clone(),

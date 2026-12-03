@@ -157,9 +157,7 @@ fn serve_fulfillment(
             &chat_wire::json_bytes(&prior["confirmationTag"]).unwrap(),
         ),
     });
-    group.set_aad(
-        catbird_mls::canonical_transport::canonical_commit_aad_bytes(&aad).unwrap(),
-    );
+    group.set_aad(catbird_mls::canonical_transport::canonical_commit_aad_bytes(&aad).unwrap());
     let mut builder = group
         .commit_builder()
         .propose_adds([bob_package

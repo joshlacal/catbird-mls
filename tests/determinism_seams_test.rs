@@ -270,10 +270,17 @@ impl DeterministicMockTransport {
         }
 
         if url.contains("/xrpc/com.atproto.repo.listRecords") {
+            // Match the `collection` query parameter exactly: a substring match would list
+            // `blue.catbird.chat.device` records under `blue.catbird.chat.deviceRevocation`.
+            let wanted = url
+                .split(['?', '&'])
+                .find_map(|part| part.strip_prefix("collection="))
+                .unwrap_or_default()
+                .to_owned();
             let store = self.pds_records.lock().unwrap();
             let records: Vec<serde_json::Value> = store
                 .iter()
-                .filter(|r| url.contains(&r.collection))
+                .filter(|r| r.collection == wanted)
                 .map(|r| {
                     serde_json::json!({
                         "uri": format!("at://{}/{}/{}", r.repo, r.collection, r.rkey),
@@ -817,9 +824,14 @@ fn two_seeded_clients_produce_byte_identical_enrollment_and_ciphertexts() {
         let cfg = test_client_config(dir.path().to_string_lossy().into_owned());
         let keystore = Arc::new(DeterministicKeyStore::new());
         let transport = Arc::new(DeterministicMockTransport::new(hooks.clock.clone()));
-        let client =
-            CatbirdMlsClient::open_with_hooks(cfg, keystore, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks)
-                .unwrap();
+        let client = CatbirdMlsClient::open_with_hooks(
+            cfg,
+            keystore,
+            catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+            None,
+            hooks,
+        )
+        .unwrap();
         transport.attach_client(&client);
 
         let receipt = client.enroll_device(&default_test_scopes()).unwrap();
@@ -905,9 +917,14 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
         let cfg = test_client_config(dir.path().to_string_lossy().into_owned());
         let keystore = Arc::new(DeterministicKeyStore::new());
         let transport = Arc::new(DeterministicMockTransport::new(hooks.clock.clone()));
-        let client =
-            CatbirdMlsClient::open_with_hooks(cfg, keystore, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks)
-                .unwrap();
+        let client = CatbirdMlsClient::open_with_hooks(
+            cfg,
+            keystore,
+            catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+            None,
+            hooks,
+        )
+        .unwrap();
         transport.attach_client(&client);
 
         client.enroll_device(&default_test_scopes()).unwrap();
@@ -981,9 +998,11 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Moved again (two separate processes agree): PR #36 (`3c7d47d5`) WP-1/2/3 + Spaces PoP auth
     // cache and Task 3 backup plumbing.
     // Moved again on OpenMLS 0.10 / suite 0x0010 (enrollment capability + 0x0010 KeyPackages/ciphertexts).
+    // Moved again (two separate processes agree): PR 48 rebased onto main 71cb9690 (verified
+    // device directory with signed revocation inventory, strict public DID reads).
     assert_eq!(
         hash_recorded_calls(&t1),
-        "e51ddd36648085fbf2da495fd7038a515fdc1b3ea0f68886784178669e139a76",
+        "267299593a8900dffd2a0787ea28b304d317dab7a2601e937cd23b0252c30ba7",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1009,13 +1028,23 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
         let keystore1 = Arc::new(DeterministicKeyStore::new());
         let keystore2 = Arc::new(DeterministicKeyStore::new());
         let transport = Arc::new(DeterministicMockTransport::new(shared_clock));
-        let client =
-            CatbirdMlsClient::open_with_hooks(cfg1, keystore1, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks1)
-                .unwrap();
+        let client = CatbirdMlsClient::open_with_hooks(
+            cfg1,
+            keystore1,
+            catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+            None,
+            hooks1,
+        )
+        .unwrap();
         transport.attach_client(&client);
-        let client2 =
-            CatbirdMlsClient::open_with_hooks(cfg2, keystore2, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks2)
-                .unwrap();
+        let client2 = CatbirdMlsClient::open_with_hooks(
+            cfg2,
+            keystore2,
+            catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+            None,
+            hooks2,
+        )
+        .unwrap();
 
         client.enroll_device(&default_test_scopes()).unwrap();
 
@@ -1065,9 +1094,11 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Moved again (two separate processes agree): PR #36 (`3c7d47d5`) Spaces PoP auth cache +
     // Task 3 `start_otc_session` `ensure_mailbox_space` and `respond_live_otc_pairing` archive prep.
     // Moved again on OpenMLS 0.10 / suite 0x0010 (enrollment capability + 0x0010 KeyPackages).
+    // Moved again (two separate processes agree): PR 48 rebased onto main 71cb9690. Main's pin
+    // was already stale there (main produced bb37dd00…).
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "20aff09dc86fdf505f970238d619a642b24afad5fbc2061d3a78c5b01bc0d666",
+        "b6bbc9de835089f185d3c1943efad6607399f81d791e068dbdf8301649b42695",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }
@@ -1724,8 +1755,14 @@ fn buggify_controller_fires_all_three_initial_sites_under_sim_feature() {
     let cfg = test_client_config(dir.path().to_string_lossy().into_owned());
     let keystore = Arc::new(DeterministicKeyStore::new());
     let transport = Arc::new(DeterministicMockTransport::new(hooks.clock.clone()));
-    let client =
-        CatbirdMlsClient::open_with_hooks(cfg, keystore, catbird_mls::client::traits::in_memory_public_reads(transport.clone()), None, hooks).unwrap();
+    let client = CatbirdMlsClient::open_with_hooks(
+        cfg,
+        keystore,
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+        None,
+        hooks,
+    )
+    .unwrap();
     transport.attach_client(&client);
 
     client.enroll_device(&default_test_scopes()).unwrap();

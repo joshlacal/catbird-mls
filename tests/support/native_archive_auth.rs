@@ -224,6 +224,21 @@ impl NativeArchiveAuthFixture {
         rkey: &str,
         value: Option<&Value>,
     ) -> Result<PlatformHttpResponse, MLSError> {
+        self.build_signed_car_response_in_repo(did, collection, rkey, value, &[])
+    }
+
+    /// Like [`Self::build_signed_car_response`], for a mock PDS that keeps its own record store.
+    /// `repo_records` (`(collection, rkey, value)` of `did`'s repository) are committed beside the
+    /// world's records, so every device-directory proof for one account names one commit, as a
+    /// real PDS does while the repository is unchanged.
+    pub fn build_signed_car_response_in_repo(
+        &self,
+        did: &str,
+        collection: &str,
+        rkey: &str,
+        value: Option<&Value>,
+        repo_records: &[(String, String, Value)],
+    ) -> Result<PlatformHttpResponse, MLSError> {
         let fault = self
             .world
             .lock()
@@ -268,6 +283,15 @@ impl NativeArchiveAuthFixture {
                     if owner == did {
                         entries.insert(format!("{coll}/{id}"), rec.dagcbor.clone());
                     }
+                }
+            }
+            drop(world);
+            for (coll, id, val) in repo_records {
+                if matches!(
+                    coll.as_str(),
+                    "blue.catbird.chat.device" | "blue.catbird.chat.deviceRevocation"
+                ) {
+                    entries.insert(format!("{coll}/{id}"), record(val)?.dagcbor);
                 }
             }
         }

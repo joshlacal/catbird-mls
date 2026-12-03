@@ -8338,7 +8338,9 @@ impl CatbirdMlsClient {
                 let special_local_state = self.db.read_tx(|tx| {
                     Ok(super::message_erase::is_locally_erased(tx, &cid, msg_id)?
                         || tx.get_conversation_message(&cid, msg_id)?.is_some()
-                        || tx.get_message_pending_op("application_send", &cid, msg_id)?.is_some())
+                        || tx
+                            .get_message_pending_op("application_send", &cid, msg_id)?
+                            .is_some())
                 })?;
                 if special_local_state {
                     return self.sync_conversation(&cid);
