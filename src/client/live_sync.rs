@@ -2973,19 +2973,17 @@ impl CatbirdMlsClient {
             let prior = chat_wire::canonicalize_wire_coordinate(&body["prior"], None)?;
             if let Some(raw) = tx.get_account_meta(&chat_wire::own_leaf_recovery_key(cid))? {
                 let own: Value = serde_json::from_str(&raw)?;
-                if let Some(id) = own["recoveryRequestId"].as_str() {
-                    if (own["boundCoordinate"] == prior || body["recoveryRequestId"] == id)
-                        && (body["recoveryRequestId"] != id
-                            || own["boundCoordinate"] != prior
-                            || own.get("keyPackageRef").is_some_and(|reference| {
-                                !chat_wire::json_bytes(reference)
-                                    .is_ok_and(|r| r == recipient_ref.as_slice())
-                            }))
-                    {
-                        return Err(MLSError::Cryptography(
-                            "recovery Welcome differs from this device's request".into(),
-                        ));
-                    }
+                // A joinAdd binds only its generation (Spec §5.5): it survives the
+                // state-version/epoch steps of sibling fulfillments in that generation.
+                if chat_wire::own_recovery_welcome_conflicts(
+                    &own,
+                    &body,
+                    &prior,
+                    recipient_ref.as_slice(),
+                ) {
+                    return Err(MLSError::Cryptography(
+                        "recovery Welcome differs from this device's request".into(),
+                    ));
                 }
             }
             let generation = next["generation"].as_i64().unwrap_or(0);

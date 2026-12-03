@@ -1036,6 +1036,42 @@ pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms
     record["boundCoordinate"] == current
 }
 
+/// Whether a recovery Welcome whose signed fulfillment `body` names `prior` contradicts this
+/// device's own recorded request `own` (see [`own_leaf_recovery_open`] for the binding):
+/// - `add` / `replace`: the request binds the exact `prior` coordinate.
+/// - `joinAdd`: the request binds only its generation. `Spec §5.5` makes a joinAdd immune to
+///   `stateVersion`/`epoch` steps within that generation, such as the inviter fulfilling
+///   sibling joinAdds one after another.
+///
+/// For every kind, a Welcome that answers the same binding or the same request must answer this
+/// request (`recoveryRequestId`) to the reserved KeyPackage (`keyPackageRef`), when recorded.
+pub fn own_recovery_welcome_conflicts(
+    own: &Value,
+    body: &Value,
+    prior: &Value,
+    recipient_ref: &[u8],
+) -> bool {
+    let Some(id) = own["recoveryRequestId"].as_str() else {
+        return false;
+    };
+    let bound = if own["recoveryKind"].as_str() == Some("joinAdd") {
+        let bound_gen = own
+            .get("boundGeneration")
+            .and_then(Value::as_i64)
+            .or_else(|| own["boundCoordinate"]["generation"].as_i64());
+        bound_gen.is_some() && bound_gen == prior["generation"].as_i64()
+    } else {
+        own["boundCoordinate"] == *prior
+    };
+    let same_request = body["recoveryRequestId"] == id;
+    (bound || same_request)
+        && (!same_request
+            || !bound
+            || own
+                .get("keyPackageRef")
+                .is_some_and(|reference| !json_bytes(reference).is_ok_and(|r| r == recipient_ref)))
+}
+
 /// The recovery `authorization` permits, as mls-ds presents it in `request` (a
 /// `leafRecoveryView`): the open recovery of exactly the authorized request and kind, by exactly
 /// its device, key ID and auth generation, in `cid`, with `state` matching `coordinate` (this
