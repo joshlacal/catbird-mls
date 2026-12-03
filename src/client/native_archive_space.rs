@@ -691,63 +691,79 @@ mod native_archive_space_auth {
             did: &str,
             bypass_cache: bool,
         ) -> Result<std::sync::Arc<DidDocument>, String> {
-            let bare = did.split('#').next().unwrap_or(did).trim();
-            let now = self.hooks.now_secs();
-            if !bypass_cache {
+            use crate::client::{did_resolution, did_url};
+            let bare = did_url::bare_did(did);
+            let url = did_url::did_document_url(bare)?;
+            let uri = url.parse::<http::Uri>().map_err(|e| e.to_string())?;
+            // D1 permits a directory lookup at the PLC directory and at an endpoint we
+            // already contact. A foreign did:web must have been resolved independently,
+            // before this Space read. Neither the PDS nor the relay may supply its keys.
+            let own_endpoint = [&self.config.pds_endpoint, &self.config.home_ds_endpoint]
+                .iter()
+                .filter_map(|endpoint| endpoint.parse::<http::Uri>().ok())
+                .any(|endpoint| {
+                    endpoint.scheme_str() == Some("https")
+                        && endpoint.host().is_some_and(|host| {
+                            uri.host()
+                                .is_some_and(|target| target.eq_ignore_ascii_case(host))
+                        })
+                        && endpoint.port_u16().unwrap_or(443) == uri.port_u16().unwrap_or(443)
+                });
+            let fetchable = bare.starts_with("did:plc:") || own_endpoint;
+            let now_secs = self.hooks.now_secs();
+            if fetchable && !bypass_cache {
                 if let Ok(cache) = self.auth_cache.space_documents.lock() {
                     if let Some((fetched_at, doc)) = cache.get(bare) {
-                        if now >= *fetched_at
-                            && now.saturating_sub(*fetched_at) < SPACE_DID_DOC_CACHE_TTL_SECS
+                        if now_secs >= *fetched_at
+                            && now_secs.saturating_sub(*fetched_at) < SPACE_DID_DOC_CACHE_TTL_SECS
                         {
                             return Ok(std::sync::Arc::clone(doc));
                         }
                     }
                 }
             }
-            let response = if bare.starts_with("did:plc:") {
-                let url = crate::labyrinth::transport::did_document_url(bare)?;
-                if !self.db.is_open() {
-                    return Err("native_archive_context_closed".into());
-                }
-                let resp = self
-                    .transport
-                    .execute_http(crate::PlatformHttpRequest {
-                        method: "GET".into(),
-                        url,
-                        headers: vec![],
-                        body: None,
-                    })
-                    .map_err(|e| e.to_string())?;
-                if !self.db.is_open() {
-                    return Err("native_archive_context_closed".into());
-                }
-                bounded(resp)?
+            if !self.db.is_open() {
+                return Err("native_archive_context_closed".into());
+            }
+            let now = self.hooks.now_ms();
+            let bytes = if fetchable {
+                did_resolution::resolve_did_document_strict(
+                    &self.db,
+                    self.transport.as_ref(),
+                    now,
+                    bare,
+                )
             } else {
-                // For `did:web:*`, resolve through the account PDS so a direct `.well-known`
-                // connection never leaks Space interest to a foreign sequencer under D1.
-                let path = format!("/xrpc/com.atproto.identity.resolveDid?did={}", encode(bare));
-                let resp =
-                    self.execute(&self.config.pds_endpoint, "GET".into(), path, vec![], None)?;
-                bounded(resp)?
-            };
-            require_success(&response, "resolveDid")?;
-            let bytes =
-                super::super::chat_wire::extract_did_doc_from_resolve_response(&response.body)
-                    .map_err(|e| format!("native_space_did_document: {e}"))?;
+                did_resolution::fresh_cached_did_document(&self.db, bare, now)
+            }
+            .map_err(|e| format!("native_space_did_document: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "native_space_did_document: missing independently verified document for {bare}"
+                )
+            })?;
+            if !self.db.is_open() {
+                return Err("native_archive_context_closed".into());
+            }
             let parsed = std::sync::Arc::new(
                 DidDocument::parse_json(bare, &bytes)
                     .map_err(|e| format!("native_space_did_document: {e}"))?,
             );
-            if let Ok(mut cache) = self.auth_cache.space_documents.lock() {
-                if cache.len() >= MAX_CACHED_SPACE_DOCUMENTS && !cache.contains_key(bare) {
-                    cache.retain(|_, (ts, _)| {
-                        now >= *ts && now.saturating_sub(*ts) < SPACE_DID_DOC_CACHE_TTL_SECS
-                    });
-                    if cache.len() >= MAX_CACHED_SPACE_DOCUMENTS {
-                        cache.pop_first();
+            // Only documents this resolver fetched itself are memoized. A foreign did:web is
+            // re-read from the strict resolver cache each time so its freshness bound holds.
+            if fetchable {
+                if let Ok(mut cache) = self.auth_cache.space_documents.lock() {
+                    if cache.len() >= MAX_CACHED_SPACE_DOCUMENTS && !cache.contains_key(bare) {
+                        cache.retain(|_, (ts, _)| {
+                            now_secs >= *ts
+                                && now_secs.saturating_sub(*ts) < SPACE_DID_DOC_CACHE_TTL_SECS
+                        });
+                        if cache.len() >= MAX_CACHED_SPACE_DOCUMENTS {
+                            cache.pop_first();
+                        }
                     }
+                    cache.insert(bare.to_owned(), (now_secs, std::sync::Arc::clone(&parsed)));
                 }
-                cache.insert(bare.to_owned(), (now, std::sync::Arc::clone(&parsed)));
             }
             Ok(parsed)
         }
@@ -2717,7 +2733,15 @@ mod native_archive_space_auth {
             ) -> Result<PlatformHttpResponse, crate::MLSError> {
                 self.requests.lock().unwrap().push(request.clone());
                 let fault = *self.fault.lock().unwrap();
-                if let Some(did) = request.url.strip_prefix("https://plc.directory/") {
+                if let Some(did) =
+                    request
+                        .url
+                        .strip_prefix("https://plc.directory/")
+                        .or_else(|| {
+                            (request.url == "https://foreign.example/.well-known/did.json")
+                                .then_some(AUTHORITY)
+                        })
+                {
                     assert!(request
                         .headers
                         .iter()
@@ -2738,27 +2762,6 @@ mod native_archive_space_auth {
                 }
                 let target = request.url.split_once("/xrpc/").unwrap().1;
                 let (nsid, query) = target.split_once('?').unwrap_or((target, ""));
-                if nsid == "com.atproto.identity.resolveDid" {
-                    assert!(request.url.starts_with("https://account-pds.example/"));
-                    let did = decode_component(query.strip_prefix("did=").unwrap()).unwrap();
-                    assert!(
-                        !did.starts_with("did:plc:"),
-                        "did:plc must resolve directly from plc.directory, never via account PDS"
-                    );
-                    let signing = encode_p256_did_key(&self.signing.public_key());
-                    let kem = encode_p256_did_key(&self.kem.public_key());
-                    return Ok(response(json!({
-                        "id": did,
-                        "verificationMethod": [
-                            {"id": format!("{did}#atproto"), "type": "Multikey", "controller": did,
-                             "publicKeyMultibase": signing.strip_prefix("did:key:").unwrap()},
-                            {"id": format!("{did}#atproto_kem"), "type": "Multikey", "controller": did,
-                             "publicKeyMultibase": kem.strip_prefix("did:key:").unwrap()},
-                        ],
-                        "service": [{"id": format!("{did}#atproto_pds"), "type": "AtprotoPersonalDataServer",
-                                     "serviceEndpoint": "https://writer-pds.example"}],
-                    })));
-                }
                 if nsid == "com.atproto.space.getDelegationToken" {
                     assert!(request.url.starts_with("https://account-pds.example/"));
                     assert!(request
@@ -2961,7 +2964,12 @@ mod native_archive_space_auth {
                     let logical_dids: Vec<String> = if many || cycle {
                         let count = if cycle { 102 } else { 101 };
                         (0..count)
-                            .map(|index| format!("did:web:writer-{index:03}.example"))
+                            .map(|index| {
+                                // These independent writers can be resolved through the PLC directory.
+                                let high = char::from(b'a' + index / 26);
+                                let low = char::from(b'a' + index % 26);
+                                format!("did:plc:wwwwwwwwwwwwwwwwwwwwww{high}{low}")
+                            })
                             .collect()
                     } else if matches!(
                         fault,
@@ -3275,6 +3283,16 @@ mod native_archive_space_auth {
                 replayed_mac: Mutex::new(None),
             });
             let auth_cache = Arc::new(super::super::NativeSpaceAuthCache::default());
+            // A prior identity fetch authenticated the foreign sequencer independently of
+            // this archive request. The request log below covers only the Space operation.
+            crate::client::did_resolution::resolve_did_document_strict(
+                &db,
+                host.as_ref(),
+                hooks.now_ms(),
+                AUTHORITY,
+            )
+            .unwrap();
+            host.requests.lock().unwrap().clear();
             let gateway = NativeArchiveGateway {
                 config: CatbirdMlsClientConfig {
                     storage_root: directory.path().display().to_string(),
@@ -3328,6 +3346,40 @@ mod native_archive_space_auth {
                 params.insert("rkey".into(), "batch-1".into());
             }
             LabyrinthSpaceRequest::get(nsid, query_path(nsid, &params))
+        }
+
+        #[test]
+        fn foreign_space_requires_fresh_independently_resolved_keys() {
+            use crate::client::did_resolution::{
+                did_doc_meta_key, DidDocCacheMeta, DID_DOC_CACHE_TTL_MS,
+            };
+            let (_directory, gateway, host) = gateway();
+            assert!(gateway.space_document(AUTHORITY).is_ok());
+            let key = did_doc_meta_key(AUTHORITY);
+            let meta = gateway
+                .db
+                .read_tx(|tx| tx.get_account_meta(&key))
+                .unwrap()
+                .unwrap();
+            gateway
+                .db
+                .write_tx(|tx| tx.delete_account_meta(&key))
+                .unwrap();
+            assert!(gateway.space_document(AUTHORITY).is_err());
+            let mut meta: DidDocCacheMeta = serde_json::from_str(&meta).unwrap();
+            meta.fetched_at_ms -= DID_DOC_CACHE_TTL_MS + 1;
+            gateway
+                .db
+                .write_tx(|tx| {
+                    tx.put_account_meta(
+                        &key,
+                        &serde_json::to_string(&meta)?,
+                        gateway.hooks.now_ms(),
+                    )
+                })
+                .unwrap();
+            assert!(gateway.space_document(AUTHORITY).is_err());
+            assert!(host.requests.lock().unwrap().is_empty());
         }
 
         #[test]

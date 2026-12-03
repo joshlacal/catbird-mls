@@ -1200,7 +1200,7 @@ fn setup_two_party_room() -> (
             pds_endpoint: PDS_URL.to_string(),
         },
         Arc::new(MemKeyStore::new(0xA1)),
-        ds.for_account(ALICE_DID),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(ALICE_DID)),
         None,
     )
     .expect("open alice");
@@ -1215,7 +1215,7 @@ fn setup_two_party_room() -> (
             pds_endpoint: PDS_URL.to_string(),
         },
         Arc::new(MemKeyStore::new(0xB2)),
-        ds.for_account(BOB_DID),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(BOB_DID)),
         None,
     )
     .expect("open bob");

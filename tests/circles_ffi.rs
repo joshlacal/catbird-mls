@@ -17,7 +17,7 @@ use catbird_mls::canonical_transport::{GatewayResponse, PreparedRequest};
 use catbird_mls::ffi::circles_ffi::{
     circle_key_generate_bytes, circle_post_key_bytes, open_circle_key_for_session,
     open_circle_post_for_session, seal_circle_post_for_session, wrap_circle_key_for_session,
-    CircleKeyWrapRequest, CirclePostOpenRequest, CirclePostSealRequest,
+    CircleFfiError, CircleKeyWrapRequest, CirclePostOpenRequest, CirclePostSealRequest,
 };
 use catbird_mls::labyrinth::{
     ChatKeySigner, GatewayXrpcTransport, LabyrinthGateway, LabyrinthRequest, LabyrinthSession,
@@ -207,6 +207,13 @@ impl World {
     }
 
     async fn enroll(&self, did: &str, seed: u8) -> LabyrinthSession {
+        self.deps(did, seed, Arc::new(labyrinth::client::SystemClock))
+            .enable()
+            .await
+            .expect("enable labyrinth session")
+    }
+
+    fn deps(&self, did: &str, seed: u8, clock: Arc<dyn labyrinth::client::Clock>) -> SessionDeps {
         let signer = Arc::new(TestChatSigner(SigningKey::from_bytes(&[seed; 32])));
         self.ds
             .lock()
@@ -219,14 +226,17 @@ impl World {
             actor: did.to_owned(),
             state: self.ds.clone(),
         });
-        let deps = SessionDeps {
+        SessionDeps {
             did: did.to_owned(),
-            transport: Arc::new(GatewayXrpcTransport::new(
-                gateway,
-                signer.clone(),
-                did.to_owned(),
-                format!("dev-{seed}"),
-            )),
+            transport: Arc::new(
+                GatewayXrpcTransport::new(
+                    gateway,
+                    signer.clone(),
+                    did.to_owned(),
+                    format!("dev-{seed}"),
+                )
+                .with_clock(clock),
+            ),
             signer,
             vault: Arc::new(MemoryVault::default()),
             pds: Some(Arc::new(self.pds.client(did))),
@@ -235,8 +245,7 @@ impl World {
             local_authority: None,
             sequencer_receipt_key: None,
             default_conversation_authority_did: None,
-        };
-        deps.enable().await.expect("enable labyrinth session")
+        }
     }
 
     /// The `mailboxKeys` record the caller would fetch from `did`'s repo.
@@ -655,53 +664,93 @@ impl TransportSigner for RogueTransport {
     }
 }
 
-/// Seal a post as the owner, revoke the owner's (only) chat device at
-/// `revoked_at`, then have the member open it.
-async fn open_after_owner_device_revoked(revoked_at: &str) -> Result<String, String> {
+#[tokio::test]
+async fn revoked_circle_attester_requires_a_prior_observation_of_the_exact_post() {
+    struct ObservationClock;
+    impl labyrinth::client::Clock for ObservationClock {
+        fn now_ms(&self) -> u64 {
+            labyrinth::records::ms_from_datetime("2026-11-09T00:00:00.000Z").unwrap()
+        }
+    }
+
     let world = World::new();
     let mut owner = world.enroll(OWNER, 11).await;
-    let mut member = world.enroll(MEMBER, 22).await;
+    let deps = world.deps(MEMBER, 22, Arc::new(ObservationClock));
+    let mut member = deps.clone().enable().await.unwrap();
     let key = circle_key_generate_bytes();
-    let record_json = seal_circle_post_for_session(&mut owner, seal_request(&key, None))
+    let open = CirclePostOpenRequest {
+        record_json: seal_circle_post_for_session(&mut owner, seal_request(&key, None))
+            .await
+            .unwrap(),
+        post_uri: post_uri(),
+        author_did: OWNER.into(),
+        circle_key: key.clone(),
+        author_epoch_json: world.mailbox_keys_json(OWNER).await,
+    };
+    let unseen = CirclePostOpenRequest {
+        record_json: seal_circle_post_for_session(&mut owner, seal_request(&key, None))
+            .await
+            .unwrap(),
+        ..open.clone()
+    };
+    let payload = open_circle_post_for_session(&mut member, open.clone())
         .await
-        .expect("seal");
-    let author_epoch_json = world.mailbox_keys_json(OWNER).await;
+        .unwrap();
+    let wrong_key = CirclePostOpenRequest {
+        circle_key: vec![0; 32],
+        ..unseen.clone()
+    };
+    assert!(matches!(
+        open_circle_post_for_session(&mut member, wrong_key).await,
+        Err(CircleFfiError::NotOpenable { .. })
+    ));
+    drop(member);
+
+    // Simulate the next native FFI call opening a new session from local storage.
+    let mut member = deps.open().await.unwrap().unwrap();
     world
         .ds
         .lock()
         .unwrap()
         .revoked_at
-        .insert(chat_key(11), revoked_at.to_owned());
-    let open = CirclePostOpenRequest {
-        record_json,
-        post_uri: post_uri(),
-        author_did: OWNER.into(),
-        circle_key: key,
-        author_epoch_json,
+        .insert(chat_key(11), "2026-11-10T00:00:00.000Z".into());
+    let mut wire: Value = serde_json::from_str(&open.record_json).unwrap();
+    let pretty = CirclePostOpenRequest {
+        record_json: serde_json::to_string_pretty(&wire).unwrap(),
+        ..open.clone()
     };
-    open_circle_post_for_session(&mut member, open)
+    let historical = open_circle_post_for_session(&mut member, pretty)
         .await
-        .map_err(|e| e.to_string())
-}
+        .unwrap();
+    assert_eq!(historical, payload);
+    wire["attachments"] = json!([{"ref": "different"}]);
+    let changed = CirclePostOpenRequest {
+        record_json: wire.to_string(),
+        ..open.clone()
+    };
+    assert!(matches!(
+        open_circle_post_for_session(&mut member, changed).await,
+        Err(CircleFfiError::Untrusted { .. })
+    ));
+    assert!(matches!(
+        open_circle_post_for_session(&mut member, unseen).await,
+        Err(CircleFfiError::Untrusted { .. })
+    ));
 
-#[tokio::test]
-async fn post_opens_when_attesting_device_revoked_after_created_at() {
-    // CREATED is 2026-11-07T12:00:00Z; the device was revoked later.
-    let payload = open_after_owner_device_revoked("2026-11-08T00:00:00.000Z")
-        .await
-        .expect("a post written before revocation stays readable");
-    assert!(payload.contains("only for the circle"));
-}
-
-#[tokio::test]
-async fn post_refused_when_attesting_device_revoked_before_created_at() {
-    let err = open_after_owner_device_revoked("2026-11-06T00:00:00.000Z")
-        .await
-        .expect_err("a post dated after the attesting device's revocation is refused");
-    assert!(
-        err.contains("untrusted sender") && err.contains("valid at the record's time"),
-        "{err}"
-    );
+    // The post's own November 7 date cannot bridge a revocation at or
+    // before the independent November 9 observation.
+    for revoked_at in ["2026-11-09T00:00:00.000Z", "2026-11-08T00:00:00.000Z"] {
+        world
+            .ds
+            .lock()
+            .unwrap()
+            .revoked_at
+            .insert(chat_key(11), revoked_at.into());
+        assert!(matches!(
+            open_circle_post_for_session(&mut member, open.clone()).await,
+            Err(CircleFfiError::Untrusted { .. })
+        ));
+    }
 }
 
 #[tokio::test]

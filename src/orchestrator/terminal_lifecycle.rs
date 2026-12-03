@@ -830,7 +830,10 @@ where
             .as_str()
             .ok_or_else(|| terminal_invalid("Close entry ID is invalid."))?;
         let marker_id = format!("conversation-closed:{entry_id}");
-        if self.storage().message_exists(&marker_id).await? {
+        if self
+            .durable_message_exists_in_conversation(conversation_id, &marker_id, false)
+            .await?
+        {
             return Ok(true);
         }
         let payload = super::MLSMessagePayload::system("conversation.closed");
@@ -1041,7 +1044,14 @@ where
                         let marker_lock = self.rejoin_lock(conversation_id).await;
                         let _marker_guard = marker_lock.lock().await;
                         let marker_id = format!("membership-left:{entry_id}:{device}");
-                        if self.storage().message_exists(&marker_id).await? {
+                        if self
+                            .durable_message_exists_in_conversation(
+                                conversation_id,
+                                &marker_id,
+                                false,
+                            )
+                            .await?
+                        {
                             return Ok(true);
                         }
                         let payload = super::MLSMessagePayload::system("membership.left");

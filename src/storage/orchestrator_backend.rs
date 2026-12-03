@@ -1159,6 +1159,21 @@ impl MLSStorageBackend for MlsAccountDb {
         .map_err(mls_to_orch_err)
     }
 
+    async fn message_position_in_conversation(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> OrchResult<Option<(u64, u64)>> {
+        self.read_tx(|tx| {
+            tx.conn().query_row(
+                "SELECT epoch, seq FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
+                rusqlite::params![conversation_id, message_id],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+            ).optional().map_err(|e| map_rusqlite_err("message_position_in_conversation", &e))
+        })
+        .map_err(mls_to_orch_err)
+    }
+
     async fn get_sync_cursor(&self, user_did: &str) -> OrchResult<SyncCursor> {
         let key = format!("sync_cursor:{user_did}");
         self.read_tx(|rx| {
@@ -1235,6 +1250,26 @@ impl MLSStorageBackend for MlsAccountDb {
     async fn remove_pending_message(&self, message_id: &str) -> OrchResult<bool> {
         self.write_tx(|tx| Ok(tx.delete_pending_op(OP_PENDING_MESSAGE, message_id)? > 0))
             .map_err(mls_to_orch_err)
+    }
+
+    async fn store_conversation_pending_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> OrchResult<()> {
+        self.store_pending_message(conversation_id, message_id)
+            .await
+    }
+
+    async fn take_conversation_pending_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> OrchResult<bool> {
+        self.write_tx(|tx| {
+            Ok(tx.delete_message_pending_op(OP_PENDING_MESSAGE, conversation_id, message_id)? > 0)
+        })
+        .map_err(mls_to_orch_err)
     }
 
     async fn store_sequencer_receipt(&self, receipt: &SequencerReceipt) -> OrchResult<()> {

@@ -525,7 +525,10 @@ where
                 entry["entryId"].as_str().unwrap()
             )
         };
-        if !self.storage().message_exists(&marker).await? {
+        if !self
+            .durable_message_exists_in_conversation(cid, &marker, false)
+            .await?
+        {
             let payload = super::MLSMessagePayload::system(if close {
                 "conversation.closed"
             } else {

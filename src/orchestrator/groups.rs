@@ -5738,8 +5738,7 @@ where
         // On iOS, Swift inserts first — message_exists prevents duplicates.
         let marker_id = format!("hb-{}-{}", group_id_hex, ffi_epoch);
         if !self
-            .storage()
-            .message_exists(&marker_id)
+            .durable_message_exists_in_conversation(&convo.conversation_id, &marker_id, false)
             .await
             .unwrap_or(true)
         {

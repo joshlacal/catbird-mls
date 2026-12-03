@@ -169,9 +169,59 @@ pub fn did_document_url(did: &str) -> Result<String, String> {
     }
 }
 
+/// The same DNS-host syntax is used for DID discovery and untrusted PDS origins.
+pub(super) fn public_dns_host(host: &str) -> bool {
+    !host.contains([':', '%']) && did_document_url(&format!("did:web:{host}")).is_ok()
+}
+
+/// Extract a public HTTPS base without userinfo, query or fragments. A publicly hosted PDS may
+/// use an explicit TLS port. DID-document discovery retains its separate authority rules.
+/// Address policy is also checked on the resolved socket addresses by the native public reader.
+pub(super) fn public_pds_endpoint(endpoint: &str) -> Option<String> {
+    let authority = endpoint.strip_prefix("https://")?.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || endpoint.contains(['\\', '?', '#'])
+        || endpoint
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let url = url::Url::parse(endpoint).ok()?;
+    if url.port_or_known_default()? == 0 || !public_dns_host(url.host_str()?) {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_endpoints_are_public_https_bases() {
+        assert_eq!(
+            public_pds_endpoint("https://PDS.Example.org:443/repo/").as_deref(),
+            Some("https://pds.example.org/repo")
+        );
+        assert_eq!(
+            public_pds_endpoint("https://pds.example.org:8443").as_deref(),
+            Some("https://pds.example.org:8443")
+        );
+        for base in [
+            "http://pds.example.org",
+            "https://localhost",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://user@pds.example.org",
+            "https:///pds.example.org",
+            "https://pds.example.org/?q=1",
+            "https://pds.example.org/#fragment",
+        ] {
+            assert!(public_pds_endpoint(base).is_none(), "{base}");
+        }
+    }
 
     #[test]
     fn plc_resolves_only_from_the_plc_directory() {

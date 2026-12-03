@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use super::chat_wire;
 use super::native_client::CatbirdMlsClient;
-use super::traits::PlatformHttpRequest;
 use crate::error::MLSError;
 
 pub(crate) const DECLARATION_COLLECTION: &str = "blue.catbird.chat.declaration";
@@ -142,8 +141,7 @@ impl CatbirdMlsClient {
                 }
                 match cached.and_then(|raw| serde_json::from_str::<ProvenDeclaration>(&raw).ok()) {
                     Some(proven) => {
-                        #[cfg(feature = "labyrinth")]
-                        crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(
+                        crate::repo_proof::observe_pds_repo_rev_floor(
                             &self.db,
                             target_did,
                             &proven.rev,
@@ -175,75 +173,62 @@ impl CatbirdMlsClient {
         let pds = self
             .repo_pds_endpoint(target_did, Some(&doc))
             .map_err(DeclarationReadError::Invalid)?;
-        #[cfg(not(feature = "labyrinth"))]
-        {
-            let _ = pds;
-            Err(invalid(
-                "chat.declaration proofs require the labyrinth feature",
-            ))
-        }
-        #[cfg(feature = "labyrinth")]
-        {
-            let atproto_key =
-                atproto_spaces::did_resolver::DidDocument::parse_json(target_did, &doc)
-                    .ok()
-                    .and_then(|d| d.atproto_key)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                        "no #atproto repository signing key in the DID document of `{target_did}`"
-                    ))
-                    })?;
-            let url = format!(
-                "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={DECLARATION_COLLECTION}&rkey={DECLARATION_RKEY}",
-                pds.trim_end_matches('/'),
-                chat_wire::urlencode_form_component(target_did),
-            );
-            let resp = self
-                .transport
-                .execute_http(PlatformHttpRequest {
-                    method: "GET".to_string(),
-                    url,
-                    headers: Vec::new(),
-                    body: None,
-                })
-                .map_err(DeclarationReadError::Unreachable)?;
-            if resp.status >= 500 || resp.status == 429 || resp.status == 408 {
-                return Err(DeclarationReadError::Unreachable(MLSError::Internal(
-                    format!(
-                        "chat.declaration sync.getRecord for `{target_did}` failed with HTTP {}",
-                        resp.status
-                    ),
-                )));
-            }
-            if resp.status != 200 {
-                return Err(invalid(format!(
-                    "chat.declaration sync.getRecord for `{target_did}` returned HTTP {} without a proof",
+        let atproto_key = atproto_spaces::did_resolver::DidDocument::parse_json(target_did, &doc)
+            .ok()
+            .and_then(|d| d.atproto_key)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "no #atproto repository signing key in the DID document of `{target_did}`"
+                ))
+            })?;
+        let url = format!(
+            "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={DECLARATION_COLLECTION}&rkey={DECLARATION_RKEY}",
+            pds.trim_end_matches('/'),
+            chat_wire::urlencode_form_component(target_did),
+        );
+        let resp = self
+            .transport
+            .get_public(&url, crate::repo_proof::MAX_CAR_ARCHIVE_BYTES)
+            .map_err(|error| match error {
+                MLSError::Cryptography(_) => DeclarationReadError::Invalid(error),
+                _ => DeclarationReadError::Unreachable(error),
+            })?;
+        if resp.status >= 500 || resp.status == 429 || resp.status == 408 {
+            return Err(DeclarationReadError::Unreachable(MLSError::Internal(
+                format!(
+                    "chat.declaration sync.getRecord for `{target_did}` failed with HTTP {}",
                     resp.status
-                )));
-            }
-            let (proved, rev) = crate::labyrinth::repo_proof::verify_car_record_proof_with_rev(
-                &resp.body,
-                target_did,
-                DECLARATION_COLLECTION,
-                DECLARATION_RKEY,
-                &atproto_key,
-            )
-            .map_err(|e| invalid(format!("chat.declaration proof for `{target_did}`: {e}")))?;
-            crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(
-                &self.db,
-                target_did,
-                &rev,
-                self.hooks.now_ms(),
-            )
-            .map_err(|e| invalid(format!("chat.declaration rev for `{target_did}`: {e}")))?;
-            let declared = match proved {
-                Some((_, record)) => Some(
-                    declared_delivery_service(&record).map_err(DeclarationReadError::Invalid)?,
                 ),
-                None => None,
-            };
-            Ok((declared, rev))
+            )));
         }
+        if resp.status != 200 {
+            return Err(invalid(format!(
+                "chat.declaration sync.getRecord for `{target_did}` returned HTTP {} without a proof",
+                resp.status
+            )));
+        }
+        let (proved, rev) = crate::repo_proof::verify_car_record_proof_with_rev(
+            &resp.body,
+            target_did,
+            DECLARATION_COLLECTION,
+            DECLARATION_RKEY,
+            &atproto_key,
+        )
+        .map_err(|e| invalid(format!("chat.declaration proof for `{target_did}`: {e}")))?;
+        crate::repo_proof::observe_pds_repo_rev_floor(
+            &self.db,
+            target_did,
+            &rev,
+            self.hooks.now_ms(),
+        )
+        .map_err(|e| invalid(format!("chat.declaration rev for `{target_did}`: {e}")))?;
+        let declared = match proved {
+            Some((_, record)) => {
+                Some(declared_delivery_service(&record).map_err(DeclarationReadError::Invalid)?)
+            }
+            None => None,
+        };
+        Ok((declared, rev))
     }
 }
 

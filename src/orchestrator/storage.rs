@@ -15,6 +15,11 @@ pub trait MLSStorageBackendBounds {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> MLSStorageBackendBounds for T {}
 
+/// A collision-free name for legacy backends whose pending-send API takes a single key.
+pub(crate) fn pending_send_key(conversation_id: &str, message_id: &str) -> String {
+    format!("{}:{conversation_id}{message_id}", conversation_id.len())
+}
+
 /// Every `MLSStorageBackend` method that ships a default implementation.
 ///
 /// Used by the orchestrator's init-time capabilities check (WS-5.6): any
@@ -35,6 +40,9 @@ pub const OPTIONAL_STORAGE_METHODS: &[&str] = &[
     "set_conversation_sequencer",
     "mark_quarantined",
     "clear_quarantine",
+    "message_position_in_conversation",
+    "store_conversation_pending_message",
+    "take_conversation_pending_message",
     "store_pending_message",
     "remove_pending_message",
     "store_sequencer_receipt",
@@ -409,6 +417,24 @@ pub trait MLSStorageBackend: MLSStorageBackendBounds {
     /// Check if a message has already been stored (deduplication).
     async fn message_exists(&self, message_id: &str) -> Result<bool>;
 
+    /// Stored (epoch, sequence) for this conversation's exact message. A restored
+    /// placeholder has neither coordinate and cannot short-circuit live decryption.
+    async fn message_position_in_conversation(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<(u64, u64)>> {
+        if !self.message_exists(message_id).await? {
+            return Ok(None);
+        }
+        // Bound work for external stores without an indexed conversation lookup.
+        let page = self.get_messages(conversation_id, 1_024, None).await?;
+        Ok(page
+            .into_iter()
+            .find(|m| m.conversation_id == conversation_id && m.id == message_id)
+            .map(|m| (m.epoch, m.sequence_number)))
+    }
+
     // -- Sync Cursors --
 
     /// Get the current sync cursor.
@@ -440,6 +466,28 @@ pub trait MLSStorageBackend: MLSStorageBackendBounds {
     /// Used during self-echo dedup as fallback when in-memory sets are empty.
     async fn remove_pending_message(&self, _message_id: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Persist and consume pending sends in the same conversation namespace.
+    async fn store_conversation_pending_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        self.store_pending_message(
+            conversation_id,
+            &pending_send_key(conversation_id, message_id),
+        )
+        .await
+    }
+
+    async fn take_conversation_pending_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<bool> {
+        self.remove_pending_message(&pending_send_key(conversation_id, message_id))
+            .await
     }
 
     // -- Sequencer Receipts --

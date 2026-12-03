@@ -215,7 +215,7 @@ impl PlumbingWorld {
                 pds_endpoint: PDS_URL.to_owned(),
             },
             keystore,
-            transport,
+            catbird_mls::client::traits::in_memory_public_reads(transport),
             None,
             hooks_with_clock(clock),
         )
@@ -648,11 +648,21 @@ impl PlatformTransport for PlumbingTransport {
                     .repo
                     .get(&(did.clone(), collection.clone(), rkey.clone()))
                     .map(|(v, _)| v.clone());
-                self.archive_auth.build_signed_car_response(
+                let repo_records: Vec<(String, String, Value)> = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .repo
+                    .iter()
+                    .filter(|((owner, _, _), _)| *owner == did)
+                    .map(|((_, coll, key), (value, _))| (coll.clone(), key.clone(), value.clone()))
+                    .collect();
+                self.archive_auth.build_signed_car_response_in_repo(
                     &did,
                     &collection,
                     &rkey,
                     stored.as_ref(),
+                    &repo_records,
                 )
             }
             PDS_URL

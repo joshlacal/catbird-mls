@@ -19,6 +19,34 @@ use e2e_harness::mock_credentials::MockCredentials;
 use e2e_harness::mock_storage::MockStorage;
 use e2e_harness::TestWorld;
 use sha2::{Digest, Sha256};
+
+#[tokio::test]
+async fn pending_entries_belong_to_their_conversations() {
+    let storage = catbird_mls::storage::MlsAccountDb::open_in_memory_for_test().unwrap();
+    for conversation in ["first", "second"] {
+        storage
+            .store_conversation_pending_message(conversation, "shared-id")
+            .await
+            .unwrap();
+    }
+    assert!(!storage
+        .take_conversation_pending_message("third", "shared-id")
+        .await
+        .unwrap());
+    assert!(storage
+        .take_conversation_pending_message("second", "shared-id")
+        .await
+        .unwrap());
+    assert!(storage
+        .take_conversation_pending_message("first", "shared-id")
+        .await
+        .unwrap());
+    assert!(!storage
+        .take_conversation_pending_message("first", "shared-id")
+        .await
+        .unwrap());
+}
+
 struct ControlledCommitCrypto {
     decrypt_calls: AtomicUsize,
     discard_calls: AtomicUsize,
@@ -871,7 +899,7 @@ async fn secret_reuse_own_sent_message_with_durable_evidence_skips_and_advances_
         .expect("store own sent message");
     fixture
         .storage
-        .store_pending_message(conversation_id, server_entry_id)
+        .store_conversation_pending_message(conversation_id, server_entry_id)
         .await
         .expect("store server entryId as pending");
 
@@ -1687,7 +1715,9 @@ async fn own_private_message_survives_restart_and_redelivery() {
     );
 
     // Verify local storage still has the original sent message
-    let all_msgs = alice.storage.get_conversation_messages(group_id);
+    let all_msgs = alice
+        .storage
+        .get_conversation_messages(&convo.conversation_id);
     assert_eq!(all_msgs.len(), 1);
     assert_eq!(all_msgs[0].text, "restart message");
 }

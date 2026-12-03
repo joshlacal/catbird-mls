@@ -493,6 +493,94 @@ impl CatbirdMlsClient {
             })
     }
 
+    /// Older clients retained message receipts but no leave controls. Read at most one page.
+    /// An intervening sequence can only be bridged by an application receipt already verified
+    /// on this device. A missing receipt or an intervening control leaves consent unresolved.
+    #[allow(clippy::too_many_arguments)]
+    fn recover_prior_leave_request(
+        &self,
+        cid: &str,
+        sequencer: &str,
+        fulfillment: &Value,
+        seq: i64,
+        keys: &[AuthorizedPeerDeviceKey],
+        device: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<Option<(String, Value)>, MLSError> {
+        let Some(target) = fulfillment
+            .pointer("/manifest/participantChanges/0/userDid")
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        let key = chat_wire::peer_membership::leave_key(cid, target);
+        if seq < 2 || self.db.read_tx(|tx| tx.get_account_meta(&key))?.is_some() {
+            return Ok(None);
+        }
+        let after = seq.saturating_sub(101).max(0).to_string();
+        let page = self.query_signed_chat_ds(
+            "blue.catbird.chat.getEntries",
+            &[
+                ("actorDeviceId", device),
+                ("conversationId", cid),
+                ("afterSeq", &after),
+                ("limit", "100"),
+            ],
+            device,
+            signer,
+        )?;
+        let Some(rows) = page["entries"].as_array().filter(|r| r.len() <= 100) else {
+            return Ok(None);
+        };
+        let Some(pos) = rows.iter().position(|entry| {
+            entry.pointer("/signedRequest/body/leaveRequestId") == fulfillment.get("leaveRequestId")
+                && chat_wire::signed_entry_kind(entry).ok()
+                    == Some(SignedMutationKind::LeaveRequest)
+        }) else {
+            return Ok(None);
+        };
+        let entry = &rows[pos];
+        let Some(request_seq) = entry["seq"].as_i64().filter(|n| *n > 0 && *n < seq) else {
+            return Ok(None);
+        };
+        let subsequent = rows[pos + 1..]
+            .iter()
+            .take_while(|row| row["seq"].as_i64().is_some_and(|s| s < seq));
+        let complete = self.db.read_tx(|tx| {
+            let mut expected = request_seq + 1;
+            for row in subsequent {
+                if row["seq"].as_i64() != Some(expected)
+                    || !chat_wire::peer_membership::retained_application_at(
+                        tx, cid, sequencer, expected, row,
+                    )?
+                {
+                    return Ok(false);
+                }
+                expected += 1;
+            }
+            Ok(expected == seq)
+        })?;
+        if !complete {
+            return Ok(None);
+        }
+        let signed = &entry["signedRequest"];
+        let leaf_key = self.participant_leaf_key(cid, signed, keys, device, signer)?;
+        let (mut consent, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+            signed,
+            SignedMutationKind::LeaveRequest,
+            &leaf_key,
+        )?;
+        if consent["actorDid"] != target
+            || consent["leaveRequestId"] != fulfillment["leaveRequestId"]
+            || consent["prior"]["conversationId"] != cid
+        {
+            return Ok(None);
+        }
+        self.verify_control_entry_receipt(sequencer, cid, entry, request_seq, &consent, &digest)?;
+        consent["issuedAtMs"] = entry["sequencerReceipt"]["issuedAtMs"].clone();
+        Ok(Some((key, consent)))
+    }
+
     /// The PDS-authorized key of exactly `(did, device)` (`I4`): from the batch's prefetched
     /// keys, or fetched for a DID the batch does not name.
     pub(super) fn pds_device_key(
@@ -911,11 +999,13 @@ impl CatbirdMlsClient {
             let mut convo = tx
                 .get_conversation(cid)?
                 .ok_or_else(|| MLSError::group_not_found(cid))?;
-            let message = tx.get_message(message_id)?.ok_or_else(|| {
-                MLSError::Cryptography(
-                    "cached message disappeared before receipt validation".into(),
-                )
-            })?;
+            let message = tx
+                .get_conversation_message(cid, message_id)?
+                .ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "cached message disappeared before receipt validation".into(),
+                    )
+                })?;
             if outer_sender.is_some_and(|(did, device)| {
                 message.sender_did != did || message.sender_device_id != device
             }) {
@@ -1057,8 +1147,8 @@ impl CatbirdMlsClient {
                         [&state_key],
                     )
                     .map_err(|e| map_rusqlite_err("clear deleted cached frame", &e))?;
-                tx.dequeue_labyrinth_item(message_id)?;
-                tx.delete_pending_op(NATIVE_ARCHIVE_RECEIPT_OP, message_id)?;
+                tx.dequeue_conversation_item(cid, message_id)?;
+                tx.delete_message_pending_op(NATIVE_ARCHIVE_RECEIPT_OP, cid, message_id)?;
                 convo.last_seq = convo.last_seq.max(entry_seq);
                 convo.updated_at_ms = now_ms;
                 return tx.upsert_conversation(&convo);
@@ -1078,11 +1168,11 @@ impl CatbirdMlsClient {
                     super::live_plane::enqueue_labyrinth_archive(tx, &archive)?;
                 }
             }
-            tx.delete_pending_op(NATIVE_ARCHIVE_RECEIPT_OP, message_id)?;
+            tx.delete_message_pending_op(NATIVE_ARCHIVE_RECEIPT_OP, cid, message_id)?;
             tx.conn()
                 .execute(
-                    "UPDATE messages SET seq = ?1 WHERE message_id = ?2",
-                    rusqlite::params![entry_seq, message_id],
+                    "UPDATE messages SET seq = ?1 WHERE conversation_id = ?2 AND message_id = ?3",
+                    rusqlite::params![entry_seq, cid, message_id],
                 )
                 .map_err(|e| map_rusqlite_err("update authenticated cached message seq", &e))?;
             convo.last_seq = convo.last_seq.max(entry_seq);
@@ -1193,7 +1283,10 @@ impl CatbirdMlsClient {
                     evidence.recorded_at_ms,
                 )?;
             }
-            if tx.get_message(&evidence.message_id)?.is_none() {
+            if tx
+                .get_conversation_message(cid, &evidence.message_id)?
+                .is_none()
+            {
                 let is_own = evidence.sender_did == self.normalized_did;
                 tx.insert_message(&evidence.gap_row(&convo.group_id, is_own)?)?;
                 tx.put_labyrinth_state(
@@ -2818,6 +2911,12 @@ impl CatbirdMlsClient {
             let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
                 return Err(MLSError::Cryptography("not Welcome".to_string()));
             };
+            let [welcome_recipient] = welcome.secrets() else {
+                return Err(MLSError::Cryptography(
+                    "recovery Welcome must address one device".into(),
+                ));
+            };
+            let recipient_ref = welcome_recipient.new_member();
             let (staged, attestation) = crate::sim_hooks::build_staged_welcome_with_extension_at(
                 &provider,
                 &build_join_config(),
@@ -2865,6 +2964,28 @@ impl CatbirdMlsClient {
             ) else {
                 return Ok(None);
             };
+            chat_wire::peer_membership::require_welcome_recipient(
+                &body,
+                &self.normalized_did,
+                canonical_dev_id,
+                recipient_ref.as_slice(),
+            )?;
+            let prior = chat_wire::canonicalize_wire_coordinate(&body["prior"], None)?;
+            if let Some(raw) = tx.get_account_meta(&chat_wire::own_leaf_recovery_key(cid))? {
+                let own: Value = serde_json::from_str(&raw)?;
+                // A joinAdd binds only its generation (Spec §5.5): it survives the
+                // state-version/epoch steps of sibling fulfillments in that generation.
+                if chat_wire::own_recovery_welcome_conflicts(
+                    &own,
+                    &body,
+                    &prior,
+                    recipient_ref.as_slice(),
+                ) {
+                    return Err(MLSError::Cryptography(
+                        "recovery Welcome differs from this device's request".into(),
+                    ));
+                }
+            }
             let generation = next["generation"].as_i64().unwrap_or(0);
             if retired
                 .as_ref()
@@ -3782,6 +3903,18 @@ impl CatbirdMlsClient {
             else {
                 break;
             };
+
+            // Keep the verified target request and exact validated KeyPackage across a
+            // race with a competing fulfiller or a lost submission response.
+            let mut observed = authorization.clone();
+            observed["keyPackageRef"] = json!({ "$bytes": STANDARD.encode(&kp_ref) });
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &chat_wire::peer_membership::observed_recovery_key(cid),
+                    &observed.to_string(),
+                    now_ms,
+                )
+            })?;
 
             let next_coords = json!({
                 "conversationId": cid,
@@ -5790,6 +5923,27 @@ impl CatbirdMlsClient {
                     ));
                 }
                 self.db.write_tx(|tx| {
+                    match kind {
+                        SignedMutationKind::LeaveRequest => {
+                            let mut consent = verified.clone();
+                            consent["issuedAtMs"] = entry["sequencerReceipt"]["issuedAtMs"].clone();
+                            tx.put_account_meta(
+                                &chat_wire::peer_membership::leave_key(cid, actor_did),
+                                &consent.to_string(),
+                                now_ms,
+                            )?;
+                        }
+                        SignedMutationKind::LeaveCancellation => {
+                            let key = chat_wire::peer_membership::leave_key(cid, actor_did);
+                            if let Some(raw) = tx.get_account_meta(&key)? {
+                                let pending: Value = serde_json::from_str(&raw)?;
+                                if pending["leaveRequestId"] == verified["leaveRequestId"] {
+                                    tx.delete_account_meta(&key)?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     if kind == SignedMutationKind::ResetRequest
                         && actor_did == self.normalized_did
                         && actor_dev == canonical_dev_id
@@ -5857,11 +6011,30 @@ impl CatbirdMlsClient {
                     .get("next")
                     .and_then(|c| chat_wire::canonicalize_wire_coordinate(c, Some(cid)).ok());
 
+                let recovered_leave =
+                    if !is_own_echo && kind == SignedMutationKind::LeaveCommitFulfillment {
+                        self.recover_prior_leave_request(
+                            cid,
+                            &convo.sequencer_did,
+                            body,
+                            entry_seq,
+                            &flat_auth_keys,
+                            canonical_dev_id,
+                            signer,
+                        )?
+                    } else {
+                        None
+                    };
                 let self_removed = self.db.write_tx(|tx| {
                     self.clear_cached_groups();
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok(false);
                     };
+                    if let Some((key, consent)) = &recovered_leave {
+                        if tx.get_account_meta(key)?.is_none() {
+                            tx.put_account_meta(key, &consent.to_string(), now_ms)?;
+                        }
+                    }
                     let mut removed_self = false;
                     let epoch_before_commit = c.epoch;
                     // This sync merges the Commit: a peer's, or an own one from its journal.
@@ -6071,6 +6244,18 @@ impl CatbirdMlsClient {
                                 &commit_sender,
                                 &staged,
                                 &flat_auth_keys,
+                            )?;
+                            chat_wire::peer_membership::verify_staged_membership(
+                                tx,
+                                cid,
+                                kind,
+                                body,
+                                &group,
+                                &staged,
+                                &provider,
+                                entry["sequencerReceipt"]["issuedAtMs"]
+                                    .as_i64()
+                                    .ok_or_else(|| refused("receipt has no issuance time"))?,
                             )?;
                             removed_self = staged.self_removed();
                             if !removed_self {
@@ -6401,7 +6586,7 @@ impl CatbirdMlsClient {
                                 now_ms,
                             )?;
                         }
-                        tx.delete_pending_op(NATIVE_ARCHIVE_RECEIPT_OP, msg_id)?;
+                        tx.delete_message_pending_op(NATIVE_ARCHIVE_RECEIPT_OP, cid, msg_id)?;
                         c.last_seq = c.last_seq.max(entry_seq);
                         c.updated_at_ms = now_ms;
                         tx.upsert_conversation(&c)?;
@@ -6414,7 +6599,10 @@ impl CatbirdMlsClient {
                     }
                 }
 
-                let already_have = self.db.read_tx(|tx| tx.get_message(msg_id))?.is_some();
+                let already_have = self
+                    .db
+                    .read_tx(|tx| tx.get_conversation_message(cid, msg_id))?
+                    .is_some();
                 #[cfg(feature = "sim")]
                 let already_have = already_have
                     && !(self.sim_reopened
@@ -6508,7 +6696,7 @@ impl CatbirdMlsClient {
                         }
                         let own_device = pruned.sender_did == self.normalized_did
                             && pruned.sender_device_id == canonical_dev_id;
-                        if tx.get_message(msg_id)?.is_none() {
+                        if tx.get_conversation_message(cid, msg_id)?.is_none() {
                             // Pruned before this device ever held it: keep the signed receipt as
                             // durable evidence and show a neutral placeholder at its seq.
                             let evidence = chat_wire::UnavailableEntryEvidence {
@@ -6703,7 +6891,7 @@ impl CatbirdMlsClient {
                 }
                 if let Some(raw) = self
                     .db
-                    .read_tx(|tx| tx.get_pending_op("application_send", msg_id))?
+                    .read_tx(|tx| tx.get_message_pending_op("application_send", cid, msg_id))?
                 {
                     let pending: super::live_plane::PendingApplicationSend =
                         serde_json::from_str(&raw)
@@ -6767,7 +6955,7 @@ impl CatbirdMlsClient {
                         .try_into_protocol_message()
                         .map_err(|e| MLSError::Cryptography(format!("app protocol msg: {e:?}")))?;
                     let msg_epoch = proto.epoch().as_u64() as i64;
-                    let already_missing_msg = tx.get_message(msg_id)?.is_none();
+                    let already_missing_msg = tx.get_conversation_message(cid, msg_id)?.is_none();
                     // No group, no roster to authenticate against: never store, advance or ACK.
                     let (
                         processed,
@@ -7530,8 +7718,8 @@ impl CatbirdMlsClient {
                     break;
                 }
                 if super::message_erase::is_locally_erased(tx, cid, prep.msg_id)?
-                    || tx.get_message(prep.msg_id)?.is_some()
-                    || tx.get_pending_op("application_send", prep.msg_id)?.is_some()
+                    || tx.get_conversation_message(cid, prep.msg_id)?.is_some()
+                    || tx.get_message_pending_op("application_send", cid, prep.msg_id)?.is_some()
                 {
                     break;
                 }
@@ -8147,8 +8335,10 @@ impl CatbirdMlsClient {
 
                 let special_local_state = self.db.read_tx(|tx| {
                     Ok(super::message_erase::is_locally_erased(tx, &cid, msg_id)?
-                        || tx.get_message(msg_id)?.is_some()
-                        || tx.get_pending_op("application_send", msg_id)?.is_some())
+                        || tx.get_conversation_message(&cid, msg_id)?.is_some()
+                        || tx
+                            .get_message_pending_op("application_send", &cid, msg_id)?
+                            .is_some())
                 })?;
                 if special_local_state {
                     return self.sync_conversation(&cid);

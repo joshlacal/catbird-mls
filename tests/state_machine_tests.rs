@@ -68,7 +68,9 @@ async fn test_send_message_basic() {
     assert!(sent.is_own);
 
     // Verify the message was stored locally for Alice
-    let alice_msgs = alice.storage.get_conversation_messages(group_id);
+    let alice_msgs = alice
+        .storage
+        .get_conversation_messages(&convo.conversation_id);
     assert!(
         !alice_msgs.is_empty(),
         "Alice should have stored the sent message"
@@ -139,7 +141,9 @@ async fn test_self_message_echo() {
     );
 
     // Verify no duplicate was stored: storage should still have exactly 1 message
-    let all_msgs = alice.storage.get_conversation_messages(group_id);
+    let all_msgs = alice
+        .storage
+        .get_conversation_messages(&convo.conversation_id);
     assert_eq!(
         all_msgs.len(),
         1,

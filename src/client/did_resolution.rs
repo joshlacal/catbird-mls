@@ -9,9 +9,7 @@
 //! * A redirect is refused, the body is bounded, and the document's `id` must equal the DID.
 //! * A fetched document replaces the cached `did_doc:<did>` row and its `did_doc_meta:<did>`
 //!   provenance row in one transaction, so the row is never absent between the old and new
-//!   document. The push processor reads `did_doc:<did>` directly for sequencer receipt keys and
-//!   never applies the age limit, so background decryption keeps working while the app is
-//!   suspended and the network is unreachable.
+//!   document. Background receipt verification checks both rows in its write transaction.
 //! * When the network fails, a cached document is served only if this resolver wrote it within
 //!   [`DID_DOC_CACHE_TTL_MS`]. A row with no provenance (written by an earlier build, possibly from
 //!   an account PDS) or an older one is not served; the caller fails closed instead.
@@ -21,9 +19,9 @@ use serde_json::Value;
 
 use super::chat_wire;
 use super::did_url::{bare_did, did_document_url};
-use super::traits::{PlatformHttpRequest, PlatformTransport};
+use super::traits::PlatformTransport;
 use crate::error::MLSError;
-use crate::storage::MlsAccountDb;
+use crate::storage::{MlsAccountDb, SqlReadTx};
 
 /// Largest DID document accepted from a resolver (64 KiB).
 pub(crate) const MAX_DID_DOCUMENT_BYTES: usize = 64 * 1024;
@@ -120,13 +118,17 @@ pub(crate) fn fresh_cached_did_document(
     did: &str,
     now_ms: i64,
 ) -> Result<Option<Vec<u8>>, MLSError> {
+    db.read_tx(|tx| fresh_cached_did_document_in_tx(tx, did, now_ms))
+}
+
+pub(crate) fn fresh_cached_did_document_in_tx(
+    tx: &SqlReadTx<'_>,
+    did: &str,
+    now_ms: i64,
+) -> Result<Option<Vec<u8>>, MLSError> {
     let did = bare_did(did);
-    let (doc, meta) = db.read_tx(|tx| {
-        Ok((
-            tx.get_account_meta(&did_doc_cache_key(did))?,
-            tx.get_account_meta(&did_doc_meta_key(did))?,
-        ))
-    })?;
+    let doc = tx.get_account_meta(&did_doc_cache_key(did))?;
+    let meta = tx.get_account_meta(&did_doc_meta_key(did))?;
     let (Some(doc), Some(meta)) = (doc, meta) else {
         return Ok(None);
     };
@@ -164,12 +166,7 @@ pub(crate) fn resolve_did_document_observed(
 ) -> Result<(Option<Vec<u8>>, Option<DidDocObservation>), MLSError> {
     let did = bare_did(did);
     let url = did_document_url(did).map_err(MLSError::invalid_input)?;
-    let failure = match transport.execute_http(PlatformHttpRequest {
-        method: "GET".to_string(),
-        url,
-        headers: Vec::new(),
-        body: None,
-    }) {
+    let failure = match transport.get_public(&url, MAX_DID_DOCUMENT_BYTES) {
         Ok(resp) if resp.status == 200 => {
             // An answer from the resolver that is malformed or belongs to another DID is an
             // identity failure. A cached document must not turn that answer into success.
@@ -187,6 +184,7 @@ pub(crate) fn resolve_did_document_observed(
             "DID document fetch for `{did}` failed with HTTP {}",
             resp.status
         )),
+        Err(error @ MLSError::Cryptography(_)) => return Err(error),
         Err(error) => error,
     };
     match fresh_cached_did_document(db, did, now_ms)? {

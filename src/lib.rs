@@ -36,6 +36,8 @@ pub mod kani_proofs;
 mod keychain;
 #[cfg(feature = "labyrinth")]
 pub mod labyrinth;
+#[cfg(all(not(target_arch = "wasm32"), feature = "labyrinth"))]
+pub(crate) use labyrinth::repo_proof;
 pub mod logging;
 mod message_limits;
 pub mod messaging;
@@ -53,6 +55,9 @@ pub mod planted;
 pub mod platform_lifecycle;
 pub mod push;
 pub mod recovery;
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "labyrinth")))]
+#[path = "labyrinth/repo_proof.rs"]
+pub(crate) mod repo_proof;
 pub mod requests;
 pub mod routing;
 pub mod sim_hooks;

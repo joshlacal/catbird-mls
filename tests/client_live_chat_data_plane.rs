@@ -455,10 +455,10 @@ impl SharedMockDs {
     }
 
     fn for_account(self: &Arc<Self>, account_did: &str) -> Arc<dyn PlatformTransport> {
-        Arc::new(AccountTransport {
+        catbird_mls::client::traits::in_memory_public_reads(Arc::new(AccountTransport {
             ds: self.clone(),
             account_did: account_did.to_owned(),
-        })
+        }))
     }
 }
 
@@ -7688,7 +7688,7 @@ fn r4fix3_reviewer_mj2a_cancel_during_post_is_refused() {
             pds_endpoint: PDS_URL.into(),
         },
         Arc::new(MemKeyStore::new()),
-        transport.clone(),
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
         None,
     )
     .unwrap();
@@ -12333,26 +12333,19 @@ fn peer_commit_takes_effect_only_from_its_verified_body() {
         ds.inner.lock().unwrap().entries.get_mut(cid).unwrap().pop();
     }
 
-    let mut leave = entry(
-        "leaveCommitFulfillmentEntry",
-        by_alice(&|body| {
-            body["$type"] = json!("blue.catbird.chat.defs#leaveCommitFulfillmentBody");
-            body["signatureDomain"] = json!("CATBIRD-CHAT-LEAVE-FULFILL-COMMIT\0");
-            body["leaveRequestId"] = json!(new_id());
-        }),
-    );
+    let mut commit = entry("commitEntry", by_alice(&|_| {}));
     let mut unsigned_coordinates = removal["next"].clone();
     unsigned_coordinates["stateVersion"] = json!(version + 9);
-    leave["coordinates"] = unsigned_coordinates;
+    commit["coordinates"] = unsigned_coordinates;
     ds.inner
         .lock()
         .unwrap()
         .entries
         .get_mut(cid)
         .unwrap()
-        .push(leave);
+        .push(commit);
     bob.sync()
-        .expect("the verified leave-commit fulfillment applies");
+        .expect("the verified administrator removal applies");
     let next = chat_wire::canonicalize_wire_coordinate(&removal["next"], Some(cid))
         .unwrap()
         .to_string();
@@ -12516,10 +12509,44 @@ fn missing_leave_commit_fulfillment_receipt_control() {
             ["body"]
             .clone()
     };
+    let leave_id = eve
+        .leave_conversation(cid)
+        .unwrap()
+        .leave_request_id
+        .unwrap();
+    // Process Eve's signed leave before the fixture delivers Alice's prepared fulfillment.
+    // This peer is not competing to fulfill the request itself in this test.
+    let leave_received_at = {
+        let mut state = ds.inner.lock().unwrap();
+        state.leave_requests.remove(cid);
+        state.entries[cid].last().unwrap()["receivedAt"].clone()
+    };
+    bob.sync().expect("bob verifies Eve's leave request");
+    // Upgrade from a reader that kept the intervening message receipt but did not
+    // yet journal the signed leave. The one-page historical read must bridge both.
+    let message_id = new_id();
+    eve.send_message(cid, &message_id, "before leaving")
+        .unwrap();
+    bob.sync()
+        .expect("bob verifies the intervening application entry");
+    let archive_key = format!("native.message:{cid}:{message_id}");
+    let retained = bob
+        .db()
+        .write_tx(|tx| {
+            tx.delete_account_meta(&format!("verified_leave_request:{cid}:{EVE_DID}"))?;
+            Ok(tx
+                .get_labyrinth_state(&archive_key)?
+                .expect("authenticated application"))
+        })
+        .unwrap();
     let mut body = removal.clone();
     body["$type"] = json!("blue.catbird.chat.defs#leaveCommitFulfillmentBody");
     body["signatureDomain"] = json!("CATBIRD-CHAT-LEAVE-FULFILL-COMMIT\0");
-    body["leaveRequestId"] = json!(new_id());
+    body["leaveRequestId"] = json!(leave_id);
+    body["signedAt"] = leave_received_at;
+    body["manifest"]["participantChanges"] = json!([{
+        "$type": "blue.catbird.chat.defs#removeParticipant", "userDid": EVE_DID
+    }]);
     let seq = ds.entry_count(cid) + 1;
     let mut genuine = json!({
         "$type": "blue.catbird.chat.defs#leaveCommitFulfillmentEntry",
@@ -12577,6 +12604,21 @@ fn missing_leave_commit_fulfillment_receipt_control() {
         .unwrap()
         .last_mut()
         .unwrap() = genuine;
+    let mut missing_application: Value = serde_json::from_slice(&retained).unwrap();
+    missing_application["sequencer_receipt_json"] = Value::Null;
+    bob.db()
+        .write_tx(|tx| {
+            tx.put_labyrinth_state(&archive_key, &serde_json::to_vec(&missing_application)?, 0)
+        })
+        .unwrap();
+    assert!(
+        bob.sync().is_err(),
+        "an unproven gap cannot authorize a historical leave"
+    );
+    assert_eq!(state(), before);
+    bob.db()
+        .write_tx(|tx| tx.put_labyrinth_state(&archive_key, &retained, 0))
+        .unwrap();
     bob.sync().expect("receipted leave fulfillment applies");
     assert_eq!(last_seq(bob, cid), seq);
 }
@@ -15837,7 +15879,7 @@ fn direct_request_creation_cas_contention_terminates_after_four_attempts() {
             pds_endpoint: PDS_URL.into(),
         },
         Arc::new(MemKeyStore::new()),
-        transport.clone(),
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
         None,
     )
     .expect("open alice");

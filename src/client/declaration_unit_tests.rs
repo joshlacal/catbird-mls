@@ -68,13 +68,12 @@ fn declaration_car(rev: &str, delivery_service: Option<&str>, signer_salt: &str)
                 "protocolVersion": "2",
                 "createdAt": "2026-11-16T00:00:00.000Z",
             });
-            let (_, cbor) =
-                crate::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(&value).unwrap();
+            let (_, cbor) = crate::repo_proof::encode_atproto_json_record_dagcbor(&value).unwrap();
             vec![("blue.catbird.chat.declaration/self".to_string(), cbor)]
         }
         None => Vec::new(),
     };
-    crate::labyrinth::repo_proof::build_repo_proof_car_v1(PEER, rev, &records, &key)
+    crate::repo_proof::build_repo_proof_car_v1(PEER, rev, &records, &key)
         .unwrap()
         .1
 }
@@ -238,8 +237,7 @@ fn last_proven_declaration_does_not_survive_a_newer_repo_rev_or_identity_change(
     );
     client.resolve_peer_home_ds_did(PEER).unwrap();
 
-    crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(&client.db, PEER, "3lb2bbbbbbbbb", 2)
-        .unwrap();
+    crate::repo_proof::observe_pds_repo_rev_floor(&client.db, PEER, "3lb2bbbbbbbbb", 2).unwrap();
     transport.queue(&plc_url(), json_response(200, &peer_doc(Some(PEER_PDS))));
     transport.queue(
         &sync_url(),
@@ -305,8 +303,7 @@ fn declared_delivery_service_must_be_a_resolvable_bare_did() {
         (local, false),
         (fragment, false),
     ] {
-        let (_, cbor) =
-            crate::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(&value).unwrap();
+        let (_, cbor) = crate::repo_proof::encode_atproto_json_record_dagcbor(&value).unwrap();
         assert_eq!(
             super::declared_delivery_service(&cbor).is_ok(),
             ok,

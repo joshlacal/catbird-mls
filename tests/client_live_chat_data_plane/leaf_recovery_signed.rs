@@ -357,6 +357,10 @@ fn existing_members_new_device_is_added_once_from_its_signed_request() {
         }])
     );
 
+    f.bob
+        .sync()
+        .expect("the prior sibling verifies the peer's staged Add");
+    assert_eq!(identities(&f.bob, cid), identities(alice, cid));
     bob2.sync()
         .expect("bob's new device joins from the Welcome");
     assert!(identities(alice, cid).contains(&format!("{BOB_DID}#{bob2_dev}")));

@@ -393,3 +393,65 @@ fn invitation_provenance_fulfillment_welcome_receipt_actor_and_leaf_slice_guards
 
     assert!(verify_leaf_slice_i4(b"did:plc:alice#dev-1", &[7u8; 32], &[]).is_err());
 }
+
+#[test]
+fn own_recovery_welcome_binding_follows_recovery_kind() {
+    let cid = "11111111-1111-4111-8111-111111111111";
+    let kp_ref = [5u8; 32];
+    let own = |kind: &str| {
+        json!({
+            "recoveryRequestId": "req-1",
+            "recoveryKind": kind,
+            "boundCoordinate": sample_coordinate(cid, 3, 10, 4),
+            "boundGeneration": 3,
+            "keyPackageRef": { "$bytes": STANDARD.encode(kp_ref) },
+        })
+    };
+    let body = json!({ "recoveryRequestId": "req-1" });
+    let moved_epoch = sample_coordinate(cid, 3, 12, 6);
+    let new_generation = sample_coordinate(cid, 4, 10, 4);
+
+    // (a) joinAdd: a sibling fulfillment moved the epoch within the generation; still ours.
+    assert!(!own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &body,
+        &moved_epoch,
+        &kp_ref
+    ));
+    // (b) joinAdd: a Welcome from another generation contradicts the request.
+    assert!(own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &body,
+        &new_generation,
+        &kp_ref
+    ));
+    // (c) add / replace stay bound to the exact coordinate.
+    for kind in ["add", "replace"] {
+        assert!(own_recovery_welcome_conflicts(
+            &own(kind),
+            &body,
+            &moved_epoch,
+            &kp_ref
+        ));
+        assert!(!own_recovery_welcome_conflicts(
+            &own(kind),
+            &body,
+            &sample_coordinate(cid, 3, 10, 4),
+            &kp_ref
+        ));
+    }
+    // Every kind: the request ID and the reserved KeyPackage must match.
+    let other = json!({ "recoveryRequestId": "req-2" });
+    assert!(own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &other,
+        &moved_epoch,
+        &kp_ref
+    ));
+    assert!(own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &body,
+        &moved_epoch,
+        &[6u8; 32]
+    ));
+}

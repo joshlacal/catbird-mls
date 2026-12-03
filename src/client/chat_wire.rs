@@ -3,6 +3,14 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "peer_membership.rs"]
+pub(crate) mod peer_membership;
+
+#[path = "directory_page.rs"]
+mod directory_page;
+pub use directory_page::{account_pds_page_bytes, MAX_PDS_LIST_PAGE_BYTES};
+
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -989,13 +997,17 @@ pub fn own_leaf_recovery_record(
         .and_then(Value::as_i64)
         .or_else(|| bound["generation"].as_i64())
         .ok_or_else(refused)?;
-    Ok(json!({
+    let mut record = json!({
         "recoveryRequestId": view["recoveryRequestId"],
         "recoveryKind": recovery_kind,
         "boundCoordinate": bound,
         "boundGeneration": bound_generation,
         "expiresAtMs": expires_at_ms,
-    }))
+    });
+    if let Some(reference) = view.pointer("/reservation/keyPackageRef") {
+        record["keyPackageRef"] = json!({ "$bytes": STANDARD.encode(json_bytes(reference)?) });
+    }
+    Ok(record)
 }
 
 /// Whether the recorded own request `record` is still open at `current` (`cid`'s coordinate as
@@ -1022,6 +1034,42 @@ pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms
         return bound_gen.is_some() && bound_gen == current["generation"].as_i64();
     }
     record["boundCoordinate"] == current
+}
+
+/// Whether a recovery Welcome whose signed fulfillment `body` names `prior` contradicts this
+/// device's own recorded request `own` (see [`own_leaf_recovery_open`] for the binding):
+/// - `add` / `replace`: the request binds the exact `prior` coordinate.
+/// - `joinAdd`: the request binds only its generation. `Spec §5.5` makes a joinAdd immune to
+///   `stateVersion`/`epoch` steps within that generation, such as the inviter fulfilling
+///   sibling joinAdds one after another.
+///
+/// For every kind, a Welcome that answers the same binding or the same request must answer this
+/// request (`recoveryRequestId`) to the reserved KeyPackage (`keyPackageRef`), when recorded.
+pub fn own_recovery_welcome_conflicts(
+    own: &Value,
+    body: &Value,
+    prior: &Value,
+    recipient_ref: &[u8],
+) -> bool {
+    let Some(id) = own["recoveryRequestId"].as_str() else {
+        return false;
+    };
+    let bound = if own["recoveryKind"].as_str() == Some("joinAdd") {
+        let bound_gen = own
+            .get("boundGeneration")
+            .and_then(Value::as_i64)
+            .or_else(|| own["boundCoordinate"]["generation"].as_i64());
+        bound_gen.is_some() && bound_gen == prior["generation"].as_i64()
+    } else {
+        own["boundCoordinate"] == *prior
+    };
+    let same_request = body["recoveryRequestId"] == id;
+    (bound || same_request)
+        && (!same_request
+            || !bound
+            || own
+                .get("keyPackageRef")
+                .is_some_and(|reference| !json_bytes(reference).is_ok_and(|r| r == recipient_ref)))
 }
 
 /// The recovery `authorization` permits, as mls-ds presents it in `request` (a
@@ -2041,27 +2089,7 @@ pub fn parse_pds_list_records_page(
     collection: &str,
     body_bytes: &[u8],
 ) -> Result<(Vec<Value>, Option<String>), MLSError> {
-    let val: Value = serde_json::from_slice(body_bytes).map_err(|e| {
-        MLSError::Internal(format!(
-            "invalid listRecords({collection}) JSON for `{did}`: {e}"
-        ))
-    })?;
-    let records = val
-        .get("records")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            MLSError::insufficient_permissions(format!(
-                "I4: PDS listRecords({did}, {collection}) has no records array"
-            ))
-        })?
-        .clone();
-    let cursor = val
-        .get("cursor")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    Ok((records, cursor))
+    directory_page::parse_directory_page(did, collection, body_bytes)
 }
 
 /// Extract valid `(device_id, pubkey_32, raw_entry)` tuples from `listRecords` entries for `blue.catbird.chat.device`.
@@ -2357,10 +2385,8 @@ pub fn extract_pds_endpoint_from_did_doc(did_doc_bytes: &[u8], did: &str) -> Opt
         let ty = svc.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if id.ends_with("#atproto_pds") || ty == "AtprotoPersonalDataServer" {
             if let Some(ep) = svc.get("serviceEndpoint").and_then(|v| v.as_str()) {
-                let trimmed = ep.trim_end_matches('/').to_string();
-                let host = trimmed.strip_prefix("https://").unwrap_or("");
-                if !host.is_empty() && !host.starts_with('/') {
-                    return Some(trimmed);
+                if let Some(endpoint) = super::did_url::public_pds_endpoint(ep) {
+                    return Some(endpoint);
                 }
             }
         }
