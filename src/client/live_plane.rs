@@ -1243,7 +1243,7 @@ impl CatbirdMlsClient {
             use rusqlite::OptionalExtension as _;
             tx.conn()
                 .prepare_cached(
-                    "SELECT value_text, updated_at_ms FROM account_meta WHERE key = ?1;",
+                    "SELECT value_json, updated_at_ms FROM account_meta WHERE key = ?1;",
                 )
                 .and_then(|mut s| {
                     s.query_row(rusqlite::params![&cache_key], |row| {
