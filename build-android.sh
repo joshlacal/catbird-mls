@@ -213,6 +213,14 @@ build_for_target() {
     exit 1
   fi
 
+  # Rust omits the C driver's default libraries. The NDK's libatomic.a may
+  # be an empty compatibility script; OpenSSL needs the actual compiler runtime.
+  local compiler_runtime
+  compiler_runtime="$("$linker" -print-libgcc-file-name)"
+  if [[ ! -f "$compiler_runtime" ]]; then
+    log_error "NDK compiler runtime not found for $target: $compiler_runtime"
+    exit 1
+  fi
   log_warn "Building for $target ($abi)..."
   env \
     "CC_${target}=$linker" \
@@ -224,7 +232,8 @@ build_for_target() {
     "RANLIB_${target}=$ranlib" \
     "RANLIB_${normalized_target}=$ranlib" \
     "CARGO_TARGET_${upper_target}_LINKER=$linker" \
-    cargo build --release --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    cargo rustc --lib --crate-type cdylib --release --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
+      -- -C "link-arg=$compiler_runtime" -C link-arg=-Wl,-z,defs
 
   if [[ ! -f "$source_path" ]]; then
     log_error "Expected library not found: $source_path"
