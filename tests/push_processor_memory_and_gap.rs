@@ -329,6 +329,8 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
                     &push_coordinates(&group, &provider, &conversation_id, 7).to_string(), now_ms,
                 )?;
                 tx.put_account_meta("owner_did", alice_did, now_ms)?;
+                tx.put_account_meta("device_id", "a11ce000-0000-4000-8000-000000000001", now_ms)?;
+                tx.put_account_meta("enrolled_signer_json", &serde_json::to_string(&alice_signer).unwrap(), now_ms)?;
                 tx.put_account_meta(
                     "did_doc:did:web:ds.example",
                     &serde_json::json!({
@@ -558,8 +560,8 @@ fn inline_wake_decrypts_offline_with_zero_tokio_and_enforces_2200b_cutoff() {
     impl PushFetchTransport for FailingFetch {
         fn fetch_missing_entries(
             &self,
-            _conversation_id: String,
-            _after_seq: i64,
+            _query: String,
+            _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _chat_dpop_token: String,
         ) -> Result<PushFetchBundle, MLSError> {
             Err(MLSError::Internal("bounded transport timeout".into()))
@@ -946,11 +948,11 @@ fn fetch_required_defers_peer_commits_and_their_tail_to_foreground_sync() {
     impl PushFetchTransport for VerifyingFetchTransport {
         fn fetch_missing_entries(
             &self,
-            _conversation_id: String,
-            after_seq: i64,
+            query: String,
+            _headers: Vec<catbird_mls::PlatformHttpHeader>,
             chat_dpop_token: String,
         ) -> Result<PushFetchBundle, MLSError> {
-            assert_eq!(after_seq, 1);
+            assert!(query.split('&').any(|pair| pair == "afterSeq=1"));
             assert_eq!(chat_dpop_token, "cached-chat-dpop-jwt");
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
@@ -1174,11 +1176,11 @@ fn push_defers_own_pending_commit_without_merging_or_moving_the_cursor() {
     impl PushFetchTransport for CommitTransport {
         fn fetch_missing_entries(
             &self,
-            _conversation_id: String,
-            after_seq: i64,
+            query: String,
+            _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _chat_dpop_token: String,
         ) -> Result<PushFetchBundle, MLSError> {
-            assert_eq!(after_seq, 1);
+            assert!(query.split('&').any(|pair| pair == "afterSeq=1"));
             Ok(self.0.clone())
         }
 
@@ -1590,11 +1592,11 @@ fn push_catchup_stops_at_entries_the_nse_cannot_verify() {
     impl PushFetchTransport for WindowTransport {
         fn fetch_missing_entries(
             &self,
-            _conversation_id: String,
-            after_seq: i64,
+            query: String,
+            _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _chat_dpop_token: String,
         ) -> Result<PushFetchBundle, MLSError> {
-            assert_eq!(after_seq, 1);
+            assert!(query.split('&').any(|pair| pair == "afterSeq=1"));
             Ok(self.bundle.clone())
         }
         fn get_authorized_device_keys(
@@ -2225,8 +2227,8 @@ fn push_defers_a_commit_with_cross_conversation_prior_atomically() {
     impl PushFetchTransport for BundleTransport {
         fn fetch_missing_entries(
             &self,
-            _: String,
-            _: i64,
+            _query: String,
+            _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _: String,
         ) -> Result<PushFetchBundle, MLSError> {
             Ok(self.0.clone())
@@ -2333,12 +2335,14 @@ struct ReceiptBoundTransport {
 impl PushFetchTransport for ReceiptBoundTransport {
     fn fetch_missing_entries(
         &self,
-        conversation_id: String,
-        after_seq: i64,
+        query: String,
+        _headers: Vec<catbird_mls::PlatformHttpHeader>,
         chat_dpop_token: String,
     ) -> Result<PushFetchBundle, MLSError> {
-        assert_eq!(conversation_id, self.conversation_id);
-        assert_eq!(after_seq, 1);
+        assert!(query
+            .split('&')
+            .any(|pair| pair == format!("conversationId={}", self.conversation_id)));
+        assert!(query.split('&').any(|pair| pair == "afterSeq=1"));
         assert_eq!(chat_dpop_token, "cached-chat-dpop-jwt");
         Ok(self.bundle.clone())
     }
@@ -2452,15 +2456,15 @@ fn push_defers_a_verified_application_after_the_sender_directory_changes() {
     impl PushFetchTransport for RefreshDuringFetch {
         fn fetch_missing_entries(
             &self,
-            cid: String,
-            seq: i64,
+            query: String,
+            headers: Vec<catbird_mls::PlatformHttpHeader>,
             token: String,
         ) -> Result<PushFetchBundle, MLSError> {
             let db = MlsAccountDb::open_native(&self.db_path, &self.db_key, OpenMode::App)?;
             db.write_tx(|tx| {
                 tx.delete_account_meta(&format!("authorized_device_keys:{}", self.did))
             })?;
-            self.transport.fetch_missing_entries(cid, seq, token)
+            self.transport.fetch_missing_entries(query, headers, token)
         }
 
         fn get_authorized_device_keys(

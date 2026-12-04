@@ -30,4 +30,4 @@ Use storage that the push extension can read (on iOS, a Keychain access group sh
 `process_push_notification` takes two smaller traits:
 
 - `PushKeystore`: `load_db_key`, `load_signature_keypair`, `load_cached_chat_dpop_token`, read-only.
-- `PushFetchTransport` (optional): `fetch_missing_entries(conversation_id, after_seq, token)` and `get_authorized_device_keys(did, token)`. Without it, the extension can only use the inline ciphertext.
+- `PushFetchTransport` (optional): `fetch_missing_entries(canonical_query, read_headers, token)` and `get_authorized_device_keys(did, token)`. The SDK signs the exact getEntries query with the enrolled device. The extension sends that query unchanged to its configured delivery service with the supplied proof headers and cached authorization. Without a transport, the extension can only use the inline ciphertext.

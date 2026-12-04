@@ -567,17 +567,23 @@ impl CatbirdMlsClient {
         self.config.pds_endpoint.trim_end_matches('/').to_string()
     }
 
+    pub(crate) fn enrolled_signer_in(
+        tx: &crate::storage::SqlReadTx<'_>,
+    ) -> Result<SignatureKeyPair, MLSError> {
+        let signer_json = tx
+            .get_account_meta("enrolled_signer_json")?
+            .ok_or_else(|| {
+                MLSError::InvalidState("MLS device signer is not enrolled".to_string())
+            })?;
+        serde_json::from_str(&signer_json)
+            .map_err(|e| MLSError::Internal(format!("deserialize signer: {e}")))
+    }
+
     pub(crate) fn load_enrolled_signer_and_auth_gen(
         &self,
     ) -> Result<(SignatureKeyPair, i64), MLSError> {
         self.db.read_tx(|tx| {
-            let signer_json = tx
-                .get_account_meta("enrolled_signer_json")?
-                .ok_or_else(|| {
-                    MLSError::InvalidState("MLS device signer is not enrolled".to_string())
-                })?;
-            let signer: SignatureKeyPair = serde_json::from_str(&signer_json)
-                .map_err(|e| MLSError::Internal(format!("deserialize signer: {e}")))?;
+            let signer = Self::enrolled_signer_in(tx)?;
             let auth_gen = tx
                 .get_account_meta("auth_generation")?
                 .and_then(|s| s.parse::<i64>().ok())

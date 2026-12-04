@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 use crate::chat_v2::transcript::SignedMutationKind;
 use crate::client::{
     apply_verified_roster_effects, chat_wire, verify_control_entry_receipt_with_key,
-    CatbirdMlsClient,
+    CatbirdMlsClient, PlatformHttpHeader,
 };
 use crate::error::MLSError;
 use crate::keychain::KeychainAccess;
@@ -150,11 +150,11 @@ pub trait PushKeystore: Send + Sync {
 /// Synchronous blocking HTTP transport for NSE / FCM catch-up (`G1` — zero Tokio runtime).
 #[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PushFetchTransport: Send + Sync {
-    /// Fetch sequenced `chat.entries` with `seq > after_seq` (and optional `metadata_snapshots`).
+    /// Fetch getEntries at the configured service with this exact query, signed headers, and cached authorization.
     fn fetch_missing_entries(
         &self,
-        conversation_id: String,
-        after_seq: i64,
+        canonical_query: String,
+        read_headers: Vec<PlatformHttpHeader>,
         chat_dpop_token: String,
     ) -> Result<PushFetchBundle, MLSError>;
 
@@ -1205,7 +1205,41 @@ pub fn process_push_notification_with_hooks(
         authorized_device_keys: Vec::new(),
     };
     let fetch_bundle = if let Some((net, token)) = network {
-        match net.fetch_missing_entries(wake.conversation_id.clone(), convo.last_seq, token.clone())
+        let signed_read = db.read_tx(|tx| {
+            let did = tx
+                .get_account_meta("owner_did")?
+                .ok_or_else(|| MLSError::InvalidState("missing enrolled push account".into()))?;
+            if !crate::client::account_did_hash_hex(&did)?.eq_ignore_ascii_case(account_did_hash) {
+                return Err(MLSError::InvalidState(
+                    "push account differs from stored identity".into(),
+                ));
+            }
+            let device = tx
+                .get_account_meta("device_id")?
+                .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+                .filter(|id| {
+                    id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+                })
+                .ok_or_else(|| MLSError::InvalidState("missing enrolled push device".into()))?
+                .to_string();
+            let query = chat_wire::canonical_query_string(&[
+                ("actorDeviceId", &device),
+                ("afterSeq", &convo.last_seq.to_string()),
+                ("conversationId", &wake.conversation_id),
+                ("limit", "25"),
+            ]);
+            let headers = chat_wire::build_chat_read_headers(
+                "blue.catbird.chat.getEntries",
+                &query,
+                &did,
+                &device,
+                &CatbirdMlsClient::enrolled_signer_in(tx)?,
+                hooks.now_ms(),
+            )?;
+            Ok((query, headers))
+        });
+        match signed_read
+            .and_then(|(query, headers)| net.fetch_missing_entries(query, headers, token.clone()))
         {
             Ok(bundle) => bundle,
             Err(error) => {
