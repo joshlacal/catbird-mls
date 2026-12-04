@@ -14122,7 +14122,11 @@ impl NseReceiptFixture {
             ),
             inline_ciphertext: None,
         };
+        // Enable the fixture's membership-scoped getEntries verifier for Bob. The denied
+        // room is a different one; reading this room still requires Bob's enrolled signature.
+        self.ds.inner.lock().unwrap().restricted_entry_reader = Some((BOB_DID.into(), new_id()));
         let transport = Arc::new(NseReceiptTransport {
+            ds: self.ds.clone(),
             bundle,
             fetch_calls: AtomicUsize::new(0),
             device_key_calls: AtomicUsize::new(0),
@@ -14154,6 +14158,7 @@ impl NseReceiptFixture {
 }
 
 struct NseReceiptTransport {
+    ds: Arc<SharedMockDs>,
     bundle: PushFetchBundle,
     fetch_calls: AtomicUsize,
     device_key_calls: AtomicUsize,
@@ -14162,10 +14167,24 @@ struct NseReceiptTransport {
 impl PushFetchTransport for NseReceiptTransport {
     fn fetch_missing_entries(
         &self,
-        _conversation_id: String,
-        _after_seq: i64,
+        query: String,
+        headers: Vec<catbird_mls::PlatformHttpHeader>,
         _chat_dpop_token: String,
     ) -> Result<PushFetchBundle, MLSError> {
+        let nsid = "blue.catbird.chat.getEntries";
+        let response = self.ds.execute(
+            BOB_DID,
+            PlatformHttpRequest {
+                method: "GET".into(),
+                url: format!("https://ds.example/xrpc/{nsid}?{query}"),
+                headers,
+                body: None,
+            },
+        )?;
+        assert_eq!(
+            response.status, 200,
+            "push getEntries device proof must verify"
+        );
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.bundle.clone())
     }

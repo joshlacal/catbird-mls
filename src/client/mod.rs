@@ -1642,8 +1642,8 @@ pub(crate) mod native_client {
             impl crate::push::PushFetchTransport for PrefetchedPushTransport {
                 fn fetch_missing_entries(
                     &self,
-                    _conversation_id: String,
-                    _after_seq: i64,
+                    _query: String,
+                    _headers: Vec<crate::client::PlatformHttpHeader>,
                     _chat_dpop_token: String,
                 ) -> Result<crate::push::PushFetchBundle, MLSError> {
                     Ok(self.bundle.clone())

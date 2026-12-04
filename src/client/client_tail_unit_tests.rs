@@ -1297,6 +1297,8 @@ fn setup_push_unit_fixture(
                     now_ms,
                 )?;
                 tx.put_account_meta("owner_did", &alice_did, now_ms)?;
+                tx.put_account_meta("device_id", "a11ce000-0000-4000-8000-000000000001", now_ms)?;
+                tx.put_account_meta("enrolled_signer_json", &serde_json::to_string(&alice_signer).unwrap(), now_ms)?;
                 tx.put_account_meta(
                     "did_doc:did:web:ds.example",
                     &json!({
@@ -2082,8 +2084,8 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
     impl PushFetchTransport for LivePushTransport {
         fn fetch_missing_entries(
             &self,
-            _: String,
-            _: i64,
+            _query: String,
+            _headers: Vec<crate::client::PlatformHttpHeader>,
             _: String,
         ) -> Result<PushFetchBundle, MLSError> {
             if let Some(reason) = &self.fail_with {
@@ -2231,8 +2233,8 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
     impl PushFetchTransport for FailIfKeysQueried {
         fn fetch_missing_entries(
             &self,
-            _: String,
-            _: i64,
+            _query: String,
+            _headers: Vec<crate::client::PlatformHttpHeader>,
             _: String,
         ) -> Result<PushFetchBundle, MLSError> {
             Err(MLSError::Internal("offline".into()))
