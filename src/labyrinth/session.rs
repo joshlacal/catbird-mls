@@ -515,6 +515,22 @@ fn space_unreachable() -> OrchestratorError {
     )
 }
 
+/// How many epoch numbers "Start fresh" will step past when the PDS already holds a public
+/// snapshot for each. One orphan is the known case; the bound keeps a PDS that answers with
+/// ever more of them from driving purges without end.
+const MAX_RESTARTS_PAST_TAKEN_EPOCHS: u32 = 4;
+
+/// True when publishing the genesis at `restart_epoch` ended with both directories holding
+/// that epoch number under different heads: `mls-ds` took the head just made, and the PDS
+/// already had another one there.
+fn restart_epoch_is_taken(unfinished: Option<&labyrinth::Error>, restart_epoch: u64) -> bool {
+    matches!(
+        unfinished,
+        Some(labyrinth::Error::DirectoryFork { pds, ds })
+            if *pds == restart_epoch && *ds == restart_epoch
+    )
+}
+
 /// The account's public key publisher as the mailbox Space store holds it. The store ends
 /// its purge by retracting the published keys and has no way to say "these cannot be
 /// retracted". A publisher that answers so (the gateway keeps the public key records
@@ -1255,6 +1271,9 @@ impl SessionDeps {
     /// 4. `com.atproto.space.createSpace` creates a fresh personal mailbox Space.
     /// 5. `Labyrinth::initialize_at_with_report` creates an unchained genesis at `restartEpochNumber`
     ///    and publishes it to `mls-ds` (promoting a `pending_approval` caller) and PDS `mailboxKeys`.
+    /// 6. If the PDS already holds a public `mailboxKeys` snapshot for that epoch number under
+    ///    another head, steps 1 to 5 run again: the purge now raises the floor to the head
+    ///    `mls-ds` just took, so the genesis restarts one number higher, past the snapshot.
     pub async fn start_fresh(self) -> Result<LabyrinthSession> {
         self.start_fresh_with_hook(|| Ok(())).await
     }
@@ -1263,40 +1282,62 @@ impl SessionDeps {
         self,
         on_destructive_boundary: F,
     ) -> Result<LabyrinthSession> {
-        let restart_epoch = self
-            .ds_directory()
-            .purge_mailbox_heads()
-            .await
-            .map_err(map_error)?;
-        self.delete_mailbox_space().await?;
-        self.vault
-            .delete(&self.did)
-            .map_err(OrchestratorError::Mls)?;
-        self.placements
-            .delete(&self.did)
-            .map_err(OrchestratorError::Mls)?;
-        self.clear_mailbox_writer_rev_floors()?;
-        on_destructive_boundary()?;
-        self.ensure_mailbox_space().await?;
-        let placement = self.probe_placement().await?;
-        let fault = SignerFault::default();
-        let initialized = Labyrinth::initialize_at_with_report(
-            &self.did,
-            restart_epoch,
-            self.transport_signer(&fault),
-            self.backends(placement)?,
-        )
-        .await;
-        surface(&fault)?;
-        let (lab, unfinished) = initialized.map_err(map_error)?;
-        self.save_placement(placement)?;
-        let mut s = self.session(lab, fault, None);
-        if let Some(error) = unfinished {
-            let failed: labyrinth::Result<()> = Err(error);
-            s.note_directory_publication(&failed);
+        let mut on_destructive_boundary = Some(on_destructive_boundary);
+        let mut restarts_past_taken = 0u32;
+        let mut previous_restart: Option<u64> = None;
+        loop {
+            let restart_epoch = self
+                .ds_directory()
+                .purge_mailbox_heads()
+                .await
+                .map_err(map_error)?;
+            self.delete_mailbox_space().await?;
+            self.vault
+                .delete(&self.did)
+                .map_err(OrchestratorError::Mls)?;
+            self.placements
+                .delete(&self.did)
+                .map_err(OrchestratorError::Mls)?;
+            self.clear_mailbox_writer_rev_floors()?;
+            if let Some(hook) = on_destructive_boundary.take() {
+                hook()?;
+            }
+            self.ensure_mailbox_space().await?;
+            let placement = self.probe_placement().await?;
+            let fault = SignerFault::default();
+            let initialized = Labyrinth::initialize_at_with_report(
+                &self.did,
+                restart_epoch,
+                self.transport_signer(&fault),
+                self.backends(placement)?,
+            )
+            .await;
+            surface(&fault)?;
+            let (lab, unfinished) = initialized.map_err(map_error)?;
+            // The PDS can already hold a public snapshot for `restart_epoch` that `mls-ds`
+            // never took (a genesis whose head was refused, on an install since removed).
+            // Snapshots are create-only (`Y-6`), so that number is taken for good and the
+            // genesis just made can never match it. `mls-ds` did take the new head, so
+            // purging again raises the floor to it and the next genesis starts one higher.
+            // Every pass must move the restart forward, and the passes are bounded;
+            // otherwise the result is reported as it is.
+            if restart_epoch_is_taken(unfinished.as_ref(), restart_epoch)
+                && restarts_past_taken < MAX_RESTARTS_PAST_TAKEN_EPOCHS
+                && previous_restart.is_none_or(|previous| restart_epoch > previous)
+            {
+                restarts_past_taken += 1;
+                previous_restart = Some(restart_epoch);
+                continue;
+            }
+            self.save_placement(placement)?;
+            let mut s = self.session(lab, fault, None);
+            if let Some(error) = unfinished {
+                let failed: labyrinth::Result<()> = Err(error);
+                s.note_directory_publication(&failed);
+            }
+            s.save()?;
+            return Ok(s);
         }
-        s.save()?;
-        Ok(s)
     }
 
     /// Opens the saved session, or initializes the account's Space mailbox (`D4` auto-enrollment).
