@@ -60,6 +60,48 @@ use crate::storage::{
 
 use super::native_client::CatbirdMlsClient;
 
+/// How many times a device directory is read before a repository that keeps committing
+/// between record proofs is refused.
+pub(crate) const DEVICE_DIRECTORY_READ_ATTEMPTS: usize = 4;
+
+/// One read of an account device directory from its repository.
+pub(crate) enum DeviceDirectoryRead<T> {
+    /// Every record was proven under one repository commit.
+    Verified(T),
+    /// The repository committed between two record proofs, so they name different commits.
+    /// Nothing was published; the records have to be listed and proven again.
+    RepositoryMoved,
+}
+
+impl<T> DeviceDirectoryRead<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> DeviceDirectoryRead<U> {
+        match self {
+            Self::Verified(value) => DeviceDirectoryRead::Verified(f(value)),
+            Self::RepositoryMoved => DeviceDirectoryRead::RepositoryMoved,
+        }
+    }
+}
+
+/// Repeat `read` (list the device records, then prove each one) until its proofs name a
+/// single repository commit. A PDS serves each proof at the newest commit, so an unrelated
+/// write to the account between two proofs moves the commit under the read. The rule that
+/// one commit must cover the whole directory is unchanged: a read is only ever accepted
+/// whole, and a repository that has not settled after
+/// [`DEVICE_DIRECTORY_READ_ATTEMPTS`] reads is refused.
+pub(crate) fn read_settled_device_directory<T, E>(
+    refused: impl FnOnce(MLSError) -> E,
+    mut read: impl FnMut() -> Result<DeviceDirectoryRead<T>, E>,
+) -> Result<T, E> {
+    for _ in 0..DEVICE_DIRECTORY_READ_ATTEMPTS {
+        if let DeviceDirectoryRead::Verified(directory) = read()? {
+            return Ok(directory);
+        }
+    }
+    Err(refused(MLSError::Cryptography(
+        "I4 device records name different repository commits".into(),
+    )))
+}
+
 pub(crate) fn verified_device_directory_key(did: &str) -> String {
     format!("verified_device_directory_v1:{did}")
 }
@@ -1364,34 +1406,42 @@ impl CatbirdMlsClient {
             })?;
         let pds_endpoint = self.repo_pds_endpoint(target_did, resolved.as_deref())?;
 
-        let Some(raw_device_records) = self.paginate_pds_list_records(
-            &pds_endpoint,
-            target_did,
-            super::deletion_authority::DEVICE_RECORD_COLLECTION,
-            false,
-        )?
-        else {
+        let read = read_settled_device_directory(std::convert::identity, || {
+            let Some(raw_device_records) = self.paginate_pds_list_records(
+                &pds_endpoint,
+                target_did,
+                super::deletion_authority::DEVICE_RECORD_COLLECTION,
+                false,
+            )?
+            else {
+                return Ok(DeviceDirectoryRead::Verified(None));
+            };
+            let raw_revocation_records = self
+                .paginate_pds_list_records(
+                    &pds_endpoint,
+                    target_did,
+                    super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
+                    false,
+                )?
+                .ok_or_else(|| {
+                    MLSError::Cryptography("I4 revocation inventory unavailable".into())
+                })?;
+            Ok(Self::verify_device_directory_records(
+                &self.db,
+                self.transport.as_ref(),
+                self.hooks.now_ms(),
+                target_did,
+                &pds_endpoint,
+                &atproto_key,
+                &raw_device_records,
+                &raw_revocation_records,
+            )?
+            .map(|(authorized, _)| Some(authorized)))
+        })?;
+        let Some(authorized) = read else {
             // Available only to the explicit simulation fault.
             return Ok(Vec::new());
         };
-        let raw_revocation_records = self
-            .paginate_pds_list_records(
-                &pds_endpoint,
-                target_did,
-                super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
-                false,
-            )?
-            .ok_or_else(|| MLSError::Cryptography("I4 revocation inventory unavailable".into()))?;
-        let (authorized, _) = Self::verify_device_directory_records(
-            &self.db,
-            self.transport.as_ref(),
-            self.hooks.now_ms(),
-            target_did,
-            &pds_endpoint,
-            &atproto_key,
-            &raw_device_records,
-            &raw_revocation_records,
-        )?;
         if authorized.is_empty() {
             return Err(MLSError::insufficient_permissions(format!(
                 "I4: all blue.catbird.chat.device records on PDS for `{target_did}` are revoked"
@@ -1402,6 +1452,11 @@ impl CatbirdMlsClient {
 
     /// Verify a consistent signed directory and atomically publish its live and historical
     /// authorization evidence. Historical keys carry the exclusive archive-validity cutoff.
+    ///
+    /// Every device record must be proven under one repository commit. When the proofs name
+    /// different commits nothing is published and the answer is
+    /// [`DeviceDirectoryRead::RepositoryMoved`]: call through
+    /// [`read_settled_device_directory`], which lists the records again and repeats the read.
     pub(crate) fn verify_device_directory_records(
         db: &crate::storage::MlsAccountDb,
         transport: &dyn PlatformTransport,
@@ -1411,7 +1466,8 @@ impl CatbirdMlsClient {
         atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
         raw_device_records: &[Value],
         raw_revocation_records: &[Value],
-    ) -> Result<(Vec<AuthorizedPeerDeviceKey>, Vec<([u8; 32], u64)>), MLSError> {
+    ) -> Result<DeviceDirectoryRead<(Vec<AuthorizedPeerDeviceKey>, Vec<([u8; 32], u64)>)>, MLSError>
+    {
         let cache_key = format!("authorized_device_keys:{target_did}");
         let entries = chat_wire::parse_pds_device_entries(target_did, raw_device_records);
         let mut snapshot: Option<(cid::Cid, String)> = None;
@@ -1429,9 +1485,7 @@ impl CatbirdMlsClient {
             )?;
             if let Some((expected, _)) = &snapshot {
                 if *expected != root {
-                    return Err(MLSError::Cryptography(
-                        "I4 device records name different repository commits".into(),
-                    ));
+                    return Ok(DeviceDirectoryRead::RepositoryMoved);
                 }
             } else {
                 proven_revocations = Self::device_revocation_inventory(
@@ -1655,7 +1709,10 @@ impl CatbirdMlsClient {
                     now_ms,
                 )?;
             }
-            Ok((authorized, historical.into_iter().collect()))
+            Ok(DeviceDirectoryRead::Verified((
+                authorized,
+                historical.into_iter().collect(),
+            )))
         })
     }
 
