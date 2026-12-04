@@ -1,5 +1,21 @@
 //! UniFFI exports consumed by `CatbirdMLSCore` (iOS/macOS + NSE) and `android` (`mlsffi` 4-ABI).
 
+// Swift fixture tests link a distinct macOS debug archive built with an explicit rustc cfg.
+// No release, iOS or Android library may select the fixture transport.
+#[cfg(all(
+    catbird_mls_xctest_fixture,
+    any(
+        not(target_os = "macos"),
+        not(debug_assertions),
+        catbird_mls_release_profile
+    )
+))]
+compile_error!("the XCTest fixture archive requires a macOS debug build");
+
+#[cfg(catbird_mls_xctest_fixture)]
+#[no_mangle]
+pub static CATBIRD_MLS_XCTEST_FIXTURE_ONLY: u8 = 1;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -107,6 +123,8 @@ impl CatbirdMlsClient {
         transport: Arc<dyn PlatformTransport>,
         observer: Option<Arc<dyn PlatformChangeObserver>>,
     ) -> Result<Arc<Self>, MLSError> {
+        #[cfg(catbird_mls_xctest_fixture)]
+        let transport = crate::client::traits::in_memory_public_reads(transport);
         Self::open(config, keystore, transport, observer)
     }
 
