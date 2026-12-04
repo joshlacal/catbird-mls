@@ -931,41 +931,48 @@ impl NativeLocalAuthority {
             .ok_or_else(|| {
                 OrchestratorError::Credential(format!("missing repository endpoint for `{did}`"))
             })?;
-        let Some(devices) = self.paginate_pds_collection(
-            &endpoint,
-            did,
-            super::deletion_authority::DEVICE_RECORD_COLLECTION,
-        )?
-        else {
-            // Only a terminal repository response reaches here. The caller applies the
-            // independent erasure cutoff, or quarantines the keys as historical only.
-            return Ok(None);
-        };
-        if devices.is_empty() && self.verified_deleted_ms_sync(did)?.is_some() {
-            return Ok(None);
-        }
-        let revocations = self
-            .paginate_pds_collection(
+        use super::live_plane::{read_settled_device_directory, DeviceDirectoryRead};
+        let read = read_settled_device_directory(OrchestratorError::Mls, || {
+            let Some(devices) = self.paginate_pds_collection(
                 &endpoint,
                 did,
-                super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
+                super::deletion_authority::DEVICE_RECORD_COLLECTION,
             )?
-            .ok_or_else(|| {
-                OrchestratorError::Credential(
-                    "device directory changed while reading revocations".into(),
-                )
-            })?;
-        let (active, retired) = CatbirdMlsClient::verify_device_directory_records(
-            &self.db,
-            self.gateway.transport.as_ref(),
-            self.hooks.now_ms(),
-            did,
-            &endpoint,
-            &signing_key,
-            &devices,
-            &revocations,
-        )
-        .map_err(OrchestratorError::Mls)?;
+            else {
+                // Only a terminal repository response reaches here. The caller applies the
+                // independent erasure cutoff, or quarantines the keys as historical only.
+                return Ok(DeviceDirectoryRead::Verified(None));
+            };
+            if devices.is_empty() && self.verified_deleted_ms_sync(did)?.is_some() {
+                return Ok(DeviceDirectoryRead::Verified(None));
+            }
+            let revocations = self
+                .paginate_pds_collection(
+                    &endpoint,
+                    did,
+                    super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
+                )?
+                .ok_or_else(|| {
+                    OrchestratorError::Credential(
+                        "device directory changed while reading revocations".into(),
+                    )
+                })?;
+            let read = CatbirdMlsClient::verify_device_directory_records(
+                &self.db,
+                self.gateway.transport.as_ref(),
+                self.hooks.now_ms(),
+                did,
+                &endpoint,
+                &signing_key,
+                &devices,
+                &revocations,
+            )
+            .map_err(OrchestratorError::Mls)?;
+            Ok(read.map(Some))
+        })?;
+        let Some((active, retired)) = read else {
+            return Ok(None);
+        };
         let keys = active
             .into_iter()
             .map(|device| {

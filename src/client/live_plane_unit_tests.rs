@@ -4158,6 +4158,103 @@ fn create_only_publication_reads_back_the_record_however_the_duplicate_is_refuse
         .is_err());
 }
 
+/// A PDS answers each `com.atproto.sync.getRecord` proof at the newest commit of the
+/// repository. One proof is fetched per device record, so any write to the account (a like,
+/// a post) between two fetches makes the proofs name different commits. That is the
+/// repository moving, not a forged directory: the whole directory is read again, and every
+/// proof of the read that is accepted still names one commit.
+#[test]
+fn directory_read_is_repeated_when_the_repository_commits_between_record_proofs() {
+    fn serve_commits(
+        state: &Arc<Mutex<PlaneMockState>>,
+        mut rev_for_fetch: impl FnMut(usize) -> &'static str + Send + 'static,
+    ) {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, BOB_DID, DEV_B1, &[0x42; 32]);
+        register_pds_device(&mut st, BOB_DID, DEV_C1, &[0x43; 32]);
+        let prefix = format!("at://{BOB_DID}/");
+        let entries: Vec<(String, Vec<u8>)> = st
+            .pds_raw_records
+            .get_mut(BOB_DID)
+            .unwrap()
+            .iter_mut()
+            .map(|row| {
+                // bsky.social lists records without an inline proof.
+                row.as_object_mut().unwrap().remove("proof");
+                let (_, bytes) =
+                    crate::repo_proof::encode_atproto_json_record_dagcbor(&row["value"]).unwrap();
+                let path = row["uri"].as_str().unwrap().strip_prefix(&prefix).unwrap();
+                (path.to_owned(), bytes)
+            })
+            .collect();
+        let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+            &plc_atproto_secret(BOB_DID),
+            format!("{BOB_DID}#atproto"),
+        );
+        let mut fetches = 0;
+        st.route_handlers.push((
+            "/xrpc/com.atproto.sync.getRecord".into(),
+            Box::new(move |_| {
+                let rev = rev_for_fetch(fetches);
+                fetches += 1;
+                let (_, car) = crate::repo_proof::build_repo_proof_car_v1(
+                    BOB_DID,
+                    rev,
+                    &entries,
+                    &signing_key,
+                )
+                .unwrap();
+                Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: car,
+                })
+            }),
+        ));
+    }
+    fn proof_fetches(state: &Arc<Mutex<PlaneMockState>>) -> usize {
+        let st = state.lock().unwrap();
+        st.seen_urls
+            .iter()
+            .filter(|url| url.contains("com.atproto.sync.getRecord"))
+            .count()
+    }
+    const BEFORE: &str = "3lb2zzzzzzzzy";
+    const AFTER: &str = "3lb2zzzzzzzzz";
+
+    // One commit lands after the first proof: the second read sees a settled repository.
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    serve_commits(&state, |fetch| if fetch == 0 { BEFORE } else { AFTER });
+    let devices = client
+        .fetch_and_cache_authorized_pds_device_keys(BOB_DID)
+        .expect("a commit between two proofs must not fail the directory read");
+    assert_eq!(
+        devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect::<Vec<_>>(),
+        [DEV_B1, DEV_C1]
+    );
+    assert_eq!(proof_fetches(&state), 4, "one full repeat of both proofs");
+
+    // A repository that never settles is still refused, after a bounded number of reads.
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    serve_commits(&state, |fetch| if fetch % 2 == 0 { BEFORE } else { AFTER });
+    let error = client
+        .fetch_and_cache_authorized_pds_device_keys(BOB_DID)
+        .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("I4 device records name different repository commits"),
+        "{error:?}"
+    );
+    assert_eq!(
+        proof_fetches(&state),
+        2 * super::DEVICE_DIRECTORY_READ_ATTEMPTS
+    );
+}
+
 /// The live-push path reuses the persisted device directory written by a full fetch. The
 /// row is read back from `account_meta.value_json`; reading a column that does not exist
 /// would fail every warm push instead of serving the cached directory.
