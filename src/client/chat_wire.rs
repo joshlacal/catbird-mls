@@ -1903,6 +1903,29 @@ pub fn build_chat_read_headers(
     signer: &SignatureKeyPair,
     now_ms: i64,
 ) -> Result<Vec<PlatformHttpHeader>, MLSError> {
+    build_chat_read_headers_with(
+        nsid,
+        canonical_query,
+        actor_did,
+        device_id,
+        now_ms,
+        |bytes| {
+            signer
+                .sign(bytes)
+                .map_err(|e| MLSError::Cryptography(format!("sign ReadClaim failed: {e:?}")))
+        },
+    )
+}
+
+/// Sign the same read proof using a platform-owned, non-exporting MLS identity.
+pub fn build_chat_read_headers_with(
+    nsid: &str,
+    canonical_query: &str,
+    actor_did: &str,
+    device_id: &str,
+    now_ms: i64,
+    sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, MLSError>,
+) -> Result<Vec<PlatformHttpHeader>, MLSError> {
     let claim = ReadClaimPayload {
         v: 1,
         nsid,
@@ -1916,9 +1939,7 @@ pub fn build_chat_read_headers(
     let mut transcript = Vec::with_capacity(CHAT_READ_DOMAIN.len() + claim_bytes.len());
     transcript.extend_from_slice(CHAT_READ_DOMAIN);
     transcript.extend_from_slice(&claim_bytes);
-    let sig = signer
-        .sign(&transcript)
-        .map_err(|e| MLSError::Cryptography(format!("sign ReadClaim failed: {e:?}")))?;
+    let sig = sign(&transcript)?;
     Ok(vec![
         PlatformHttpHeader {
             name: CHAT_READ_HEADER.to_string(),
