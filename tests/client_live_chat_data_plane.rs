@@ -16297,3 +16297,6 @@ fn export_apple_push_receipt_fixture() {
     )
     .unwrap();
 }
+
+#[path = "client_live_chat_data_plane/mobile_peer.rs"]
+mod mobile_peer;
