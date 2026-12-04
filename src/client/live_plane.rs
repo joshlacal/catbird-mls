@@ -2241,36 +2241,148 @@ impl CatbirdMlsClient {
         canonical_device_id: &str,
         signer: &SignatureKeyPair,
     ) -> Result<Value, MLSError> {
-        // ponytail: first page only (100 items; accounts hold at most 20 active devices); follow
-        // `nextPageCursor` if revoked devices ever push this one past it.
-        let devices = self.query_signed_chat_ds(
-            "blue.catbird.chat.getOwnDevices",
-            &[("actorDeviceId", canonical_device_id), ("limit", "100")],
-            canonical_device_id,
-            signer,
-        )?;
         let expected_key_id = derive_key_id(signer.public());
-        devices
-            .get("items")
-            .and_then(Value::as_array)
-            .and_then(|items| {
-                items.iter().find(|item| {
-                    let dev = item.get("device").unwrap_or(item);
-                    dev["deviceId"].as_str() == Some(canonical_device_id)
-                        && dev["keyId"].as_str() == Some(expected_key_id.as_str())
-                        && chat_wire::json_bytes(&dev["signaturePublicKey"])
-                            .ok()
-                            .as_deref()
-                            == Some(signer.public())
-                        && matches!(dev["status"].as_str(), Some("active" | "pending_approval"))
-                })
-            })
-            .cloned()
-            .ok_or_else(|| {
-                MLSError::InvalidState(format!(
-                    "DeviceAlreadyExists: mls-ds holds device {canonical_device_id} under another key"
-                ))
-            })
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        for _ in 0..1024 {
+            let mut params = vec![("actorDeviceId", canonical_device_id), ("limit", "100")];
+            if let Some(cursor) = &cursor {
+                params.push(("pageCursor", cursor));
+            }
+            let devices = self.query_signed_chat_ds(
+                "blue.catbird.chat.getOwnDevices",
+                &params,
+                canonical_device_id,
+                signer,
+            )?;
+            let items = devices["items"].as_array().ok_or_else(|| {
+                MLSError::InvalidState("Device inventory is missing its items".into())
+            })?;
+            if let Some(item) = items.iter().find(|item| {
+                let dev = item.get("device").unwrap_or(item);
+                dev["deviceId"].as_str() == Some(canonical_device_id)
+                    && dev["keyId"].as_str() == Some(expected_key_id.as_str())
+                    && chat_wire::json_bytes(&dev["signaturePublicKey"])
+                        .ok()
+                        .as_deref()
+                        == Some(signer.public())
+                    && matches!(dev["status"].as_str(), Some("active" | "pending_approval"))
+            }) {
+                return Ok(item.clone());
+            }
+            if devices["hasMore"].as_bool() != Some(true) {
+                return Err(MLSError::InvalidState(format!(
+                    "DeviceAlreadyExists: mls-ds holds no matching signer for device {canonical_device_id}"
+                )));
+            }
+            let next = devices["nextPageCursor"]
+                .as_str()
+                .filter(|v| !v.is_empty() && v.len() <= 512 && seen.insert((*v).to_owned()))
+                .ok_or_else(|| MLSError::InvalidState("Invalid device inventory cursor".into()))?;
+            cursor = Some(next.to_owned());
+        }
+        Err(MLSError::InvalidState(
+            "Device inventory exceeded the pagination limit".into(),
+        ))
+    }
+
+    /// Read the delivery service's available key-package count for this enrolled device.
+    pub fn available_key_package_count(&self) -> Result<u64, MLSError> {
+        let device = self.live_device_id()?;
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        let item = self.own_enrolled_device(&device, &signer)?;
+        item.get("device").unwrap_or(&item)["availablePackageCount"]
+            .as_u64()
+            .ok_or_else(|| MLSError::InvalidState("Invalid available key-package count".into()))
+    }
+
+    /// Read the full conversation state using the current enrolled device, including paged deletions.
+    pub fn signed_conversation_state(&self, conversation_id: &str) -> Result<Value, MLSError> {
+        let cid = uuid_v4(conversation_id, "conversation_id")?.to_string();
+        let device = self.live_device_id()?;
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        self.conversation_state_with_deletions(&cid, &device, &signer)
+    }
+
+    /// Read the local MLS tree hash after verifying it belongs to the delivery service's current group context.
+    pub fn confirmed_tree_hash(&self, conversation_id: &str) -> Result<Vec<u8>, MLSError> {
+        let cid = uuid_v4(conversation_id, "conversation_id")?.to_string();
+        let state = self.signed_conversation_state(&cid)?;
+        let coordinate =
+            chat_wire::canonicalize_wire_coordinate(&state["state"]["coordinates"], Some(&cid))?;
+        self.db.read_tx(|tx| {
+            let conversation = tx
+                .get_conversation(&cid)?
+                .ok_or_else(|| MLSError::InvalidState("Conversation not found locally".into()))?;
+            let provider = self
+                .hooks
+                .openmls_provider(OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn())));
+            let group = MlsGroup::load(
+                provider.storage(),
+                &GroupId::from_slice(&conversation.group_id),
+            )
+            .map_err(|error| MLSError::Internal(format!("load group: {error:?}")))?
+            .ok_or_else(|| MLSError::InvalidState("MLS group not found locally".into()))?;
+            require_send_coordinate(&conversation, &coordinate, &group, &provider)?;
+            Ok(group.public_group().group_context().tree_hash().to_vec())
+        })
+    }
+
+    pub(super) fn conversation_state_with_deletions(
+        &self,
+        cid: &str,
+        device: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<serde_json::Value, MLSError> {
+        let mut after = 0i64;
+        let mut entries = Vec::new();
+        // Bound work if the sequencer appends new entries continuously.
+        for _ in 0..1024 {
+            let mut state = self.query_signed_chat_ds(
+                "blue.catbird.chat.getConversationState",
+                &[
+                    ("actorDeviceId", device),
+                    ("conversationId", cid),
+                    ("deletionsAfter", &after.to_string()),
+                ],
+                device,
+                signer,
+            )?;
+            let page = state["accountDeletions"]
+                .as_array_mut()
+                .ok_or_else(|| MLSError::Cryptography("missing deletion inventory page".into()))?;
+            if page.len() > 100 {
+                return Err(MLSError::Cryptography(
+                    "oversized deletion inventory page".into(),
+                ));
+            }
+            let mut last = after;
+            for entry in page.iter() {
+                let seq = entry["seq"]
+                    .as_i64()
+                    .filter(|s| *s > last && *s <= 9_007_199_254_740_991)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography("invalid deletion inventory order".into())
+                    })?;
+                last = seq;
+            }
+            entries.append(page);
+            match state.get("deletionsCursor") {
+                None => {
+                    state["accountDeletions"] = serde_json::Value::Array(entries);
+                    return Ok(state);
+                }
+                Some(cursor) if cursor.as_i64() == Some(last) && last > after => after = last,
+                _ => {
+                    return Err(MLSError::Cryptography(
+                        "invalid deletion inventory cursor".into(),
+                    ))
+                }
+            }
+        }
+        Err(MLSError::InvalidState(
+            "ArchiveDeletionInventoryUnavailable".into(),
+        ))
     }
 
     /// Generate and upload `count` fresh `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` key packages.

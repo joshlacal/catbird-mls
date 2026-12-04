@@ -3636,63 +3636,6 @@ impl CatbirdMlsClient {
         Ok(before - messages.len())
     }
 
-    fn conversation_state_with_deletions(
-        &self,
-        cid: &str,
-        device: &str,
-        signer: &SignatureKeyPair,
-    ) -> Result<serde_json::Value, MLSError> {
-        let mut after = 0i64;
-        let mut entries = Vec::new();
-        // Bound work if the sequencer appends new entries continuously.
-        for _ in 0..1024 {
-            let mut state = self.query_signed_chat_ds(
-                "blue.catbird.chat.getConversationState",
-                &[
-                    ("actorDeviceId", device),
-                    ("conversationId", cid),
-                    ("deletionsAfter", &after.to_string()),
-                ],
-                device,
-                signer,
-            )?;
-            let page = state["accountDeletions"]
-                .as_array_mut()
-                .ok_or_else(|| MLSError::Cryptography("missing deletion inventory page".into()))?;
-            if page.len() > 100 {
-                return Err(MLSError::Cryptography(
-                    "oversized deletion inventory page".into(),
-                ));
-            }
-            let mut last = after;
-            for entry in page.iter() {
-                let seq = entry["seq"]
-                    .as_i64()
-                    .filter(|s| *s > last && *s <= 9_007_199_254_740_991)
-                    .ok_or_else(|| {
-                        MLSError::Cryptography("invalid deletion inventory order".into())
-                    })?;
-                last = seq;
-            }
-            entries.append(page);
-            match state.get("deletionsCursor") {
-                None => {
-                    state["accountDeletions"] = serde_json::Value::Array(entries);
-                    return Ok(state);
-                }
-                Some(cursor) if cursor.as_i64() == Some(last) && last > after => after = last,
-                _ => {
-                    return Err(MLSError::Cryptography(
-                        "invalid deletion inventory cursor".into(),
-                    ))
-                }
-            }
-        }
-        Err(MLSError::InvalidState(
-            "ArchiveDeletionInventoryUnavailable".into(),
-        ))
-    }
-
     /// Fetch `getConversationState["accountDeletions"]` prior to `session.load_history` so
     /// deleted accounts are already bound before `LocallyCheckedDirectory` enforces live PDS
     /// device inventory or shared MLS leaf keys. Unpinned conversations avoid DB writes here and
