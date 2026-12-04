@@ -213,6 +213,8 @@ build_for_target() {
     exit 1
   fi
 
+  # The app loads only the JNI cdylib. OpenSSL uses the NDK atomic helpers
+  # on 32-bit targets; require every imported symbol to resolve at link time.
   log_warn "Building for $target ($abi)..."
   env \
     "CC_${target}=$linker" \
@@ -224,7 +226,8 @@ build_for_target() {
     "RANLIB_${target}=$ranlib" \
     "RANLIB_${normalized_target}=$ranlib" \
     "CARGO_TARGET_${upper_target}_LINKER=$linker" \
-    cargo build --lib --release --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    cargo rustc --lib --crate-type cdylib --release --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
+      -- -C link-arg=-latomic -C link-arg=-Wl,-z,defs
 
   if [[ ! -f "$source_path" ]]; then
     log_error "Expected library not found: $source_path"
