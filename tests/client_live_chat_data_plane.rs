@@ -6956,6 +6956,104 @@ fn group_creation_resumes_after_verified_2xx_before_local_commit() {
     }
 }
 
+/// Platform callers name the sequencer by its service DID URL (`did:web:host#atproto_mls`),
+/// while a sequencer receipt names the bare DID and is compared exactly. Creation must bind the
+/// bare DID, and a journal an older build wrote with the fragment must still be adopted.
+#[test]
+fn group_creation_accepts_a_service_did_url_and_heals_a_fragment_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let alice_keys = Arc::new(MemKeyStore::new());
+    let bob_keys = Arc::new(MemKeyStore::new());
+    let alice_device = uuid::Uuid::new_v4().to_string();
+    let bob_device = uuid::Uuid::new_v4().to_string();
+    let alice = live_client(
+        tmp.path(),
+        &ds,
+        "alice-did-url",
+        ALICE_DID,
+        &alice_device,
+        &alice_keys,
+    );
+    let bob = live_client(
+        tmp.path(),
+        &ds,
+        "bob-did-url",
+        BOB_DID,
+        &bob_device,
+        &bob_keys,
+    );
+    let scopes = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|scope| (*scope).to_string())
+        .collect::<Vec<_>>();
+    alice.enroll_device(&scopes).unwrap();
+    bob.enroll_device(&scopes).unwrap();
+    let did_url = format!("{DS_DID}#atproto_mls");
+    let pinned_sequencer = |cid: &str| {
+        alice
+            .db()
+            .read_tx(|tx| {
+                Ok(tx
+                    .get_conversation(cid)?
+                    .expect("conversation")
+                    .sequencer_did)
+            })
+            .unwrap()
+    };
+
+    // A solo group (an invite-link group starts this way) and a group with a member.
+    let solo = uuid::Uuid::new_v4().to_string();
+    alice
+        .create_group(&solo, &did_url, Vec::new(), Some("Solo".into()), None)
+        .expect("solo creation under a service DID URL verifies its receipt");
+    assert_eq!(group_creation_journal_count(&alice), 0);
+    assert_creator_holds_server_genesis(&alice, &ds, &solo);
+    assert_eq!(pinned_sequencer(&solo), DS_DID);
+
+    let pair = uuid::Uuid::new_v4().to_string();
+    alice
+        .create_group(
+            &pair,
+            &did_url,
+            vec![BOB_DID.to_string()],
+            Some("Pair".into()),
+            None,
+        )
+        .expect("creation with a member under a service DID URL");
+    assert_eq!(group_creation_journal_count(&alice), 0);
+    assert_eq!(pinned_sequencer(&pair), DS_DID);
+
+    // A journal written before the fix carries the fragment and was retried forever.
+    let stuck = uuid::Uuid::new_v4().to_string();
+    let create = || alice.create_group(&stuck, DS_DID, Vec::new(), Some("Stuck".into()), None);
+    catbird_mls::sim_hooks::BuggifyController::with_enabled_sites(
+        &["after_http_2xx_before_db_commit"],
+        create,
+    )
+    .expect_err("the injected crash boundary leaves the journal");
+    assert_eq!(group_creation_journal_count(&alice), 1);
+    alice
+        .db()
+        .write_tx(|tx| {
+            let changed = tx
+                .conn()
+                .execute(
+                    "UPDATE pending_ops SET payload_json = json_set(payload_json, \
+                     '$.sequencer_did', ?1, '$.retry_at_ms', 0) WHERE op_kind = 'group_creation'",
+                    [did_url.as_str()],
+                )
+                .map_err(|error| MLSError::Internal(error.to_string()))?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .unwrap();
+    create().expect("a fragment journal is adopted, not retried forever");
+    assert_eq!(group_creation_journal_count(&alice), 0);
+    assert_creator_holds_server_genesis(&alice, &ds, &stuck);
+    assert_eq!(pinned_sequencer(&stuck), DS_DID);
+}
+
 #[test]
 fn group_creation_lost_response_replays_on_reopen() {
     let tmp = tempfile::tempdir().unwrap();

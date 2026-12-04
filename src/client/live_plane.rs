@@ -3393,6 +3393,9 @@ impl CatbirdMlsClient {
                 "sequencerDid must name the configured home DS for creation",
             ));
         }
+        // Platform callers pass the service DID URL (`did:web:host#atproto_mls`). Everything
+        // downstream (the journal, the conversation row, receipt checks) binds the bare DID.
+        let sequencer_did = chat_wire::bare_sequencer_did(sequencer_did);
         let group_id_bytes = self.hooks.random_array::<32>().to_vec();
         let now_ms = self.hooks.now_ms();
         let transition_id = self.hooks.uuid_v4().to_string();

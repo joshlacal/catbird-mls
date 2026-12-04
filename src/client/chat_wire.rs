@@ -427,13 +427,31 @@ pub struct PendingGroupCreationStatus {
     pub last_error_code: Option<String>,
 }
 
+/// The DID a sequencer DID URL names: everything before its `#fragment`. Sequencer receipts,
+/// receipt key ids and DID documents all bind this bare form.
+pub fn bare_sequencer_did(sequencer_did: &str) -> &str {
+    sequencer_did.split('#').next().unwrap_or(sequencer_did)
+}
+
+fn deserialize_bare_sequencer_did<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(bare_sequencer_did(&raw).to_owned())
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct PendingGroupCreation {
     pub version: u32,
     pub conversation_id: String,
     /// Stable storage key: the first attempt's operation id.
     pub journal_id: String,
-    /// Stable sequencer identity. The endpoint is resolved from current client configuration.
+    /// Stable sequencer identity: the bare DID, never a DID URL. The endpoint is resolved from
+    /// current client configuration. A sequencer receipt names the bare DID and is compared
+    /// exactly, so a journal written with a service fragment (`did:web:host#atproto_mls`, which
+    /// platform callers pass) could never verify its own creation; it is normalized on load.
+    #[serde(deserialize_with = "deserialize_bare_sequencer_did")]
     pub sequencer_did: String,
     pub group_id: Vec<u8>,
     pub signer_public_key: Vec<u8>,
