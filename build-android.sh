@@ -224,7 +224,7 @@ build_for_target() {
     "RANLIB_${target}=$ranlib" \
     "RANLIB_${normalized_target}=$ranlib" \
     "CARGO_TARGET_${upper_target}_LINKER=$linker" \
-    cargo build --release --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    cargo build --lib --release --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   if [[ ! -f "$source_path" ]]; then
     log_error "Expected library not found: $source_path"
