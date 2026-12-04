@@ -16254,3 +16254,46 @@ fn mark_conversation_read_recounts_unread_above_read_point() {
     );
     assert_eq!(unread(&bob, &cid), 0);
 }
+
+/// Generate the two-device snapshot consumed by the Apple notification extension test.
+/// The encrypted database and its test-only key are created together for this fixture.
+#[test]
+#[ignore = "set CATBIRD_PUSH_FIXTURE_DIR to generate the Apple receipt fixture"]
+fn export_apple_push_receipt_fixture() {
+    let output = std::path::PathBuf::from(std::env::var_os("CATBIRD_PUSH_FIXTURE_DIR").unwrap());
+    std::fs::create_dir_all(&output).unwrap();
+    let fixture = NseReceiptFixture::new();
+    let message_id = new_id();
+    fixture
+        .alice
+        .send_message(&fixture.cid, &message_id, "genuine-receipt-verified-body")
+        .unwrap();
+    let cursor = last_seq(&fixture.bob, &fixture.cid);
+    let entries = fixture.ds.inner.lock().unwrap().entries[&fixture.cid]
+        .iter()
+        .filter(|entry| entry["seq"].as_i64().unwrap() > cursor)
+        .cloned()
+        .collect::<Vec<_>>();
+    let hash = account_did_hash_hex(BOB_DID).unwrap();
+    let key = fixture
+        .bob_keys
+        .load_or_create_db_key(hash.clone())
+        .unwrap();
+    let reader_key = STANDARD.encode(enrolled_signer(&fixture.bob).public());
+    fixture.bob.prepare_for_background().unwrap();
+    let db = fixture
+        .root
+        .join("nse-receipt-bob/catbird-mls")
+        .join(format!("{hash}.db"));
+    std::fs::copy(db, output.join("receiver.db")).unwrap();
+    let input = json!({
+        "actorDid": BOB_DID, "deviceId": fixture.bob_device, "senderDid": ALICE_DID,
+        "dbKey": STANDARD.encode(key), "readerKey": reader_key, "accountHash": hash, "conversationId": fixture.cid,
+        "messageId": message_id, "afterSeq": cursor, "entries": entries
+    });
+    std::fs::write(
+        output.join("wake.json"),
+        serde_json::to_vec_pretty(&input).unwrap(),
+    )
+    .unwrap();
+}
