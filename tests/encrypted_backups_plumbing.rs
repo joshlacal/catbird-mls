@@ -1898,6 +1898,73 @@ fn start_fresh_labyrinth_backup_tolerates_missing_mailbox_space_on_retry() {
     assert_eq!(status.epoch_seq, 1);
 }
 
+/// The PDS can hold a public `mailboxKeys` snapshot for an epoch that `mls-ds` never took:
+/// a genesis reaches the PDS, the delivery service refuses its head, and the device that
+/// made it is later reinstalled. Those snapshots are create-only (`Y-6`), so the number
+/// stays taken. With no head chain and no floor, `purgeMailbox` answers
+/// `restartEpochNumber = 0`, and the new genesis at 0 can never match the orphan: the
+/// directories then disagree at epoch 0 on both sides. Start fresh must move past it.
+#[test]
+fn start_fresh_labyrinth_backup_moves_past_an_orphaned_public_epoch_snapshot() {
+    let (world, clock) = PlumbingWorld::new();
+    let d1_dir = tempfile::tempdir().unwrap();
+    let (alice_d1, _, _) = world.client(ALICE, d1_dir.path(), clock.clone());
+    alice_d1.enroll_device(&all_scopes()).unwrap();
+    alice_d1
+        .prepare_labyrinth_archive()
+        .unwrap()
+        .expect("initial archive");
+
+    // The delivery service never took that genesis: it has no head and no floor.
+    let orphan = {
+        let mut st = world.state.lock().unwrap();
+        st.heads.remove(ALICE);
+        st.head_floors.remove(ALICE);
+        st.repo
+            .get(&(
+                ALICE.to_owned(),
+                MAILBOX_KEYS.to_owned(),
+                "000000000000".to_owned(),
+            ))
+            .cloned()
+            .expect("the PDS keeps the epoch 0 snapshot")
+    };
+
+    // A reinstalled device starts fresh.
+    let d2_dir = tempfile::tempdir().unwrap();
+    let (alice_d2, _, _) = world.client(ALICE, d2_dir.path(), clock.clone());
+    alice_d2.enroll_device(&all_scopes()).unwrap();
+    let restarted = alice_d2
+        .start_fresh_labyrinth_backup()
+        .expect("start fresh succeeds over an orphaned snapshot");
+    assert!(restarted.archive_established);
+    assert_eq!(
+        restarted.epoch_seq, 1,
+        "the chain restarts above the epoch number the PDS already holds"
+    );
+    assert_eq!(restarted.pending_directory_epoch, None);
+
+    let st = world.state.lock().unwrap();
+    let key = |rkey: &str| (ALICE.to_owned(), MAILBOX_KEYS.to_owned(), rkey.to_owned());
+    assert_eq!(
+        st.repo.get(&key("000000000000")),
+        Some(&orphan),
+        "the orphaned snapshot is left as it was"
+    );
+    assert!(st.repo.contains_key(&key("000000000001")));
+    assert_eq!(
+        st.repo
+            .get(&key("self"))
+            .map(|(record, _)| &record["current"]),
+        st.repo
+            .get(&key("000000000001"))
+            .map(|(record, _)| &record["current"]),
+    );
+    let heads = st.heads.get(ALICE).expect("delivery service head chain");
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0]["epochNumber"].as_u64(), Some(1));
+}
+
 #[test]
 fn start_fresh_labyrinth_backup_promotes_pending_approval_device_to_active() {
     let (world, clock) = PlumbingWorld::new();
