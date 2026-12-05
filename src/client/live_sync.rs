@@ -1694,6 +1694,8 @@ impl CatbirdMlsClient {
             "live conversation inventory",
         );
         let mut inventory_items = Vec::new();
+        // Taken before the first page is requested, so every hint is at least this old.
+        let inventory_read_at_ms = self.hooks.now_ms();
         loop {
             let mut params = vec![
                 ("actorDeviceId", canonical_dev_id),
@@ -1798,7 +1800,13 @@ impl CatbirdMlsClient {
                 )));
             }
             if hint != InventoryHint::default() {
-                hints.insert(cid.clone(), hint);
+                hints.insert(
+                    cid.clone(),
+                    InventoryHint {
+                        read_at_ms: Some(inventory_read_at_ms),
+                        ..hint
+                    },
+                );
             }
             states.push((cid, state));
         }

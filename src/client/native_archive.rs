@@ -1605,7 +1605,11 @@ impl CatbirdMlsClient {
             })),
             sequencer_receipt_key: None,
             default_conversation_authority_did: None,
-            epoch_sync_mark: Some(Arc::clone(&self.native_epoch_sync_mark)),
+            // Only the read-state checkout (`checkout_native_session`) may skip the epoch
+            // catch-up inside the TTL. Archive writes, flushes, rescues and restores always
+            // reconcile the directory and catch up with the mailbox first, so a revoked or
+            // rotated epoch is never written under or trusted for up to a minute.
+            epoch_sync_mark: None,
         };
         Ok((deps, gateway))
     }
@@ -1846,8 +1850,6 @@ impl CatbirdMlsClient {
     /// wipes local backup state, and initializes a new unchained genesis backup at the server's
     /// monotonic `restartEpochNumber`.
     pub fn start_fresh_labyrinth_backup(&self) -> Result<LabyrinthBackupStatus, MLSError> {
-        self.evict_native_session();
-        self.clear_read_watermarks();
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
@@ -1874,6 +1876,8 @@ impl CatbirdMlsClient {
         })?;
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         if self.offline_archive_for_test {
+            self.evict_native_session();
+            self.clear_read_watermarks();
             return self.db.write_tx(|tx| {
                 let status = LabyrinthBackupStatus {
                     backup_enabled: true,
@@ -1904,6 +1908,10 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        // Under the lock every read-state call also holds, so none can park a session or store
+        // a watermark from the old mailbox after these are dropped.
+        self.evict_native_session();
+        self.clear_read_watermarks();
         let invalidate_local_backup_metadata = || -> crate::orchestrator::Result<()> {
             self.clear_space_auth_cache();
             if let Ok(mut pending) = self.pending_otc_initiator.lock() {
@@ -5762,7 +5770,8 @@ impl CatbirdMlsClient {
                 return Ok((session, cached.gateway));
             }
         }
-        let (deps, gateway) = self.native_archive_deps_with_gateway()?;
+        let (mut deps, gateway) = self.native_archive_deps_with_gateway()?;
+        deps.epoch_sync_mark = Some(Arc::clone(&self.native_epoch_sync_mark));
         let session = deps.enable().await.map_err(native_archive_error)?;
         Ok((session, gateway))
     }
@@ -5839,6 +5848,43 @@ impl CatbirdMlsClient {
         }
     }
 
+    /// Makes one conversation's watermark what the mailbox just returned: the record when it
+    /// has one, nothing when it has none. A mailbox value below the watermark means the
+    /// mailbox was started afresh (on any device), so the watermark must not keep the old,
+    /// higher value that would make `advance_read_state` skip writing to the new mailbox.
+    fn sync_read_watermark(&self, conversation_id: &str, record: Option<&MailboxReadStateRecord>) {
+        match record {
+            Some(record) => self.store_read_watermark(record),
+            None => {
+                let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
+                if let Err(error) = self.db.write_tx(|tx| tx.delete_account_meta(&key)) {
+                    tracing::warn!(%error, "read-state watermark not dropped");
+                }
+            }
+        }
+    }
+
+    /// Replaces every watermark with the complete set of read states the mailbox listed, so a
+    /// watermark from a mailbox that was since started afresh never outlives a full listing.
+    fn replace_read_watermarks(&self, records: &[MailboxReadStateRecord]) {
+        let now = self.hooks.now_ms();
+        let replaced = self.db.write_tx(|tx| {
+            for (key, _) in tx.list_account_meta_prefix(READ_WATERMARK_PREFIX)? {
+                tx.delete_account_meta(&key)?;
+            }
+            for record in records {
+                let key = format!("{READ_WATERMARK_PREFIX}{}", record.conversation_id);
+                let raw =
+                    serde_json::to_string(record).map_err(|e| MLSError::Internal(e.to_string()))?;
+                tx.put_account_meta(&key, &raw, now)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = replaced {
+            tracing::warn!(%error, "read-state watermarks not replaced");
+        }
+    }
+
     pub fn get_read_state(
         &self,
         conversation_id: &str,
@@ -5847,17 +5893,19 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-        self.native_archive_run(async {
+        let record = self.native_archive_run(async {
             let (mut session, gateway) = self.checkout_native_session().await?;
             let state = session.get_read_state(conversation_id).await;
             self.park_native_session(session, gateway, state.is_ok());
             let state = state.map_err(native_archive_error)?;
-            Ok(state.map(|s| MailboxReadStateRecord {
+            Ok::<_, MLSError>(state.map(|s| MailboxReadStateRecord {
                 conversation_id: s.conversation_id,
                 read_through_seq: s.read_through_seq,
                 updated_at: s.updated_at,
             }))
-        })
+        })?;
+        self.sync_read_watermark(conversation_id, record.as_ref());
+        Ok(record)
     }
 
     pub fn advance_read_state(
@@ -5898,20 +5946,23 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-        self.native_archive_run(async {
+        let records = self.native_archive_run(async {
             let (mut session, gateway) = self.checkout_native_session().await?;
             let list = session.list_read_states().await;
             self.park_native_session(session, gateway, list.is_ok());
             let list = list.map_err(native_archive_error)?;
-            Ok(list
-                .into_iter()
-                .map(|s| MailboxReadStateRecord {
-                    conversation_id: s.conversation_id,
-                    read_through_seq: s.read_through_seq,
-                    updated_at: s.updated_at,
-                })
-                .collect())
-        })
+            Ok::<_, MLSError>(
+                list.into_iter()
+                    .map(|s| MailboxReadStateRecord {
+                        conversation_id: s.conversation_id,
+                        read_through_seq: s.read_through_seq,
+                        updated_at: s.updated_at,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        self.replace_read_watermarks(&records);
+        Ok(records)
     }
 
     fn circle_owner_state_to_dto(
@@ -6215,8 +6266,6 @@ impl CatbirdMlsClient {
     }
 
     fn delete_account_data_impl(&self, require_peer_completion: bool) -> Result<(), MLSError> {
-        self.evict_native_session();
-        self.clear_read_watermarks();
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
@@ -6233,6 +6282,9 @@ impl CatbirdMlsClient {
                 .outbox_flush_lock
                 .lock()
                 .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+            // Under the lock every read-state call also holds (see Start fresh).
+            self.evict_native_session();
+            self.clear_read_watermarks();
             if self.is_device_pending_approval()? {
                 return Err(MLSError::PendingDeviceAccess {
                     reason: "DevicePendingApproval".into(),

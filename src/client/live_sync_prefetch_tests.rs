@@ -311,10 +311,47 @@ fn inventory_idle_requires_fresh_cursor_no_recoveries_and_no_local_journal() {
     let hint = |last_seq: Option<i64>, pending: Option<i64>| InventoryHint {
         last_seq,
         pending_leaf_recoveries: pending,
+        read_at_ms: None,
     };
-    let idle = |h: Option<InventoryHint>| client.inventory_says_idle(row, h.as_ref()).unwrap();
+    // Stamps the hint as just read, so only the field under test decides.
+    let idle = |h: Option<InventoryHint>| {
+        let h = h.map(|h| InventoryHint {
+            read_at_ms: Some(client.hooks.now_ms()),
+            ..h
+        });
+        client.inventory_says_idle(row, h.as_ref()).unwrap()
+    };
 
     assert!(idle(Some(hint(Some(row.last_seq), Some(0)))));
+    let read_at = |read_at_ms: Option<i64>| InventoryHint {
+        read_at_ms,
+        ..hint(Some(row.last_seq), Some(0))
+    };
+    assert!(
+        !client
+            .inventory_says_idle(row, Some(&read_at(None)))
+            .unwrap(),
+        "a hint without its read time keeps the read"
+    );
+    assert!(
+        !client
+            .inventory_says_idle(
+                row,
+                Some(&read_at(Some(
+                    client.hooks.now_ms()
+                        - crate::orchestrator::constants::INVENTORY_IDLE_HINT_MAX_AGE_MS
+                        - 1_000
+                ))),
+            )
+            .unwrap(),
+        "a hint older than the freshness bound keeps the read"
+    );
+    assert!(
+        !client
+            .inventory_says_idle(row, Some(&read_at(Some(client.hooks.now_ms() + 60_000))))
+            .unwrap(),
+        "a hint stamped in the future keeps the read"
+    );
     assert!(idle(Some(hint(Some(row.last_seq - 3), Some(0)))));
     assert!(!idle(None), "absent hint keeps the read");
     assert!(

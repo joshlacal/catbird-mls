@@ -6959,6 +6959,8 @@ fn group_creation_resumes_after_verified_2xx_before_local_commit() {
 /// Platform callers name the sequencer by its service DID URL (`did:web:host#atproto_mls`),
 /// while a sequencer receipt names the bare DID and is compared exactly. Creation must bind the
 /// bare DID, and a journal an older build wrote with the fragment must still be adopted.
+/// Needs `sim`: the fragment journal is left behind by a buggify fault after the 2xx.
+#[cfg(feature = "sim")]
 #[test]
 fn group_creation_accepts_a_service_did_url_and_heals_a_fragment_journal() {
     let tmp = tempfile::tempdir().unwrap();

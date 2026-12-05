@@ -8979,7 +8979,10 @@ impl CatbirdMlsClient {
                 MLSError::Internal(format!("inspect MessageSecrets storage: {error}"))
             })?
             .ok_or_else(|| MLSError::Internal("inspect MessageSecrets missing".into()))?;
-            let mut message_secrets: Value = serde_json::from_slice(&message_secrets)?;
+            let mut message_secrets: Value =
+                crate::storage::openmls_kv::decode_kv_value(&message_secrets).map_err(|error| {
+                    MLSError::Internal(format!("inspect MessageSecrets decode: {error}"))
+                })?;
             let secret_tree = message_secrets
                 .pointer_mut("/message_secrets/secret_tree")
                 .and_then(Value::as_object_mut)

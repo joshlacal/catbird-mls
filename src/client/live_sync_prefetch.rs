@@ -22,6 +22,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use serde_json::Value;
 
 use crate::error::MLSError;
+use crate::orchestrator::constants::INVENTORY_IDLE_HINT_MAX_AGE_MS;
 use crate::storage::ConversationRow;
 
 use super::super::native_client::CatbirdMlsClient;
@@ -166,6 +167,9 @@ impl CatbirdMlsClient {
 pub(crate) struct InventoryHint {
     pub(crate) last_seq: Option<i64>,
     pub(crate) pending_leaf_recoveries: Option<i64>,
+    /// When the inventory read that carried this hint started (`hooks.now_ms()`). A hint
+    /// without it, or older than [`INVENTORY_IDLE_HINT_MAX_AGE_MS`], never skips a read.
+    pub(crate) read_at_ms: Option<i64>,
 }
 
 impl InventoryHint {
@@ -181,6 +185,7 @@ impl InventoryHint {
         Self {
             last_seq: field("lastSeq"),
             pending_leaf_recoveries: field("pendingLeafRecoveryCount"),
+            read_at_ms: None,
         }
     }
 }
@@ -190,8 +195,9 @@ impl CatbirdMlsClient {
     /// proves there is nothing to read: no entry past the local cursor, no open leaf-recovery
     /// request, and no local journal that a pass would resume (pending archive receipts, an
     /// NSE deferred-control marker, participant-removal intents, a stored leaf-recovery
-    /// authorization, pending invite-link join adds). Any doubt answers `false`, which keeps
-    /// the full read.
+    /// authorization, pending invite-link join adds). The hint must also be recent
+    /// ([`INVENTORY_IDLE_HINT_MAX_AGE_MS`]): an entry sequenced after the inventory read is
+    /// not in it. Any doubt answers `false`, which keeps the full read.
     pub(crate) fn inventory_says_idle(
         &self,
         convo: &ConversationRow,
@@ -203,6 +209,13 @@ impl CatbirdMlsClient {
         let (Some(server_last_seq), Some(0)) = (hint.last_seq, hint.pending_leaf_recoveries) else {
             return Ok(false);
         };
+        let Some(read_at_ms) = hint.read_at_ms else {
+            return Ok(false);
+        };
+        let age_ms = self.hooks.now_ms().saturating_sub(read_at_ms);
+        if !(0..=INVENTORY_IDLE_HINT_MAX_AGE_MS).contains(&age_ms) {
+            return Ok(false);
+        }
         if server_last_seq > convo.last_seq {
             return Ok(false);
         }
