@@ -326,6 +326,8 @@ openmls_rust_crypto = { version = "=0.7.0-rc.1", git = "https://github.com/joshl
 openmls_memory_storage = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+# Binary `openmls_kv` value codec (kv_codec 2): self-describing, so serde `untagged` OpenMLS types round-trip.
+ciborium = "0.2"
 url = "2"
 tls_codec = "=0.5.0"
 thiserror = "1.0"

@@ -2591,10 +2591,15 @@ fn live_plane_send_reserve_finish_commit_removal_and_metadata_boundaries() {
 
     // Subcase C (#85): StaleCoordinates then 200 valid I13 receipt -> succeeds!
     let msg_c = "84848484-8484-4484-8484-848484848484";
+    // Durability barriers (`I8` WAL commits) observed at each sendMessage HTTP attempt.
+    let send_barriers: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let barriers_before_send = client.db.durable_commit_count();
     {
         let calls = Arc::new(Mutex::new(0usize));
         let mls_k = mls_key.clone();
         let gid = group_id.clone();
+        let barrier_db = client.db.clone();
+        let barriers = send_barriers.clone();
         let mut st = state.lock().unwrap();
         st.route_handlers.clear();
         st.route_handlers.push((
@@ -2602,6 +2607,10 @@ fn live_plane_send_reserve_finish_commit_removal_and_metadata_boundaries() {
             Box::new(move |req| {
                 let mut n = calls.lock().unwrap();
                 *n += 1;
+                barriers
+                    .lock()
+                    .unwrap()
+                    .push(barrier_db.durable_commit_count());
                 if *n == 1 {
                     return http_json(409, &json!({ "error": "StaleCoordinates" }));
                 }
@@ -2660,6 +2669,22 @@ fn live_plane_send_reserve_finish_commit_removal_and_metadata_boundaries() {
         .send_message_live(CONVO_ID, msg_c, "retry-c")
         .unwrap();
     assert_eq!(sent_row.seq, 3);
+    {
+        // Ordinary send = reserve (before the first HTTP attempt) + finish (after the accepted
+        // attempt). They cannot merge: the reservation journal and ratchet advance must be
+        // power-loss durable before any server-visible publication, and `I6` forbids HTTP
+        // inside `write_tx`. Each must stay a single barrier.
+        let at_http = send_barriers.lock().unwrap().clone();
+        assert_eq!(at_http.len(), 2);
+        let reserve = at_http[0] - barriers_before_send;
+        let finish = client.db.durable_commit_count() - at_http[1];
+        eprintln!("PERF send_message_live barriers: reserve={reserve} finish={finish}");
+        assert_eq!(
+            reserve, 1,
+            "send reservation must be exactly one durable commit"
+        );
+        assert_eq!(finish, 1, "send finish must be exactly one durable commit");
+    }
 
     // 105-107. update_group_metadata_live_or_offline contiguous vs behind-cursor vs gap.
     // Case 1: auth_seq == last_seq + 1 (4) -> advances last_seq to 4 without calling getEntries (#105).
@@ -4279,4 +4304,107 @@ fn live_push_device_keys_reuse_the_persisted_directory_row() {
         .fresh_or_fetch_authorized_pds_device_keys(BOB_DID, DEV_B1)
         .expect("persisted directory serves the live push path");
     assert!(warm.iter().any(|k| k.device_id == DEV_B1));
+}
+
+/// The SQL `native_archive_receipt` ack clamp equals the former full-scan `serde_json` filter.
+#[test]
+fn pending_archive_receipt_clamp_sql_matches_json_scan() {
+    let db = crate::storage::MlsAccountDb::open_in_memory_for_test().unwrap();
+    let cid = "11111111-1111-4111-8111-111111111111";
+    let other = "22222222-2222-4222-8222-222222222222";
+    let rows: &[(&str, &str, String)] = &[
+        (
+            "native_archive_receipt",
+            "a",
+            json!({"conversation_id": cid, "seq": 9}).to_string(),
+        ),
+        (
+            "native_archive_receipt",
+            "b",
+            json!({"conversation_id": cid, "seq": 4}).to_string(),
+        ),
+        (
+            "native_archive_receipt",
+            "c",
+            json!({"conversation_id": cid, "seq": 0}).to_string(),
+        ),
+        (
+            "native_archive_receipt",
+            "d",
+            json!({"conversation_id": cid, "seq": "2"}).to_string(),
+        ),
+        (
+            "native_archive_receipt",
+            "e",
+            json!({"conversation_id": cid, "seq": 1.5}).to_string(),
+        ),
+        (
+            "native_archive_receipt",
+            "f",
+            json!({"conversation_id": other, "seq": 1}).to_string(),
+        ),
+        ("native_archive_receipt", "g", "{not json".to_string()),
+        (
+            "native_archive_receipt",
+            "h",
+            json!({"conversation_id": 5, "seq": 1}).to_string(),
+        ),
+        (
+            "native_delete_for_me",
+            "i",
+            json!({"conversation_id": cid, "seq": 1}).to_string(),
+        ),
+    ];
+    let reference = |conn: &rusqlite::Connection, conv: &str| -> Option<i64> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM pending_ops WHERE op_kind = 'native_archive_receipt'",
+            )
+            .unwrap();
+        let raws: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        raws.iter()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|v| v["conversation_id"].as_str() == Some(conv))
+            .filter_map(|v| v["seq"].as_i64().filter(|s| *s >= 1))
+            .min()
+    };
+    for upto in 0..=rows.len() {
+        db.write_tx(|tx| {
+            tx.conn().execute("DELETE FROM pending_ops", []).unwrap();
+            for (kind, key, payload) in &rows[..upto] {
+                tx.put_pending_op(kind, key, payload, 0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.read_tx(|tx| {
+            for conv in [cid, other, "5"] {
+                assert_eq!(
+                    CatbirdMlsClient::min_pending_archive_receipt_seq(tx.conn(), conv)?,
+                    reference(tx.conn(), conv),
+                    "rows[..{upto}] conv {conv}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let plan: String = db
+        .read_tx(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM pending_ops \
+                     WHERE op_kind = 'native_archive_receipt' AND message_conversation = ?1",
+                    [cid],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert!(plan.contains("idx_pending_ops_kind_conversation"), "{plan}");
 }
