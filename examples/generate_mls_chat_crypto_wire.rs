@@ -569,7 +569,7 @@ fn build_state_metadata_transition(
         )
         .map_err(|error| fail(format!("metadata exporter secret: {error}")))?;
     let mut exporter_key_arr = [0u8; 32];
-    exporter_key_arr.copy_from_slice(&exporter_key);
+    exporter_key_arr.copy_from_slice(exporter_key.as_slice());
 
     let ciphertext = catbird_mls::metadata::encrypt_metadata_snapshot_with_nonce(
         &exporter_key_arr,
@@ -810,7 +810,7 @@ fn build_alice_creation_artifact(
         space_avatar: None,
     };
     let mut exporter_key_arr = [0u8; 32];
-    exporter_key_arr.copy_from_slice(&exporter_key);
+    exporter_key_arr.copy_from_slice(exporter_key.as_slice());
     let ciphertext = catbird_mls::metadata::encrypt_metadata_snapshot_with_nonce(
         &exporter_key_arr,
         &group_id_bytes,
