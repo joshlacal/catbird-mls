@@ -1096,9 +1096,12 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Moved again on OpenMLS 0.10 / suite 0x0010 (enrollment capability + 0x0010 KeyPackages).
     // Moved again (two separate processes agree): PR 48 rebased onto main 71cb9690. Main's pin
     // was already stale there (main produced bb37dd00…).
+    // Moved again (seeded runs still agree): chat-latency lanes A+B read the mailbox from one
+    // STAR snapshot and reuse the opened session, so fewer reads draw Spaces MAC key shares from
+    // the seeded entropy before these writes.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "b6bbc9de835089f185d3c1943efad6607399f81d791e068dbdf8301649b42695",
+        "1ce07f8b5932a008aff0a21c1560a67ea64e97fc4048659049b5a009119968de",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }

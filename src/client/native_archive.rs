@@ -129,6 +129,25 @@ impl NativeSpaceAuthCache {
     }
 }
 
+/// An enabled Labyrinth session parked between archive operations (`B1`).
+#[cfg(feature = "labyrinth")]
+pub(crate) struct CachedNativeSession {
+    session: crate::labyrinth::LabyrinthSession,
+    gateway: Arc<NativeArchiveGateway>,
+    did: String,
+    device_id: String,
+}
+
+/// `account_meta` key prefix: when a foreign sender was last found not deleted on its PDS (`B3`).
+#[cfg(feature = "labyrinth")]
+const SENDER_NOT_DELETED_PREFIX: &str = "native.sender_not_deleted:";
+#[cfg(feature = "labyrinth")]
+const SENDER_NOT_DELETED_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// `account_meta` key prefix for the highest read-state watermark this device advanced (`B4`).
+#[cfg(feature = "labyrinth")]
+const READ_WATERMARK_PREFIX: &str = "native.read_watermark:";
+
 #[cfg(feature = "labyrinth")]
 struct NativeArchiveGateway {
     config: CatbirdMlsClientConfig,
@@ -137,6 +156,12 @@ struct NativeArchiveGateway {
     signer: Arc<NativeArchiveSigner>,
     hooks: crate::sim_hooks::SimClientHooks,
     verified_inventories: Mutex<std::collections::BTreeMap<String, VerifiedArchiveInventory>>,
+    /// Personal-mailbox STAR snapshots by `space\nwriter`: `(repo rev, verified records)`.
+    /// Cleared on every write through this gateway, so a listing never misses this device's own
+    /// write; a gateway lives for one archive operation.
+    mailbox_snapshots: Mutex<
+        std::collections::BTreeMap<String, (String, Arc<Vec<VerifiedArchiveRecord>>)>,
+    >,
     /// Space credential exchanges the server just refused, keyed by Space and exchange kind,
     /// with the refusal and when it may be retried. A refusal is replayed until then so one
     /// broken Space cannot turn every read into a fresh delegation-token request.
@@ -146,6 +171,17 @@ struct NativeArchiveGateway {
 
 #[cfg(feature = "labyrinth")]
 impl NativeArchiveGateway {
+    /// Drops what one archive operation verified, so a reused gateway re-verifies the
+    /// conversation inventories and mailbox snapshots the next operation reads.
+    fn reset_operation_caches(&self) {
+        if let Ok(mut inventories) = self.verified_inventories.lock() {
+            inventories.clear();
+        }
+        if let Ok(mut snapshots) = self.mailbox_snapshots.lock() {
+            snapshots.clear();
+        }
+    }
+
     fn public_get(&self, base: &str, path: &str, limit: usize) -> Result<PlatformHttpResponse, String> {
         if !self.db.is_open() {
             return Err("native_archive_context_closed".into());
@@ -1526,6 +1562,7 @@ impl CatbirdMlsClient {
             signer: signer.clone(),
             hooks: self.hooks.clone(),
             verified_inventories: Mutex::new(std::collections::BTreeMap::new()),
+            mailbox_snapshots: Mutex::new(std::collections::BTreeMap::new()),
             credential_failures: Arc::clone(&self.space_auth_cache.credential_failures),
             auth_cache: Arc::clone(&self.space_auth_cache),
         });
@@ -1568,6 +1605,7 @@ impl CatbirdMlsClient {
             })),
             sequencer_receipt_key: None,
             default_conversation_authority_did: None,
+            epoch_sync_mark: Some(Arc::clone(&self.native_epoch_sync_mark)),
         };
         Ok((deps, gateway))
     }
@@ -1808,6 +1846,8 @@ impl CatbirdMlsClient {
     /// wipes local backup state, and initializes a new unchained genesis backup at the server's
     /// monotonic `restartEpochNumber`.
     pub fn start_fresh_labyrinth_backup(&self) -> Result<LabyrinthBackupStatus, MLSError> {
+        self.evict_native_session();
+        self.clear_read_watermarks();
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
@@ -3828,13 +3868,93 @@ impl CatbirdMlsClient {
             .iter()
             .filter_map(|message| message.sender.as_deref())
             .collect();
+        let now_ms = u64::try_from(self.hooks.now_ms()).unwrap_or_default();
+        let uncached: Vec<&str> = senders
+            .into_iter()
+            .filter(|sender| !self.sender_recently_not_deleted(sender, now_ms))
+            .collect();
+        // Every PDS check finishes before anything is recorded (`I6`).
+        let checked = self.verify_foreign_senders(conversation_id, &uncached);
         let mut tombstoned_dids = std::collections::BTreeSet::new();
-        for sender in senders {
-            if self.verify_foreign_sender_pds_deletion(conversation_id, sender)? {
+        let mut not_deleted = Vec::new();
+        for (sender, outcome) in uncached.into_iter().zip(checked) {
+            let (tombstoned, conversation_independent) = outcome?;
+            if tombstoned {
                 tombstoned_dids.insert(sender.to_owned());
+            } else if conversation_independent {
+                not_deleted.push(sender);
             }
         }
+        self.remember_senders_not_deleted(&not_deleted, now_ms);
         Ok(tombstoned_dids)
+    }
+
+    /// Runs [`Self::verify_foreign_sender_pds_deletion`] for each sender, concurrently when
+    /// there is more than one (each is an independent PDS), in `senders` order.
+    fn verify_foreign_senders(
+        &self,
+        conversation_id: &str,
+        senders: &[&str],
+    ) -> Vec<Result<(bool, bool), MLSError>> {
+        const MAX_CONCURRENT_SENDER_CHECKS: usize = 8;
+        if senders.len() <= 1 || cfg!(feature = "sim") {
+            // Simulations replay one deterministic request order.
+            return senders
+                .iter()
+                .map(|sender| self.verify_foreign_sender_pds_deletion(conversation_id, sender))
+                .collect();
+        }
+        let mut out = Vec::with_capacity(senders.len());
+        for chunk in senders.chunks(MAX_CONCURRENT_SENDER_CHECKS) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|sender| {
+                        scope.spawn(move || {
+                            self.verify_foreign_sender_pds_deletion(conversation_id, sender)
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    out.push(handle.join().unwrap_or_else(|_| {
+                        Err(MLSError::InvalidState(
+                            "ArchiveDeletionInventoryUnavailable".into(),
+                        ))
+                    }));
+                }
+            });
+        }
+        out
+    }
+
+    /// Whether `sender` was found not deleted on its PDS within the last ten minutes (`B3`).
+    fn sender_recently_not_deleted(&self, sender: &str, now_ms: u64) -> bool {
+        let key = format!("{SENDER_NOT_DELETED_PREFIX}{sender}");
+        self.db
+            .read_tx(|tx| tx.get_account_meta(&key))
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .is_some_and(|at| at <= now_ms && now_ms - at < SENDER_NOT_DELETED_TTL_MS)
+    }
+
+    fn remember_senders_not_deleted(&self, senders: &[&str], now_ms: u64) {
+        if senders.is_empty() {
+            return;
+        }
+        let recorded = self.db.write_tx(|tx| {
+            for sender in senders {
+                tx.put_account_meta(
+                    &format!("{SENDER_NOT_DELETED_PREFIX}{sender}"),
+                    &now_ms.to_string(),
+                    now_ms as i64,
+                )?;
+            }
+            Ok(())
+        });
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "sender deletion checks not cached");
+        }
     }
 
     pub(crate) fn fetch_pds_record_car(
@@ -3951,7 +4071,7 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: &str,
         sender_did: &str,
-    ) -> Result<bool, MLSError> {
+    ) -> Result<(bool, bool), MLSError> {
         let Some(doc_bytes) = self.resolve_did_document(sender_did).ok().flatten() else {
             return Err(MLSError::InvalidState(
                 "ArchiveDeletionInventoryUnavailable".into(),
@@ -3996,7 +4116,7 @@ impl CatbirdMlsClient {
                     )
                 })
         {
-            return Ok(true);
+            return Ok((true, false));
         }
         if head.status != 200 {
             return Err(unavailable());
@@ -4061,6 +4181,9 @@ impl CatbirdMlsClient {
             "at://{sender_did}/{}/",
             super::deletion_authority::DEVICE_REVOCATION_COLLECTION
         );
+        // A self-deletion is judged against this conversation's applied deletions, so only a
+        // sender with none is cacheable as "not deleted" across conversations.
+        let mut saw_self_deletion = false;
         let mut listed = Vec::with_capacity(records.len());
         for row in &records {
             let rkey = row["uri"]
@@ -4111,6 +4234,7 @@ impl CatbirdMlsClient {
             if !is_self_deletion {
                 continue;
             }
+            saw_self_deletion = true;
             let Some(rev_cid) = rec_entry
                 .get("cid")
                 .and_then(serde_json::Value::as_str)
@@ -4197,7 +4321,7 @@ impl CatbirdMlsClient {
                 return Err(unverified());
             }
         }
-        Ok(false)
+        Ok((false, !saw_self_deletion))
     }
 
     pub fn open_rescued_owner_batch(
@@ -5610,6 +5734,111 @@ impl CatbirdMlsClient {
         })
     }
 
+    /// The cached enabled session when it is still this device's current one, else a freshly
+    /// enabled session. The caller returns it with [`Self::park_native_session`].
+    async fn checkout_native_session(
+        &self,
+    ) -> Result<(crate::labyrinth::LabyrinthSession, Arc<NativeArchiveGateway>), MLSError> {
+        let cached = self
+            .cached_native_session
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("native session cache"))?
+            .take();
+        if let Some(cached) = cached {
+            let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+            let device_id = self.canonical_uuid_v4_device_id();
+            if !self.is_handle_closed()
+                && cached.did == self.normalized_did
+                && device_id.as_deref() == Some(cached.device_id.as_str())
+                && signer.public() == cached.session.transport_key().as_slice()
+                && cached.session.is_current().unwrap_or(false)
+            {
+                let mut session = cached.session;
+                cached.gateway.reset_operation_caches();
+                session
+                    .refresh_epochs_if_due()
+                    .await
+                    .map_err(native_archive_error)?;
+                return Ok((session, cached.gateway));
+            }
+        }
+        let (deps, gateway) = self.native_archive_deps_with_gateway()?;
+        let session = deps.enable().await.map_err(native_archive_error)?;
+        Ok((session, gateway))
+    }
+
+    /// Keeps a session for the next operation when the one it served succeeded; a failure
+    /// (verification errors included) drops it, so the next operation opens afresh.
+    fn park_native_session(
+        &self,
+        session: crate::labyrinth::LabyrinthSession,
+        gateway: Arc<NativeArchiveGateway>,
+        succeeded: bool,
+    ) {
+        if !succeeded {
+            return;
+        }
+        let Some(device_id) = self.canonical_uuid_v4_device_id() else {
+            return;
+        };
+        if let Ok(mut slot) = self.cached_native_session.lock() {
+            *slot = Some(CachedNativeSession {
+                session,
+                gateway,
+                did: self.normalized_did.clone(),
+                device_id,
+            });
+        }
+    }
+
+    /// Drops the cached session (account data deleted, backup restarted, or restored).
+    pub(crate) fn evict_native_session(&self) {
+        if let Ok(mut slot) = self.cached_native_session.lock() {
+            *slot = None;
+        }
+        if let Ok(mut mark) = self.native_epoch_sync_mark.lock() {
+            *mark = None;
+        }
+    }
+
+    fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
+        let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
+        let raw = self
+            .db
+            .read_tx(|tx| tx.get_account_meta(&key))
+            .ok()
+            .flatten()?;
+        serde_json::from_str::<MailboxReadStateRecord>(&raw)
+            .ok()
+            .filter(|record| record.conversation_id == conversation_id)
+    }
+
+    fn store_read_watermark(&self, record: &MailboxReadStateRecord) {
+        let key = format!("{READ_WATERMARK_PREFIX}{}", record.conversation_id);
+        let Ok(raw) = serde_json::to_string(record) else {
+            return;
+        };
+        let now = self.hooks.now_ms();
+        if let Err(error) = self
+            .db
+            .write_tx(|tx| tx.put_account_meta(&key, &raw, now))
+        {
+            tracing::warn!(%error, "read-state watermark not recorded");
+        }
+    }
+
+    pub(crate) fn clear_read_watermarks(&self) {
+        let cleared = self.db.write_tx(|tx| {
+            for (key, _) in tx.list_account_meta_prefix(READ_WATERMARK_PREFIX)? {
+                tx.delete_account_meta(&key)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = cleared {
+            tracing::warn!(%error, "read-state watermarks not cleared");
+        }
+    }
+
     pub fn get_read_state(
         &self,
         conversation_id: &str,
@@ -5619,15 +5848,10 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            let state = session
-                .get_read_state(conversation_id)
-                .await
-                .map_err(native_archive_error)?;
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let state = session.get_read_state(conversation_id).await;
+            self.park_native_session(session, gateway, state.is_ok());
+            let state = state.map_err(native_archive_error)?;
             Ok(state.map(|s| MailboxReadStateRecord {
                 conversation_id: s.conversation_id,
                 read_through_seq: s.read_through_seq,
@@ -5645,22 +5869,28 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-        self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
+        // `readState` is a MAX CRDT: a candidate at or below what this device already advanced
+        // to cannot move it, so skip the mailbox round trips (`B4`).
+        if let Some(watermark) = self.read_watermark(conversation_id) {
+            if candidate_seq <= watermark.read_through_seq {
+                return Ok(watermark);
+            }
+        }
+        let advanced = self.native_archive_run(async {
+            let (mut session, gateway) = self.checkout_native_session().await?;
             let s = session
                 .advance_read_state(conversation_id, candidate_seq)
-                .await
-                .map_err(native_archive_error)?;
-            Ok(MailboxReadStateRecord {
+                .await;
+            self.park_native_session(session, gateway, s.is_ok());
+            let s = s.map_err(native_archive_error)?;
+            Ok::<_, MLSError>(MailboxReadStateRecord {
                 conversation_id: s.conversation_id,
                 read_through_seq: s.read_through_seq,
                 updated_at: s.updated_at,
             })
-        })
+        })?;
+        self.store_read_watermark(&advanced);
+        Ok(advanced)
     }
 
     pub fn list_read_states(&self) -> Result<Vec<MailboxReadStateRecord>, MLSError> {
@@ -5669,15 +5899,10 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            let list = session
-                .list_read_states()
-                .await
-                .map_err(native_archive_error)?;
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let list = session.list_read_states().await;
+            self.park_native_session(session, gateway, list.is_ok());
+            let list = list.map_err(native_archive_error)?;
             Ok(list
                 .into_iter()
                 .map(|s| MailboxReadStateRecord {
@@ -5990,6 +6215,8 @@ impl CatbirdMlsClient {
     }
 
     fn delete_account_data_impl(&self, require_peer_completion: bool) -> Result<(), MLSError> {
+        self.evict_native_session();
+        self.clear_read_watermarks();
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
@@ -6941,6 +7168,7 @@ impl CatbirdMlsClient {
                 signer: rogue_arc_signer.clone(),
                 hooks: self.hooks.clone(),
                 verified_inventories: Mutex::new(std::collections::BTreeMap::new()),
+                mailbox_snapshots: Mutex::new(std::collections::BTreeMap::new()),
                 credential_failures: Arc::clone(&rogue_auth_cache.credential_failures),
                 auth_cache: rogue_auth_cache,
             });
@@ -6974,6 +7202,7 @@ impl CatbirdMlsClient {
                 local_authority: None,
                 sequencer_receipt_key: None,
                 default_conversation_authority_did: None,
+                epoch_sync_mark: None,
             };
             let session = rogue_deps
                 .clone()
