@@ -6768,20 +6768,50 @@ impl CatbirdMlsClient {
             &own_device_id,
             &actor_signer,
         )?;
-        let target_entry = Self::extract_own_device_views(&own_devices)
-            .into_iter()
-            .find(|d| d["deviceId"].as_str() == Some(target_trimmed))
-            .ok_or_else(|| {
-                MLSError::invalid_input("target_device_id not found in getOwnDevices")
-            })?;
-        let target_auth_gen = target_entry["authGeneration"].as_i64().unwrap_or(1).max(1);
-        let target_pubkey_opt: Option<[u8; 32]> = <[u8; 32]>::try_from(
-            Self::decode_device_pubkey_field(&target_entry["signaturePublicKey"]).as_slice(),
-        )
-        .ok();
-        let already_revoked = target_entry["status"].as_str() == Some("revoked");
+        // `list_devices` also shows devices that exist only as verified PDS
+        // `blue.catbird.chat.device` records (status `pds_only`): leftovers from an install
+        // whose home DS row is gone. The DS has nothing to revoke for those, so removing one
+        // publishes the PDS revocation alone, which takes it out of the verified directory.
+        let mut pds_directory: Option<Vec<crate::push::AuthorizedPeerDeviceKey>> = None;
+        let (target_auth_gen, target_pubkey_opt, already_revoked, pds_only) =
+            match Self::extract_own_device_views(&own_devices)
+                .into_iter()
+                .find(|d| d["deviceId"].as_str() == Some(target_trimmed))
+            {
+                Some(entry) => (
+                    entry["authGeneration"].as_i64().unwrap_or(1).max(1),
+                    <[u8; 32]>::try_from(
+                        Self::decode_device_pubkey_field(&entry["signaturePublicKey"]).as_slice(),
+                    )
+                    .ok(),
+                    entry["status"].as_str() == Some("revoked"),
+                    false,
+                ),
+                None => {
+                    let directory =
+                        self.fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)?;
+                    let record = directory
+                        .iter()
+                        .find(|r| r.device_id == target_trimmed)
+                        .ok_or_else(|| {
+                            MLSError::invalid_input(
+                                "target_device_id is neither on the home DS nor an authorized PDS device",
+                            )
+                        })?;
+                    let pubkey = <[u8; 32]>::try_from(record.signature_public_key.as_slice()).ok();
+                    pds_directory = Some(directory);
+                    (1, pubkey, false, true)
+                }
+            };
+        // A pending device holds no archive secret, so it cannot rotate the archive away from a
+        // PDS-only key; its PDS revocation still removes the key from every verified directory.
+        let rotate_pubkey_opt = if pds_only && self.is_device_pending_approval()? {
+            None
+        } else {
+            target_pubkey_opt
+        };
         let _receipt_guard = self.lock_recovery_receipts()?;
-        let (prior_needs_attention, recovery_generation) = if target_pubkey_opt.is_some() {
+        let (prior_needs_attention, recovery_generation) = if rotate_pubkey_opt.is_some() {
             // Fail before changing server or live-group state if a v3 share
             // cannot be deleted on the proven home service. Reserve a durable
             // reminder for a replacement code before any rotation can start.
@@ -6792,7 +6822,7 @@ impl CatbirdMlsClient {
             (status.recovery_needs_attention, status.recovery_generation)
         };
 
-        if !already_revoked {
+        if !already_revoked && !pds_only {
             let actor_key_id =
                 crate::orchestrator::canonical_transport::derive_key_id(actor_signer.public());
             let revoke_body = serde_json::json!({
@@ -6815,6 +6845,7 @@ impl CatbirdMlsClient {
                 &actor_signer,
             )?;
         }
+        // For a PDS-only device the home DS lists nothing, so nothing is left to revoke there.
         let ds_revoked = true;
 
         let groups_updated = self
@@ -6826,7 +6857,7 @@ impl CatbirdMlsClient {
         let mut rekeyed_recovery_code = None;
         let mut rekeyed_passkey_ids = Vec::new();
         let mut collected_exclusions = Vec::new();
-        if let Some(chat_pubkey) = target_pubkey_opt {
+        if let Some(chat_pubkey) = rotate_pubkey_opt {
             let _guard = self
                 .outbox_flush_lock
                 .lock()
@@ -6871,6 +6902,9 @@ impl CatbirdMlsClient {
         let mut pds_record_deleted = false;
         {
             let mut enrolled_map = std::collections::BTreeMap::new();
+            for record in pds_directory.iter().flatten() {
+                enrolled_map.insert(record.device_id.clone(), record.signature_public_key.clone());
+            }
             enrolled_map.insert(own_device_id.clone(), actor_signer.public().to_vec());
             for item in Self::extract_own_device_views(&own_devices) {
                 if let Some(dev_id) = item["deviceId"].as_str() {
@@ -6921,7 +6955,7 @@ impl CatbirdMlsClient {
                 serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
             st.active_device_ids.retain(|d| d != target_trimmed);
             // With a chat key to revoke, an archive session opened before this point.
-            st.archive_established |= target_pubkey_opt.is_some();
+            st.archive_established |= rotate_pubkey_opt.is_some();
             if let Some(seq) = new_epoch_seq {
                 st.epoch_seq = seq;
             }
@@ -6961,6 +6995,14 @@ impl CatbirdMlsClient {
                     self.notify(PlatformChangeEvent::LabyrinthStatusChanged { epoch_seq });
                 }
             }
+        }
+
+        // A PDS-only device has no home-DS row, so the PDS revocation record is the only
+        // thing that removes it. Reporting success without it would leave the row in place.
+        if pds_only && !pds_record_deleted {
+            return Err(MLSError::Internal(
+                "could not publish the device revocation to the PDS; try again".into(),
+            ));
         }
 
         Ok(DeviceRevocationReport {
