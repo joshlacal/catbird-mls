@@ -13,7 +13,7 @@
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,9 +33,9 @@ use super::queries::{
     RequestRow, RoutingCacheRow,
 };
 use super::schema::{
-    CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, LOCAL_STATE_FORMAT_KEY,
-    LOCAL_STATE_FORMAT_VERSION, NATIVE_MESSAGE_TABLES_DDL, UNIFIED_SCHEMA_DDL,
-    UNIFIED_SCHEMA_TABLES,
+    CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, KV_CODEC_KEY, KV_CODEC_VERSION,
+    LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION, NATIVE_INDEXES_DDL,
+    NATIVE_MESSAGE_TABLES_DDL, UNIFIED_SCHEMA_DDL, UNIFIED_SCHEMA_TABLES,
 };
 
 const SQLCIPHER_SALT_HKDF_INFO: &[u8] = b"catbird-mls-sqlcipher-salt-v1";
@@ -144,7 +144,46 @@ pub(crate) fn configure_apple_fullfsync(conn: &Connection) -> Result<(), rusqlit
 fn initialize_native_schema(conn: &Connection) -> Result<(), MLSError> {
     conn.execute_batch(NATIVE_MESSAGE_TABLES_DDL)
         .and_then(|()| conn.execute_batch(UNIFIED_SCHEMA_DDL))
-        .map_err(|e| map_rusqlite_err("initialize native schema", &e))
+        .and_then(|()| conn.execute_batch(NATIVE_INDEXES_DDL))
+        .map_err(|e| map_rusqlite_err("initialize native schema", &e))?;
+    record_kv_codec(conn)
+}
+
+/// Declare that this database may hold `openmls_kv` codec-2 (binary) values. Written once; an
+/// existing row is never downgraded.
+fn record_kv_codec(conn: &Connection) -> Result<(), MLSError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO account_meta(key, value_json, updated_at_ms) VALUES(?1, ?2, 0)",
+        [KV_CODEC_KEY, KV_CODEC_VERSION],
+    )
+    .map(|_| ())
+    .map_err(|e| map_rusqlite_err("record kv_codec", &e))
+}
+
+/// Bring an already-initialized database up to the current native indexes and `kv_codec`
+/// declaration. Read-only when both are present, so steady-state opens issue no writes.
+fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSError> {
+    let present: (i64, i64) = conn
+        .query_row(
+            "SELECT \
+               (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+                  AND name = 'idx_pending_ops_kind_conversation'), \
+               (SELECT COUNT(*) FROM account_meta WHERE key = ?1)",
+            [KV_CODEC_KEY],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| map_rusqlite_err("native index / kv_codec check", &e))?;
+    if present == (1, 1) {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_rusqlite_err("native index BEGIN", &e))?;
+    tx.execute_batch(NATIVE_INDEXES_DDL)
+        .map_err(|e| map_rusqlite_err("native index CREATE", &e))?;
+    record_kv_codec(&tx)?;
+    tx.commit()
+        .map_err(|e| map_rusqlite_err("native index COMMIT", &e))
 }
 
 fn enforce_local_state_format(
@@ -609,6 +648,7 @@ fn open_configured_connection(
         .map_err(|e| map_rusqlite_err("sqlite_master schema check", &e))?;
 
     enforce_local_state_format(&mut conn, existing_unified_tables)?;
+    ensure_native_indexes_and_kv_codec(&mut conn)?;
     rewrite_legacy_space_uris(&mut conn)?;
 
     let initial_dv: i64 = conn
@@ -632,6 +672,9 @@ pub struct MlsAccountDb {
     conn_open: AtomicBool,
     conn_in_tx: AtomicBool,
     write_tx_active: AtomicBool,
+    /// Committed write transactions that changed at least one row, i.e. each one a WAL
+    /// durability barrier (`synchronous = FULL` + `fullfsync`, `I8`). Diagnostics and tests only.
+    durable_commits: AtomicU64,
     state: Mutex<AccountDbConnState>,
     eviction_hooks: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     keychain: Mutex<Option<Arc<dyn KeychainAccess>>>,
@@ -658,6 +701,7 @@ impl MlsAccountDb {
             conn_open: AtomicBool::new(true),
             conn_in_tx: AtomicBool::new(false),
             write_tx_active: AtomicBool::new(false),
+            durable_commits: AtomicU64::new(0),
             state: Mutex::new(AccountDbConnState {
                 conn: Some(conn),
                 last_reconciled_data_version: initial_dv,
@@ -697,6 +741,7 @@ impl MlsAccountDb {
             conn_open: AtomicBool::new(true),
             conn_in_tx: AtomicBool::new(false),
             write_tx_active: AtomicBool::new(false),
+            durable_commits: AtomicU64::new(0),
             state: Mutex::new(AccountDbConnState {
                 conn: Some(conn),
                 last_reconciled_data_version: initial_dv,
@@ -705,6 +750,13 @@ impl MlsAccountDb {
             keychain: Mutex::new(None),
             sync_keychain: Mutex::new(None),
         })
+    }
+
+    /// Number of committed `write_tx` calls that changed at least one row since open. Each is
+    /// one WAL commit and so one `F_FULLFSYNC` durability barrier under `I8`; a `write_tx` that
+    /// wrote nothing commits without appending WAL frames and is not counted.
+    pub fn durable_commit_count(&self) -> u64 {
+        self.durable_commits.load(Ordering::SeqCst)
     }
 
     /// Attach a platform `KeychainAccess` so `SignatureKeyPair` reads/writes route through Keychain.
@@ -921,6 +973,7 @@ impl MlsAccountDb {
             self.fire_eviction_hooks();
         }
 
+        let changes_before = guard.conn.as_ref().map_or(0, Connection::total_changes);
         let result = {
             let conn = guard.conn.as_ref().ok_or(MLSError::ContextClosed)?;
             struct UnwindWrite<'a> {
@@ -978,6 +1031,9 @@ impl MlsAccountDb {
                     self.conn_in_tx
                         .store(!conn.is_autocommit(), Ordering::SeqCst);
                     self.write_tx_active.store(false, Ordering::SeqCst);
+                    if conn.total_changes() != changes_before {
+                        self.durable_commits.fetch_add(1, Ordering::SeqCst);
+                    }
                     conn.prepare_cached("PRAGMA data_version;")
                         .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
                         .unwrap_or(current_dv)

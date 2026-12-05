@@ -2502,6 +2502,31 @@ pub(crate) mod native_client {
             })
         }
 
+        /// Lowest `seq >= 1` of this conversation's `native_archive_receipt` pending ops (NSE/push
+        /// entries still awaiting foreground `I13` receipt verification), or `None`.
+        ///
+        /// Filters in SQL through the native `message_conversation` generated column, which is
+        /// `json_extract(payload_json, '$.conversation_id')` for valid JSON payloads of this kind,
+        /// served by `idx_pending_ops_kind_conversation`. The `CASE` keeps every JSON function
+        /// behind `json_valid`, so a malformed payload is skipped as the former per-row
+        /// `serde_json` scan skipped it; `json_type` matches `as_str()` / `as_i64()` exactly.
+        pub(crate) fn min_pending_archive_receipt_seq(
+            conn: &rusqlite::Connection,
+            conv_id_db: &str,
+        ) -> Result<Option<i64>, MLSError> {
+            conn.prepare_cached(
+                "SELECT MIN(json_extract(payload_json, '$.seq')) FROM pending_ops \
+                 WHERE op_kind = 'native_archive_receipt' AND message_conversation = ?1 \
+                   AND CASE WHEN json_valid(payload_json) THEN \
+                       json_type(payload_json, '$.conversation_id') = 'text' \
+                       AND json_type(payload_json, '$.seq') = 'integer' \
+                       AND json_extract(payload_json, '$.seq') >= 1 \
+                   ELSE 0 END;",
+            )
+            .and_then(|mut s| s.query_row(rusqlite::params![conv_id_db], |row| row.get(0)))
+            .map_err(|e| MLSError::Internal(format!("query pending_ops ack clamp: {e}")))
+        }
+
         /// Compute the clamped `(safe_seq, generation)` watermark eligible for `acknowledgeEntries`
         /// or WP-3 piggybacked `sendMessage.acknowledge` inside an active SQLite transaction.
         /// Returns `Ok(None)` when no advancement past `current_acked_seq` is safe.
@@ -2534,27 +2559,8 @@ pub(crate) mod native_client {
             }
 
             // Clamp strictly below any NSE/push entry still awaiting canonical foreground I13 receipt verification.
-            {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT payload_json FROM pending_ops WHERE op_kind = 'native_archive_receipt';",
-                    )
-                    .map_err(|e| MLSError::Internal(format!("prepare pending_ops ack clamp: {e}")))?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|e| MLSError::Internal(format!("query pending_ops ack clamp: {e}")))?;
-                for row in rows {
-                    let raw = row.map_err(|e| {
-                        MLSError::Internal(format!("read pending_ops ack clamp: {e}"))
-                    })?;
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if val["conversation_id"].as_str() == Some(conv_id_db) {
-                            if let Some(p_seq) = val["seq"].as_i64().filter(|s| *s >= 1) {
-                                safe_seq = safe_seq.min(p_seq - 1);
-                            }
-                        }
-                    }
-                }
+            if let Some(p_seq) = Self::min_pending_archive_receipt_seq(conn, conv_id_db)? {
+                safe_seq = safe_seq.min(p_seq - 1);
             }
 
             // Clamp strictly below any un-archived undecryptable entry gap so transient DS retention is preserved.
@@ -2730,32 +2736,10 @@ pub(crate) mod native_client {
                     let mut safe_seq = up_to_seq.min(last_seq);
 
                     // Clamp strictly below any NSE/push entry still awaiting canonical foreground I13 receipt verification.
+                    if let Some(p_seq) =
+                        Self::min_pending_archive_receipt_seq(tx.conn(), conv_id_db.as_str())?
                     {
-                        let mut stmt = tx
-                            .conn()
-                            .prepare_cached(
-                                "SELECT payload_json FROM pending_ops WHERE op_kind = 'native_archive_receipt';",
-                            )
-                            .map_err(|e| {
-                                MLSError::Internal(format!("prepare pending_ops ack clamp: {e}"))
-                            })?;
-                        let rows = stmt
-                            .query_map([], |row| row.get::<_, String>(0))
-                            .map_err(|e| {
-                                MLSError::Internal(format!("query pending_ops ack clamp: {e}"))
-                            })?;
-                        for row in rows {
-                            let raw = row.map_err(|e| {
-                                MLSError::Internal(format!("read pending_ops ack clamp: {e}"))
-                            })?;
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                                if val["conversation_id"].as_str() == Some(conv_id_db.as_str()) {
-                                    if let Some(p_seq) = val["seq"].as_i64().filter(|s| *s >= 1) {
-                                        safe_seq = safe_seq.min(p_seq - 1);
-                                    }
-                                }
-                            }
-                        }
+                        safe_seq = safe_seq.min(p_seq - 1);
                     }
 
                     // Clamp strictly below any un-archived undecryptable entry gap so transient DS retention is preserved.

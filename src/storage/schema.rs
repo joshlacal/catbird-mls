@@ -206,6 +206,23 @@ CREATE INDEX IF NOT EXISTS idx_labyrinth_queue_convo_seq
     ON labyrinth_queue (conversation_id, seq ASC);
 "#;
 
+/// Native-only secondary indexes, created on fresh databases and on first open of an existing one.
+/// `idx_pending_ops_kind_conversation` serves the per-conversation `pending_ops` lookups (for
+/// example the `native_archive_receipt` ack clamp) through the `message_conversation` generated
+/// column instead of a full scan that parses every payload.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const NATIVE_INDEXES_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_pending_ops_kind_conversation
+    ON pending_ops (op_kind, message_conversation);
+"#;
+
+/// `account_meta` key naming the `openmls_kv` value codec generation this database may contain.
+/// `2` = values may carry the binary codec (`openmls_kv::KV_CODEC_BINARY_V2` prefix); legacy JSON
+/// rows stay readable and migrate lazily when rewritten.
+pub const KV_CODEC_KEY: &str = "kv_codec";
+/// Current `openmls_kv` value codec generation recorded under [`KV_CODEC_KEY`].
+pub const KV_CODEC_VERSION: &str = "2";
+
 /// The native driver owns migration and scopes every read or mutation of these tables.
 /// The shared DDL subsequently fills in the remaining tables and their indexes.
 #[cfg(not(target_arch = "wasm32"))]

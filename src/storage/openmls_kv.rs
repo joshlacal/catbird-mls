@@ -81,6 +81,105 @@ impl From<OpenMlsKvError> for MLSError {
     }
 }
 
+/// Leading byte of a codec-2 (binary) `openmls_kv` value: CBOR (RFC 8949) of the entity follows.
+///
+/// Codec 1 is the legacy `serde_json` encoding, whose first byte is always `{`, `[`, `"`, a digit,
+/// `-`, `t`, `f`, `n` or JSON whitespace, never `0x02`. That makes the prefix unambiguous and makes
+/// a build that only knows codec 1 fail with a `serde_json` error on a codec-2 row instead of
+/// misreading it. Keys are unchanged (`serde_json` of the key), so lookups are codec-independent.
+pub const KV_CODEC_BINARY_V2: u8 = 0x02;
+
+/// CBOR tag marking a byte string that encodes a serde integer sequence (one-byte header `0xC6`;
+/// unassigned in the IANA registry and never produced by serde itself).
+const PACKED_BYTE_ARRAY_TAG: u64 = 6;
+
+/// Encode an entity value for `openmls_kv` with the current codec (2: prefix + CBOR).
+///
+/// CBOR rather than a non-self-describing format because OpenMLS entities use serde features
+/// (`#[serde(untagged)]` in `MlsGroupJoinConfig`) that need `deserialize_any`. Serde emits
+/// `Vec<u8>` as an integer sequence (~3.6 bytes per byte in JSON, ~1.9 as CBOR integers), so
+/// every non-empty array whose items are all integers in `0..=255` is stored as a byte string
+/// under CBOR tag [`PACKED_BYTE_ARRAY_TAG`] (1 byte per byte). [`decode_kv_value`] turns each
+/// tagged byte string back into exactly that integer array before deserializing; untagged byte
+/// strings (`serialize_bytes`) pass through unchanged, so the transform is lossless.
+pub fn encode_kv_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, OpenMlsKvError> {
+    let mut tree = ciborium::Value::serialized(value)
+        .map_err(|e| OpenMlsKvError::Serialization(format!("cbor encode: {e}")))?;
+    pack_byte_arrays(&mut tree);
+    let mut out = Vec::with_capacity(256);
+    out.push(KV_CODEC_BINARY_V2);
+    ciborium::into_writer(&tree, &mut out)
+        .map_err(|e| OpenMlsKvError::Serialization(format!("cbor encode: {e}")))?;
+    Ok(out)
+}
+
+/// Decode an `openmls_kv` entity value in either codec: codec 2 (prefix + CBOR) or legacy JSON.
+/// Legacy rows are rewritten in codec 2 the next time OpenMLS writes them (lazy migration).
+pub fn decode_kv_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, OpenMlsKvError> {
+    match bytes.split_first() {
+        Some((&KV_CODEC_BINARY_V2, body)) => {
+            let mut tree: ciborium::Value = ciborium::from_reader(body)
+                .map_err(|e| OpenMlsKvError::Serialization(format!("cbor decode: {e}")))?;
+            unpack_byte_arrays(&mut tree);
+            tree.deserialized()
+                .map_err(|e| OpenMlsKvError::Serialization(format!("cbor decode: {e}")))
+        }
+        _ => Ok(serde_json::from_slice(bytes)?),
+    }
+}
+
+fn byte_of(item: &ciborium::Value) -> Option<u8> {
+    match item {
+        ciborium::Value::Integer(i) => u8::try_from(i128::from(*i)).ok(),
+        _ => None,
+    }
+}
+
+fn pack_byte_arrays(value: &mut ciborium::Value) {
+    match value {
+        ciborium::Value::Array(items) => {
+            if !items.is_empty() && items.iter().all(|item| byte_of(item).is_some()) {
+                let bytes = items.iter().filter_map(byte_of).collect();
+                *value = ciborium::Value::Tag(
+                    PACKED_BYTE_ARRAY_TAG,
+                    Box::new(ciborium::Value::Bytes(bytes)),
+                );
+            } else {
+                items.iter_mut().for_each(pack_byte_arrays);
+            }
+        }
+        ciborium::Value::Map(entries) => entries.iter_mut().for_each(|(k, v)| {
+            pack_byte_arrays(k);
+            pack_byte_arrays(v);
+        }),
+        ciborium::Value::Tag(_, inner) => pack_byte_arrays(inner),
+        _ => {}
+    }
+}
+
+fn unpack_byte_arrays(value: &mut ciborium::Value) {
+    match value {
+        ciborium::Value::Tag(PACKED_BYTE_ARRAY_TAG, inner)
+            if matches!(**inner, ciborium::Value::Bytes(_)) =>
+        {
+            if let ciborium::Value::Bytes(bytes) = &**inner {
+                let items = bytes
+                    .iter()
+                    .map(|b| ciborium::Value::Integer((*b).into()))
+                    .collect();
+                *value = ciborium::Value::Array(items);
+            }
+        }
+        ciborium::Value::Array(items) => items.iter_mut().for_each(unpack_byte_arrays),
+        ciborium::Value::Map(entries) => entries.iter_mut().for_each(|(k, v)| {
+            unpack_byte_arrays(k);
+            unpack_byte_arrays(v);
+        }),
+        ciborium::Value::Tag(_, inner) => unpack_byte_arrays(inner),
+        _ => {}
+    }
+}
+
 /// Low-level synchronous key-value backend over `openmls_kv`.
 pub trait KvBackend {
     fn kv_get(
@@ -430,6 +529,9 @@ impl<B: KvBackend> KvBackend for KvWriteOverlay<B> {
 /// Unified single-table `StorageProvider<CURRENT_VERSION>` over `openmls_kv`.
 pub struct OpenMlsKvStorage<B> {
     backend: B,
+    /// Test-only: write codec-1 (legacy JSON) values, to build pre-migration fixtures.
+    #[cfg(test)]
+    legacy_json_writes: bool,
     #[cfg(not(target_arch = "wasm32"))]
     keychain: Option<Arc<dyn KeychainAccess>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -440,6 +542,8 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
+            #[cfg(test)]
+            legacy_json_writes: false,
             #[cfg(not(target_arch = "wasm32"))]
             keychain: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -451,6 +555,8 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
     pub fn with_keychain(backend: B, keychain: Arc<dyn KeychainAccess>) -> Self {
         Self {
             backend,
+            #[cfg(test)]
+            legacy_json_writes: false,
             keychain: Some(keychain),
             sync_keychain: None,
         }
@@ -464,6 +570,8 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         let async_kc: Arc<dyn KeychainAccess> = sync_keychain.clone();
         Self {
             backend,
+            #[cfg(test)]
+            legacy_json_writes: false,
             keychain: Some(async_kc),
             sync_keychain: Some(sync_keychain),
         }
@@ -473,13 +581,28 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         &self.backend
     }
 
+    #[cfg(test)]
+    fn new_legacy_json_for_test(backend: B) -> Self {
+        let mut storage = Self::new(backend);
+        storage.legacy_json_writes = true;
+        storage
+    }
+
+    fn encode<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<Vec<u8>, OpenMlsKvError> {
+        #[cfg(test)]
+        if self.legacy_json_writes {
+            return Ok(serde_json::to_vec(value)?);
+        }
+        encode_kv_value(value)
+    }
+
     fn write_entity<E: Entity<CURRENT_VERSION>>(
         &self,
         scope: &str,
         key: &[u8],
         value: &E,
     ) -> Result<(), OpenMlsKvError> {
-        let bytes = serde_json::to_vec(value)?;
+        let bytes = self.encode(value)?;
         self.backend.kv_put(CURRENT_VERSION, scope, key, &bytes)
     }
 
@@ -489,7 +612,7 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         key: &[u8],
     ) -> Result<Option<E>, OpenMlsKvError> {
         match self.backend.kv_get(CURRENT_VERSION, scope, key)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Some(bytes) => Ok(Some(decode_kv_value(&bytes)?)),
             None => Ok(None),
         }
     }
@@ -504,7 +627,7 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         key: &[u8],
     ) -> Result<Vec<E>, OpenMlsKvError> {
         let raw_items: Vec<Vec<u8>> = match self.backend.kv_get(CURRENT_VERSION, scope, key)? {
-            Some(bytes) => serde_json::from_slice(&bytes)?,
+            Some(bytes) => decode_kv_value(&bytes)?,
             None => return Ok(Vec::new()),
         };
         raw_items
@@ -520,11 +643,11 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         item_bytes: Vec<u8>,
     ) -> Result<(), OpenMlsKvError> {
         let mut raw_items: Vec<Vec<u8>> = match self.backend.kv_get(CURRENT_VERSION, scope, key)? {
-            Some(bytes) => serde_json::from_slice(&bytes)?,
+            Some(bytes) => decode_kv_value(&bytes)?,
             None => Vec::new(),
         };
         raw_items.push(item_bytes);
-        let encoded = serde_json::to_vec(&raw_items)?;
+        let encoded = self.encode(&raw_items)?;
         self.backend.kv_put(CURRENT_VERSION, scope, key, &encoded)
     }
 
@@ -535,13 +658,13 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         item_bytes: &[u8],
     ) -> Result<(), OpenMlsKvError> {
         let mut raw_items: Vec<Vec<u8>> = match self.backend.kv_get(CURRENT_VERSION, scope, key)? {
-            Some(bytes) => serde_json::from_slice(&bytes)?,
+            Some(bytes) => decode_kv_value(&bytes)?,
             None => Vec::new(),
         };
         if let Some(pos) = raw_items.iter().position(|x| x.as_slice() == item_bytes) {
             raw_items.remove(pos);
         }
-        let encoded = serde_json::to_vec(&raw_items)?;
+        let encoded = self.encode(&raw_items)?;
         self.backend.kv_put(CURRENT_VERSION, scope, key, &encoded)
     }
 }
@@ -1107,7 +1230,7 @@ impl<B: KvBackend> StorageProvider<CURRENT_VERSION> for OpenMlsKvStorage<B> {
         key_pairs: &[HpkeKeyPair],
     ) -> Result<(), Self::Error> {
         let key = epoch_key_pairs_id(group_id, epoch, leaf_index)?;
-        let bytes = serde_json::to_vec(key_pairs)?;
+        let bytes = self.encode(key_pairs)?;
         self.backend
             .kv_put(CURRENT_VERSION, SCOPE_EPOCH_KEY_PAIRS, &key, &bytes)
     }
@@ -1127,7 +1250,7 @@ impl<B: KvBackend> StorageProvider<CURRENT_VERSION> for OpenMlsKvStorage<B> {
             .backend
             .kv_get(CURRENT_VERSION, SCOPE_EPOCH_KEY_PAIRS, &key)?
         {
-            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Some(bytes) => Ok(decode_kv_value(&bytes)?),
             None => Ok(Vec::new()),
         }
     }
@@ -1278,5 +1401,201 @@ impl<B: KvBackend> OpenMlsProvider for OpenMlsKvProvider<B> {
 
     fn rand(&self) -> &Self::RandProvider {
         &self.crypto
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod kv_codec_tests {
+    use super::*;
+    use crate::storage::MlsAccountDb;
+    use openmls::prelude::*;
+    use openmls_basic_credential::SignatureKeyPair;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    /// In-memory `KvBackend` that records every stored value.
+    #[derive(Default)]
+    struct MapKv(RefCell<BTreeMap<(u16, String, Vec<u8>), Vec<u8>>>);
+
+    impl KvBackend for MapKv {
+        fn kv_get(&self, v: u16, s: &str, k: &[u8]) -> Result<Option<Vec<u8>>, OpenMlsKvError> {
+            Ok(self
+                .0
+                .borrow()
+                .get(&(v, s.to_string(), k.to_vec()))
+                .cloned())
+        }
+        fn kv_put(&self, v: u16, s: &str, k: &[u8], val: &[u8]) -> Result<(), OpenMlsKvError> {
+            self.0
+                .borrow_mut()
+                .insert((v, s.to_string(), k.to_vec()), val.to_vec());
+            Ok(())
+        }
+        fn kv_delete(&self, v: u16, s: &str, k: &[u8]) -> Result<(), OpenMlsKvError> {
+            self.0.borrow_mut().remove(&(v, s.to_string(), k.to_vec()));
+            Ok(())
+        }
+        fn kv_list_keys_in_scope(&self, v: u16, s: &str) -> Result<Vec<Vec<u8>>, OpenMlsKvError> {
+            Ok(self
+                .0
+                .borrow()
+                .keys()
+                .filter(|(kv, ks, _)| *kv == v && ks == s)
+                .map(|(_, _, k)| k.clone())
+                .collect())
+        }
+        fn kv_list_entries_in_scope(
+            &self,
+            v: u16,
+            s: &str,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OpenMlsKvError> {
+            Ok(self
+                .0
+                .borrow()
+                .iter()
+                .filter(|((kv, ks, _), _)| *kv == v && ks == s)
+                .map(|((_, _, k), val)| (k.clone(), val.clone()))
+                .collect())
+        }
+        fn kv_count_all(&self) -> Result<usize, OpenMlsKvError> {
+            Ok(self.0.borrow().len())
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct Sample {
+        bytes: Vec<u8>,
+        nested: Vec<Vec<u8>>,
+        label: String,
+        n: u64,
+        opt: Option<i32>,
+    }
+
+    fn sample() -> Sample {
+        Sample {
+            bytes: (0..=255u8).collect(),
+            nested: vec![vec![0, 1, 2], vec![200; 32]],
+            label: "x".into(),
+            n: u64::MAX,
+            opt: None,
+        }
+    }
+
+    #[test]
+    fn codec2_round_trips_and_reads_legacy_json() {
+        let v = sample();
+        let new = encode_kv_value(&v).unwrap();
+        assert_eq!(new[0], KV_CODEC_BINARY_V2);
+        assert_eq!(decode_kv_value::<Sample>(&new).unwrap(), v);
+        let legacy = serde_json::to_vec(&v).unwrap();
+        assert_eq!(decode_kv_value::<Sample>(&legacy).unwrap(), v);
+        // A build that only knows codec 1 must refuse a codec-2 row loudly, never misread it.
+        assert!(serde_json::from_slice::<Sample>(&new).is_err());
+        assert!(
+            new.len() * 2 < legacy.len(),
+            "{} vs {}",
+            new.len(),
+            legacy.len()
+        );
+    }
+
+    #[test]
+    fn untagged_join_config_round_trips_in_codec2() {
+        // `MlsGroupJoinConfig` deserializes `PastEpochDeletionPolicy` through `serde(untagged)`.
+        let cfg = MlsGroupJoinConfig::builder()
+            .max_past_epochs(5)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let bytes = encode_kv_value(&cfg).unwrap();
+        let back: MlsGroupJoinConfig = decode_kv_value(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&cfg).unwrap()
+        );
+    }
+
+    fn create_group_state(storage: OpenMlsKvStorage<&MapKv>) -> GroupId {
+        let provider = OpenMlsKvProvider::new(storage).unwrap();
+        let cs = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+        let signer = SignatureKeyPair::new(cs.signature_algorithm()).unwrap();
+        let credential = BasicCredential::new(b"alice".to_vec());
+        let cwk = CredentialWithKey {
+            credential: credential.into(),
+            signature_key: signer.public().into(),
+        };
+        let group = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(&[7u8; 32]))
+            .ciphersuite(cs)
+            .use_ratchet_tree_extension(true)
+            .build(&provider, &signer, cwk)
+            .unwrap();
+        group.group_id().clone()
+    }
+
+    fn total(kv: &MapKv) -> usize {
+        kv.0.borrow().values().map(Vec::len).sum()
+    }
+
+    /// Size of a real OpenMLS group state under both codecs, and lazy migration of legacy rows.
+    #[test]
+    fn real_group_state_shrinks_and_legacy_rows_migrate_lazily() {
+        let codec2 = MapKv::default();
+        create_group_state(OpenMlsKvStorage::new(&codec2));
+        let legacy = MapKv::default();
+        let gid = create_group_state(OpenMlsKvStorage::new_legacy_json_for_test(&legacy));
+        let (legacy_total, codec2_total) = (total(&legacy), total(&codec2));
+        let mut per_scope = BTreeMap::<String, (usize, usize)>::new();
+        for ((_, scope, _), v) in legacy.0.borrow().iter() {
+            per_scope.entry(scope.clone()).or_default().0 += v.len();
+        }
+        for ((_, scope, _), v) in codec2.0.borrow().iter() {
+            per_scope.entry(scope.clone()).or_default().1 += v.len();
+        }
+        eprintln!(
+            "PERF openmls_kv 1-member group: json={legacy_total}B codec2={codec2_total}B ({:.1}% smaller) per-scope(json,codec2)={per_scope:?}",
+            100.0 * (1.0 - codec2_total as f64 / legacy_total as f64)
+        );
+        assert!(
+            codec2_total * 5 < legacy_total * 3,
+            "codec 2 must save at least 40%"
+        );
+        assert!(legacy
+            .0
+            .borrow()
+            .values()
+            .all(|v| v.first() != Some(&KV_CODEC_BINARY_V2)));
+
+        // The new reader loads the all-JSON store; a rewrite moves the touched rows to codec 2.
+        let provider = OpenMlsKvProvider::new(OpenMlsKvStorage::new(&legacy)).unwrap();
+        let mut group = MlsGroup::load(provider.storage(), &gid).unwrap().unwrap();
+        let epoch = group.epoch();
+        group
+            .set_configuration(
+                provider.storage(),
+                &MlsGroupJoinConfig::builder().max_past_epochs(3).build(),
+            )
+            .unwrap();
+        let migrated = legacy
+            .0
+            .borrow()
+            .values()
+            .filter(|v| v.first() == Some(&KV_CODEC_BINARY_V2))
+            .count();
+        assert!(migrated >= 1);
+        let reloaded = MlsGroup::load(provider.storage(), &gid).unwrap().unwrap();
+        assert_eq!(reloaded.epoch(), epoch);
+        assert_eq!(
+            reloaded.epoch_authenticator().as_slice(),
+            group.epoch_authenticator().as_slice()
+        );
+    }
+
+    #[test]
+    fn native_open_records_kv_codec_2() {
+        let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+        let codec = db
+            .read_tx(|tx| tx.get_account_meta(crate::storage::KV_CODEC_KEY))
+            .unwrap();
+        assert_eq!(codec.as_deref(), Some(crate::storage::KV_CODEC_VERSION));
     }
 }
