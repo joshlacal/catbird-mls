@@ -13,7 +13,7 @@
 //!
 //! Every conversation-scoped step is isolated: one conversation that fails never stops another.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -98,6 +98,10 @@ struct EntryPass {
 
 #[path = "live_integrity.rs"]
 pub(crate) mod live_integrity;
+
+#[path = "live_sync_prefetch.rs"]
+pub(crate) mod prefetch;
+use prefetch::{InventoryHint, PrefetchedEntryPage};
 
 /// Writes the earlier marker form, the deletion's seq alone, which readers still honour: archive
 /// history loads and restores hide every copy of `deleted_did`'s messages ordered before it.
@@ -1345,11 +1349,13 @@ impl CatbirdMlsClient {
         // Phase 1: `getConversations` -> C33 incoming direct requests + group invitation
         // acceptance, and the conversations whose leaf recovery this device owes.
         let mut owed = Vec::new();
+        let mut inventory_hints = HashMap::new();
         let inventory = match self.sync_conversations_list(
             &canonical_dev_id,
             &signer,
             auth_generation,
             &mut owed,
+            &mut inventory_hints,
             &mut failures,
         ) {
             Ok(result) => result,
@@ -1466,24 +1472,64 @@ impl CatbirdMlsClient {
                 break;
             }
             let has_more = convos.len() == 200;
-            for convo in convos {
-                let outcome = if entries_only {
-                    self.sync_joined_entries(&canonical_dev_id, &signer, &convo)
-                } else {
-                    self.sync_one_conversation(
-                        &canonical_dev_id,
-                        &signer,
-                        auth_generation,
-                        &convo,
-                        welcomed.contains(&convo.conversation_id),
-                    )
-                };
-                match outcome {
-                    Ok(applied) => total_applied = total_applied.saturating_add(applied),
-                    Err(error) => failures.push(ConversationSyncFailure {
-                        conversation_id: convo.conversation_id,
-                        error: Box::new(error),
-                    }),
+            // Read-only first entry pages are read ahead concurrently, a bounded batch at a
+            // time, outside any transaction (`I6`); every effect below still applies
+            // conversation by conversation in this page's order (`I2`).
+            // A conversation the inventory proves idle (D-perf-3: no entry past the local
+            // cursor, no open leaf recovery, no local journal to resume) skips its reads.
+            for batch in convos.chunks(prefetch::ENTRY_READ_AHEAD_BATCH) {
+                let mut idle = BTreeSet::new();
+                let mut eligible = Vec::new();
+                for convo in batch {
+                    if !self
+                        .entry_read_ahead_eligible(convo, &canonical_dev_id, entries_only)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if !entries_only
+                        && self
+                            .inventory_says_idle(convo, inventory_hints.get(&convo.conversation_id))
+                            .unwrap_or(false)
+                    {
+                        idle.insert(convo.conversation_id.as_str());
+                    } else {
+                        eligible.push(convo);
+                    }
+                }
+                let mut prefetched =
+                    self.prefetch_entry_pages(&canonical_dev_id, &signer, &eligible);
+                for convo in batch {
+                    if idle.contains(convo.conversation_id.as_str()) {
+                        // Only the local self-update policy can still have work here.
+                        if let Err(error) = self.maybe_auto_self_update(&convo.conversation_id) {
+                            failures.push(ConversationSyncFailure {
+                                conversation_id: convo.conversation_id.clone(),
+                                error: Box::new(error),
+                            });
+                        }
+                        continue;
+                    }
+                    let page = prefetched.remove(&convo.conversation_id);
+                    let outcome = if entries_only {
+                        self.sync_joined_entries(&canonical_dev_id, &signer, convo, page)
+                    } else {
+                        self.sync_one_conversation(
+                            &canonical_dev_id,
+                            &signer,
+                            auth_generation,
+                            convo,
+                            welcomed.contains(&convo.conversation_id),
+                            page,
+                        )
+                    };
+                    match outcome {
+                        Ok(applied) => total_applied = total_applied.saturating_add(applied),
+                        Err(error) => failures.push(ConversationSyncFailure {
+                            conversation_id: convo.conversation_id.clone(),
+                            error: Box::new(error),
+                        }),
+                    }
                 }
             }
             if !has_more {
@@ -1517,8 +1563,23 @@ impl CatbirdMlsClient {
         device_id: &str,
         signer: &SignatureKeyPair,
         convo: &ConversationRow,
+        prefetched: Option<PrefetchedEntryPage>,
     ) -> Result<u32, MLSError> {
-        let joined = self.db.read_tx(|tx| {
+        if self.is_joined_active_leaf(convo, device_id)? {
+            self.sync_conversation_entries_prefetched(device_id, signer, convo, prefetched)
+                .map(|(applied, _)| applied)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Whether `device_id` holds a leaf of `convo`'s persisted, active MLS roster.
+    pub(crate) fn is_joined_active_leaf(
+        &self,
+        convo: &ConversationRow,
+        device_id: &str,
+    ) -> Result<bool, MLSError> {
+        self.db.read_tx(|tx| {
             Ok(self
                 .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
                 .is_some_and(|roster| {
@@ -1527,12 +1588,7 @@ impl CatbirdMlsClient {
                             did == &self.normalized_did && device == device_id
                         })
                 }))
-        })?;
-        if joined {
-            self.sync_conversation_entries(device_id, signer, convo)
-        } else {
-            Ok(0)
-        }
+        })
     }
 
     /// `convo`'s ordered entries; then, once they all applied, the participant-removal policy a
@@ -1551,12 +1607,17 @@ impl CatbirdMlsClient {
         auth_generation: i64,
         convo: &ConversationRow,
         welcome_pending: bool,
+        prefetched: Option<PrefetchedEntryPage>,
     ) -> Result<u32, MLSError> {
         let cid = convo.conversation_id.as_str();
         let mut applied = 0;
         if !self.is_retired(convo)? {
-            let (entry_applied, inline_state) =
-                self.sync_conversation_entries_with_state(canonical_dev_id, signer, convo)?;
+            let (entry_applied, inline_state) = self.sync_conversation_entries_prefetched(
+                canonical_dev_id,
+                signer,
+                convo,
+                prefetched,
+            )?;
             applied = entry_applied;
             // Within its entries only a verified reset moves the row to another group.
             let retired = match self.db.read_tx(|tx| tx.get_conversation(cid))? {
@@ -1623,6 +1684,7 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
         auth_generation: i64,
         owed: &mut Vec<(String, Value)>,
+        hints: &mut HashMap<String, InventoryHint>,
         failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<Option<(u32, Option<String>)>, MLSError> {
         let mut page_cursor: Option<String> = None;
@@ -1711,6 +1773,7 @@ impl CatbirdMlsClient {
         let mut states = Vec::with_capacity(inventory_items.len());
         let mut seen = BTreeSet::new();
         for item in inventory_items {
+            let hint = InventoryHint::from_item(&item);
             let state = match item {
                 Value::Object(mut object) => match object.remove("state") {
                     Some(state) => state,
@@ -1733,6 +1796,9 @@ impl CatbirdMlsClient {
                 return Err(MLSError::Cryptography(format!(
                     "conversation inventory repeated conversation {cid}"
                 )));
+            }
+            if hint != InventoryHint::default() {
+                hints.insert(cid.clone(), hint);
             }
             states.push((cid, state));
         }
@@ -4312,6 +4378,18 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
         convo: &ConversationRow,
     ) -> Result<(u32, Option<Value>), MLSError> {
+        self.sync_conversation_entries_prefetched(canonical_dev_id, signer, convo, None)
+    }
+
+    /// [`Self::sync_conversation_entries_with_state`], starting from a first entry page read
+    /// ahead by [`Self::prefetch_entry_pages`] when it is for exactly this pass's position.
+    pub(crate) fn sync_conversation_entries_prefetched(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        convo: &ConversationRow,
+        prefetched: Option<PrefetchedEntryPage>,
+    ) -> Result<(u32, Option<Value>), MLSError> {
         let mut pass = EntryPass {
             max_seq: convo.last_seq,
             ..EntryPass::default()
@@ -4325,6 +4403,7 @@ impl CatbirdMlsClient {
             &mut pass,
             &mut fetched_entries,
             &mut latest_state,
+            prefetched,
         );
         if outcome.is_err() {
             // Membership loss or pruning may make the contiguous prefix unavailable. A deletion
@@ -4575,30 +4654,18 @@ impl CatbirdMlsClient {
             pass,
             sorted_entries,
             &mut latest_state,
+            None,
         )
     }
 
-    fn apply_conversation_entries_with_state(
+    /// Where `convo`'s entry pass starts: its pending archive receipts (which hold the cursor
+    /// just below the first of them), the `afterSeq` cursor, and the `deletionsAfter` cursor.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn entry_sync_position(
         &self,
-        canonical_dev_id: &str,
-        signer: &SignatureKeyPair,
         convo: &ConversationRow,
-        pass: &mut EntryPass,
-        sorted_entries: &mut Vec<Value>,
-        latest_state: &mut Option<Value>,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(BTreeMap<i64, (String, Option<String>)>, i64, String), MLSError> {
         let cid = convo.conversation_id.as_str();
-        if self.is_conversation_closed(cid)? {
-            return Ok(());
-        }
-        if uuid::Uuid::parse_str(cid)
-            .ok()
-            .filter(|u| u.get_version_num() == 4)
-            .is_none()
-        {
-            return Ok(());
-        }
-
         let mut cursor_seq = convo.last_seq.max(0);
         let (pending_receipts, deletions_after): (BTreeMap<i64, (String, Option<String>)>, i64) =
             self.db.read_tx(|tx| {
@@ -4659,10 +4726,37 @@ impl CatbirdMlsClient {
                 }
                 Ok((pending, max_del_seq))
             })?;
+        let deletions_after_str = deletions_after.max(0).to_string();
         if let Some((seq, _)) = pending_receipts.first_key_value() {
             cursor_seq = cursor_seq.min(seq.saturating_sub(1));
         }
-        let deletions_after_str = deletions_after.max(0).to_string();
+        Ok((pending_receipts, cursor_seq, deletions_after_str))
+    }
+
+    fn apply_conversation_entries_with_state(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        convo: &ConversationRow,
+        pass: &mut EntryPass,
+        sorted_entries: &mut Vec<Value>,
+        latest_state: &mut Option<Value>,
+        mut prefetched: Option<PrefetchedEntryPage>,
+    ) -> Result<(), MLSError> {
+        let cid = convo.conversation_id.as_str();
+        if self.is_conversation_closed(cid)? {
+            return Ok(());
+        }
+        if uuid::Uuid::parse_str(cid)
+            .ok()
+            .filter(|u| u.get_version_num() == 4)
+            .is_none()
+        {
+            return Ok(());
+        }
+
+        let (pending_receipts, mut cursor_seq, deletions_after_str) =
+            self.entry_sync_position(convo)?;
         let mut request_inline_state = true;
         let mut pagination =
             crate::orchestrator::pagination::PaginationGuard::for_messages("live entry sync");
@@ -4681,12 +4775,21 @@ impl CatbirdMlsClient {
             } else {
                 &query_params[..4]
             };
-            let mut resp = match self.try_signed_chat_query(
-                "blue.catbird.chat.getEntries",
-                params,
-                canonical_dev_id,
-                signer,
-            ) {
+            let read_ahead = prefetched.take().filter(|page| {
+                request_inline_state
+                    && page.after_seq == cursor_seq
+                    && page.deletions_after == deletions_after_str
+            });
+            let answer = match read_ahead {
+                Some(page) => page.response,
+                None => self.try_signed_chat_query(
+                    "blue.catbird.chat.getEntries",
+                    params,
+                    canonical_dev_id,
+                    signer,
+                ),
+            };
+            let mut resp = match answer {
                 Ok(Some(resp)) => resp,
                 Ok(None) if request_inline_state => {
                     // The previous service rejects unknown query fields before reading entries.
@@ -4828,11 +4931,19 @@ impl CatbirdMlsClient {
             }
         }
         let mut auth_keys_by_did: BTreeMap<String, Vec<AuthorizedPeerDeviceKey>> = BTreeMap::new();
-        for did in candidate_dids.keys() {
+        // Each DID's directory read is independent, so they run concurrently; no transaction is
+        // open here (`I6`). Results are taken in DID order, as the serial loop took them.
+        let candidate_list = candidate_dids.keys().collect::<Vec<_>>();
+        let fetched_keys = prefetch::bounded_parallel_map(
+            &candidate_list,
+            prefetch::READ_AHEAD_CONCURRENCY,
+            |did| self.fetch_and_cache_authorized_pds_device_keys(did),
+        );
+        for (did, fetched) in candidate_list.into_iter().zip(fetched_keys) {
             // Deletion can arrive after the actor's PDS repository is gone. Its actorWrite
             // verifies through the self-contained keyProof below; a prior application entry
             // still has to prove its own sender key and will fail without one.
-            let keys = match self.fetch_and_cache_authorized_pds_device_keys(did) {
+            let keys = match fetched {
                 Ok(keys) => keys,
                 Err(error) if deleting_dids.contains(did) => {
                     tracing::warn!(%did, %error, "deleted account PDS keys unavailable; verifying deletion keyProof");
@@ -8111,8 +8222,14 @@ impl CatbirdMlsClient {
             return self.sync();
         };
         let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
-        let applied =
-            self.sync_one_conversation(&canonical_dev_id, &signer, auth_generation, &convo, false)?;
+        let applied = self.sync_one_conversation(
+            &canonical_dev_id,
+            &signer,
+            auth_generation,
+            &convo,
+            false,
+            None,
+        )?;
         if applied > 0 {
             self.notify_change(PlatformChangeEvent::ConversationsUpdated);
         }
