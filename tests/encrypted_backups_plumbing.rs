@@ -1898,14 +1898,13 @@ fn start_fresh_labyrinth_backup_tolerates_missing_mailbox_space_on_retry() {
     assert_eq!(status.epoch_seq, 1);
 }
 
-/// The PDS can hold a public `mailboxKeys` snapshot for an epoch that `mls-ds` never took:
-/// a genesis reaches the PDS, the delivery service refuses its head, and the device that
-/// made it is later reinstalled. Those snapshots are create-only (`Y-6`), so the number
-/// stays taken. With no head chain and no floor, `purgeMailbox` answers
-/// `restartEpochNumber = 0`, and the new genesis at 0 can never match the orphan: the
-/// directories then disagree at epoch 0 on both sides. Start fresh must move past it.
+/// The account PDS keeps the old chain's public `mailboxKeys` snapshots after `mls-ds` loses
+/// its head chain (a server wipe): epochs 0, 1 and 2 here. With no head chain and no floor,
+/// `purgeMailbox` answers `restartEpochNumber = 0`, so the new chain walks back over numbers
+/// the old one used. Start fresh must delete the old public records first; otherwise the
+/// snapshot at 0 refuses the new genesis (`store conflict: record already exists`).
 #[test]
-fn start_fresh_labyrinth_backup_moves_past_an_orphaned_public_epoch_snapshot() {
+fn start_fresh_labyrinth_backup_removes_old_public_epoch_snapshots_before_restarting() {
     let (world, clock) = PlumbingWorld::new();
     let d1_dir = tempfile::tempdir().unwrap();
     let (alice_d1, _, _) = world.client(ALICE, d1_dir.path(), clock.clone());
@@ -1914,55 +1913,148 @@ fn start_fresh_labyrinth_backup_moves_past_an_orphaned_public_epoch_snapshot() {
         .prepare_labyrinth_archive()
         .unwrap()
         .expect("initial archive");
+    let old_code = alice_d1.setup_recovery_code().unwrap();
+    let mut old_devices = Vec::new();
+    for expected in 1..=2u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, _, _) = world.client(ALICE, dir.path(), clock.clone());
+        device.enroll_device(&all_scopes()).unwrap();
+        let restored = device.restore_with_recovery_code(&old_code).unwrap();
+        assert_eq!(restored.epoch_seq, expected);
+        old_devices.push((dir, device));
+    }
 
-    // The delivery service never took that genesis: it has no head and no floor.
-    let orphan = {
+    let key = |rkey: &str| (ALICE.to_owned(), MAILBOX_KEYS.to_owned(), rkey.to_owned());
+    let epoch_rkeys = ["000000000000", "000000000001", "000000000002"];
+    let old_snapshots: Vec<_> = {
         let mut st = world.state.lock().unwrap();
+        // The delivery service was wiped: no head chain, no floor.
         st.heads.remove(ALICE);
         st.head_floors.remove(ALICE);
-        st.repo
-            .get(&(
-                ALICE.to_owned(),
-                MAILBOX_KEYS.to_owned(),
-                "000000000000".to_owned(),
-            ))
-            .cloned()
-            .expect("the PDS keeps the epoch 0 snapshot")
+        epoch_rkeys
+            .iter()
+            .map(|rkey| {
+                st.repo
+                    .get(&key(rkey))
+                    .cloned()
+                    .expect("the PDS keeps the old epoch snapshot")
+            })
+            .collect()
     };
 
-    // A reinstalled device starts fresh.
-    let d2_dir = tempfile::tempdir().unwrap();
-    let (alice_d2, _, _) = world.client(ALICE, d2_dir.path(), clock.clone());
-    alice_d2.enroll_device(&all_scopes()).unwrap();
-    let restarted = alice_d2
+    // A reinstalled device starts fresh; the chain restarts at 0.
+    let d_new_dir = tempfile::tempdir().unwrap();
+    let (alice_new, _, _) = world.client(ALICE, d_new_dir.path(), clock.clone());
+    alice_new.enroll_device(&all_scopes()).unwrap();
+    world.state.lock().unwrap().log.clear();
+    let restarted = alice_new
         .start_fresh_labyrinth_backup()
-        .expect("start fresh succeeds over an orphaned snapshot");
+        .expect("start fresh succeeds over old public snapshots");
     assert!(restarted.archive_established);
-    assert_eq!(
-        restarted.epoch_seq, 1,
-        "the chain restarts above the epoch number the PDS already holds"
-    );
+    assert_eq!(restarted.epoch_seq, 0);
     assert_eq!(restarted.pending_directory_epoch, None);
 
+    // The old records were deleted after the purge and before the mailbox Space was touched.
+    let log = world.state.lock().unwrap().log.clone();
+    let idx = |needle: &str| {
+        log.iter()
+            .position(|entry| entry.contains(needle))
+            .unwrap_or_else(|| panic!("expected {needle} in log: {log:?}"))
+    };
+    assert!(idx("blue.catbird.labyrinth.purgeMailbox") < idx("com.atproto.repo.deleteRecord"));
+    assert!(idx("com.atproto.repo.deleteRecord") < idx("com.atproto.space.deleteSpace"));
+    {
+        let st = world.state.lock().unwrap();
+        assert!(!st.repo.contains_key(&key("000000000001")));
+        assert!(!st.repo.contains_key(&key("000000000002")));
+        assert_ne!(st.repo.get(&key("000000000000")), Some(&old_snapshots[0]));
+    }
+
+    // The new chain advances 0 -> 1 -> 2 over the numbers the old one used.
+    let new_code = alice_new.setup_recovery_code().unwrap();
+    let mut new_devices = Vec::new();
+    for expected in 1..=2u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, _, _) = world.client(ALICE, dir.path(), clock.clone());
+        device.enroll_device(&all_scopes()).unwrap();
+        let restored = device
+            .restore_with_recovery_code(&new_code)
+            .expect("the new chain publishes over an old epoch number");
+        assert_eq!(restored.epoch_seq, expected);
+        assert_eq!(restored.pending_directory_epoch, None);
+        new_devices.push((dir, device));
+    }
+
     let st = world.state.lock().unwrap();
-    let key = |rkey: &str| (ALICE.to_owned(), MAILBOX_KEYS.to_owned(), rkey.to_owned());
-    assert_eq!(
-        st.repo.get(&key("000000000000")),
-        Some(&orphan),
-        "the orphaned snapshot is left as it was"
-    );
-    assert!(st.repo.contains_key(&key("000000000001")));
+    for (rkey, old) in epoch_rkeys.iter().zip(&old_snapshots) {
+        let current = st
+            .repo
+            .get(&key(rkey))
+            .unwrap_or_else(|| panic!("new chain snapshot at {rkey}"));
+        assert_ne!(current, old, "snapshot {rkey} belongs to the new chain");
+    }
     assert_eq!(
         st.repo
             .get(&key("self"))
             .map(|(record, _)| &record["current"]),
         st.repo
-            .get(&key("000000000001"))
+            .get(&key("000000000002"))
             .map(|(record, _)| &record["current"]),
     );
     let heads = st.heads.get(ALICE).expect("delivery service head chain");
-    assert_eq!(heads.len(), 1);
-    assert_eq!(heads[0]["epochNumber"].as_u64(), Some(1));
+    assert_eq!(heads.len(), 3);
+    assert_eq!(heads[2]["epochNumber"].as_u64(), Some(2));
+}
+
+/// The PDS refusing to delete the old public records stops Start fresh before the mailbox
+/// Space or any local state is touched, so a retry can finish it.
+#[test]
+fn start_fresh_labyrinth_backup_fails_closed_when_public_keys_cannot_be_removed() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, dev_id) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .prepare_labyrinth_archive()
+        .unwrap()
+        .expect("initial archive");
+    alice.setup_recovery_code().unwrap();
+    let before = alice.labyrinth_status().unwrap();
+    assert!(before.archive_established);
+
+    world.push_json_fault(
+        "com.atproto.repo.deleteRecord",
+        403,
+        json!({ "error": "Forbidden", "message": "collection is create-only" }),
+    );
+    world.state.lock().unwrap().log.clear();
+    let err = alice
+        .start_fresh_labyrinth_backup()
+        .expect_err("a refused public key deletion must fail Start fresh");
+    assert!(
+        format!("{err}").contains("old public backup keys"),
+        "expected the public key removal error, got {err:?}"
+    );
+
+    let log = world.state.lock().unwrap().log.clone();
+    assert!(
+        !log.iter()
+            .any(|entry| entry.contains("com.atproto.space.deleteSpace")
+                || entry.contains("com.atproto.space.createSpace")),
+        "the mailbox Space must not be touched: {log:?}"
+    );
+    let after = alice.labyrinth_status().unwrap();
+    assert!(after.archive_established);
+    assert!(after.has_recovery_code);
+    assert_eq!(after.epoch_seq, before.epoch_seq);
+    assert_eq!(after.active_device_ids, vec![dev_id]);
+
+    // Once the PDS allows it, a retry completes.
+    let retried = alice
+        .start_fresh_labyrinth_backup()
+        .expect("retry after the PDS allows deletion");
+    assert!(retried.archive_established);
+    assert!(!retried.has_recovery_code);
 }
 
 #[test]

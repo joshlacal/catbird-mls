@@ -1258,6 +1258,26 @@ impl SessionDeps {
         Ok(())
     }
 
+    /// Deletes every public `mailboxKeys` record this account has in its PDS repo, so a
+    /// restarted chain can publish at epoch numbers the old chain already used. Any failure,
+    /// including a PDS that refuses to delete them, stops Start fresh before the mailbox Space
+    /// or local state is touched.
+    async fn retract_public_mailbox_keys(&self) -> Result<()> {
+        let Some(pds) = &self.pds else {
+            return Ok(());
+        };
+        PdsPublisher::new(pds.clone(), &self.did)
+            .retract()
+            .await
+            .map_err(|e| {
+                OrchestratorError::Api(format!(
+                    "labyrinth: Start fresh could not remove this account's old public backup \
+                     keys from its PDS, so it stopped before deleting anything else; retrying \
+                     is safe: {e}"
+                ))
+            })
+    }
+
     /// Destructively clears the account's old Labyrinth head chain and personal mailbox Space
     /// ("Start fresh") and establishes a brand-new unchained genesis at `restartEpochNumber`.
     ///
@@ -1265,15 +1285,21 @@ impl SessionDeps {
     /// 1. `mls-ds` `purgeMailbox` runs FIRST (admitting `pending_approval` only after its 72-hour
     ///    hold with no awake active sibling) and returns the monotonic `restartEpochNumber`.
     ///    If `mls-ds` refuses, neither the PDS Space nor local state is modified.
-    /// 2. `com.atproto.space.deleteSpace` deletes the personal mailbox Space (`SpaceNotFound` ok).
-    /// 3. Local Labyrinth session state and personal-mailbox writer floors are cleared (preserving
+    /// 2. Every public `blue.catbird.labyrinth.mailboxKeys` record in the account's PDS repo
+    ///    (`self` and each epoch snapshot) is deleted. The new chain restarts at an epoch number
+    ///    the old chain may already have used, and a snapshot left there would refuse the new
+    ///    one (`store conflict: record already exists`). If the PDS refuses or fails, Start fresh
+    ///    stops here with an error and neither the PDS Space nor local state is modified; the
+    ///    purge in step 1 is idempotent, so the whole operation can be retried.
+    /// 3. `com.atproto.space.deleteSpace` deletes the personal mailbox Space (`SpaceNotFound` ok).
+    /// 4. Local Labyrinth session state and personal-mailbox writer floors are cleared (preserving
     ///    conversation Space placements and rollback floors).
-    /// 4. `com.atproto.space.createSpace` creates a fresh personal mailbox Space.
-    /// 5. `Labyrinth::initialize_at_with_report` creates an unchained genesis at `restartEpochNumber`
+    /// 5. `com.atproto.space.createSpace` creates a fresh personal mailbox Space.
+    /// 6. `Labyrinth::initialize_at_with_report` creates an unchained genesis at `restartEpochNumber`
     ///    and publishes it to `mls-ds` (promoting a `pending_approval` caller) and PDS `mailboxKeys`.
-    /// 6. If the PDS already holds a public `mailboxKeys` snapshot for that epoch number under
-    ///    another head, steps 1 to 5 run again: the purge now raises the floor to the head
-    ///    `mls-ds` just took, so the genesis restarts one number higher, past the snapshot.
+    /// 7. Fallback: if the PDS still holds a public `mailboxKeys` snapshot for that epoch number
+    ///    under another head (one written after step 2), steps 1 to 6 run again: the purge now
+    ///    raises the floor to the head `mls-ds` just took, so the genesis restarts one higher.
     pub async fn start_fresh(self) -> Result<LabyrinthSession> {
         self.start_fresh_with_hook(|| Ok(())).await
     }
@@ -1291,6 +1317,7 @@ impl SessionDeps {
                 .purge_mailbox_heads()
                 .await
                 .map_err(map_error)?;
+            self.retract_public_mailbox_keys().await?;
             self.delete_mailbox_space().await?;
             self.vault
                 .delete(&self.did)
@@ -1314,13 +1341,13 @@ impl SessionDeps {
             .await;
             surface(&fault)?;
             let (lab, unfinished) = initialized.map_err(map_error)?;
-            // The PDS can already hold a public snapshot for `restart_epoch` that `mls-ds`
-            // never took (a genesis whose head was refused, on an install since removed).
-            // Snapshots are create-only (`Y-6`), so that number is taken for good and the
-            // genesis just made can never match it. `mls-ds` did take the new head, so
-            // purging again raises the floor to it and the next genesis starts one higher.
-            // Every pass must move the restart forward, and the passes are bounded;
-            // otherwise the result is reported as it is.
+            // The old snapshots were deleted above, but the PDS can still hold one for
+            // `restart_epoch` that `mls-ds` never took, written after that deletion (by
+            // another install racing this one). Snapshots are written once and never
+            // overwritten, so the genesis just made can never match it. `mls-ds` did take
+            // the new head, so purging again raises the floor to it and the next genesis
+            // starts one higher. Every pass must move the restart forward, and the passes
+            // are bounded; otherwise the result is reported as it is.
             if restart_epoch_is_taken(unfinished.as_ref(), restart_epoch)
                 && restarts_past_taken < MAX_RESTARTS_PAST_TAKEN_EPOCHS
                 && previous_restart.is_none_or(|previous| restart_epoch > previous)
