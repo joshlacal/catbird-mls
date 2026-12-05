@@ -1000,9 +1000,11 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Moved again on OpenMLS 0.10 / suite 0x0010 (enrollment capability + 0x0010 KeyPackages/ciphertexts).
     // Moved again (two separate processes agree): PR 48 rebased onto main 71cb9690 (verified
     // device directory with signed revocation inventory, strict public DID reads).
+    // Re-pinned for the chat-latency review fixes (four processes agree, with and without
+    // `--features sim`; main reproduces the same digest, so the old pin was already stale).
     assert_eq!(
         hash_recorded_calls(&t1),
-        "267299593a8900dffd2a0787ea28b304d317dab7a2601e937cd23b0252c30ba7",
+        "9e311a9041e8e16f4b47b5b4333d7427e5ed3c93380ece6909e2a3542352d4cc",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1099,9 +1101,11 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Moved again (seeded runs still agree): chat-latency lanes A+B read the mailbox from one
     // STAR snapshot and reuse the opened session, so fewer reads draw Spaces MAC key shares from
     // the seeded entropy before these writes.
+    // Moved again (four processes agree, with and without `--features sim`): backup writes no
+    // longer ride the read-state epoch-sync mark, so they reconcile the directory every time.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "1ce07f8b5932a008aff0a21c1560a67ea64e97fc4048659049b5a009119968de",
+        "4ec7c775db5188072ff5605c18bf6ab2344a41d7b33940fc07e4c4cfa7575cc3",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }

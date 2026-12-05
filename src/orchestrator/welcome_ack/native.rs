@@ -6,7 +6,7 @@ use crate::{
     storage::{
         driver_native::RusqliteKvBackend,
         openmls_kv::{
-            OpenMlsKvStorage, SCOPE_OWN_LEAF_NODES, SCOPE_PROPOSAL_QUEUE_REFS,
+            decode_kv_value, OpenMlsKvStorage, SCOPE_OWN_LEAF_NODES, SCOPE_PROPOSAL_QUEUE_REFS,
             SCOPE_QUEUED_PROPOSAL,
         },
     },
@@ -179,7 +179,14 @@ fn archive_inactive_group(
         .map_err(storage_error)?;
     let mut proposals = Vec::new();
     if let Some(raw_refs) = queue_refs_raw {
-        let refs: Vec<ProposalRef> = serde_json::from_slice(&raw_refs).map_err(storage_error)?;
+        // Same layout `OpenMlsKvStorage::read_list` reads: the row is a list of JSON-encoded
+        // refs, itself stored in either `openmls_kv` codec (legacy JSON or codec 2).
+        let raw_items: Vec<Vec<u8>> = decode_kv_value(&raw_refs).map_err(storage_error)?;
+        let refs = raw_items
+            .iter()
+            .map(|item| serde_json::from_slice::<ProposalRef>(item))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_error)?;
         for proposal_ref in refs {
             let pair_key =
                 serde_json::to_vec(&(group.group_id(), &proposal_ref)).map_err(storage_error)?;

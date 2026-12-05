@@ -85,3 +85,9 @@ pub const QUARANTINE_FRAMING_DISTINCT_MSGS: usize = 3;
 pub const QUARANTINE_FRAMING_WINDOW: Duration = Duration::from_secs(120);
 /// Maximum entries kept in the per-conversation peer-bad ring buffer.
 pub const QUARANTINE_RING_CAPACITY: usize = 16;
+
+/// D-perf-3 idle skip: how old a `getConversations` freshness hint (`lastSeq`,
+/// `pendingLeafRecoveryCount`) may be when phase 3 decides to skip a conversation's entry read.
+/// An entry sequenced after the inventory read is not in the hint, so an older hint keeps the
+/// full read instead of leaving that entry for the next sync.
+pub const INVENTORY_IDLE_HINT_MAX_AGE_MS: i64 = 2_000;
