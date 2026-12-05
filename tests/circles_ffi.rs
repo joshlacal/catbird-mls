@@ -245,6 +245,7 @@ impl World {
             local_authority: None,
             sequencer_receipt_key: None,
             default_conversation_authority_did: None,
+            epoch_sync_mark: None,
         }
     }
 

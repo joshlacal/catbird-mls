@@ -941,6 +941,13 @@ pub(crate) mod native_client {
         /// Epoch-scoped `(group_id, epoch)` leaf/member cache validated against `SCOPE_GROUP_STATE`.
         cached_group_rosters:
             Arc<Mutex<std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>>>,
+        /// The enabled Labyrinth session reused across archive operations (`B1`); evicted on an
+        /// external `I7` commit, a vault change, a transport-key change, or any failed operation.
+        #[cfg(feature = "labyrinth")]
+        cached_native_session: Arc<Mutex<Option<CachedNativeSession>>>,
+        /// When this handle's Labyrinth session last caught up with the mailbox (`B2`).
+        #[cfg(feature = "labyrinth")]
+        native_epoch_sync_mark: crate::labyrinth::EpochSyncMark,
         /// Cached deserialized `enrolled_signer_json -> Arc<SignatureKeyPair>`.
         cached_enrolled_signer: Arc<Mutex<Option<(String, Arc<SignatureKeyPair>)>>>,
         /// Short-TTL (`60s`) in-memory cache of verified `I4` PDS device keys `(fetched_at_ms, keys)`.
@@ -1072,6 +1079,9 @@ pub(crate) mod native_client {
             let cached_groups = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_group_rosters = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_enrolled_signer = Arc::new(Mutex::new(None));
+            #[cfg(feature = "labyrinth")]
+            let cached_native_session: Arc<Mutex<Option<CachedNativeSession>>> =
+                Arc::new(Mutex::new(None));
             let cached_pds_device_keys = Arc::new(Mutex::new(std::collections::HashMap::new()));
             #[cfg(feature = "labyrinth")]
             let space_auth_cache = Arc::new(NativeSpaceAuthCache::default());
@@ -1080,6 +1090,8 @@ pub(crate) mod native_client {
                 let groups_ref = Arc::clone(&cached_groups);
                 let rosters_ref = Arc::clone(&cached_group_rosters);
                 let signer_ref = Arc::clone(&cached_enrolled_signer);
+                #[cfg(feature = "labyrinth")]
+                let native_session_ref = Arc::clone(&cached_native_session);
                 let pds_keys_ref = Arc::clone(&cached_pds_device_keys);
                 #[cfg(feature = "labyrinth")]
                 let space_auth_ref = Arc::clone(&space_auth_cache);
@@ -1094,6 +1106,10 @@ pub(crate) mod native_client {
                         guard.clear();
                     }
                     if let Ok(mut guard) = signer_ref.lock() {
+                        *guard = None;
+                    }
+                    #[cfg(feature = "labyrinth")]
+                    if let Ok(mut guard) = native_session_ref.lock() {
                         *guard = None;
                     }
                     if let Ok(mut guard) = pds_keys_ref.lock() {
@@ -1154,6 +1170,10 @@ pub(crate) mod native_client {
                 cached_groups,
                 cached_group_rosters,
                 cached_enrolled_signer,
+                #[cfg(feature = "labyrinth")]
+                cached_native_session,
+                #[cfg(feature = "labyrinth")]
+                native_epoch_sync_mark: Arc::new(Mutex::new(None)),
                 cached_pds_device_keys,
                 inventory_read_lock: Mutex::new(()),
                 deferred_entries_lock: Mutex::new(()),

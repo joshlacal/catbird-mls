@@ -264,6 +264,13 @@ mod native_archive_space_auth {
                     && request.nsid == "com.atproto.space.listSpaces"
                     && request.body.is_none())
             {
+                if request.method == "POST" {
+                    // Any write can change the mailbox: the next listing takes a fresh snapshot.
+                    self.mailbox_snapshots
+                        .lock()
+                        .map_err(|_| "native_space_mailbox_snapshot_cache_poisoned")?
+                        .clear();
+                }
                 let mut headers = request.headers;
                 if let Some(content_type) = request.content_type {
                     headers.push(("content-type".into(), content_type));
@@ -434,6 +441,12 @@ mod native_archive_space_auth {
                     return Ok(cached);
                 }
             }
+            if context.personal && nsid == LIST_RECORDS {
+                if let Some(cached) = self.release_mailbox_snapshot_records(&context, params)? {
+                    self.space_credential_live(&context)?;
+                    return Ok(cached);
+                }
+            }
             let mac_profile = match nsid {
                 GET_RECORD | LIST_RECORDS | "com.atproto.space.getBlob" => Some(MacProfile::Record),
                 LIST_WRITERS | LIST_OPS | GET_REPO | "com.atproto.space.getLatestCommit" => {
@@ -497,6 +510,7 @@ mod native_archive_space_auth {
                         negotiated
                             .as_ref()
                             .ok_or("native_space_missing_request_secret")?,
+                        params,
                         None,
                     )?;
                     self.observe_writer_rev(&context.space.raw, &context.writer, &head.rev)?;
@@ -1611,6 +1625,7 @@ mod native_archive_space_auth {
                 ops_negotiated
                     .as_ref()
                     .ok_or("native_space_missing_request_secret")?,
+                &ops_params,
                 Some(&repo),
             )?;
             if head.rev != row.repo_rev || head.data.as_slice() != expected_data.as_slice() {
@@ -1623,34 +1638,26 @@ mod native_archive_space_auth {
                 if !coordinates.insert((record.collection.clone(), record.rkey.clone())) {
                     return Err("native_space_inventory_duplicate_record".into());
                 }
-                let get_params = BTreeMap::from([
-                    ("space".into(), context.space.raw.clone()),
-                    ("repo".into(), row.did.clone()),
-                    ("collection".into(), record.collection.clone()),
-                    ("rkey".into(), record.rkey.clone()),
-                ]);
-                let (record_response, record_negotiated) = self.space_read(
-                    context,
-                    GET_RECORD,
-                    &query_path(GET_RECORD, &get_params),
-                    vec![],
-                    Some(MacProfile::Record),
-                )?;
-                require_success(&record_response, "inventory getRecord")?;
-                let (full, value) = verify_record(
-                    context,
-                    &get_params,
-                    &record_response,
-                    record_negotiated
-                        .as_ref()
-                        .ok_or("native_space_missing_request_secret")?,
-                )?;
                 let cid = record.cid.to_string();
-                if full.cid.as_str() != cid {
-                    return Err("native_space_inventory_record_cid_mismatch".into());
-                }
+                // The STAR snapshot is authenticated end to end: its commit MAC binds `(rev, data)`,
+                // `data` is the LtHash over every `(path, cid)`, and each `cid` is computed here from
+                // the canonical DAG-CBOR bytes it carries. Those bytes are therefore exactly the
+                // record `getRecord` would serve, and decode to the same ATProto JSON.
+                let value = match star_record_json(&record.record_dagcbor) {
+                    Some(value) => value,
+                    None => self.fetch_inventory_record(
+                        context,
+                        &row.did,
+                        &record.collection,
+                        &record.rkey,
+                        &cid,
+                    )?,
+                };
+                let value_len = serde_json::to_vec(&value)
+                    .map_err(|error| format!("native_space_encode_inventory_value: {error}"))?
+                    .len();
                 cached_bytes = cached_bytes
-                    .checked_add(record_response.body.len())
+                    .checked_add(value_len)
                     .and_then(|size| size.checked_add(record.collection.len()))
                     .and_then(|size| size.checked_add(record.rkey.len()))
                     .and_then(|size| size.checked_add(cid.len()))
@@ -1666,6 +1673,43 @@ mod native_archive_space_auth {
                 (&left.collection, &left.rkey).cmp(&(&right.collection, &right.rkey))
             });
             Ok((records, cached_bytes))
+        }
+
+        /// Fallback for a STAR record with no ATProto JSON form: one authenticated `getRecord`.
+        fn fetch_inventory_record(
+            &self,
+            context: &ReadContext,
+            did: &str,
+            collection: &str,
+            rkey: &str,
+            cid: &str,
+        ) -> Result<serde_json::Value, String> {
+            let get_params = BTreeMap::from([
+                ("space".into(), context.space.raw.clone()),
+                ("repo".into(), did.to_owned()),
+                ("collection".into(), collection.to_owned()),
+                ("rkey".into(), rkey.to_owned()),
+            ]);
+            let (record_response, record_negotiated) = self.space_read(
+                context,
+                GET_RECORD,
+                &query_path(GET_RECORD, &get_params),
+                vec![],
+                Some(MacProfile::Record),
+            )?;
+            require_success(&record_response, "inventory getRecord")?;
+            let (full, value) = verify_record(
+                context,
+                &get_params,
+                &record_response,
+                record_negotiated
+                    .as_ref()
+                    .ok_or("native_space_missing_request_secret")?,
+            )?;
+            if full.cid.as_str() != cid {
+                return Err("native_space_inventory_record_cid_mismatch".into());
+            }
+            Ok(value)
         }
 
         fn release_verified_inventory_record(
@@ -1748,6 +1792,115 @@ mod native_archive_space_auth {
                 .get(&context.writer)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            release_records_page(records, params, response)
+        }
+
+        /// Answers a personal-mailbox `listRecords` from one authenticated `getRepo` STAR snapshot
+        /// of the mailbox instead of one `getRecord` per listed record. `None` when the snapshot
+        /// cannot serve it (host refused `getRepo`, the snapshot is too large, or a record has no
+        /// JSON form); the caller then takes the per-record path.
+        fn release_mailbox_snapshot_records(
+            &self,
+            context: &ReadContext,
+            params: &BTreeMap<String, String>,
+        ) -> Result<Option<PlatformHttpResponse>, String> {
+            if params.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "space"
+                        | "repo"
+                        | "collection"
+                        | "cursor"
+                        | "limit"
+                        | "reverse"
+                        | "excludeValues"
+                )
+            }) {
+                return Ok(None);
+            }
+            let key = format!("{}\n{}", context.space.raw, context.writer);
+            let cached = self
+                .mailbox_snapshots
+                .lock()
+                .map_err(|_| "native_space_mailbox_snapshot_cache_poisoned")?
+                .get(&key)
+                .map(|(_, records)| std::sync::Arc::clone(records));
+            let records = match cached {
+                Some(records) => records,
+                None => {
+                    let star_params = BTreeMap::from([
+                        ("space".into(), context.space.raw.clone()),
+                        ("repo".into(), context.writer.clone()),
+                    ]);
+                    let fetched = self.space_read(
+                        context,
+                        GET_REPO,
+                        &query_path(GET_REPO, &star_params),
+                        vec![],
+                        Some(MacProfile::Commit),
+                    );
+                    let (star_response, star_negotiated) = match fetched {
+                        Ok(fetched) => fetched,
+                        Err(error) if error == "native_space_response_too_large" => {
+                            return Ok(None)
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if !(200..300).contains(&star_response.status) {
+                        return Ok(None);
+                    }
+                    let repo = verify_star(
+                        context,
+                        &star_response,
+                        star_negotiated
+                            .as_ref()
+                            .ok_or("native_space_missing_request_secret")?,
+                    )?;
+                    self.observe_writer_rev(&context.space.raw, &context.writer, &repo.rev)?;
+                    let mut records = Vec::with_capacity(repo.records.len());
+                    for record in repo.records {
+                        context
+                            .space
+                            .record_uri(&context.writer, &record.collection, &record.rkey)
+                            .map_err(|e| format!("native_space_star_coordinates: {e}"))?;
+                        let Some(value) = star_record_json(&record.record_dagcbor) else {
+                            return Ok(None);
+                        };
+                        records.push(VerifiedArchiveRecord {
+                            collection: record.collection,
+                            rkey: record.rkey,
+                            cid: record.cid.to_string(),
+                            value,
+                        });
+                    }
+                    records.sort_by(|left, right| {
+                        (&left.collection, &left.rkey).cmp(&(&right.collection, &right.rkey))
+                    });
+                    let records = std::sync::Arc::new(records);
+                    self.mailbox_snapshots
+                        .lock()
+                        .map_err(|_| "native_space_mailbox_snapshot_cache_poisoned")?
+                        .insert(key, (repo.rev, std::sync::Arc::clone(&records)));
+                    records
+                }
+            };
+            let mut response = PlatformHttpResponse {
+                status: 200,
+                headers: vec![],
+                body: vec![],
+            };
+            release_records_page(&records, params, &mut response)?;
+            Ok(Some(response))
+        }
+    }
+
+    /// One `listRecords` page over a writer's verified records, sorted by `(collection, rkey)`.
+    fn release_records_page(
+        records: &[VerifiedArchiveRecord],
+        params: &BTreeMap<String, String>,
+        response: &mut PlatformHttpResponse,
+    ) -> Result<(), String> {
+        {
             let limit = params
                 .get("limit")
                 .map(|value| value.parse::<usize>())
@@ -1818,7 +1971,9 @@ mod native_archive_space_auth {
                 .map_err(|error| format!("native_space_encode_inventory_records: {error}"))?;
             Ok(())
         }
+    }
 
+    impl NativeArchiveGateway {
         fn verify_listed_records(
             &self,
             context: &ReadContext,
@@ -1942,6 +2097,7 @@ mod native_archive_space_auth {
             context: &ReadContext,
             response: &mut PlatformHttpResponse,
             negotiated: &NegotiatedMacSecret,
+            requested_params: &BTreeMap<String, String>,
             verified_star_hint: Option<&ParsedStarRepo>,
         ) -> Result<Commit, String> {
             let requested_head: CommitEnvelope =
@@ -1975,24 +2131,40 @@ mod native_archive_space_auth {
             let mut cursor: Option<String> = None;
             let mut cursors = BTreeSet::new();
             let mut total_bytes = 0usize;
+            let first_page_params: BTreeMap<String, String> = BTreeMap::from([
+                ("space".into(), context.space.raw.clone()),
+                ("repo".into(), context.writer.clone()),
+                ("excludeValues".into(), "true".into()),
+                ("limit".into(), "1000".into()),
+            ]);
+            // The requested page is the replay's first page when it was asked for with exactly the
+            // replay parameters; it was fetched under its own fresh MAC secret, so reuse it rather
+            // than asking the host for the same page twice.
+            let mut reuse_requested_page = requested_params == &first_page_params;
             for _ in 0..50 {
-                let mut params = BTreeMap::from([
-                    ("space".into(), context.space.raw.clone()),
-                    ("repo".into(), context.writer.clone()),
-                    ("excludeValues".into(), "true".into()),
-                    ("limit".into(), "1000".into()),
-                ]);
+                let mut params = first_page_params.clone();
                 if let Some(cursor) = &cursor {
                     params.insert("cursor".into(), cursor.clone());
                 }
-                let (page_response, page_negotiated) = self.space_read(
-                    context,
-                    LIST_OPS,
-                    &query_path(LIST_OPS, &params),
-                    vec![],
-                    Some(MacProfile::Commit),
-                )?;
-                require_success(&page_response, "listRepoOps replay")?;
+                let fetched;
+                let (page_response, page_secret): (&PlatformHttpResponse, &NegotiatedMacSecret) =
+                    if std::mem::take(&mut reuse_requested_page) {
+                        (&*response, negotiated)
+                    } else {
+                        let (page_response, page_negotiated) = self.space_read(
+                            context,
+                            LIST_OPS,
+                            &query_path(LIST_OPS, &params),
+                            vec![],
+                            Some(MacProfile::Commit),
+                        )?;
+                        require_success(&page_response, "listRepoOps replay")?;
+                        fetched = (
+                            page_response,
+                            page_negotiated.ok_or("native_space_missing_request_secret")?,
+                        );
+                        (&fetched.0, &fetched.1)
+                    };
                 total_bytes += page_response.body.len();
                 if total_bytes > 64 * 1024 * 1024 {
                     return Err("native_space_ops_replay_bytes_exceeded".into());
@@ -2003,14 +2175,7 @@ mod native_archive_space_auth {
                     if envelope.cursor.is_some() {
                         return Err("native_space_commit_before_oplog_head".into());
                     }
-                    verify_commit(
-                        context,
-                        &page_response,
-                        page_negotiated
-                            .as_ref()
-                            .ok_or("native_space_missing_request_secret")?,
-                        commit,
-                    )?;
+                    verify_commit(context, page_response, page_secret, commit)?;
                 }
                 let page: OpsPage = decode(&page_response.body, "listRepoOps replay coordinates")?;
                 if page.ops.len() > 1000 {
@@ -2190,6 +2355,17 @@ mod native_archive_space_auth {
             }
             Err("native_space_oplog_page_limit_exceeded".into())
         }
+    }
+
+    /// The canonical ATProto JSON (`$bytes`/`$link`) of a record whose DAG-CBOR bytes a verified
+    /// STAR snapshot carried, or `None` when it has no JSON form that encodes back to the same
+    /// bytes (the caller then asks the host for the record).
+    fn star_record_json(record_dagcbor: &[u8]) -> Option<serde_json::Value> {
+        let value = petrel_core::Value::from_dag_cbor_record(record_dagcbor).ok()?;
+        let json = serde_json::to_value(&value).ok()?;
+        let raw = serde_json::to_vec(&json).ok()?;
+        let back: petrel_core::Value = petrel_core::from_json(&raw).ok()?;
+        (petrel_core::to_dag_cbor(&back).ok()?.as_slice() == record_dagcbor).then_some(json)
     }
 
     fn verify_record(
@@ -3307,6 +3483,7 @@ mod native_archive_space_auth {
                 signer: Arc::new(NativeArchiveSigner(signer)),
                 hooks,
                 verified_inventories: Mutex::new(BTreeMap::new()),
+                mailbox_snapshots: Mutex::new(BTreeMap::new()),
                 credential_failures: Arc::clone(&auth_cache.credential_failures),
                 auth_cache,
             };
@@ -3943,6 +4120,110 @@ mod native_archive_space_auth {
                     }
                 );
             }
+        }
+
+        /// The read nsids this gateway sent, relayed or direct, in order.
+        fn read_nsids(host: &Host) -> Vec<String> {
+            host.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|r| {
+                    if r.url.ends_with("/xrpc/blue.catbird.chat.relaySpaceRead") {
+                        let body: Value = serde_json::from_slice(r.body.as_deref()?).ok()?;
+                        return body["nsid"].as_str().map(str::to_owned);
+                    }
+                    let nsid = r.url.split("/xrpc/").nth(1)?.split('?').next()?;
+                    nsid.starts_with("com.atproto.space.")
+                        .then(|| nsid.to_owned())
+                        .filter(|nsid| {
+                            !matches!(
+                                nsid.as_str(),
+                                "com.atproto.space.getDelegationToken"
+                                    | "com.atproto.space.authorizeSpaceSync"
+                            )
+                        })
+                })
+                .collect()
+        }
+
+        #[test]
+        fn star_record_json_is_byte_identical_to_the_get_record_json() {
+            let link = compute_dagcbor_cid(b"linked").to_string();
+            for served in [
+                serde_json::to_value(served_record()).unwrap(),
+                json!({
+                    "$type": "blue.catbird.labyrinth.test",
+                    "prev": {"$link": link},
+                    "nested": [{"key": {"$bytes": STANDARD.encode([0xffu8; 33]).trim_end_matches('=')}}, 7, null, true],
+                    "text": "caf\u{e9} \u{1f426}",
+                }),
+            ] {
+                let decoded = star_record_json(&value_bytes(&served)).expect("JSON form");
+                assert_eq!(
+                    serde_json::to_vec(&decoded).unwrap(),
+                    serde_json::to_vec(&served).unwrap()
+                );
+            }
+            // A STAR value that is not a record keeps the per-record `getRecord` fallback.
+            assert!(star_record_json(&value_bytes(&json!({"no": "type"}))).is_none());
+        }
+
+        #[test]
+        fn writer_inventory_reads_values_from_the_star_and_reuses_the_first_oplog_page() {
+            let (_directory, gateway, host) = gateway();
+            block_on_sync(gateway.execute_authenticated_space(request(LIST_WRITERS, false)))
+                .unwrap();
+            // listWriters, then per writer one getRepo and one listRepoOps: no getRecord per
+            // record and no second fetch of the oplog page already in hand. Before: 1 + W(3 + R),
+            // so 2 writers x 10 batches went from 27 calls to 5.
+            assert_eq!(
+                read_nsids(&host),
+                vec![
+                    LIST_WRITERS.to_owned(),
+                    GET_REPO.to_owned(),
+                    LIST_OPS.to_owned()
+                ]
+            );
+            let listed =
+                block_on_sync(gateway.execute_authenticated_space(request(LIST_RECORDS, false)))
+                    .unwrap();
+            let listed: Value = serde_json::from_slice(&listed.body).unwrap();
+            assert_eq!(
+                listed["records"][0]["value"],
+                serde_json::to_value(served_record()).unwrap()
+            );
+            assert_eq!(read_nsids(&host).len(), 3);
+        }
+
+        #[test]
+        fn mailbox_listings_come_from_one_star_snapshot_until_a_write() {
+            let (_directory, gateway, host) = gateway();
+            let list = || {
+                let listed = block_on_sync(
+                    gateway.execute_authenticated_space(request(LIST_RECORDS, true)),
+                )
+                .unwrap();
+                serde_json::from_slice::<Value>(&listed.body).unwrap()
+            };
+            let first = list();
+            assert_eq!(first["records"][0]["rkey"], "batch-1");
+            assert_eq!(
+                first["records"][0]["value"],
+                serde_json::to_value(served_record()).unwrap()
+            );
+            assert_eq!(read_nsids(&host), vec![GET_REPO.to_owned()]);
+            assert_eq!(list(), first);
+            assert_eq!(read_nsids(&host).len(), 1, "second listing is served from memory");
+
+            gateway.mailbox_snapshots.lock().unwrap().clear();
+            *host.fault.lock().unwrap() = "star_value";
+            assert_eq!(
+                block_on_sync(gateway.execute_authenticated_space(request(LIST_RECORDS, true)))
+                    .unwrap_err(),
+                "native_space_star_commitment_mismatch",
+                "a tampered snapshot is refused, never served"
+            );
         }
 
         #[test]

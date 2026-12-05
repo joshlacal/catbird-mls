@@ -456,6 +456,9 @@ pub struct SessionDeps {
     pub sequencer_receipt_key: Option<SequencerReceiptKey>,
     /// Optional fallback authority DID for conversation Space resolution in tests.
     pub default_conversation_authority_did: Option<String>,
+    /// Skips the open-time directory reconcile and epoch catch-up for [`EPOCH_SYNC_TTL`] after
+    /// one succeeded on the same client handle (`None`: always sync).
+    pub epoch_sync_mark: Option<EpochSyncMark>,
 }
 
 /// One page of decrypted history (`load_thread` over a time range).
@@ -1119,6 +1122,7 @@ impl SessionDeps {
             recovery_method_stale: false,
             directory_publish_attempted: false,
             directory_publish_error: None,
+            epoch_sync_mark: self.epoch_sync_mark.clone(),
         }
     }
 
@@ -1143,6 +1147,12 @@ impl SessionDeps {
         surface(&fault)?;
         let lab = lab.map_err(map_error)?;
         let mut s = self.clone().session(lab, fault, Some(saved));
+        if epoch_sync_is_fresh(&s.epoch_sync_mark) {
+            // Another open of this device's session reconciled the directory and caught up with
+            // the mailbox moments ago; an operation that meets an epoch it does not know fails
+            // and clears this mark (`finish`), so the next open catches up again.
+            return Ok(Some(s));
+        }
         let publication = self.reconcile_directory_publication(&mut s).await;
         s.note_directory_publication(&publication);
         if publication.is_ok() {
@@ -1767,6 +1777,28 @@ pub enum PeerEpochTrust {
     Untrusted(String),
 }
 
+/// How long a session open may skip directory reconciliation and the mailbox epoch catch-up
+/// after one of them succeeded for the same device.
+const EPOCH_SYNC_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When one client handle last caught its device's epochs up with the mailbox. Shared by the
+/// sessions that handle opens; `None` in [`SessionDeps`] disables the TTL (always sync).
+pub type EpochSyncMark = Arc<std::sync::Mutex<Option<std::time::Instant>>>;
+
+fn epoch_sync_is_fresh(mark: &Option<EpochSyncMark>) -> bool {
+    mark.as_ref().is_some_and(|mark| {
+        mark.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < EPOCH_SYNC_TTL)
+    })
+}
+
+fn mark_epoch_sync(mark: &Option<EpochSyncMark>, fresh: bool) {
+    if let Some(mark) = mark {
+        *mark.lock().unwrap_or_else(|e| e.into_inner()) = fresh.then(std::time::Instant::now);
+    }
+}
+
 /// An enabled account on this device.
 pub struct LabyrinthSession {
     did: String,
@@ -1782,11 +1814,37 @@ pub struct LabyrinthSession {
     recovery_method_stale: bool,
     directory_publish_attempted: bool,
     directory_publish_error: Option<String>,
+    epoch_sync_mark: Option<EpochSyncMark>,
 }
 
 impl LabyrinthSession {
     pub fn did(&self) -> &str {
         &self.did
+    }
+
+    /// The device transport key this session signs with.
+    pub fn transport_key(&self) -> [u8; 32] {
+        self.transport_key
+    }
+
+    /// Whether the vault still holds exactly the state this session last saved: false when
+    /// another handle or process (the NSE twin) advanced it, so a cached session must reopen.
+    pub fn is_current(&self) -> Result<bool> {
+        let stored = self
+            .vault
+            .load_zeroizing(&self.did)
+            .map_err(OrchestratorError::Mls)?;
+        let persisted = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(stored.as_ref().map(|v| v.as_slice()) == persisted.as_ref().map(|v| v.as_slice()))
+    }
+
+    /// Catches a reused session up with the mailbox once its last sync is older than the TTL.
+    pub async fn refresh_epochs_if_due(&mut self) -> Result<()> {
+        if epoch_sync_is_fresh(&self.epoch_sync_mark) {
+            return Ok(());
+        }
+        let out = self.sync_epochs_healing_squats().await;
+        self.finish(out)
     }
 
     pub fn latest_epoch(&self) -> u64 {
@@ -2058,6 +2116,12 @@ impl LabyrinthSession {
     }
 
     async fn sync_epochs_healing_squats(&mut self) -> labyrinth::Result<()> {
+        let out = self.sync_epochs_healing_squats_uncached().await;
+        mark_epoch_sync(&self.epoch_sync_mark, out.is_ok());
+        out
+    }
+
+    async fn sync_epochs_healing_squats_uncached(&mut self) -> labyrinth::Result<()> {
         if self.lab.pending_directory_epoch().is_some() {
             let retry = self
                 .lab
@@ -2195,6 +2259,11 @@ impl LabyrinthSession {
 
     fn finish<R>(&mut self, out: labyrinth::Result<R>) -> Result<R> {
         self.capture_directory_failure(&out);
+        if out.is_err() {
+            // Any failure (an unknown or squatted epoch among them) makes the next open or
+            // checkout catch up with the mailbox instead of trusting the recent sync.
+            mark_epoch_sync(&self.epoch_sync_mark, false);
+        }
         let save_res = self.save();
         surface(&self.fault)?;
         match out {
