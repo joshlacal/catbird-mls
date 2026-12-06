@@ -1619,10 +1619,11 @@ impl CatbirdMlsClient {
                 prefetched,
             )?;
             applied = entry_applied;
-            // Within its entries only a verified reset moves the row to another group.
+            // Within its entries either a verified reset moves the row to another group or a
+            // self-removing Commit marks this device's local MLS group inactive in place.
             let retired = match self.db.read_tx(|tx| tx.get_conversation(cid))? {
-                Some(row) if row.group_id != convo.group_id => self.is_retired(&row)?,
-                _ => false,
+                Some(row) => self.is_retired(&row)?,
+                None => false,
             };
             if !retired {
                 let mut state_for_recovery = inline_state;
@@ -2096,18 +2097,20 @@ impl CatbirdMlsClient {
         Ok(record)
     }
 
-    /// `row` holds no MLS group and is not closed: a verified reset retired this device's leaf
-    /// ([`Self::apply_reset_activation`]), or an archive restore brought back its history without
-    /// one. Only a verified recovery Welcome joins it again ([`Self::join_pending_welcome`]);
-    /// until then this device owes its own recovery request ([`Self::ensure_own_leaf_recovery`]).
+    /// `row` holds no active MLS group and is not closed: a verified reset erased this device's
+    /// group ([`Self::apply_reset_activation`]), a Commit removed this device's leaf (leaving an
+    /// inactive `MlsGroup` in `openmls_kv`), or an archive restore brought back its history
+    /// without one. Only a verified recovery/rejoin Welcome joins it again
+    /// ([`Self::join_pending_welcome`]); until then this device owes its own recovery request
+    /// when it is still an active participant ([`Self::ensure_own_leaf_recovery`]).
     fn is_retired(&self, row: &ConversationRow) -> Result<bool, MLSError> {
         if self.is_conversation_closed(&row.conversation_id)? {
             return Ok(false);
         }
         self.db.read_tx(|tx| {
-            Ok(self
+            Ok(!self
                 .load_cached_group_roster(tx, &row.group_id, row.epoch)?
-                .is_none())
+                .is_some_and(|roster| roster.is_active))
         })
     }
 
@@ -2991,6 +2994,20 @@ impl CatbirdMlsClient {
                 ));
             };
             let recipient_ref = welcome_recipient.new_member();
+            // Same-generation rejoin after a kick leaves the previous inactive `MlsGroup` under
+            // the same `group_id` in storage; OpenMLS refuses to stage a Welcome when a group
+            // with the same ID already exists (`GroupAlreadyExists`), so erase it in the
+            // read-only overlay before staging. SQLite is untouched until `write_tx`.
+            if let Some(old_row) = retired.as_ref() {
+                if let Some(mut old_group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                {
+                    old_group
+                        .delete(provider.storage())
+                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                }
+            }
             let (staged, attestation) = crate::sim_hooks::build_staged_welcome_with_extension_at(
                 &provider,
                 &build_join_config(),
@@ -3170,6 +3187,25 @@ impl CatbirdMlsClient {
             let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
                 return Err(MLSError::Cryptography("not Welcome".to_string()));
             };
+            // Erase any inactive pre-kick `MlsGroup` and its epoch secrets atomically inside
+            // `write_tx` before OpenMLS stages the rejoin Welcome (`GroupAlreadyExists`), so
+            // failure still rolls back SQLite cleanly and no stale pre-kick state leaks across.
+            if let Some(old_row) = retired.as_ref() {
+                if let Some(mut old_group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                {
+                    old_group
+                        .delete(provider.storage())
+                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                }
+                tx.conn()
+                    .execute(
+                        "DELETE FROM epoch_secrets WHERE group_id_hex = ?1",
+                        [hex::encode(&old_row.group_id)],
+                    )
+                    .map_err(|e| map_rusqlite_err("erase retired epoch secrets", &e))?;
+            }
             let staged = crate::sim_hooks::build_staged_welcome_at(
                 &provider,
                 &build_join_config(),

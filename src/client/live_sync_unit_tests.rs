@@ -2629,5 +2629,752 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
     );
 }
 
+#[test]
+fn kicked_device_rejoins_same_conversation_via_welcome_and_decrypts_new_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (transport, state) = SyncMockTransport::new();
+    let (alice, _) = open_unit_client(
+        &tmp,
+        "alice_rejoin",
+        ALICE_DID,
+        DEV_A1,
+        transport.clone(),
+        crate::sim_hooks::SimClientHooks::system_default(),
+    );
+    let (bob, _) = open_unit_client(
+        &tmp,
+        "bob_rejoin",
+        BOB_DID,
+        DEV_B1,
+        transport,
+        crate::sim_hooks::SimClientHooks::system_default(),
+    );
+
+    let now_secs = alice.hooks.now_secs();
+    let now_ms = alice.hooks.now_ms();
+    let (bob_signer, bob_initial_kp, _) = build_kp_value_and_bundle(&bob, BOB_DID, DEV_B1);
+
+    // Build Alice + Bob active group at generation 0, epoch 1, seq 1, stateVersion 1.
+    let alice_signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+    let group_id = vec![0x66; 32];
+    let convo_uuid = uuid::Uuid::parse_str(CONVO_ID).unwrap();
+    let (welcome_bytes_init, epoch1_coords, epoch1_snap) = alice
+        .db
+        .write_tx(|tx| {
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = alice.hooks.openmls_provider(storage);
+            alice_signer
+                .store(provider.storage())
+                .map_err(|e| MLSError::Internal(format!("store alice signer: {e:?}")))?;
+            let caps = Capabilities::new(
+                Some(&[ProtocolVersion::Mls10]),
+                Some(&[CIPHERSUITE]),
+                Some(&[]),
+                Some(&[]),
+                Some(&[CredentialType::Basic]),
+            );
+            let create_cfg = MlsGroupCreateConfig::builder()
+                .ciphersuite(CIPHERSUITE)
+                .capabilities(caps)
+                .lifetime(Lifetime::init(
+                    now_secs.saturating_sub(60),
+                    now_secs + 29 * 86_400,
+                ))
+                .use_ratchet_tree_extension(true)
+                .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                .max_past_epochs(5)
+                .sender_ratchet_configuration(
+                    crate::types::GroupConfig::default().sender_ratchet_configuration(),
+                )
+                .build();
+            let mut group = MlsGroup::new_with_group_id(
+                &provider,
+                &alice_signer,
+                &create_cfg,
+                GroupId::from_slice(&group_id),
+                CredentialWithKey {
+                    credential: BasicCredential::new(format!("{ALICE_DID}#{DEV_A1}").into_bytes())
+                        .into(),
+                    signature_key: alice_signer.public().into(),
+                },
+            )
+            .map_err(|e| MLSError::Cryptography(format!("new group: {e:?}")))?;
+            let (_, welcome_out, _) = group
+                .add_members(&provider, &alice_signer, &[bob_initial_kp])
+                .map_err(|e| MLSError::Cryptography(format!("add bob: {e:?}")))?;
+            group
+                .merge_pending_commit(&provider)
+                .map_err(|e| MLSError::Cryptography(format!("merge init: {e:?}")))?;
+            let welcome_bytes = welcome_out
+                .tls_serialize_detached()
+                .map_err(|e| MLSError::Internal(format!("serialize welcome: {e:?}")))?;
+            let (gch, ctag) = chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
+            let meta_key = derive_metadata_key_from_group(
+                &mut group,
+                provider.crypto(),
+                provider.storage(),
+                &group_id,
+                1,
+            )
+            .map_err(|e| MLSError::Cryptography(format!("meta key: {e:?}")))?;
+            let meta = crate::metadata::GroupMetadataV1::new("Rejoin Group", "");
+            let snap = chat_wire::build_encrypted_metadata_snapshot_json_for_metadata(
+                &meta_key,
+                &group_id,
+                &convo_uuid,
+                0,
+                1,
+                &gch,
+                &ctag,
+                "77777777-7777-4777-8777-777777777701",
+                1,
+                1,
+                ALICE_DID,
+                DEV_A1,
+                1,
+                alice_signer.public(),
+                &meta,
+                [0x41; 12],
+            )?;
+            let coords = chat_wire::canonicalize_wire_coordinate(
+                &json!({
+                    "conversationId": CONVO_ID,
+                    "generation": 0,
+                    "stateVersion": 1,
+                    "groupId": { "$bytes": STANDARD.encode(&group_id) },
+                    "epoch": 1,
+                    "groupContextHash": { "$bytes": STANDARD.encode(gch) },
+                    "confirmationTag": { "$bytes": STANDARD.encode(&ctag) },
+                    "lifecycle": "active",
+                }),
+                Some(CONVO_ID),
+            )?;
+            let init_roster = json!({
+                ALICE_DID: { "role": "admin", "status": "active" },
+                BOB_DID: { "role": "member", "status": "active" },
+            });
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: CONVO_ID.to_string(),
+                group_id: group_id.clone(),
+                generation: 0,
+                epoch: 1,
+                last_seq: 1,
+                space_uri: None,
+                sequencer_did: SEQUENCER_DID.to_string(),
+                title: Some("Rejoin Group".to_string()),
+                unread_count: 0,
+                updated_at_ms: now_ms,
+            })?;
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "group", now_ms)?;
+            tx.put_account_meta(
+                &format!("conversation_coords:{CONVO_ID}"),
+                &coords.to_string(),
+                now_ms,
+            )?;
+            tx.upsert_group_metadata(&chat_wire::group_metadata_row_from_v1(
+                CONVO_ID, 1, 1, &meta, now_ms,
+            )?)?;
+            tx.put_account_meta(
+                &format!("metadata_snapshot_json:{CONVO_ID}"),
+                &snap.to_string(),
+                now_ms,
+            )?;
+            store_roster(tx, CONVO_ID, &init_roster, now_ms)?;
+            Ok((welcome_bytes, coords, snap))
+        })
+        .unwrap();
+
+    // Install initial Welcome on Bob at epoch 1, seq 1.
+    bob.db
+        .write_tx(|tx| {
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = bob.hooks.openmls_provider(storage);
+            let msg_in = MlsMessageIn::tls_deserialize_exact(&welcome_bytes_init).unwrap();
+            let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
+                panic!("expected Welcome");
+            };
+            let staged = crate::sim_hooks::build_staged_welcome_at(
+                &provider,
+                &build_join_config(),
+                welcome,
+                None,
+                now_secs,
+            )
+            .unwrap();
+            let _group = staged.into_group(&provider).unwrap();
+            let init_roster = json!({
+                ALICE_DID: { "role": "admin", "status": "active" },
+                BOB_DID: { "role": "member", "status": "active" },
+            });
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: CONVO_ID.to_string(),
+                group_id: group_id.clone(),
+                generation: 0,
+                epoch: 1,
+                last_seq: 1,
+                space_uri: None,
+                sequencer_did: SEQUENCER_DID.to_string(),
+                title: Some("Rejoin Group".to_string()),
+                unread_count: 3,
+                updated_at_ms: now_ms,
+            })?;
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "group", now_ms)?;
+            tx.put_account_meta(
+                &format!("conversation_coords:{CONVO_ID}"),
+                &epoch1_coords.to_string(),
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                &format!("metadata_snapshot_json:{CONVO_ID}"),
+                &epoch1_snap.to_string(),
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                "enrolled_signer_json",
+                &serde_json::to_string(&bob_signer).unwrap(),
+                now_ms,
+            )?;
+            tx.put_account_meta("auth_generation", "1", now_ms)?;
+            if let Some(raw_status) = tx.get_labyrinth_state("status_json")? {
+                let mut status: crate::client::LabyrinthBackupStatus =
+                    serde_json::from_slice(&raw_status)?;
+                status.backup_enabled = false;
+                tx.put_labyrinth_state("status_json", &serde_json::to_vec(&status)?, now_ms)?;
+            }
+            store_roster(tx, CONVO_ID, &init_roster, now_ms)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Register PDS keys for Alice and Bob.
+    {
+        let mut st = state.lock().unwrap();
+        st.pds_devices.insert(
+            ALICE_DID.to_string(),
+            vec![(DEV_A1.to_string(), alice_signer.public().to_vec())],
+        );
+        st.pds_devices.insert(
+            BOB_DID.to_string(),
+            vec![(DEV_B1.to_string(), bob_signer.public().to_vec())],
+        );
+    }
+
+    // Step 1: Alice kicks Bob's leaf (epoch 1 -> 2, stateVersion 1 -> 2, seq 2).
+    let (kick_entry, epoch2_coords) = alice
+        .db
+        .write_tx(|tx| {
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = alice.hooks.openmls_provider(storage);
+            let mut group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&group_id))
+                .unwrap()
+                .unwrap();
+            let bob_leaf = group
+                .members()
+                .find(|m| {
+                    m.credential.serialized_content() == format!("{BOB_DID}#{DEV_B1}").as_bytes()
+                })
+                .unwrap()
+                .index;
+            let transition_uuid =
+                uuid::Uuid::parse_str("88888888-8888-4888-8888-888888888802").unwrap();
+            let aad_prior = chat_wire::build_aad_prior_coordinate(
+                &convo_uuid,
+                &group_id,
+                0,
+                1,
+                1,
+                &chat_wire::json_bytes(&epoch1_coords["groupContextHash"])?,
+                &chat_wire::json_bytes(&epoch1_coords["confirmationTag"])?,
+            );
+            let commit_aad_val = json!({
+                "protocolVersion": "1",
+                "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
+                "generation": 0,
+                "transitionId": STANDARD.encode(transition_uuid.as_bytes()),
+                "prior": aad_prior,
+            });
+            group
+                .set_aad(crate::orchestrator::canonical_commit_aad_bytes(&commit_aad_val).unwrap());
+            let (commit_out, _, _) = group
+                .remove_members(&provider, &alice_signer, &[bob_leaf])
+                .unwrap();
+            group.merge_pending_commit(&provider).unwrap();
+            group.set_aad(Vec::new());
+            let commit_bytes = commit_out.tls_serialize_detached().unwrap();
+            let commit_sha: [u8; 32] = Sha256::digest(&commit_bytes).into();
+            let (gch2, ctag2) = chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
+            let meta_key2 = derive_metadata_key_from_group(
+                &mut group,
+                provider.crypto(),
+                provider.storage(),
+                &group_id,
+                2,
+            )
+            .unwrap();
+            let meta = crate::metadata::GroupMetadataV1::new("Rejoin Group", "");
+            let snap2 = chat_wire::build_encrypted_metadata_snapshot_json_for_metadata(
+                &meta_key2,
+                &group_id,
+                &convo_uuid,
+                0,
+                2,
+                &gch2,
+                &ctag2,
+                "77777777-7777-4777-8777-777777777701",
+                1,
+                1,
+                ALICE_DID,
+                DEV_A1,
+                1,
+                alice_signer.public(),
+                &meta,
+                [0x42; 12],
+            )?;
+            let coords2 = chat_wire::canonicalize_wire_coordinate(
+                &json!({
+                    "conversationId": CONVO_ID,
+                    "generation": 0,
+                    "stateVersion": 2,
+                    "groupId": { "$bytes": STANDARD.encode(&group_id) },
+                    "epoch": 2,
+                    "groupContextHash": { "$bytes": STANDARD.encode(gch2) },
+                    "confirmationTag": { "$bytes": STANDARD.encode(&ctag2) },
+                    "lifecycle": "active",
+                }),
+                Some(CONVO_ID),
+            )?;
+            let kick_body = json!({
+                "$type": "blue.catbird.chat.defs#commitTransitionBody",
+                "signatureDomain": "CATBIRD-CHAT-COMMIT\0",
+                "transitionId": transition_uuid.to_string(),
+                "idempotencyKey": transition_uuid.to_string(),
+                "actorDid": ALICE_DID,
+                "actorDeviceId": DEV_A1,
+                "keyId": derive_key_id(alice_signer.public()),
+                "authGeneration": 1,
+                "signedAt": "2026-11-13T00:01:00.000Z",
+                "prior": epoch1_coords,
+                "next": coords2,
+                "aad": commit_aad_val,
+                "manifest": {
+                    "participantChanges": [],
+                    "leafChanges": [{
+                        "$type": "blue.catbird.chat.defs#removeLeaf",
+                        "userDid": BOB_DID,
+                        "deviceId": DEV_B1,
+                    }],
+                },
+                "commit": {
+                    "framing": "mlsMessage",
+                    "contentType": "publicMessageCommit",
+                    "bytes": { "$bytes": STANDARD.encode(&commit_bytes) },
+                    "sha256": STANDARD.encode(commit_sha),
+                },
+                "metadataSnapshot": snap2,
+            });
+            let prepared = sign_clean_chat_mutation(
+                ALICE_DID,
+                DEV_A1,
+                Some(1),
+                CanonicalOperation::SubmitTransition,
+                &kick_body,
+                &alice_signer,
+            )?;
+            let req: Value = serde_json::from_slice(prepared.body.as_deref().unwrap()).unwrap();
+            let (_, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                &req["signedRequest"],
+                SignedMutationKind::CommitTransition,
+                alice_signer.public(),
+            )?;
+            let seq_sk = state.lock().unwrap().authority_keys[SEQUENCER_DID].clone();
+            let entry = json!({
+                "$type": "blue.catbird.chat.defs#commitEntry",
+                "entryId": transition_uuid.to_string(),
+                "conversationId": CONVO_ID,
+                "seq": 2,
+                "signedRequest": req["signedRequest"],
+                "receivedAt": "2026-11-13T00:01:00.000Z",
+                "sequencerReceipt": sign_control_receipt(
+                    &seq_sk,
+                    SEQUENCER_DID,
+                    &kick_body,
+                    &coords2,
+                    &transition_uuid.to_string(),
+                    2,
+                    digest,
+                ),
+            });
+            // Advance Alice's local state to epoch 2, seq 3 (after policy removal + invite re-admission).
+            let mut coords_after_policy = coords2.clone();
+            coords_after_policy["stateVersion"] = json!(3);
+            let mut alice_convo = tx.get_conversation(CONVO_ID)?.unwrap();
+            alice_convo.epoch = 2;
+            alice_convo.last_seq = 3;
+            tx.upsert_conversation(&alice_convo)?;
+            tx.put_account_meta(
+                &format!("conversation_coords:{CONVO_ID}"),
+                &coords_after_policy.to_string(),
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                &format!("metadata_snapshot_json:{CONVO_ID}"),
+                &snap2.to_string(),
+                now_ms,
+            )?;
+            Ok((entry, coords_after_policy))
+        })
+        .unwrap();
+
+    // Bob syncs seq 2 (the Commit removing his own leaf).
+    state
+        .lock()
+        .unwrap()
+        .entries_by_after
+        .insert(1, vec![kick_entry]);
+    let bob_before_kick = bob
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    let applied = bob
+        .sync_conversation_entries(DEV_B1, &bob_signer, &bob_before_kick)
+        .unwrap();
+    assert_eq!(applied, 1, "Bob must apply the Commit that removes him");
+
+    // Confirm Bob still holds the ConversationRow and an INACTIVE MlsGroup in openmls_kv.
+    let bob_after_kick = bob
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    assert_eq!((bob_after_kick.epoch, bob_after_kick.last_seq), (2, 2));
+    assert!(
+        !bob.is_joined_active_leaf(&bob_after_kick, DEV_B1).unwrap(),
+        "Bob is no longer an active leaf after kick"
+    );
+    assert!(
+        bob.is_retired(&bob_after_kick).unwrap(),
+        "kicked device with inactive local MlsGroup must count as retired so rejoin Welcome is accepted"
+    );
+
+    // Step 2: Bob rejoins via invite link (same generation 0, fresh KeyPackage, seq 4, epoch 3).
+    let bob_rejoin_kp_val = bob
+        .db
+        .write_tx(|tx| {
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = bob.hooks.openmls_provider(storage);
+            let caps = Capabilities::new(
+                Some(&[ProtocolVersion::Mls10]),
+                Some(&[CIPHERSUITE]),
+                Some(&[]),
+                Some(&[]),
+                Some(&[CredentialType::Basic]),
+            );
+            let cred = CredentialWithKey {
+                credential: BasicCredential::new(format!("{BOB_DID}#{DEV_B1}").into_bytes()).into(),
+                signature_key: bob_signer.public().into(),
+            };
+            let bundle = KeyPackage::builder()
+                .key_package_lifetime(Lifetime::init(
+                    now_secs.saturating_sub(60),
+                    now_secs + 86_400,
+                ))
+                .leaf_node_capabilities(caps)
+                .build(CIPHERSUITE, &provider, &bob_signer, cred)
+                .unwrap();
+            let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .unwrap();
+            let kp_ref = bundle
+                .key_package()
+                .hash_ref(provider.crypto())
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            Ok(json!({
+                "framing": "mlsMessage",
+                "contentType": "keyPackage",
+                "bytes": { "$bytes": STANDARD.encode(&kp_bytes) },
+                "sha256": STANDARD.encode(Sha256::digest(&kp_bytes)),
+                "keyPackageRef": { "$bytes": STANDARD.encode(&kp_ref) },
+            }))
+        })
+        .unwrap();
+
+    let req_id = "99999999-9999-4999-8999-999999999904";
+    let req_body = chat_wire::leaf_recovery_request_body(
+        req_id,
+        BOB_DID,
+        DEV_B1,
+        &derive_key_id(bob_signer.public()),
+        1,
+        &epoch2_coords,
+        "add",
+        "2026-11-13T00:02:00.000Z",
+    )
+    .unwrap();
+    let req_prep = sign_clean_chat_mutation(
+        BOB_DID,
+        DEV_B1,
+        Some(1),
+        CanonicalOperation::RequestLeafRecovery,
+        &req_body,
+        &bob_signer,
+    )
+    .unwrap();
+    let req_json: Value = serde_json::from_slice(req_prep.body.as_deref().unwrap()).unwrap();
+    let recovery_view = json!({
+        "conversationId": CONVO_ID,
+        "recoveryRequestId": req_id,
+        "requesterDid": BOB_DID,
+        "requesterDeviceId": DEV_B1,
+        "boundCoordinate": epoch2_coords,
+        "recoveryKind": "add",
+        "status": "open",
+        "requestedAt": "2026-11-13T00:02:00.000Z",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "signedRequest": req_json["signedRequest"],
+        "reservation": {
+            "conversationId": CONVO_ID,
+            "recoveryRequestId": req_id,
+            "boundCoordinate": epoch2_coords,
+            "requesterDid": BOB_DID,
+            "requesterDeviceId": DEV_B1,
+            "requesterKeyId": derive_key_id(bob_signer.public()),
+            "requesterAuthGeneration": 1,
+            "keyPackageRef": bob_rejoin_kp_val["keyPackageRef"],
+            "cipherSuite": crate::CLEAN_CHAT_CIPHERSUITE_NAME,
+            "purpose": "leafRecovery",
+            "status": "active",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+            "keyPackage": bob_rejoin_kp_val,
+        }
+    });
+    {
+        let mut st = state.lock().unwrap();
+        st.conversation_state = Some(json!({
+            "conversationKind": "group",
+            "sequencerDid": SEQUENCER_DID,
+            "coordinates": epoch2_coords,
+        }));
+        st.pending_leaf_recoveries = vec![recovery_view];
+    }
+
+    assert_eq!(
+        alice
+            .fulfill_leaf_recovery(CONVO_ID, DEV_A1, &alice_signer, 1)
+            .unwrap(),
+        1,
+        "Alice must fulfill Bob's rejoin add recovery"
+    );
+
+    let mut fulfillment = state
+        .lock()
+        .unwrap()
+        .submitted_transitions
+        .pop()
+        .expect("rejoin fulfillment transition");
+    let f_body = fulfillment["signedRequest"]["body"].clone();
+    let epoch3_coords = f_body["next"].clone();
+    let (_, f_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+        &fulfillment["signedRequest"],
+        SignedMutationKind::LeafRecoveryFulfillment,
+        alice_signer.public(),
+    )
+    .unwrap();
+    let seq_sk = state.lock().unwrap().authority_keys[SEQUENCER_DID].clone();
+    fulfillment["seq"] = json!(4);
+    fulfillment["sequencerReceipt"] = sign_control_receipt(
+        &seq_sk,
+        SEQUENCER_DID,
+        &f_body,
+        &epoch3_coords,
+        f_body["transitionId"].as_str().unwrap(),
+        4,
+        f_digest,
+    );
+    let rejoin_welcome = f_body["manifest"]["welcomeBundle"]["opaqueWelcome"].clone();
+    {
+        let mut st = state.lock().unwrap();
+        st.entries_by_after.insert(3, vec![fulfillment]);
+        st.conversation_state = Some(json!({
+            "conversationKind": "group",
+            "sequencerDid": SEQUENCER_DID,
+            "coordinates": epoch3_coords,
+        }));
+    }
+
+    let w_env = json!({
+        "welcomeId": "66666666-6666-4666-8666-666666666699",
+        "transitionSeq": 4,
+        "coordinates": epoch3_coords,
+        "opaqueWelcome": rejoin_welcome,
+    });
+    assert!(
+        bob.join_pending_welcome(DEV_B1, &bob_signer, 1, &w_env, CONVO_ID)
+            .unwrap(),
+        "Bob must accept the rejoin Welcome rather than discarding it as already joined"
+    );
+
+    let bob_rejoined = bob
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    assert_eq!((bob_rejoined.epoch, bob_rejoined.last_seq), (3, 4));
+    assert_eq!(
+        bob_rejoined.unread_count, 3,
+        "pre-kick unread count preserved"
+    );
+    assert!(
+        bob.is_joined_active_leaf(&bob_rejoined, DEV_B1).unwrap(),
+        "Bob holds an active MLS leaf after rejoin"
+    );
+    assert!(
+        !bob.is_retired(&bob_rejoined).unwrap(),
+        "rejoined Bob is no longer retired"
+    );
+
+    // Step 3: Alice encrypts a new message at epoch 3 (seq 5), and Bob syncs and decrypts it!
+    let msg_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa05";
+    let app_entry = alice
+        .db
+        .write_tx(|tx| {
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = alice.hooks.openmls_provider(storage);
+            let mut group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&group_id))
+                .unwrap()
+                .unwrap();
+            let frame_json =
+                serde_json::to_string(&MLSMessagePayload::text("welcome back bob!")).unwrap();
+            let msg_uuid = uuid::Uuid::parse_str(msg_id).unwrap();
+            let frame_nonce = [0x55u8; 32];
+            let archive_commitment =
+                compute_archive_commitment(&frame_nonce, frame_json.as_bytes());
+            let attestation_transcript =
+                labyrinth_protocol::transcripts::original_sender_archive_transcript(
+                    CONVO_ID,
+                    msg_id,
+                    &archive_commitment,
+                );
+            let original_sender_attestation = OriginalSenderArchiveAttestationEnvelope {
+                sender_did: ALICE_DID.to_string(),
+                sender_device_id: DEV_A1.to_string(),
+                sender_transport_public_key: alice_signer.public().to_vec(),
+                signature: alice_signer.sign(&attestation_transcript).unwrap(),
+            };
+            let inner_plaintext = serde_json::to_vec(
+                &crate::messaging::receive::PrivateMessagePlaintextEnvelope {
+                    frame_nonce,
+                    canonical_payload_bytes: frame_json.as_bytes().to_vec(),
+                    original_sender_attestation: Some(original_sender_attestation.clone()),
+                },
+            )
+            .unwrap();
+            let aad_prior = chat_wire::build_aad_prior_coordinate(
+                &convo_uuid,
+                &group_id,
+                0,
+                epoch3_coords["stateVersion"].as_i64().unwrap(),
+                3,
+                &chat_wire::json_bytes(&epoch3_coords["groupContextHash"])?,
+                &chat_wire::json_bytes(&epoch3_coords["confirmationTag"])?,
+            );
+            let aad_val = json!({
+                "protocolVersion": "1",
+                "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
+                "generation": 0,
+                "messageId": STANDARD.encode(msg_uuid.as_bytes()),
+                "prior": aad_prior,
+                "archiveCommitment": { "$bytes": STANDARD.encode(archive_commitment) },
+                "originalSenderAttestation": original_sender_attestation.to_aad_json(),
+            });
+            let aad_bytes = crate::orchestrator::canonical_application_aad_bytes(&aad_val).unwrap();
+            group.set_aad(aad_bytes);
+            let ct = group
+                .create_message(&provider, &alice_signer, &inner_plaintext)
+                .unwrap()
+                .tls_serialize_detached()
+                .unwrap();
+            group.set_aad(Vec::new());
+            let ct_sha: [u8; 32] = Sha256::digest(&ct).into();
+            let app_body = json!({
+                "$type": "blue.catbird.chat.defs#applicationSendBody",
+                "signatureDomain": "CATBIRD-CHAT-MESSAGE\0",
+                "messageId": msg_uuid.to_string(),
+                "actorDid": ALICE_DID,
+                "actorDeviceId": DEV_A1,
+                "keyId": derive_key_id(alice_signer.public()),
+                "authGeneration": 1,
+                "sendCounter": 1,
+                "signedAt": "2026-11-13T00:03:00.000Z",
+                "prior": epoch3_coords,
+                "aad": aad_val,
+                "applicationMessage": {
+                    "framing": "mlsMessage",
+                    "contentType": "privateMessageApplication",
+                    "bytes": { "$bytes": STANDARD.encode(&ct) },
+                    "sha256": { "$bytes": STANDARD.encode(ct_sha) },
+                },
+                "blobBindings": [],
+            });
+            let prep = sign_clean_chat_mutation(
+                ALICE_DID,
+                DEV_A1,
+                Some(1),
+                CanonicalOperation::SendMessage,
+                &app_body,
+                &alice_signer,
+            )?;
+            let req: Value = serde_json::from_slice(prep.body.as_deref().unwrap()).unwrap();
+            let _ = chat_wire::verify_signed_mutation_body_and_digest(
+                &req["signedRequest"],
+                SignedMutationKind::ApplicationSend,
+                alice_signer.public(),
+            )?;
+            let seq_sk = state.lock().unwrap().authority_keys[SEQUENCER_DID].clone();
+            Ok(json!({
+                "$type": "blue.catbird.chat.defs#applicationEntry",
+                "entryId": msg_id,
+                "conversationId": CONVO_ID,
+                "seq": 5,
+                "signedRequest": req["signedRequest"],
+                "receivedAt": "2026-11-13T00:03:00.000Z",
+                "sequencerReceipt": sign_app_receipt(
+                    &seq_sk,
+                    SEQUENCER_DID,
+                    CONVO_ID,
+                    0,
+                    &group_id,
+                    3,
+                    ALICE_DID,
+                    DEV_A1,
+                    msg_id,
+                    5,
+                    archive_commitment,
+                ),
+            }))
+        })
+        .unwrap();
+    state
+        .lock()
+        .unwrap()
+        .entries_by_after
+        .insert(4, vec![app_entry]);
+    let post_rejoin_applied = bob
+        .sync_conversation_entries(DEV_B1, &bob_signer, &bob_rejoined)
+        .unwrap();
+    assert_eq!(
+        post_rejoin_applied, 1,
+        "Bob must decrypt new post-rejoin message"
+    );
+    let msgs = bob.list_messages(CONVO_ID, None, 20).unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.plaintext_json.contains("welcome back bob!")),
+        "Bob decrypted Alice's post-rejoin message: {msgs:?}"
+    );
+}
+
 #[path = "live_integrity_unit_tests.rs"]
 mod live_integrity_unit_tests;
