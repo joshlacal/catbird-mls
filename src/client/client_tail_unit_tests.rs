@@ -1290,7 +1290,7 @@ fn setup_push_unit_fixture(
                 group.merge_pending_commit(&provider).unwrap();
 
                 let epoch_now = group.epoch().as_u64() as i64;
-                let now_ms = 1_700_000_000_000;
+                let now_ms = crate::sim_hooks::SimClientHooks::system_default().now_ms();
                 tx.put_account_meta(
                     &format!("conversation_coords:{conversation_id}"),
                     &push_coords(&group, &provider, &conversation_id, 7).to_string(),
@@ -2384,4 +2384,41 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn normalize_account_did_enforces_strict_atproto_bare_did_grammar() {
+    use crate::client::config::{account_did_hash_hex, normalize_account_did};
+
+    assert_eq!(
+        normalize_account_did("  did:plc:z72i7hdynmk6r22z27h6tvur  ").unwrap(),
+        "did:plc:z72i7hdynmk6r22z27h6tvur"
+    );
+    assert_eq!(
+        normalize_account_did("did:web:Example.COM").unwrap(),
+        "did:web:example.com"
+    );
+    assert_eq!(
+        account_did_hash_hex("did:web:Example.COM").unwrap(),
+        account_did_hash_hex("did:web:example.com").unwrap()
+    );
+
+    for rejected in [
+        "DID:PLC:z72i7hdynmk6r22z27h6tvur",
+        "did:plc:AliceCleanSlate123",
+        "did:plc:z72i7hdynmk6r22z27h6tvur#atproto",
+        "did:web:example.com#atproto",
+        "did:web:example.com?service=pds",
+        "did:web:example.com:Users:Alice",
+        "did:web:example.com%3A8443",
+        "did:web:example.com/path",
+        "did:web:.example.com",
+        "did:web:-example.com",
+        "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+    ] {
+        assert!(
+            normalize_account_did(rejected).is_err(),
+            "expected {rejected:?} to fail strict BareDid validation"
+        );
+    }
 }

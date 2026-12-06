@@ -574,6 +574,8 @@ impl WireBytesField {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatDeviceKeyItem {
+    #[serde(default)]
+    device_id: Option<String>,
     signing_public_key: WireBytesField,
     #[serde(default)]
     revoked_at: Option<String>,
@@ -582,6 +584,8 @@ struct ChatDeviceKeyItem {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MemberDeviceItem {
+    #[serde(default)]
+    device_id: Option<String>,
     signing_public_key: WireBytesField,
     joined_seq: u64,
     #[serde(default)]
@@ -1136,7 +1140,11 @@ impl MailboxDirectory for DsDirectoryStore {
                     .as_deref()
                     .map(ms_from_datetime)
                     .transpose()?;
-                all.push(ChatDeviceKey { key, removed_at });
+                all.push(ChatDeviceKey {
+                    key,
+                    removed_at,
+                    device_id: item.device_id,
+                });
             }
             match page.cursor {
                 None => {
@@ -1156,6 +1164,7 @@ impl MailboxDirectory for DsDirectoryStore {
                                 all.push(ChatDeviceKey {
                                     key,
                                     removed_at: None,
+                                    device_id: None,
                                 });
                             }
                         }
@@ -1211,6 +1220,7 @@ impl MailboxDirectory for DsDirectoryStore {
                     key: item.signing_public_key.decode_32()?,
                     joined_chat_seq: item.joined_seq,
                     removed_chat_seq: item.removed_seq,
+                    device_id: item.device_id,
                 });
             }
             match page.cursor {

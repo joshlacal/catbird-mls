@@ -265,7 +265,6 @@ pub fn revocation_proof_bytes(entry: &Value) -> Result<Option<Vec<u8>>, Unverifi
     Ok(Some(bytes))
 }
 
-#[cfg(feature = "labyrinth")]
 fn extract_device_key_and_enrolled_at_from_car(
     key_proof: &[u8],
     did: &str,
@@ -275,7 +274,7 @@ fn extract_device_key_and_enrolled_at_from_car(
     if key_proof.is_empty() || key_proof.len() > MAX_KEY_PROOF_BYTES {
         return None;
     }
-    let (_, record) = crate::labyrinth::repo_proof::verify_car_record_proof(
+    let (_, record) = crate::repo_proof::verify_car_record_proof(
         key_proof,
         did,
         DEVICE_RECORD_COLLECTION,
@@ -314,7 +313,6 @@ fn extract_device_key_and_enrolled_at_from_car(
 
 /// The Ed25519 MLS signature key `keyProof` proves for `device_id` of `did`, verified under the
 /// `#atproto` key of `did`'s DID document `did_document`.
-#[cfg(feature = "labyrinth")]
 pub fn device_key_from_key_proof(
     key_proof: &[u8],
     did: &str,
@@ -333,7 +331,6 @@ pub fn device_key_from_key_proof(
     Some(key.to_vec())
 }
 
-#[cfg(feature = "labyrinth")]
 #[allow(clippy::too_many_arguments)]
 fn verify_self_deletion_parts(
     did: &str,
@@ -402,7 +399,6 @@ fn verify_self_deletion_parts(
     Ok((op_id.to_owned(), created_at_dt.timestamp_millis()))
 }
 
-#[cfg(feature = "labyrinth")]
 fn verify_self_deletion_revocation_ipld(
     revocation_proof: &[u8],
     did: &str,
@@ -415,7 +411,7 @@ fn verify_self_deletion_revocation_ipld(
     if revocation_proof.is_empty() || revocation_proof.len() > MAX_REVOCATION_PROOF_BYTES {
         return Err(UnverifiedDeletionReason::MalformedActorWrite);
     }
-    let proved = crate::labyrinth::repo_proof::verify_car_record_proof(
+    let proved = crate::repo_proof::verify_car_record_proof(
         revocation_proof,
         did,
         DEVICE_REVOCATION_COLLECTION,
@@ -479,7 +475,6 @@ fn verify_self_deletion_revocation_ipld(
 /// Verify a `blue.catbird.chat.deviceRevocation/{device_id}` CARv1 inclusion proof as
 /// authorization for `deleteAccountData` (`expected_operation_id`, `expected_signed_at`) signed
 /// by `expected_device_key`.
-#[cfg(feature = "labyrinth")]
 pub fn verify_self_deletion_revocation_car_at(
     revocation_proof: &[u8],
     did: &str,
@@ -510,7 +505,6 @@ pub fn verify_self_deletion_revocation_car_at(
 
 /// Verify an `accountDeletedEntry`'s `revocationProof` against a verified `DeletionActorWrite`
 /// and `expected_device_key` using the `#atproto` key in `did_document`.
-#[cfg(feature = "labyrinth")]
 pub fn verify_self_deletion_revocation_proof(
     revocation_proof: &[u8],
     deleted_did: &str,
@@ -536,7 +530,6 @@ pub fn verify_self_deletion_revocation_proof(
 
 /// Verify a JSON `blue.catbird.chat.deviceRevocation` record fetched from PDS during idempotent
 /// `deleteAccountData` retry against the expected `(device_id, operation_id, signed_at)`.
-#[cfg(feature = "labyrinth")]
 pub fn verify_self_deletion_revocation_json(
     did: &str,
     device_id: &str,
@@ -585,7 +578,6 @@ pub fn verify_self_deletion_revocation_json(
 
 /// Verify a foreign account's PDS `device` + self-deletion `deviceRevocation` CARv1 proofs
 /// for archive-restore completeness when `getConversationState.accountDeletions` omitted them.
-#[cfg(feature = "labyrinth")]
 pub fn verify_foreign_self_deletion_from_cars(
     device_car: &[u8],
     revocation_car: &[u8],
@@ -617,65 +609,6 @@ pub fn verify_foreign_self_deletion_from_cars(
         operation_id,
         actor_device_id: Some(device_id.to_owned()),
     })
-}
-
-/// Without repository proofs no `keyProof` verifies.
-#[cfg(not(feature = "labyrinth"))]
-pub fn device_key_from_key_proof(
-    _key_proof: &[u8],
-    _did: &str,
-    _device_id: &str,
-    _signed_at_ms: i64,
-    _did_document: &[u8],
-) -> Option<Vec<u8>> {
-    None
-}
-
-#[cfg(not(feature = "labyrinth"))]
-pub fn verify_self_deletion_revocation_car_at(
-    _revocation_proof: &[u8],
-    _did: &str,
-    _device_id: &str,
-    _expected_operation_id: &str,
-    _expected_signed_at: chrono::DateTime<chrono::Utc>,
-    _expected_device_key: &[u8; 32],
-    _did_document: &[u8],
-) -> Result<(), UnverifiedDeletionReason> {
-    Err(UnverifiedDeletionReason::RevocationStatusUnproven)
-}
-
-#[cfg(not(feature = "labyrinth"))]
-pub fn verify_self_deletion_revocation_proof(
-    _revocation_proof: &[u8],
-    _deleted_did: &str,
-    _write: &DeletionActorWrite,
-    _expected_device_key: &[u8; 32],
-    _did_document: &[u8],
-) -> Result<(), UnverifiedDeletionReason> {
-    Err(UnverifiedDeletionReason::RevocationStatusUnproven)
-}
-
-#[cfg(not(feature = "labyrinth"))]
-pub fn verify_self_deletion_revocation_json(
-    _did: &str,
-    _device_id: &str,
-    _expected_operation_id: &str,
-    _expected_signed_at: chrono::DateTime<chrono::Utc>,
-    _expected_device_key: &[u8; 32],
-    _record_val: &Value,
-) -> bool {
-    false
-}
-
-#[cfg(not(feature = "labyrinth"))]
-pub fn verify_foreign_self_deletion_from_cars(
-    _device_car: &[u8],
-    _revocation_car: &[u8],
-    _did: &str,
-    _device_id: &str,
-    _did_document: &[u8],
-) -> Option<AppliedAccountDeletion> {
-    None
 }
 
 /// Stored form of a deletion this device applied (`native.account_deleted:{cid}:{did}`).
@@ -736,6 +669,19 @@ pub(crate) fn suppress_local_frame(
     Ok(AppliedAccountDeletion::decode(&raw).is_none_or(|marker| {
         marker.covers(seq, issued_at_ms) || marker.self_deleted_device_post_entry(seq, device_id)
     }))
+}
+
+/// True whenever any deletion marker exists for `(cid, did)` in `labyrinth_state`.
+/// Used on unauthenticated `preview_only` wakes where `entry.seq` lacks an I13 sequencer receipt.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_account_deletion_marker(
+    tx: &crate::storage::SqlReadTx<'_>,
+    cid: &str,
+    did: &str,
+) -> Result<bool, crate::error::MLSError> {
+    Ok(tx
+        .get_labyrinth_state(&super::chat_wire::account_deletion_key(cid, did))?
+        .is_some())
 }
 
 /// Keep every distinct signed deletion. Clock skew and delayed relays mean two

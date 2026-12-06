@@ -600,6 +600,78 @@ where
         Ok(())
     }
 
+    async fn build_subscription_ticket_read_headers(
+        &self,
+        owner: &str,
+        actor_device_id: &str,
+        inventory_session_id: &str,
+        event_cursor: &str,
+    ) -> Result<Vec<(String, String)>> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+
+        let canonical_query = crate::client::chat_wire::canonical_query_string(&[
+            ("eventCursor", event_cursor),
+            ("inventorySessionId", inventory_session_id),
+        ]);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let claim = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "nsid": "blue.catbird.chat.getSubscriptionTicket",
+            "query": canonical_query,
+            "did": owner,
+            "deviceId": actor_device_id,
+            "issuedAt": now_ms,
+        }))
+        .map_err(invalid_err)?;
+        let mut transcript = Vec::with_capacity(18 + claim.len());
+        transcript.extend_from_slice(b"CATBIRD-CHAT-READ\0");
+        transcript.extend_from_slice(&claim);
+
+        let identity_bytes = format!("{owner}#{actor_device_id}").into_bytes();
+        let sig_opt = if let Ok(pk) = self
+            .mls_context()
+            .identity_public_key(identity_bytes.clone())
+        {
+            let key_id = super::canonical_transport::derive_key_id(&pk);
+            if let Ok(Some(auth)) = self
+                .credentials()
+                .sign_clean_chat_transcript(owner, &transcript, &key_id)
+                .await
+            {
+                if auth.device_id == actor_device_id {
+                    Some(auth.signature)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sig = match sig_opt {
+            Some(s) => s,
+            None => match self
+                .mls_context()
+                .sign_with_identity_key(identity_bytes, transcript)
+            {
+                Ok(s) => s,
+                Err(_) => return Ok(Vec::new()),
+            },
+        };
+        Ok(vec![
+            (
+                crate::client::chat_wire::CHAT_READ_HEADER.to_string(),
+                URL_SAFE_NO_PAD.encode(&claim),
+            ),
+            (
+                crate::client::chat_wire::CHAT_READ_SIG_HEADER.to_string(),
+                URL_SAFE_NO_PAD.encode(&sig),
+            ),
+        ])
+    }
+
     async fn fetch_scoped_inventory(
         &self,
         owner: &str,
@@ -828,14 +900,26 @@ where
         }))
         .map_err(invalid_err)?;
 
+        let ticket_read_headers = self
+            .build_subscription_ticket_read_headers(
+                &owner,
+                actor_device_id,
+                inventory_session_id,
+                event_cursor,
+            )
+            .await?;
+
         let response = self
             .api_client()
-            .submit_prepared_request(PreparedRequest {
-                operation: CanonicalOperation::GetSubscriptionTicket,
-                method: "POST".into(),
-                path: "/xrpc/blue.catbird.chat.getSubscriptionTicket".into(),
-                body: Some(body),
-            })
+            .submit_prepared_request_with_headers(
+                PreparedRequest {
+                    operation: CanonicalOperation::GetSubscriptionTicket,
+                    method: "POST".into(),
+                    path: "/xrpc/blue.catbird.chat.getSubscriptionTicket".into(),
+                    body: Some(body),
+                },
+                ticket_read_headers,
+            )
             .await?;
 
         self.verify_actor_identity(&owner, actor_device_id, generation)

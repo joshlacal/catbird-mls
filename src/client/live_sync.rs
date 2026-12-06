@@ -946,11 +946,30 @@ impl CatbirdMlsClient {
             ));
         }
         let requested = self.db.read_tx(|tx| {
-            Ok(tx
+            if tx
+                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("group"))
+            {
+                return Ok(false);
+            }
+            let matches: Vec<_> = tx
                 .list_requests(None)?
-                .iter()
+                .into_iter()
                 .filter(|r| r.conversation_id == cid)
-                .all(|r| {
+                .collect();
+            let Some(first) = matches.first() else {
+                return Ok(false);
+            };
+            let consent_allowed = matches!(
+                first.consent.as_str(),
+                "pending"
+                    | "incomingPending"
+                    | "outgoingPending"
+                    | "accepted"
+                    | C33_OPENING_UNAVAILABLE
+            );
+            Ok(consent_allowed
+                && matches.iter().all(|r| {
                     body["actorDid"].as_str() == Some(r.recipient_did.as_str())
                         && body["requestId"].as_str() == Some(r.request_id.as_str())
                 }))
@@ -1501,6 +1520,12 @@ impl CatbirdMlsClient {
                 let mut prefetched =
                     self.prefetch_entry_pages(&canonical_dev_id, &signer, &eligible);
                 for convo in batch {
+                    if failures
+                        .iter()
+                        .any(|failure| failure.conversation_id == convo.conversation_id)
+                    {
+                        continue;
+                    }
                     if idle.contains(convo.conversation_id.as_str()) {
                         // Only the local self-update policy can still have work here.
                         if let Err(error) = self.maybe_auto_self_update(&convo.conversation_id) {
@@ -1649,6 +1674,20 @@ impl CatbirdMlsClient {
             }
         }
         if welcome_pending {
+            return Ok(applied);
+        }
+        // A device retired by removal (whose verified roster no longer lists this account as
+        // active) does not owe own-leaf recovery; it waits for a re-invitation and verified
+        // acceptance/Welcome rather than acting on an unverified `getConversationState` view.
+        let locally_inactive_participant = self.db.read_tx(|tx| {
+            Ok(stored_roster(tx, cid)?.is_some_and(|roster| {
+                roster
+                    .get(&self.normalized_did)
+                    .and_then(|entry| entry["status"].as_str())
+                    != Some("active")
+            }))
+        })?;
+        if locally_inactive_participant {
             return Ok(applied);
         }
         let state = match self.query_signed_chat_ds(

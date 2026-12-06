@@ -1721,7 +1721,15 @@ pub(crate) mod native_client {
                         let mut entries = Vec::new();
                         let mut sender_dids = std::collections::BTreeSet::new();
                         if let Some(arr) = entries_val.get("entries").and_then(|v| v.as_array()) {
+                            const MAX_PUSH_PREFETCH_ENTRIES: usize = 100;
+                            const MAX_PUSH_PREFETCH_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+                            const MAX_PUSH_PREFETCH_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+                            let mut total_bytes = 0usize;
+                            let mut within_bounds = arr.len() <= MAX_PUSH_PREFETCH_ENTRIES;
                             for entry in arr {
+                                if !within_bounds {
+                                    break;
+                                }
                                 let signed_req = entry.get("signedRequest");
                                 let body =
                                     signed_req.and_then(|sr| sr.get("body")).unwrap_or(entry);
@@ -1730,6 +1738,23 @@ pub(crate) mod native_client {
                                     .or_else(|| body.pointer("/commit/bytes"))
                                     .and_then(|b| super::chat_wire::json_bytes(b).ok())
                                     .unwrap_or_default();
+                                let signed_request =
+                                    signed_req.and_then(|sr| serde_json::to_vec(sr).ok());
+                                let sequencer_receipt = entry
+                                    .get("sequencerReceipt")
+                                    .filter(|r| r.is_object())
+                                    .and_then(|r| serde_json::to_vec(r).ok());
+                                total_bytes = total_bytes
+                                    .saturating_add(mls_bytes.len())
+                                    .saturating_add(signed_request.as_ref().map_or(0, Vec::len))
+                                    .saturating_add(sequencer_receipt.as_ref().map_or(0, Vec::len));
+                                if mls_bytes.len() > MAX_PUSH_PREFETCH_ENTRY_BYTES
+                                    || total_bytes > MAX_PUSH_PREFETCH_TOTAL_BYTES
+                                {
+                                    within_bounds = false;
+                                    entries.clear();
+                                    break;
+                                }
                                 let sender_did = body
                                     .get("actorDid")
                                     .or_else(|| entry.get("senderDid"))
@@ -1762,13 +1787,24 @@ pub(crate) mod native_client {
                                         .to_string(),
                                     sender_did,
                                     mls_bytes,
-                                    signed_request: signed_req
-                                        .and_then(|sr| serde_json::to_vec(sr).ok()),
-                                    sequencer_receipt: entry
-                                        .get("sequencerReceipt")
-                                        .filter(|r| r.is_object())
-                                        .and_then(|r| serde_json::to_vec(r).ok()),
+                                    signed_request,
+                                    sequencer_receipt,
                                 });
+                            }
+                            if !within_bounds {
+                                sender_dids.clear();
+                                entries = (0..=MAX_PUSH_PREFETCH_ENTRIES)
+                                    .map(|idx| crate::push::FetchedPushEntry {
+                                        entry_id: String::new(),
+                                        seq: convo.last_seq.saturating_add(idx as i64 + 1),
+                                        epoch: convo.epoch,
+                                        entry_kind: String::new(),
+                                        sender_did: String::new(),
+                                        mls_bytes: Vec::new(),
+                                        signed_request: None,
+                                        sequencer_receipt: None,
+                                    })
+                                    .collect();
                             }
                         }
                         for did in sender_dids {

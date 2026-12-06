@@ -436,7 +436,6 @@ impl CatbirdMlsClient {
 
     /// A retired signing key cannot authenticate a newly encountered historical
     /// record by itself. Ask today's repository to attest to the same bytes.
-    #[cfg(feature = "labyrinth")]
     fn reanchor_deletion_record(
         &self,
         historical: &[u8],
@@ -452,17 +451,12 @@ impl CatbirdMlsClient {
         let current = self
             .fetch_pds_record_car(&pds, did, collection, rkey)
             .ok()?;
-        let rev = crate::labyrinth::repo_proof::verify_reanchored_record(
+        let rev = crate::repo_proof::verify_reanchored_record(
             historical, &current, did, collection, rkey, &key,
         )
         .ok()?;
-        crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(
-            &self.db,
-            did,
-            &rev,
-            self.hooks.now_ms(),
-        )
-        .ok()?;
+        crate::repo_proof::observe_pds_repo_rev_floor(&self.db, did, &rev, self.hooks.now_ms())
+            .ok()?;
         Some(current)
     }
 
@@ -484,9 +478,7 @@ impl CatbirdMlsClient {
         let verify = |car: &[u8]| {
             authority::device_key_from_key_proof(car, did, device_id, signed_at_ms, &document)
         };
-        let key = verify(&proof);
-        #[cfg(feature = "labyrinth")]
-        let key = key.or_else(|| {
+        let key = verify(&proof).or_else(|| {
             self.reanchor_deletion_record(
                 &proof,
                 &document,
@@ -655,9 +647,7 @@ impl CatbirdMlsClient {
                 &document,
             )
         };
-        let verified = verify(&rev_proof);
-        #[cfg(feature = "labyrinth")]
-        let verified = verified.or_else(|reason| {
+        let verified = verify(&rev_proof).or_else(|reason| {
             self.reanchor_deletion_record(
                 &rev_proof,
                 &document,

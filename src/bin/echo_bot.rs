@@ -631,6 +631,14 @@ impl MLSAPIClient for HttpDSClient {
         &self,
         request: catbird_mls::orchestrator::canonical_transport::PreparedRequest,
     ) -> OrcResult<catbird_mls::orchestrator::canonical_transport::GatewayResponse> {
+        self.submit_prepared_request_with_headers(request, Vec::new())
+            .await
+    }
+    async fn submit_prepared_request_with_headers(
+        &self,
+        request: catbird_mls::orchestrator::canonical_transport::PreparedRequest,
+        extra_headers: Vec<(String, String)>,
+    ) -> OrcResult<catbird_mls::orchestrator::canonical_transport::GatewayResponse> {
         let url = format!("{}{}", self.base_url, request.path);
         let mut builder = match request.method.as_str() {
             "POST" => self.client.post(&url),
@@ -640,6 +648,9 @@ impl MLSAPIClient for HttpDSClient {
             _ => self.client.post(&url),
         };
         builder = builder.bearer_auth(&self.auth_token);
+        for (k, v) in extra_headers {
+            builder = builder.header(k, v);
+        }
         if let Some(body) = request.body {
             builder = builder
                 .body(body)
@@ -970,6 +981,59 @@ fn parse_datetime(s: Option<&str>) -> Option<DateTime<Utc>> {
 // Main
 // ═══════════════════════════════════════════════════════════════════════════
 
+fn ensure_private_state_dir(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "echo-bot state_dir `{}` must not be a symlink",
+                dir.display()
+            )
+            .into());
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let refreshed = std::fs::metadata(dir)?;
+        if refreshed.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "echo-bot state_dir `{}` has group/world permissions {:o}",
+                dir.display(),
+                refreshed.permissions().mode()
+            )
+            .into());
+        }
+        // SAFETY: `geteuid()` has no preconditions and cannot fail.
+        let euid = unsafe { libc_geteuid() };
+        if refreshed.uid() != euid {
+            return Err(format!(
+                "echo-bot state_dir `{}` is not owned by current user",
+                dir.display()
+            )
+            .into());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+unsafe fn libc_geteuid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    geteuid()
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -1001,9 +1065,15 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             })
             .collect();
-        std::env::temp_dir().join(format!("echo_bot_mls_{safe_did}"))
+        let base_state = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .unwrap_or_else(std::env::temp_dir);
+        base_state
+            .join("catbird-echo-bot")
+            .join(format!("echo_bot_mls_{safe_did}"))
     });
-    std::fs::create_dir_all(&state_dir)?;
+    ensure_private_state_dir(&state_dir)?;
     let db_path = state_dir.join("echo-bot.db");
 
     info!(db_path = %db_path.display(), "MLS database location");

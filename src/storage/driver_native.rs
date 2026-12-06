@@ -450,39 +450,58 @@ fn rewrite_legacy_space_uris(conn: &mut Connection) -> Result<(), MLSError> {
         }
     }
 
-    // labyrinth_queue: the outbox envelope's top-level `space_uri` only.
-    let rows: Vec<(i64, Vec<u8>)> = {
-        let mut stmt = tx
-            .prepare("SELECT rowid, payload_bytes FROM labyrinth_queue")
-            .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
-        let mapped = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?
-    };
-    for (row_id, payload) in rows {
-        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
-            continue;
+    // labyrinth_queue: the outbox envelope's top-level `space_uri` only, paged in bounded
+    // chunks and filtered in SQLite so legacy checks never load non-legacy payloads into RAM.
+    const QUEUE_REWRITE_BATCH: usize = 100;
+    const MAX_QUEUE_REWRITE_BATCHES: usize = 1_000;
+    for _ in 0..MAX_QUEUE_REWRITE_BATCHES {
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rowid, payload_bytes FROM labyrinth_queue \
+                     WHERE json_valid(CAST(payload_bytes AS TEXT)) \
+                       AND json_extract(CAST(payload_bytes AS TEXT), '$.space_uri') LIKE 'at://%/space/%' \
+                     LIMIT ?1",
+                )
+                .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
+            let mapped = stmt
+                .query_map([QUEUE_REWRITE_BATCH as i64], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?
         };
-        let Some(new_uri) = value
-            .get("space_uri")
-            .and_then(serde_json::Value::as_str)
-            .and_then(from_legacy_space_uri)
-        else {
-            continue;
-        };
-        value["space_uri"] = serde_json::Value::String(new_uri);
-        let encoded = serde_json::to_vec(&value)
-            .map_err(|e| MLSError::Internal(format!("space uri rewrite labyrinth_queue: {e}")))?;
-        tx.execute(
-            "UPDATE labyrinth_queue SET payload_bytes = ?2 WHERE rowid = ?1",
-            rusqlite::params![row_id, encoded],
-        )
-        .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
+        if rows.is_empty() {
+            break;
+        }
+        let mut updated_any = false;
+        for (row_id, payload) in rows {
+            let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            let Some(new_uri) = value
+                .get("space_uri")
+                .and_then(serde_json::Value::as_str)
+                .and_then(from_legacy_space_uri)
+            else {
+                continue;
+            };
+            value["space_uri"] = serde_json::Value::String(new_uri);
+            let encoded = serde_json::to_vec(&value).map_err(|e| {
+                MLSError::Internal(format!("space uri rewrite labyrinth_queue: {e}"))
+            })?;
+            tx.execute(
+                "UPDATE labyrinth_queue SET payload_bytes = ?2 WHERE rowid = ?1",
+                rusqlite::params![row_id, encoded],
+            )
+            .map_err(|e| map_rusqlite_err("space uri rewrite labyrinth_queue", &e))?;
+            updated_any = true;
+        }
+        if !updated_any {
+            break;
+        }
     }
 
     // Conversation Space pins and writer revision floors: JSON bookkeeping keyed or valued by
@@ -649,7 +668,9 @@ fn open_configured_connection(
 
     enforce_local_state_format(&mut conn, existing_unified_tables)?;
     ensure_native_indexes_and_kv_codec(&mut conn)?;
-    rewrite_legacy_space_uris(&mut conn)?;
+    if mode != OpenMode::PushExtension {
+        rewrite_legacy_space_uris(&mut conn)?;
+    }
 
     let initial_dv: i64 = conn
         .query_row("PRAGMA data_version;", [], |row| row.get(0))

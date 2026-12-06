@@ -1180,11 +1180,15 @@ pub fn process_push_notification_with_hooks(
     // sequence. That is enough: a canonical application message carries its own id in its
     // authenticated data, which is where the preview's id comes from. An id the wake does
     // supply is still cross-checked against it below.
+    const MAX_PUSH_CATCHUP_ENTRIES: usize = 100;
+    const MAX_PUSH_ENTRY_MLS_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_PUSH_BUNDLE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
     let inline_preview = if !wake.fetch_required
         && fetched_entry_kind_matches(&wake.kind, crate::chat_v2::wire::APPLICATION_ENTRY_KIND)
     {
         wake.inline_ciphertext
             .as_ref()
+            .filter(|ct| ct.len() <= MAX_PUSH_ENTRY_MLS_BYTES)
             .map(|ciphertext| (supplied_message_id.unwrap_or_default(), ciphertext))
     } else {
         None
@@ -1258,6 +1262,27 @@ pub fn process_push_notification_with_hooks(
         let _ = db.prepare_for_background();
         return Ok(build_generic_fallback_preview(wake, preflight.cached_title));
     };
+    let bundle_bytes = fetch_bundle
+        .metadata_snapshot
+        .as_ref()
+        .map_or(0usize, |snap| {
+            snap.nonce.len().saturating_add(snap.ciphertext.len())
+        })
+        .saturating_add(fetch_bundle.entries.iter().fold(0usize, |acc, e| {
+            acc.saturating_add(e.mls_bytes.len())
+                .saturating_add(e.signed_request.as_ref().map_or(0, Vec::len))
+                .saturating_add(e.sequencer_receipt.as_ref().map_or(0, Vec::len))
+        }));
+    if fetch_bundle.entries.len() > MAX_PUSH_CATCHUP_ENTRIES
+        || bundle_bytes > MAX_PUSH_BUNDLE_TOTAL_BYTES
+        || fetch_bundle
+            .entries
+            .iter()
+            .any(|e| e.mls_bytes.len() > MAX_PUSH_ENTRY_MLS_BYTES)
+    {
+        let _ = db.prepare_for_background();
+        return Ok(build_generic_fallback_preview(wake, preflight.cached_title));
+    }
     // -------------------------------------------------------------------------
     // Phase 3: Atomic BEGIN IMMEDIATE write transaction (I7, I4, I13).
     // -------------------------------------------------------------------------
@@ -1558,9 +1583,20 @@ pub fn process_push_notification_with_hooks(
                         &message_id,
                         &commitment,
                     )?;
-                    if preview_only && crate::client::deletion_authority::suppress_local_frame(
-                        tx, &wake.conversation_id, &verified_sender_did, &verified_device_id, entry.seq, None,
-                    )? {
+                    if preview_only
+                        && (crate::client::deletion_authority::has_account_deletion_marker(
+                            tx,
+                            &wake.conversation_id,
+                            &verified_sender_did,
+                        )? || crate::client::deletion_authority::suppress_local_frame(
+                            tx,
+                            &wake.conversation_id,
+                            &verified_sender_did,
+                            &verified_device_id,
+                            entry.seq,
+                            None,
+                        )?)
+                    {
                         return Err(foreground_sync_required());
                     }
                     if preview_only {

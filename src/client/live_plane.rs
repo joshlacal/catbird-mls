@@ -988,6 +988,7 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
     ) -> Result<Option<Value>, MLSError> {
         const NSID: &str = "blue.catbird.chat.getConversations";
+        const MAX_INVENTORY_RETRY_AFTER_MS: i64 = 15 * 60 * 1_000;
         let _read = self
             .inventory_read_lock
             .lock()
@@ -1003,20 +1004,25 @@ impl CatbirdMlsClient {
                 .map(|value| value.parse::<i64>().map_err(|_| MLSError::StorageError))
                 .transpose()
         };
-        if self
-            .db
-            .read_tx(stored_deadline)?
-            .is_some_and(|at| self.hooks.now_ms() < at)
-        {
-            return Ok(None);
+        let now = self.hooks.now_ms();
+        let max_deadline = now.saturating_add(MAX_INVENTORY_RETRY_AFTER_MS);
+        if let Some(at) = self.db.read_tx(stored_deadline)? {
+            let clamped = at.min(max_deadline);
+            if clamped < at {
+                self.db
+                    .write_tx(|tx| tx.put_account_meta(&key, &clamped.to_string(), now))?;
+            }
+            if now < clamped {
+                return Ok(None);
+            }
         }
         let (url, resp) = self.signed_chat_query_response(NSID, params, device_id, signer)?;
         if resp.status == 429
             && serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body)
                 .is_ok_and(|failure| failure.error == "RateLimited")
         {
-            // Inventory snapshots can live for fifteen minutes. The shorter preparation-lease
-            // retry bound for signed mutations does not apply to this read.
+            // Inventory snapshots can live for fifteen minutes. Clamp Retry-After to 15m so a
+            // misbehaving server cannot wedge inventory reads until i64::MAX.
             let now = self.hooks.now_ms();
             let deadline = resp
                 .header("retry-after")
@@ -1024,13 +1030,20 @@ impl CatbirdMlsClient {
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|v| v.parse::<i64>().ok())
                 .filter(|seconds| *seconds > 0)
-                .and_then(|seconds| seconds.checked_mul(1_000))
+                .map(|seconds| {
+                    seconds
+                        .saturating_mul(1_000)
+                        .min(MAX_INVENTORY_RETRY_AFTER_MS)
+                })
                 .and_then(|ms| now.checked_add(ms));
             if let Some(deadline) = deadline {
                 self.db.write_tx(|tx| {
                     // Another process using the same account database may have received a longer
-                    // deferral. Only extend it; an expired value never blocks a new read.
-                    if stored_deadline(tx)?.is_none_or(|previous| previous < deadline) {
+                    // deferral. Only extend it up to the 15-minute ceiling; an expired value never
+                    // blocks a new read.
+                    let prev_clamped = stored_deadline(tx)?
+                        .map(|p| p.min(now.saturating_add(MAX_INVENTORY_RETRY_AFTER_MS)));
+                    if prev_clamped.is_none_or(|previous| previous < deadline) {
                         tx.put_account_meta(&key, &deadline.to_string(), now)?;
                     }
                     Ok(())
@@ -1091,10 +1104,11 @@ impl CatbirdMlsClient {
         kid_hint: &str,
     ) -> Result<Option<Vec<u8>>, MLSError> {
         super::did_resolution::validate_did_target(sequencer_did)?;
-        if let Some(cached_doc) = super::did_resolution::fresh_cached_did_document(
+        if let Some(cached_doc) = super::did_resolution::fresh_cached_did_document_within(
             &self.db,
             sequencer_did,
             self.hooks.now_ms(),
+            super::did_resolution::ONLINE_SEQUENCER_DID_CACHE_TTL_MS,
         )? {
             if let Ok(key) =
                 chat_wire::decode_p256_sec1_from_did_doc(&cached_doc, sequencer_did, kid_hint)
@@ -5947,11 +5961,16 @@ impl CatbirdMlsClient {
         let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
         let canonical_dev_id = self.live_device_id()?;
         let now_ms = self.hooks.now_ms();
-        self.db
-            .read_tx(|tx| tx.get_conversation(conversation_id))?
-            .ok_or_else(|| MLSError::GroupNotFound {
-                message: format!("conversation {conversation_id} not found"),
-            })?;
+        let stored_roster = self.db.read_tx(|tx| {
+            tx.get_conversation(conversation_id)?
+                .ok_or_else(|| MLSError::GroupNotFound {
+                    message: format!("conversation {conversation_id} not found"),
+                })?;
+            super::live_sync::stored_roster(tx, conversation_id)
+        })?;
+        if let Some(ref roster) = stored_roster {
+            chat_wire::require_active_admin(Some(roster), &self.normalized_did, conversation_id)?;
+        }
 
         // Step 1 removes every target leaf; its journal carries the durable removal intent.
         let removal = GenericCommitOp::RemoveLeaves { target_did };
