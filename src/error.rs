@@ -551,12 +551,14 @@ mod decrypt_class_tests {
             state: PendingGroupCreationState::NeedsUserAction,
             retry_at_ms: Some(13),
             last_error_code: Some("error".into()),
+            last_server_refusal: Some("500 InternalServerError".into()),
         };
         let mut expected_status = Vec::new();
         append_lowered(&mut expected_status, status.conversation_id.clone());
         append_lowered(&mut expected_status, status.state.clone());
         append_lowered(&mut expected_status, status.retry_at_ms);
         append_lowered(&mut expected_status, status.last_error_code.clone());
+        append_lowered(&mut expected_status, status.last_server_refusal.clone());
         assert_eq!(lower_bytes(status), expected_status);
     }
 

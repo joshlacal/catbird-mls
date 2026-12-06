@@ -36,6 +36,7 @@ fn sample_pending_group_creation(
         retry_at_ms,
         retry_count,
         retry_code: retry_code.map(str::to_owned),
+        last_server_refusal: None,
     }
 }
 

@@ -425,6 +425,11 @@ pub struct PendingGroupCreationStatus {
     pub state: PendingGroupCreationState,
     pub retry_at_ms: Option<i64>,
     pub last_error_code: Option<String>,
+    /// What the delivery service last answered a replayed attempt (HTTP status and error code,
+    /// or `transport` when no answer arrived), so a stuck creation can say what refused it.
+    #[serde(default)]
+    #[cfg_attr(not(target_arch = "wasm32"), uniffi(default = None))]
+    pub last_server_refusal: Option<String>,
 }
 
 /// The DID a sequencer DID URL names: everything before its `#fragment`. Sequencer receipts,
@@ -470,6 +475,10 @@ pub struct PendingGroupCreation {
     /// Typed server refusal reported while a retained request is deferred.
     #[serde(default)]
     pub retry_code: Option<String>,
+    /// The delivery service's last answer to a replayed attempt (see
+    /// [`PendingGroupCreationStatus::last_server_refusal`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_server_refusal: Option<String>,
 }
 
 impl PendingGroupCreation {
@@ -483,6 +492,7 @@ impl PendingGroupCreation {
             state: PendingGroupCreationState::PendingRetry,
             retry_at_ms,
             last_error_code: self.retry_code.clone(),
+            last_server_refusal: self.last_server_refusal.clone(),
         }
     }
 

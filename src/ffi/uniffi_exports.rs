@@ -574,6 +574,12 @@ impl CatbirdMlsClient {
         self.list_devices()
     }
 
+    /// This device's unused key-package count, read with a signed own-device inventory request.
+    #[uniffi::method(name = "available_key_package_count")]
+    pub fn ffi_available_key_package_count(&self) -> Result<u64, MLSError> {
+        self.available_key_package_count()
+    }
+
     #[uniffi::method(name = "revoke_device")]
     pub fn ffi_revoke_device(
         &self,
