@@ -212,6 +212,10 @@ fn pending_group_creation_status_deferral_expiry_and_refusal_classifiers() {
         401,
         Some("DeviceRevoked")
     ));
+    assert!(group_creation_refusal_is_permanent(
+        401,
+        Some("DeviceNotRegistered")
+    ));
     assert!(!group_creation_refusal_is_permanent(
         401,
         Some("ExpiredToken")

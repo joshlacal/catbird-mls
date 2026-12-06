@@ -1360,6 +1360,7 @@ impl CatbirdMlsClient {
         ) {
             Ok(result) => result,
             Err(error) => {
+                self.mark_device_unregistered_if_applicable(&error);
                 failures.push(ConversationSyncFailure {
                     conversation_id: "<conversation-inventory>".into(),
                     error: Box::new(error),

@@ -575,6 +575,7 @@ pub fn group_creation_refusal_is_permanent(status: u16, code: Option<&str>) -> b
             code,
             Some(
                 "NotAuthorized"
+                    | "DeviceNotRegistered"
                     | "DeviceRevoked"
                     | "DeviceBindingMismatch"
                     | "InvalidRequest"
