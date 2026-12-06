@@ -614,7 +614,7 @@ where
             ("eventCursor", event_cursor),
             ("inventorySessionId", inventory_session_id),
         ]);
-        let now_ms = crate::sim_hooks::current_utc().timestamp_millis();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let claim = serde_json::to_vec(&serde_json::json!({
             "v": 1,
             "nsid": "blue.catbird.chat.getSubscriptionTicket",
@@ -628,7 +628,11 @@ where
         transcript.extend_from_slice(b"CATBIRD-CHAT-READ\0");
         transcript.extend_from_slice(&claim);
 
-        let sig_opt = if let Ok(Some(pk)) = self.credentials().get_signing_public_key(owner).await {
+        let identity_bytes = format!("{owner}#{actor_device_id}").into_bytes();
+        let sig_opt = if let Ok(pk) = self
+            .mls_context()
+            .identity_public_key(identity_bytes.clone())
+        {
             let key_id = super::canonical_transport::derive_key_id(&pk);
             if let Ok(Some(auth)) = self
                 .credentials()
@@ -648,10 +652,10 @@ where
         };
         let sig = match sig_opt {
             Some(s) => s,
-            None => match self.mls_context().sign_with_identity_key(
-                format!("{owner}#{actor_device_id}").into_bytes(),
-                transcript,
-            ) {
+            None => match self
+                .mls_context()
+                .sign_with_identity_key(identity_bytes, transcript)
+            {
                 Ok(s) => s,
                 Err(_) => return Ok(Vec::new()),
             },
