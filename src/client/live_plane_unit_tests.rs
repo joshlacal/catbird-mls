@@ -4435,3 +4435,339 @@ fn group_creation_refusal_summary_keeps_only_short_ascii_codes() {
         "500"
     );
 }
+
+#[test]
+fn device_not_registered_auth_classification_self_heal_and_group_creation_handling() {
+    // 1. Auth error classification surfaces DeviceNotRegistered and DeviceRevoked without
+    // treating them as device-key mismatches.
+    for code in ["DeviceNotRegistered", "DeviceRevoked"] {
+        let err = MLSError::InvalidState(code.into());
+        assert!(
+            is_chat_ds_auth_error(&err),
+            "{code} must be treated as a DS auth error so list_devices surfaces it"
+        );
+        assert!(
+            !is_device_key_rejection(&err),
+            "{code} is not proof of a signing-key mismatch"
+        );
+    }
+
+    let (transport, state) = PlaneMockTransport::new();
+    let (dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    // 2. Mark local enrollment complete (simulating a previously enrolled device whose server
+    // row disappeared after a DB wipe).
+    let key_id = derive_key_id(signer.public());
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta("auth_generation", "1", 1)?;
+            tx.put_account_meta("enrolled_device_id", DEV_A1, 1)?;
+            tx.put_account_meta("enrolled_signer_key_id", &key_id, 1)?;
+            tx.put_account_meta("scoped_identity", &format!("{ALICE_DID}#{DEV_A1}"), 1)
+        })
+        .unwrap();
+
+    // sync() hitting 401 DeviceNotRegistered on getConversations must mark enrollment_status = "unregistered".
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversations".to_string(),
+            Box::new(|_| http_json(401, &json!({ "error": "DeviceNotRegistered" }))),
+        ));
+    }
+    let sync_err = client
+        .sync()
+        .expect_err("sync must report DeviceNotRegistered");
+    assert!(
+        sync_err.to_string().contains("DeviceNotRegistered"),
+        "{sync_err:?}"
+    );
+    let status_after_sync = client
+        .db
+        .read_tx(|tx| tx.get_account_meta("enrollment_status"))
+        .unwrap();
+    assert_eq!(status_after_sync.as_deref(), Some("unregistered"));
+
+    // 3. With enrollment_status == "unregistered", enroll_device_live must NOT early-return:
+    // it must re-enroll this exact (device_id, pub_key) with mls-ds and clear enrollment_status.
+    let enroll_calls = Arc::new(Mutex::new(0usize));
+    let enroll_calls_hook = Arc::clone(&enroll_calls);
+    let signer_pub = signer.public().to_vec();
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "collection=blue.catbird.chat.deviceRevocation".to_string(),
+            Box::new(|_| http_json(400, &json!({ "error": "RecordNotFound" }))),
+        ));
+        let signer_pub_enroll = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.enrollDevice".to_string(),
+            Box::new(move |_| {
+                *enroll_calls_hook.lock().unwrap() += 1;
+                http_json(
+                    200,
+                    &json!({
+                        "device": {
+                            "deviceId": DEV_A1,
+                            "keyId": derive_key_id(&signer_pub_enroll),
+                            "signaturePublicKey": { "$bytes": STANDARD.encode(&signer_pub_enroll) },
+                            "authGeneration": 1,
+                            "status": "active",
+                        }
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".to_string(),
+            Box::new(|_| http_json(200, &json!({ "uri": "at://ok", "cid": "bafyok" }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.publishDirectRequestKeys".to_string(),
+            Box::new(|_| http_json(200, &json!({ "ok": true }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.replenishKeyPackages".to_string(),
+            Box::new(|_| http_json(200, &json!({ "acceptedCount": 4 }))),
+        ));
+    }
+    client.enroll_device_live(DEV_A1, &signer_pub).unwrap();
+    assert_eq!(
+        *enroll_calls.lock().unwrap(),
+        1,
+        "must actually call enrollDevice when unregistered"
+    );
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta("enrollment_status"))
+            .unwrap(),
+        None,
+        "successful active re-enrollment must clear unregistered status"
+    );
+    // Subsequent call is a clean local no-op again.
+    client.enroll_device_live(DEV_A1, &signer_pub).unwrap();
+    assert_eq!(*enroll_calls.lock().unwrap(), 1);
+
+    // 4. Safety guard: if this device has a local verified revocation marker, re-enrollment must
+    // refuse with DeviceRevoked instead of calling enrollDevice.
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta("enrollment_status", "unregistered", 2)?;
+            tx.put_account_meta(
+                &crate::client::deletion_authority::verified_device_revocation_key(
+                    ALICE_DID, DEV_A1,
+                ),
+                "2026-12-01T00:00:00Z",
+                2,
+            )
+        })
+        .unwrap();
+    let rev_err = client
+        .enroll_device_live(DEV_A1, &signer_pub)
+        .expect_err("revoked device must not re-enroll");
+    assert!(
+        matches!(rev_err, MLSError::InvalidState(ref c) if c == "DeviceRevoked"),
+        "{rev_err:?}"
+    );
+    assert_eq!(*enroll_calls.lock().unwrap(), 1);
+    client
+        .db
+        .write_tx(|tx| {
+            tx.delete_account_meta(
+                &crate::client::deletion_authority::verified_device_revocation_key(
+                    ALICE_DID, DEV_A1,
+                ),
+            )?;
+            tx.delete_account_meta("enrollment_status")
+        })
+        .unwrap();
+
+    // 5. Fresh create_group when both createConversation and getConversationState return
+    // 401 DeviceNotRegistered must NOT leave a zombie journal or return CreationStateUnverified;
+    // it must surface DeviceNotRegistered directly and mark enrollment_status = "unregistered".
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.createConversation".to_string(),
+            Box::new(|_| http_json(401, &json!({ "error": "DeviceNotRegistered" }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(|_| http_json(401, &json!({ "error": "DeviceNotRegistered" }))),
+        ));
+    }
+    let fresh_cid = "33333333-3333-4333-8333-333333333333";
+    let create_err = client
+        .create_group(
+            fresh_cid,
+            SEQUENCER_DID,
+            vec![BOB_DID.into()],
+            Some("Test".into()),
+            None,
+        )
+        .expect_err("unregistered device cannot create group");
+    assert!(
+        matches!(create_err, MLSError::InvalidState(ref c) if c == "DeviceNotRegistered"),
+        "expected direct DeviceNotRegistered, got {create_err:?}"
+    );
+    assert!(
+        client
+            .pending_group_creation_status(fresh_cid)
+            .unwrap()
+            .is_none(),
+        "synchronous DeviceNotRegistered on fresh creation must not leave a stuck pending journal"
+    );
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta("enrollment_status"))
+            .unwrap()
+            .as_deref(),
+        Some("unregistered")
+    );
+
+    // 6. Fresh create_group when both createConversation and getConversationState return
+    // 403 DevicePendingApproval must surface PendingDeviceAccess cleanly with no stuck journal.
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.createConversation".to_string(),
+            Box::new(|_| http_json(403, &json!({ "error": "DevicePendingApproval" }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(|_| http_json(403, &json!({ "error": "DevicePendingApproval" }))),
+        ));
+    }
+    let pending_dev_cid = "44444444-4444-4444-8444-444444444444";
+    let pending_dev_err = client
+        .create_group(
+            pending_dev_cid,
+            SEQUENCER_DID,
+            vec![BOB_DID.into()],
+            Some("Test".into()),
+            None,
+        )
+        .expect_err("pending-approval device cannot create group");
+    assert!(
+        matches!(pending_dev_err, MLSError::PendingDeviceAccess { .. }),
+        "expected PendingDeviceAccess, got {pending_dev_err:?}"
+    );
+    assert!(client
+        .pending_group_creation_status(pending_dev_cid)
+        .unwrap()
+        .is_none());
+
+    // 7. An already-expired journal hitting 401 DeviceNotRegistered on createConversation +
+    // 400 ConversationNotFound on getConversationState (e.g. unregistered invitee) must be
+    // permanently rejected with DeviceNotRegistered instead of retrying forever.
+    let op_id_peer = "77777777-7777-4777-8777-777777777771";
+    let (expired_peer, _) = build_journaled_group_creation(
+        &client,
+        &signer,
+        CONVO_ID,
+        op_id_peer,
+        "2026-01-01T00:00:00.000Z",
+    );
+    let raw_peer = serde_json::to_string(&expired_peer).unwrap();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(
+                GROUP_CREATION_OP,
+                &expired_peer.journal_id,
+                &raw_peer,
+                expired_peer.created_at_ms,
+            )
+        })
+        .unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.createConversation".to_string(),
+            Box::new(|_| http_json(401, &json!({ "error": "DeviceNotRegistered" }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(|_| http_json(400, &json!({ "error": "ConversationNotFound" }))),
+        ));
+    }
+    let peer_err = client
+        .retry_pending_group_creation(CONVO_ID)
+        .expect_err("expired DeviceNotRegistered with Absent must reject");
+    assert!(
+        matches!(peer_err, MLSError::GroupCreationRejected { ref code, .. } if code == "DeviceNotRegistered"),
+        "expected GroupCreationRejected(DeviceNotRegistered), got {peer_err:?}"
+    );
+    assert!(client
+        .pending_group_creation_status(CONVO_ID)
+        .unwrap()
+        .is_none());
+
+    // 8. An already-expired journal whose getConversationState fails with DeviceNotRegistered
+    // must preserve the DeviceNotRegistered code on retry AND allow cancellation cleanly.
+    let op_id_stuck = "77777777-7777-4777-8777-777777777772";
+    let (mut expired_stuck, _) = build_journaled_group_creation(
+        &client,
+        &signer,
+        CONVO_ID_2,
+        op_id_stuck,
+        "2026-01-01T00:00:00.000Z",
+    );
+    expired_stuck.retry_count = 1;
+    let raw_stuck = serde_json::to_string(&expired_stuck).unwrap();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(
+                GROUP_CREATION_OP,
+                &expired_stuck.journal_id,
+                &raw_stuck,
+                expired_stuck.created_at_ms,
+            )
+        })
+        .unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.createConversation".to_string(),
+            Box::new(|_| http_json(401, &json!({ "error": "DeviceNotRegistered" }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(|_| http_json(401, &json!({ "error": "DeviceNotRegistered" }))),
+        ));
+    }
+    let stuck_retry = client
+        .retry_pending_group_creation(CONVO_ID_2)
+        .expect_err("retried journal still reports error");
+    assert!(
+        matches!(stuck_retry, MLSError::GroupCreationPending { ref last_error_code, .. } if last_error_code == "DeviceNotRegistered"),
+        "expected DeviceNotRegistered rather than CreationStateUnverified, got {stuck_retry:?}"
+    );
+    assert!(
+        client.cancel_pending_group_creation(CONVO_ID_2).unwrap(),
+        "expired journal whose device is unregistered must allow cancellation"
+    );
+    assert!(client
+        .pending_group_creation_status(CONVO_ID_2)
+        .unwrap()
+        .is_none());
+
+    drop((dir, dir_b));
+}

@@ -6672,7 +6672,10 @@ impl CatbirdMlsClient {
             &signer,
         ) {
             Ok(response) => Some(response),
-            Err(error) if super::live_plane::is_chat_ds_auth_error(&error) => return Err(error),
+            Err(error) if super::live_plane::is_chat_ds_auth_error(&error) => {
+                self.mark_device_unregistered_if_applicable(&error);
+                return Err(error);
+            }
             Err(error) => {
                 tracing::warn!(%error, "home DS device inventory unavailable; showing verified PDS records");
                 None

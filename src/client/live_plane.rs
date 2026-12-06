@@ -471,9 +471,26 @@ pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
                 | "AuthRequired"
                 | "InvalidSignature"
                 | "DeviceKeyMismatch"
+                | "DeviceNotRegistered"
+                | "DeviceRevoked"
         ),
         MLSError::Internal(msg) => msg.contains("HTTP 401"),
         _ => false,
+    }
+}
+
+/// Terminal caller-device auth refusal codes returned by `mls-ds` when this device itself is
+/// unregistered, revoked, or awaiting approval.
+fn device_auth_refusal_code(error: &MLSError) -> Option<&'static str> {
+    match error {
+        MLSError::PendingDeviceAccess { .. } => Some("DevicePendingApproval"),
+        MLSError::InvalidState(code) => match code.as_str() {
+            "DeviceNotRegistered" => Some("DeviceNotRegistered"),
+            "DeviceRevoked" => Some("DeviceRevoked"),
+            "DevicePendingApproval" => Some("DevicePendingApproval"),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1750,6 +1767,7 @@ impl CatbirdMlsClient {
             ))
         })?;
         let was_pending_approval = completion.5.as_deref() == Some("pending_approval");
+        let was_unregistered = completion.5.as_deref() == Some("unregistered");
         if let (
             Some(auth_generation),
             bound_device,
@@ -1773,7 +1791,10 @@ impl CatbirdMlsClient {
                 ));
             }
             if bound_key.as_deref() == Some(key_id.as_str())
-                && enrollment_status.as_deref() != Some("pending_approval")
+                && !matches!(
+                    enrollment_status.as_deref(),
+                    Some("pending_approval" | "unregistered")
+                )
             {
                 return Ok(());
             }
@@ -1812,6 +1833,9 @@ impl CatbirdMlsClient {
                 })?;
                 return Ok(());
             }
+        }
+        if was_unregistered {
+            self.require_device_not_revoked_before_reenrollment(canonical_device_id, pub_key)?;
         }
         // 1. Build 2 X-Wing KeyPackages in `write_tx` (`MlsMessageOut` framing, sorted by hash_ref).
         let now_secs = self.hooks.now_secs();
@@ -2014,13 +2038,93 @@ impl CatbirdMlsClient {
             tx.put_account_meta("enrolled_device_id", canonical_device_id, now_ms)?;
             if is_pending_approval {
                 tx.put_account_meta("enrollment_status", "pending_approval", now_ms)?;
-            } else if was_pending_approval {
+            } else if was_pending_approval || was_unregistered {
                 tx.delete_account_meta("enrollment_status")?;
             }
             tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)
         })?;
         if !is_pending_approval {
             self.replenish_key_packages(4)?;
+        }
+        Ok(())
+    }
+
+    /// Record that `mls-ds` explicitly reported `DeviceNotRegistered` for this locally enrolled
+    /// device so the next `enroll_device` call re-registers it instead of taking the local no-op.
+    pub(super) fn mark_device_unregistered_if_applicable(&self, error: &MLSError) {
+        if !matches!(error, MLSError::InvalidState(code) if code == "DeviceNotRegistered") {
+            return;
+        }
+        let now_ms = self.hooks.now_ms();
+        let _ = self.db.write_tx(|tx| {
+            let has_local_enrollment = tx.get_account_meta("enrolled_device_id")?.is_some()
+                || tx.get_account_meta("auth_generation")?.is_some();
+            if has_local_enrollment {
+                tx.put_account_meta("enrollment_status", "unregistered", now_ms)?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Guard automatic re-enrollment of a device that `mls-ds` reported `DeviceNotRegistered`:
+    /// never resurrect a device that was legitimately revoked locally or on the account's PDS.
+    fn require_device_not_revoked_before_reenrollment(
+        &self,
+        canonical_device_id: &str,
+        pub_key: &[u8],
+    ) -> Result<(), MLSError> {
+        let revoked_key = super::deletion_authority::verified_device_revocation_key(
+            &self.normalized_did,
+            canonical_device_id,
+        );
+        if self
+            .db
+            .read_tx(|tx| tx.get_account_meta(&revoked_key))?
+            .is_some()
+        {
+            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+        }
+        let get_url = format!(
+            "{}/xrpc/com.atproto.repo.getRecord?repo={}&collection={}&rkey={}",
+            self.pds_base(),
+            chat_wire::urlencode_form_component(&self.normalized_did),
+            chat_wire::urlencode_form_component("blue.catbird.chat.deviceRevocation"),
+            chat_wire::urlencode_form_component(canonical_device_id),
+        );
+        if let Ok(resp) = self.transport.execute_http(PlatformHttpRequest {
+            method: "GET".to_string(),
+            url: get_url,
+            headers: Vec::new(),
+            body: None,
+        }) {
+            if resp.status == 200 {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) {
+                    if let Some(record_val) = parsed.get("value") {
+                        let mut own_only = BTreeMap::new();
+                        own_only.insert(canonical_device_id.to_owned(), pub_key.to_vec());
+                        if chat_wire::verify_pds_device_revocation_record(
+                            &self.normalized_did,
+                            canonical_device_id,
+                            record_val,
+                            &own_only,
+                        )
+                        .is_ok()
+                        {
+                            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+                        }
+                        if self
+                            .fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)
+                            .is_ok()
+                            && self
+                                .db
+                                .read_tx(|tx| tx.get_account_meta(&revoked_key))?
+                                .is_some()
+                        {
+                            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3934,7 +4038,9 @@ impl CatbirdMlsClient {
             if response.status == 400 && code.as_deref() == Some("ConversationNotFound") {
                 return Ok(GroupCreationPresence::Absent);
             }
-            return Err(chat_response_error(format_args!("GET {url}"), &response));
+            let error = chat_response_error(format_args!("GET {url}"), &response);
+            self.mark_device_unregistered_if_applicable(&error);
+            return Err(error);
         }
         if response.body.iter().all(|byte| byte.is_ascii_whitespace()) {
             return Err(MLSError::Internal(
@@ -4418,6 +4524,7 @@ impl CatbirdMlsClient {
         let mut latest_permanent = false;
         let mut saw_exists_evidence = false;
         let mut saw_unverifiable_success = false;
+        let mut saw_transport_error = false;
         for (index, attempt) in attempts.iter().enumerate() {
             let response = match self.post_json_raw(&url, pending.attempts[index].request.clone()) {
                 Ok(response) => response,
@@ -4425,6 +4532,7 @@ impl CatbirdMlsClient {
                     latest_code = "GroupCreationTransportUnavailable".into();
                     latest_retry_after = None;
                     latest_permanent = false;
+                    saw_transport_error = true;
                     pending.last_server_refusal = Some("transport".into());
                     continue;
                 }
@@ -4524,17 +4632,42 @@ impl CatbirdMlsClient {
         let presence = match self.pending_group_creation_presence(&pending, &attempts[0].body) {
             Ok(presence) => presence,
             Err(error) => {
+                let presence_device_code = device_auth_refusal_code(&error);
+                if pending.retry_count == 0
+                    && attempts.len() == 1
+                    && !saw_transport_error
+                    && presence_device_code.is_some()
+                    && presence_device_code == Some(latest_code.as_str())
+                {
+                    self.delete_pending_group_creation(&journal_id, &payload)?;
+                    return Err(error);
+                }
+                if matches!(mode, GroupCreationResolutionMode::Cancel)
+                    && matches!(
+                        presence_device_code,
+                        Some("DeviceNotRegistered" | "DeviceRevoked")
+                    )
+                    && chat_wire::group_creation_attempts_expired_at(&pending, self.hooks.now_ms())?
+                {
+                    self.delete_pending_group_creation(&journal_id, &payload)?;
+                    return Ok(GroupCreationResolution::Cancelled);
+                }
+                let retry_code = presence_device_code
+                    .unwrap_or("CreationStateUnverified")
+                    .to_string();
                 self.defer_pending_group_creation_retry(
                     &journal_id,
                     &payload,
                     &mut pending,
-                    "CreationStateUnverified".into(),
+                    retry_code,
                     latest_retry_after.as_deref(),
                 )?;
                 if matches!(mode, GroupCreationResolutionMode::Cancel) {
                     return Err(MLSError::GroupCreationCancellationUnproven {
                         conversation_id: conversation_id.to_string(),
-                        reason: error.to_string(),
+                        reason: presence_device_code
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| error.to_string()),
                     });
                 }
                 return Err(Self::pending_group_creation_error(&pending));
