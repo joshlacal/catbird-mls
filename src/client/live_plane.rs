@@ -565,6 +565,16 @@ pub(super) fn enqueue_labyrinth_archive(
     tx: &crate::storage::SqlTx<'_>,
     payload: &QueuedLabyrinthArchivePayload,
 ) -> Result<(), MLSError> {
+    #[cfg(feature = "labyrinth")]
+    if tx
+        .get_labyrinth_state(super::native_client::MISSING_ATPROTO_KEM_STATE)?
+        .is_some()
+    {
+        // Keep conversation archive-policy flips consistent while refusing to accumulate
+        // hopeless queue rows on accounts whose DID document lacks `#atproto_kem`.
+        super::archive_policy::observe_frame(tx, payload)?;
+        return Ok(());
+    }
     super::archive_policy::enqueue(tx, payload).map(drop)
 }
 

@@ -129,6 +129,12 @@ struct MockDsState {
     last_get_entries_deletions_after: Option<String>,
     account_deletions: Vec<Value>,
     last_state_deletions_after: Option<String>,
+    inventory_session_seq: u64,
+    get_conversations_calls: usize,
+    get_leaf_recovery_inbox_calls: usize,
+    get_subscription_ticket_calls: usize,
+    create_space_calls: usize,
+    completed_recovery_sessions: std::collections::BTreeSet<String>,
 }
 
 struct SharedMockDs {
@@ -138,6 +144,8 @@ struct SharedMockDs {
     space_cred_calls: AtomicUsize,
     omit_inline_state: AtomicBool,
     reject_piggybacked_ack: AtomicBool,
+    strip_atproto_kem_for_did: Mutex<Option<String>>,
+    expire_next_ticket_once: AtomicBool,
 }
 
 impl SharedMockDs {
@@ -173,6 +181,12 @@ impl SharedMockDs {
                 last_get_entries_deletions_after: None,
                 account_deletions: Vec::new(),
                 last_state_deletions_after: None,
+                inventory_session_seq: 1,
+                get_conversations_calls: 0,
+                get_leaf_recovery_inbox_calls: 0,
+                get_subscription_ticket_calls: 0,
+                create_space_calls: 0,
+                completed_recovery_sessions: std::collections::BTreeSet::new(),
             }),
             archive_auth: NativeArchiveAuthFixture::new(
                 ALICE_DID,
@@ -182,6 +196,8 @@ impl SharedMockDs {
             space_cred_calls: AtomicUsize::new(0),
             omit_inline_state: AtomicBool::new(false),
             reject_piggybacked_ack: AtomicBool::new(false),
+            strip_atproto_kem_for_did: Mutex::new(None),
+            expire_next_ticket_once: AtomicBool::new(false),
         })
     }
 
@@ -706,6 +722,8 @@ impl SharedMockDs {
         }
 
         if url.contains("/xrpc/blue.catbird.chat.getConversations") {
+            g.get_conversations_calls += 1;
+            let sid = format!("wp-test-session-{}", g.inventory_session_seq);
             let list: Vec<Value> = g
                 .conversations
                 .values()
@@ -718,9 +736,63 @@ impl SharedMockDs {
                 .collect();
             return ok_json(json!({
                 "conversations": list,
-                "inventorySessionId": "wp-test-session",
+                "inventorySessionId": sid,
+                "snapshotEventCursor": sid,
+                "snapshotExpiresAt": "2099-01-01T00:00:00.000Z",
                 "hasMore": false,
                 "nextPageCursor": null,
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.getSubscriptionTicket") {
+            g.get_subscription_ticket_calls += 1;
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("catbird-chat-read")),
+                "getSubscriptionTicket must carry catbird-chat-read header"
+            );
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("catbird-chat-read-signature")),
+                "getSubscriptionTicket must carry catbird-chat-read-signature header"
+            );
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("content-type")
+                        && h.value.eq_ignore_ascii_case("application/json")),
+                "getSubscriptionTicket must send application/json content-type"
+            );
+            let sid = body_json["inventorySessionId"]
+                .as_str()
+                .expect("inventorySessionId");
+            let cursor = body_json["eventCursor"].as_str().expect("eventCursor");
+            assert_eq!(
+                sid, cursor,
+                "getSubscriptionTicket eventCursor must equal snapshotEventCursor/inventorySessionId"
+            );
+            assert_eq!(
+                body_json["supportedProtocolVersions"],
+                json!(["1", "2"]),
+                "supportedProtocolVersions must match inventory session"
+            );
+            if self.expire_next_ticket_once.swap(false, Ordering::Relaxed) {
+                g.inventory_session_seq += 1;
+                return xrpc_error(400, "InventorySessionExpired", "inventory session expired");
+            }
+            if !g.completed_recovery_sessions.contains(sid) {
+                return xrpc_error(
+                    400,
+                    "InventoryIncomplete",
+                    "leaf recovery domain not consumed",
+                );
+            }
+            return ok_json(json!({
+                "ticket": format!("ticket-for-{sid}-{}", g.get_subscription_ticket_calls),
+                "endpoint": format!("wss://ds.catbird.blue/xrpc/blue.catbird.chat.subscribeEvents"),
+                "expiresAt": "2099-01-01T00:00:30.000Z",
             }));
         }
 
@@ -800,6 +872,10 @@ impl SharedMockDs {
         }
 
         if url.contains("/xrpc/blue.catbird.chat.getLeafRecoveryInbox") {
+            g.get_leaf_recovery_inbox_calls += 1;
+            if let Some(sid) = q.get("inventorySessionId") {
+                g.completed_recovery_sessions.insert(sid.clone());
+            }
             let dev = q.get("actorDeviceId").cloned().unwrap_or_default();
             let requests: Vec<Value> = g
                 .leaf_recoveries
@@ -940,6 +1016,45 @@ impl PlatformTransport for MockTransport {
                 .contains("/xrpc/blue.catbird.chat.relaySpaceCredential")
         {
             self.ds.space_cred_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        if request.url.contains("/xrpc/com.atproto.space.createSpace") {
+            self.ds.inner.lock().unwrap().create_space_calls += 1;
+        }
+        if request.url.starts_with("https://plc.directory/") {
+            let stripped = self.ds.strip_atproto_kem_for_did.lock().unwrap().clone();
+            if let Some(target_did) = stripped {
+                let raw_did = request
+                    .url
+                    .strip_prefix("https://plc.directory/")
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+                if raw_did == target_did {
+                    let mut resp =
+                        self.ds
+                            .archive_auth
+                            .execute_for(&self.account_did, &request, |raw| {
+                                self.ds.execute(&self.account_did, raw.clone())
+                            })?;
+                    if resp.status == 200 {
+                        if let Ok(mut doc) = serde_json::from_slice::<Value>(&resp.body) {
+                            if let Some(methods) = doc
+                                .get_mut("verificationMethod")
+                                .and_then(Value::as_array_mut)
+                            {
+                                methods.retain(|m| {
+                                    !m["id"]
+                                        .as_str()
+                                        .is_some_and(|id| id.ends_with("#atproto_kem"))
+                                });
+                            }
+                            resp.body = serde_json::to_vec(&doc).unwrap();
+                        }
+                    }
+                    return Ok(resp);
+                }
+            }
         }
         self.ds
             .archive_auth
@@ -1668,4 +1783,244 @@ fn spaces_pop_credential_cache_eliminates_repeated_exchanges_across_client_archi
             "warm verify_and_reindex_history must make 0 Space cred exchanges"
         );
     }
+}
+
+#[test]
+fn missing_atproto_kem_fails_cleanly_before_create_space_and_stops_queue_pileup() {
+    let (_tmp, ds, alice, bob, cid) = setup_two_party_room();
+    *ds.strip_atproto_kem_for_did.lock().unwrap() = Some(ALICE_DID.to_string());
+
+    // Queue one message BEFORE the capability check has run (simulating a newly enrolled
+    // Bluesky-PDS account receiving/sending its first message before opening backup settings).
+    alice
+        .send_message(
+            cid,
+            "88888888-8888-4888-8888-888888888801",
+            "first message on bluesky pds without atproto_kem",
+        )
+        .unwrap();
+    assert_eq!(
+        alice.list_pending_labyrinth_queue(None, 100).unwrap().len(),
+        1
+    );
+
+    // 1. First flush detects missing `#atproto_kem` BEFORE `createSpace` or `authorizeSpaceSync`,
+    //    returns `OperationNotSupported` with `LabyrinthMissingAtprotoKem` (NOT `Internal`),
+    //    and clears the hopeless unestablished queue.
+    let _ = ds.take_counts();
+    ds.inner.lock().unwrap().create_space_calls = 0;
+    let err = alice
+        .flush_labyrinth_queue_report()
+        .expect_err("flush without #atproto_kem must fail with non-retryable precondition");
+    match &err {
+        MLSError::OperationNotSupported { reason } => {
+            assert!(
+                reason.contains("LabyrinthMissingAtprotoKem"),
+                "expected LabyrinthMissingAtprotoKem token, got: {reason}"
+            );
+        }
+        other => panic!("expected OperationNotSupported, got {other:?}"),
+    }
+    assert_eq!(
+        ds.inner.lock().unwrap().create_space_calls,
+        0,
+        "must not call createSpace when account lacks #atproto_kem"
+    );
+    assert_eq!(
+        ds.take_counts().1,
+        0,
+        "must not perform Space credential exchange when account lacks #atproto_kem"
+    );
+    assert!(
+        alice
+            .list_pending_labyrinth_queue(None, 100)
+            .unwrap()
+            .is_empty(),
+        "hopeless unestablished queue items must be cleared instead of piling up"
+    );
+
+    // 2. Cold-start readiness check surfaces the exact same token.
+    let reason = alice
+        .labyrinth_backup_unavailable_reason()
+        .expect("readiness check succeeds")
+        .expect("must report backup unavailable");
+    assert!(reason.contains("LabyrinthMissingAtprotoKem"), "{reason}");
+
+    // 3. Explicit `prepare_labyrinth_archive` and `start_fresh_labyrinth_backup` also fail
+    //    cleanly with `OperationNotSupported` and 0 `createSpace` calls.
+    for op_err in [
+        alice.prepare_labyrinth_archive().unwrap_err(),
+        alice.start_fresh_labyrinth_backup().unwrap_err(),
+    ] {
+        assert!(
+            matches!(&op_err, MLSError::OperationNotSupported { reason } if reason.contains("LabyrinthMissingAtprotoKem")),
+            "expected OperationNotSupported(LabyrinthMissingAtprotoKem), got {op_err:?}"
+        );
+    }
+    assert_eq!(ds.inner.lock().unwrap().create_space_calls, 0);
+
+    // 4. Subsequent sends/receives do NOT pile up pending queue items, and repeated background
+    //    flushes short-circuit with 0 HTTP calls during the cooldown window.
+    alice
+        .send_message(
+            cid,
+            "88888888-8888-4888-8888-888888888802",
+            "second message must not pile up queue",
+        )
+        .unwrap();
+    assert_eq!(bob.sync_conversation(cid).unwrap(), 2);
+    assert!(
+        alice
+            .list_pending_labyrinth_queue(None, 100)
+            .unwrap()
+            .is_empty(),
+        "queue must remain empty while #atproto_kem is known missing"
+    );
+
+    let _ = ds.take_counts();
+    let err2 = alice.flush_labyrinth_queue_report().unwrap_err();
+    assert!(matches!(
+        &err2,
+        MLSError::OperationNotSupported { reason } if reason.contains("LabyrinthMissingAtprotoKem")
+    ));
+    assert_eq!(
+        ds.take_counts().0,
+        0,
+        "repeated background flush during missing-#atproto_kem cooldown must make 0 HTTP calls"
+    );
+}
+
+#[test]
+fn prepare_subscription_ticket_reuses_inventory_session_and_applies_dag_cbor_frames() {
+    let (_tmp, ds, alice, bob, cid) = setup_two_party_room();
+
+    // Prime Bob's PDS device-key cache with one message via `sync_conversation`.
+    alice
+        .send_message(
+            cid,
+            "99999999-9999-4999-8999-999999999901",
+            "prime before ws",
+        )
+        .unwrap();
+    assert_eq!(bob.sync_conversation(cid).unwrap(), 1);
+
+    // 1. `bob.sync()` completes an inventory session (`getConversations` + `getPendingWelcomes`).
+    //    Then `prepare_subscription_ticket()` reuses that session, consumes `getLeafRecoveryInbox`
+    //    once, and mints a ticket WITHOUT creating any new `getConversations` session.
+    bob.sync().unwrap();
+    {
+        let mut g = ds.inner.lock().unwrap();
+        g.get_conversations_calls = 0;
+        g.get_leaf_recovery_inbox_calls = 0;
+        g.get_subscription_ticket_calls = 0;
+    }
+
+    let ticket_1: Value =
+        serde_json::from_str(&bob.prepare_subscription_ticket().expect("mint ticket 1")).unwrap();
+    let ws_url_1 = ticket_1["wsUrl"].as_str().unwrap();
+    assert!(ws_url_1.starts_with("wss://ds.catbird.blue/xrpc/blue.catbird.chat.subscribeEvents?"));
+    assert!(ws_url_1.contains("cursor=wp-test-session-1"));
+    assert!(ws_url_1.contains("ticket=ticket-for-wp-test-session-1-1"));
+
+    // 2. Reconnecting (`prepare_subscription_ticket()` a 2nd time) reuses the SAME completed
+    //    session with ZERO `getConversations` and ZERO extra `getLeafRecoveryInbox` calls!
+    let ticket_2: Value =
+        serde_json::from_str(&bob.prepare_subscription_ticket().expect("mint ticket 2")).unwrap();
+    assert!(ticket_2["wsUrl"]
+        .as_str()
+        .unwrap()
+        .contains("ticket=ticket-for-wp-test-session-1-2"));
+    {
+        let g = ds.inner.lock().unwrap();
+        assert_eq!(
+            g.get_conversations_calls, 0,
+            "reusing live inventory session must make 0 extra getConversations calls"
+        );
+        assert_eq!(
+            g.get_leaf_recovery_inbox_calls, 1,
+            "getLeafRecoveryInbox must only be drained once per inventory session"
+        );
+        assert_eq!(g.get_subscription_ticket_calls, 2);
+    }
+
+    // 3. When the server reports `InventorySessionExpired`, `prepare_subscription_ticket()`
+    //    refreshes the inventory session once and succeeds transparently.
+    ds.expire_next_ticket_once.store(true, Ordering::Relaxed);
+    let ticket_3: Value = serde_json::from_str(
+        &bob.prepare_subscription_ticket()
+            .expect("refresh expired session"),
+    )
+    .unwrap();
+    assert!(ticket_3["wsUrl"]
+        .as_str()
+        .unwrap()
+        .contains("cursor=wp-test-session-2"));
+    assert_eq!(ds.inner.lock().unwrap().get_conversations_calls, 1);
+
+    // 4. Binary ATProto DAG-CBOR frame (`{"op": 1, "t": "#eventEnvelope"}` + CBOR body) containing
+    //    an inline `messageAvailableEvent` applies in 0 HTTP RTTs and decrypts Alice's message!
+    alice
+        .send_message(
+            cid,
+            "99999999-9999-4999-8999-999999999902",
+            "live dag-cbor push message",
+        )
+        .unwrap();
+    let (ev_cid, ev_seq, ev_entry, ev_rcpt) =
+        ds.inner.lock().unwrap().last_sequenced.clone().unwrap();
+    let envelope_json = json!({
+        "previousCursor": "wp-test-session-2",
+        "cursor": "ev-cursor-2",
+        "createdAt": "2026-12-06T18:00:00.000Z",
+        "payload": {
+            "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+            "conversationId": ev_cid,
+            "seq": ev_seq,
+            "entry": ev_entry,
+            "sequencerReceipt": ev_rcpt,
+        }
+    });
+    let header_val: petrel_core::Value =
+        petrel_core::from_json(br##"{"op":1,"t":"#eventEnvelope"}"##).unwrap();
+    let body_val: petrel_core::Value =
+        petrel_core::from_json(&serde_json::to_vec(&envelope_json).unwrap()).unwrap();
+    let mut cbor_frame = petrel_core::to_dag_cbor(&header_val).unwrap();
+    cbor_frame.extend_from_slice(&petrel_core::to_dag_cbor(&body_val).unwrap());
+
+    let _ = ds.take_counts();
+    let applied = bob
+        .apply_realtime_event_frame(&cbor_frame)
+        .expect("apply DAG-CBOR messageAvailableEvent frame");
+    assert_eq!(applied, 1);
+    assert_eq!(
+        ds.take_counts().0,
+        0,
+        "warm DAG-CBOR inline push must apply in 0 HTTP RTTs"
+    );
+    assert!(bob
+        .list_messages(cid, None, 10)
+        .unwrap()
+        .iter()
+        .any(|m| m.plaintext_json.contains("live dag-cbor push message")));
+
+    // 5. Benign typing frame returns Ok(0); `op: -1` error frame clears cached inventory session
+    //    and returns `InvalidState("SubscriptionStreamError:...")`.
+    let typing_hdr: petrel_core::Value =
+        petrel_core::from_json(br##"{"op":1,"t":"#typingEvent"}"##).unwrap();
+    let typing_body: petrel_core::Value =
+        petrel_core::from_json(br#"{"conversationId":"x","isTyping":true}"#).unwrap();
+    let mut typing_frame = petrel_core::to_dag_cbor(&typing_hdr).unwrap();
+    typing_frame.extend_from_slice(&petrel_core::to_dag_cbor(&typing_body).unwrap());
+    assert_eq!(bob.apply_realtime_event_frame(&typing_frame).unwrap(), 0);
+
+    let err_hdr: petrel_core::Value = petrel_core::from_json(br#"{"op":-1}"#).unwrap();
+    let err_body: petrel_core::Value =
+        petrel_core::from_json(br#"{"error":"CursorExpired","message":"too old"}"#).unwrap();
+    let mut err_frame = petrel_core::to_dag_cbor(&err_hdr).unwrap();
+    err_frame.extend_from_slice(&petrel_core::to_dag_cbor(&err_body).unwrap());
+    let stream_err = bob.apply_realtime_event_frame(&err_frame).unwrap_err();
+    assert!(
+        matches!(&stream_err, MLSError::InvalidState(msg) if msg.contains("SubscriptionStreamError:CursorExpired")),
+        "expected SubscriptionStreamError:CursorExpired, got {stream_err:?}"
+    );
 }

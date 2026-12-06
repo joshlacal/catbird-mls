@@ -1593,3 +1593,83 @@ async fn owner_mailbox_invite_link_secret_roundtrip_and_delete() {
         .expect("get deleted record")
         .is_none());
 }
+
+#[tokio::test]
+async fn try_enable_caches_existing_mailbox_space_and_self_heals_after_external_delete() {
+    let did = "did:plc:mailboxcacheowner00000000000";
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState::default()));
+
+    // Device 1 establishes the account's archive.
+    let deps_1 = build_deps(
+        did,
+        "dev-m1",
+        71,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let _session_1 = deps_1.enable().await.expect("device 1 enables archive");
+
+    // Fresh Device 2 sees existing remote history (`try_enable` -> `Ok(None)`). Repeated
+    // attempts (simulating background outbox drains) must NOT spam `createSpace` (`SpaceAlreadyExists`).
+    let mut deps_2 = build_deps(
+        did,
+        "dev-m2",
+        72,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let rpc_2 = Arc::new(UncreatedMailboxRpc::new(
+        deps_2.space.clone().expect("fixture has a Space client"),
+    ));
+    rpc_2
+        .created
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    deps_2.space = Some(rpc_2.clone());
+
+    for _ in 0..4 {
+        assert!(
+            deps_2
+                .clone()
+                .try_enable()
+                .await
+                .expect("recovery check succeeds")
+                .is_none(),
+            "fresh device must require recovery when remote history exists"
+        );
+    }
+    assert_eq!(
+        rpc_2.creations.lock().unwrap().len(),
+        1,
+        "createSpace must be called at most once once SpaceAlreadyExists is observed"
+    );
+
+    // Self-healing: if a fresh account had `mailbox_space_exists` cached but the Space was
+    // externally deleted, `try_enable` clears the stale cache, recreates the Space once, and succeeds.
+    let heal_did = "did:plc:mailboxselfheal000000000000";
+    let (mut heal_deps, heal_rpc) = mailbox_space_deps(heal_did, 73);
+    heal_deps.space = Some(heal_rpc.clone());
+    // Seed a stale `mailbox_space_exists` marker while the Space does not exist on the host.
+    let key = format!("mailbox_space_exists:{heal_did}");
+    heal_deps
+        .placements
+        .compare_exchange(&key, None, b"1")
+        .expect("seed stale space marker");
+    assert!(!heal_rpc.created.load(std::sync::atomic::Ordering::SeqCst));
+
+    heal_deps
+        .clone()
+        .enable()
+        .await
+        .expect("try_enable self-heals when cached Space was externally deleted");
+    assert_eq!(
+        heal_rpc.creations.lock().unwrap().len(),
+        1,
+        "self-healing recreates the Space exactly once"
+    );
+}

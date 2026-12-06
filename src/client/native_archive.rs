@@ -15,6 +15,37 @@ const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
 /// work, and every other archive operation, still does all of that at once.
 #[cfg(feature = "labyrinth")]
 const IDLE_ARCHIVE_REFRESH_INTERVAL_MS: i64 = 10 * 60 * 1000;
+/// Stable token embedded in `MLSError::OperationNotSupported` and
+/// `labyrinth_backup_unavailable_reason` when the account's DID document lacks `#atproto_kem`.
+#[cfg(feature = "labyrinth")]
+pub(crate) const LABYRINTH_MISSING_ATPROTO_KEM_CODE: &str = "LabyrinthMissingAtprotoKem";
+#[cfg(feature = "labyrinth")]
+pub(crate) const LABYRINTH_MISSING_ATPROTO_KEM_REASON: &str =
+    "LabyrinthMissingAtprotoKem: Encrypted chat backups require an #atproto_kem key in your account DID document, which your PDS does not publish yet.";
+/// Background outbox drains wait this long before re-checking PLC/did:web after observing a
+/// missing `#atproto_kem` key. Explicit setup calls (`prepare_labyrinth_archive`,
+/// `start_fresh_labyrinth_backup`, `labyrinth_backup_unavailable_reason`) re-check using the
+/// normal 60-second DID-document cache.
+#[cfg(feature = "labyrinth")]
+const MISSING_ATPROTO_KEM_RECHECK_INTERVAL_MS: i64 = 10 * 60 * 1000;
+/// `labyrinth_state` key recording when background outbox drain observed that this fresh device
+/// requires restoring an existing remote archive before backing up.
+#[cfg(feature = "labyrinth")]
+const RECOVERY_REQUIRED_BACKOFF_STATE: &str = "native.recovery_required_at_ms";
+/// Background outbox drains wait this long before re-probing remote recovery presence on an
+/// un-restored device (cleared immediately on restore, Start fresh, or explicit prepare).
+#[cfg(feature = "labyrinth")]
+const RECOVERY_REQUIRED_RECHECK_INTERVAL_MS: i64 = 60 * 1000;
+#[cfg(feature = "labyrinth")]
+const LABYRINTH_RESTORE_REQUIRED_MESSAGE: &str =
+    "labyrinth: this account already has history; restore it with a passkey, another device, or a recovery code";
+
+#[cfg(feature = "labyrinth")]
+fn missing_atproto_kem_error() -> MLSError {
+    MLSError::OperationNotSupported {
+        reason: LABYRINTH_MISSING_ATPROTO_KEM_REASON.to_string(),
+    }
+}
 
 #[cfg(feature = "labyrinth")]
 struct NativeArchiveClock(crate::sim_hooks::SimClientHooks);
@@ -682,6 +713,11 @@ fn native_archive_error(error: crate::orchestrator::error::OrchestratorError) ->
     let message = error.to_string();
     if message.contains("native_archive_context_closed") {
         return MLSError::ContextClosed;
+    }
+    if message.contains("native_space_writer_missing_atproto_kem")
+        || message.contains(LABYRINTH_MISSING_ATPROTO_KEM_CODE)
+    {
+        return missing_atproto_kem_error();
     }
     // An unproven refusal proves no removal: the restore waits for the authority's signed denial.
     if message.contains(NATIVE_UNAUTHENTICATED_DENIAL) {
@@ -1809,6 +1845,11 @@ impl CatbirdMlsClient {
                 &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
                 self.hooks.now_ms(),
             )?;
+            for key in [MISSING_ATPROTO_KEM_STATE, RECOVERY_REQUIRED_BACKOFF_STATE] {
+                let _ = tx
+                    .conn()
+                    .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key]);
+            }
             let activation_refresh_due = status.pending_directory_epoch.is_none()
                 && tx
                     .get_labyrinth_state(PENDING_DEVICE_ACTIVATION_REFRESH_STATE)?
@@ -1820,6 +1861,203 @@ impl CatbirdMlsClient {
         });
         self.finish_pending_approval_after_archive_promotion(activation_refresh_due);
         Ok(status)
+    }
+
+    fn record_missing_atproto_kem(&self) -> Result<(), MLSError> {
+        let now_ms = self.hooks.now_ms();
+        let transitioned = self.db.write_tx(|tx| {
+            let had_marker = tx.get_labyrinth_state(MISSING_ATPROTO_KEM_STATE)?.is_some();
+            tx.put_labyrinth_state(
+                MISSING_ATPROTO_KEM_STATE,
+                now_ms.to_string().as_bytes(),
+                now_ms,
+            )?;
+            let established = tx
+                .get_labyrinth_state("status_json")?
+                .and_then(|raw| serde_json::from_slice::<LabyrinthBackupStatus>(&raw).ok())
+                .is_some_and(|st| st.archive_established);
+            if !established {
+                tx.conn()
+                    .execute("DELETE FROM labyrinth_queue", [])
+                    .map_err(|e| MLSError::Internal(format!("clear labyrinth_queue: {e}")))?;
+            }
+            Ok(!had_marker)
+        })?;
+        if transitioned {
+            self.notify(PlatformChangeEvent::LabyrinthStatusChanged { epoch_seq: 0 });
+        }
+        Ok(())
+    }
+
+    fn clear_missing_atproto_kem(&self) -> Result<(), MLSError> {
+        let cleared = self.db.write_tx(|tx| {
+            let deleted = tx
+                .conn()
+                .execute(
+                    "DELETE FROM labyrinth_state WHERE state_key = ?1",
+                    [MISSING_ATPROTO_KEM_STATE],
+                )
+                .map_err(|e| MLSError::Internal(format!("clear missing atproto_kem: {e}")))?;
+            Ok(deleted > 0)
+        })?;
+        if cleared {
+            self.notify(PlatformChangeEvent::LabyrinthStatusChanged { epoch_seq: 0 });
+        }
+        Ok(())
+    }
+
+    fn missing_atproto_kem_cooldown_active(&self) -> Result<bool, MLSError> {
+        let recorded_at_ms = self.db.read_tx(|tx| {
+            Ok(tx
+                .get_labyrinth_state(MISSING_ATPROTO_KEM_STATE)?
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .and_then(|raw| raw.parse::<i64>().ok()))
+        })?;
+        let Some(recorded_at_ms) = recorded_at_ms else {
+            return Ok(false);
+        };
+        Ok(self
+            .hooks
+            .now_ms()
+            .checked_sub(recorded_at_ms)
+            .is_some_and(|age| (0..MISSING_ATPROTO_KEM_RECHECK_INTERVAL_MS).contains(&age)))
+    }
+
+    fn recovery_required_backoff_active(&self) -> Result<bool, MLSError> {
+        let recorded_at_ms = self.db.read_tx(|tx| {
+            if tx
+                .get_labyrinth_state(&format!("native.session:{}", self.normalized_did))?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            Ok(tx
+                .get_labyrinth_state(RECOVERY_REQUIRED_BACKOFF_STATE)?
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .and_then(|raw| raw.parse::<i64>().ok()))
+        })?;
+        let Some(recorded_at_ms) = recorded_at_ms else {
+            return Ok(false);
+        };
+        Ok(self
+            .hooks
+            .now_ms()
+            .checked_sub(recorded_at_ms)
+            .is_some_and(|age| (0..RECOVERY_REQUIRED_RECHECK_INTERVAL_MS).contains(&age)))
+    }
+
+    fn record_recovery_required_backoff(&self) {
+        let now_ms = self.hooks.now_ms();
+        let _ = self.db.write_tx(|tx| {
+            tx.put_labyrinth_state(
+                RECOVERY_REQUIRED_BACKOFF_STATE,
+                now_ms.to_string().as_bytes(),
+                now_ms,
+            )
+        });
+    }
+
+    fn clear_recovery_required_backoff(&self) {
+        let _ = self.db.write_tx(|tx| {
+            tx.conn()
+                .execute(
+                    "DELETE FROM labyrinth_state WHERE state_key = ?1",
+                    [RECOVERY_REQUIRED_BACKOFF_STATE],
+                )
+                .map_err(|e| MLSError::Internal(format!("clear recovery backoff: {e}")))?;
+            Ok(())
+        });
+    }
+
+    /// Preflight check for `#atproto_kem` in the account's own DID document before any
+    /// `com.atproto.space.createSpace` or credential exchange runs.
+    ///
+    /// Only an independently resolved DID document proven to lack `#atproto_kem` triggers the
+    /// non-retryable `OperationNotSupported(LabyrinthMissingAtprotoKem)` precondition error;
+    /// transient DID-resolution failures fall through to normal Space auth error handling.
+    fn ensure_account_atproto_kem(
+        &self,
+        gateway: &NativeArchiveGateway,
+        use_background_cooldown: bool,
+    ) -> Result<(), MLSError> {
+        if use_background_cooldown && self.missing_atproto_kem_cooldown_active()? {
+            return Err(missing_atproto_kem_error());
+        }
+        match gateway.account_has_atproto_kem() {
+            Ok(true) => {
+                self.clear_missing_atproto_kem()?;
+                Ok(())
+            }
+            Ok(false) => {
+                self.record_missing_atproto_kem()?;
+                Err(missing_atproto_kem_error())
+            }
+            Err(err) if err.contains("native_archive_context_closed") => {
+                Err(MLSError::ContextClosed)
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Cold-start capability check for Labyrinth encrypted backups.
+    ///
+    /// Returns `Ok(Some("LabyrinthMissingAtprotoKem: ..."))` when the account's verified DID
+    /// document does not publish `#atproto_kem` (so personal mailbox Space reads cannot negotiate
+    /// HPKE Export MACs), or `Ok(None)` when backups are supported or cannot be proven unsupported.
+    pub fn labyrinth_backup_unavailable_reason(&self) -> Result<Option<String>, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return Ok(None);
+        }
+        let bare = super::did_url::bare_did(&self.normalized_did);
+        let now_secs = self.hooks.now_secs();
+        if let Ok(cache) = self.space_auth_cache.space_documents.lock() {
+            if let Some((fetched_at, doc)) = cache.get(bare) {
+                if now_secs >= *fetched_at && now_secs.saturating_sub(*fetched_at) < 60 {
+                    return if doc.atproto_kem_did_key.is_some() {
+                        self.clear_missing_atproto_kem()?;
+                        Ok(None)
+                    } else {
+                        self.record_missing_atproto_kem()?;
+                        Ok(Some(LABYRINTH_MISSING_ATPROTO_KEM_REASON.to_string()))
+                    };
+                }
+            }
+        }
+        let now_ms = self.hooks.now_ms();
+        let resolved = super::did_resolution::resolve_did_document_strict(
+            &self.db,
+            self.transport.as_ref(),
+            now_ms,
+            bare,
+        );
+        if let Ok(Some(bytes)) = resolved {
+            if let Ok(parsed) = atproto_spaces::did_resolver::DidDocument::parse_json(bare, &bytes)
+            {
+                let arc = Arc::new(parsed);
+                if let Ok(mut cache) = self.space_auth_cache.space_documents.lock() {
+                    cache.insert(bare.to_owned(), (now_secs, Arc::clone(&arc)));
+                }
+                return if arc.atproto_kem_did_key.is_some() {
+                    self.clear_missing_atproto_kem()?;
+                    Ok(None)
+                } else {
+                    self.record_missing_atproto_kem()?;
+                    Ok(Some(LABYRINTH_MISSING_ATPROTO_KEM_REASON.to_string()))
+                };
+            }
+        }
+        let has_marker = self
+            .db
+            .read_tx(|tx| Ok(tx.get_labyrinth_state(MISSING_ATPROTO_KEM_STATE)?.is_some()))?;
+        if has_marker {
+            Ok(Some(LABYRINTH_MISSING_ATPROTO_KEM_REASON.to_string()))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Prepare this device's verified archive, returning `None` when it must be unlocked.
@@ -1835,9 +2073,11 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.clear_recovery_required_backoff();
         self.native_archive_run(async {
-            self.native_archive_deps()?
-                .try_enable()
+            let (deps, gateway) = self.native_archive_deps_with_gateway()?;
+            self.ensure_account_atproto_kem(&gateway, false)?;
+            deps.try_enable()
                 .await
                 .map_err(native_archive_error)?
                 .as_ref()
@@ -1950,6 +2190,7 @@ impl CatbirdMlsClient {
                         "pending_otc_offer",
                         "pending_otc_digits",
                         IDLE_ARCHIVE_REFRESH_STATE,
+                        RECOVERY_REQUIRED_BACKOFF_STATE,
                     ] {
                         tx.conn()
                             .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key])
@@ -1970,8 +2211,9 @@ impl CatbirdMlsClient {
             Ok(())
         };
         let session = self.native_archive_run(async {
-            self.native_archive_deps()?
-                .start_fresh_with_hook(invalidate_local_backup_metadata)
+            let (deps, gateway) = self.native_archive_deps_with_gateway()?;
+            self.ensure_account_atproto_kem(&gateway, false)?;
+            deps.start_fresh_with_hook(invalidate_local_backup_metadata)
                 .await
                 .map_err(native_archive_error)
         })?;
@@ -2012,6 +2254,11 @@ impl CatbirdMlsClient {
                 &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
                 now_ms,
             )?;
+            for key in [MISSING_ATPROTO_KEM_STATE, RECOVERY_REQUIRED_BACKOFF_STATE] {
+                let _ = tx
+                    .conn()
+                    .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key]);
+            }
             Ok((status, activation_refresh_due))
         })?;
         self.notify(PlatformChangeEvent::LabyrinthStatusChanged {
@@ -2904,12 +3151,19 @@ impl CatbirdMlsClient {
                 flushed_count: 0,
             });
         }
+        let has_missing_kem_marker = self
+            .db
+            .read_tx(|tx| Ok(tx.get_labyrinth_state(MISSING_ATPROTO_KEM_STATE)?.is_some()))?;
+        if has_missing_kem_marker && self.missing_atproto_kem_cooldown_active()? {
+            return Err(missing_atproto_kem_error());
+        }
         let conversations = self
             .db
             .read_tx(|tx| tx.list_labyrinth_queue_conversations())?;
         // Delete-for-me tombstones whose publish failed earlier ride the next flush.
         let pending_deletes = self.pending_deletes_for_me()?;
-        if conversations.is_empty()
+        if !has_missing_kem_marker
+            && conversations.is_empty()
             && pending_deletes.is_empty()
             && self
                 .db
@@ -2925,7 +3179,8 @@ impl CatbirdMlsClient {
         }
         // Nothing queued and nothing held: opening the session would only re-read the mailbox,
         // epoch heads and device keys (15-20 round trips) under the archive lifecycle lock.
-        if conversations.is_empty()
+        if !has_missing_kem_marker
+            && conversations.is_empty()
             && pending_deletes.is_empty()
             && self.idle_archive_refresh_is_fresh()?
         {
@@ -2934,6 +3189,9 @@ impl CatbirdMlsClient {
                 flushed_count: 0,
             });
         }
+        if !has_missing_kem_marker && self.recovery_required_backoff_active()? {
+            return Err(MLSError::invalid_input(LABYRINTH_RESTORE_REQUIRED_MESSAGE));
+        }
         if crate::buggify!("between_labyrinth_enqueue_and_flush") {
             return Err(MLSError::Internal(
                 "sim buggify: between_labyrinth_enqueue_and_flush".into(),
@@ -2941,7 +3199,32 @@ impl CatbirdMlsClient {
         }
         let flushed = self.native_archive_run(async {
             let (deps, gateway) = self.native_archive_deps_with_gateway()?;
-            let mut session = deps.clone().enable().await.map_err(native_archive_error)?;
+            self.ensure_account_atproto_kem(&gateway, true)?;
+            if has_missing_kem_marker
+                && conversations.is_empty()
+                && pending_deletes.is_empty()
+                && self
+                    .db
+                    .read_tx(|tx| {
+                        tx.get_labyrinth_state(&format!("native.session:{}", self.normalized_did))
+                    })?
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            let mut session = match deps.clone().enable().await {
+                Ok(session) => {
+                    self.clear_recovery_required_backoff();
+                    session
+                }
+                Err(crate::orchestrator::error::OrchestratorError::InvalidInput(msg))
+                    if msg == LABYRINTH_RESTORE_REQUIRED_MESSAGE =>
+                {
+                    self.record_recovery_required_backoff();
+                    return Err(MLSError::invalid_input(msg));
+                }
+                Err(error) => return Err(native_archive_error(error)),
+            };
             let mut count = 0;
             let mut first_error = None;
             for cid in conversations {
@@ -3124,14 +3407,26 @@ impl CatbirdMlsClient {
             self.save_native_archive_status(&session, false)?;
             match first_error {
                 Some(error) => Err(error),
-                None => Ok(count),
+                None => Ok(Some(count)),
             }
         });
-        self.record_idle_archive_refresh(flushed.is_ok());
-        flushed.map(|flushed_count| LabyrinthFlushReport {
-            state: LabyrinthFlushState::Flushed,
-            flushed_count,
-        })
+        match flushed {
+            Ok(Some(flushed_count)) => {
+                self.record_idle_archive_refresh(true);
+                Ok(LabyrinthFlushReport {
+                    state: LabyrinthFlushState::Flushed,
+                    flushed_count,
+                })
+            }
+            Ok(None) => Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::NotEstablished,
+                flushed_count: 0,
+            }),
+            Err(error) => {
+                self.record_idle_archive_refresh(false);
+                Err(error)
+            }
+        }
     }
 
     /// Hide the sender's local timeline row and, when the frame was eligible for backup,

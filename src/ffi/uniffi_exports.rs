@@ -285,6 +285,21 @@ impl CatbirdMlsClient {
         self.sync()
     }
 
+    #[uniffi::method(name = "sync_conversation")]
+    pub fn ffi_sync_conversation(&self, conversation_id: String) -> Result<u32, MLSError> {
+        self.sync_conversation(&conversation_id)
+    }
+
+    #[uniffi::method(name = "prepare_subscription_ticket")]
+    pub fn ffi_prepare_subscription_ticket(&self) -> Result<String, MLSError> {
+        self.prepare_subscription_ticket()
+    }
+
+    #[uniffi::method(name = "apply_realtime_event_frame")]
+    pub fn ffi_apply_realtime_event_frame(&self, frame_bytes: Vec<u8>) -> Result<u32, MLSError> {
+        self.apply_realtime_event_frame(&frame_bytes)
+    }
+
     #[uniffi::method(name = "send_message")]
     pub fn ffi_send_message(
         &self,
@@ -489,6 +504,11 @@ impl CatbirdMlsClient {
     #[uniffi::method(name = "prepare_labyrinth_archive")]
     pub fn ffi_prepare_labyrinth_archive(&self) -> Result<Option<LabyrinthBackupStatus>, MLSError> {
         self.prepare_labyrinth_archive()
+    }
+
+    #[uniffi::method(name = "labyrinth_backup_unavailable_reason")]
+    pub fn ffi_labyrinth_backup_unavailable_reason(&self) -> Result<Option<String>, MLSError> {
+        self.labyrinth_backup_unavailable_reason()
     }
 
     #[uniffi::method(name = "start_fresh_labyrinth_backup")]

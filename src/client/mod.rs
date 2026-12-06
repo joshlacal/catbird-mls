@@ -921,6 +921,18 @@ pub(crate) mod native_client {
         pub finished_reply_digest: Option<[u8; 32]>,
     }
 
+    #[cfg(feature = "labyrinth")]
+    pub(crate) const MISSING_ATPROTO_KEM_STATE: &str = "native.missing_atproto_kem_at_ms";
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct CachedInventorySession {
+        pub(crate) inventory_session_id: String,
+        pub(crate) snapshot_event_cursor: String,
+        pub(crate) expires_at_ms: i64,
+        pub(crate) welcomes_consumed: bool,
+        pub(crate) recovery_consumed: bool,
+    }
+
     /// Unified per-account MLS + Labyrinth SDK client (`Spec §6.3`).
     #[derive(uniffi::Object)]
     pub struct CatbirdMlsClient {
@@ -955,6 +967,9 @@ pub(crate) mod native_client {
             Arc<Mutex<std::collections::HashMap<String, (i64, Vec<AuthorizedPeerDeviceKey>)>>>,
         // Serialize a signed inventory read with recording its server-directed retry deadline.
         pub(super) inventory_read_lock: Mutex<()>,
+        // Most recent completed `getConversations` inventory session, reused by
+        // `prepare_subscription_ticket` without minting redundant 15m server sessions.
+        pub(super) latest_inventory_session: Mutex<Option<CachedInventorySession>>,
         // A simultaneous wake or manual refresh can share an in-flight deferred entry pass.
         pub(super) deferred_entries_lock: Mutex<()>,
         outbox_flush_lock: Mutex<()>,
@@ -1176,6 +1191,7 @@ pub(crate) mod native_client {
                 native_epoch_sync_mark: Arc::new(Mutex::new(None)),
                 cached_pds_device_keys,
                 inventory_read_lock: Mutex::new(()),
+                latest_inventory_session: Mutex::new(None),
                 deferred_entries_lock: Mutex::new(()),
                 outbox_flush_lock: Mutex::new(()),
                 pending_otc_offer_digits: Mutex::new(None),
@@ -3553,6 +3569,13 @@ pub(crate) mod native_client {
         pub fn prepare_labyrinth_archive(&self) -> Result<Option<LabyrinthBackupStatus>, MLSError> {
             Err(MLSError::InvalidState(
                 "Labyrinth feature is disabled".into(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn labyrinth_backup_unavailable_reason(&self) -> Result<Option<String>, MLSError> {
+            Ok(Some(
+                "LabyrinthDisabled: Encrypted chat backups are disabled in this build.".into(),
             ))
         }
 

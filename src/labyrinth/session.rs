@@ -1191,6 +1191,26 @@ impl SessionDeps {
         Ok(Some(s))
     }
 
+    fn mailbox_space_exists_key(&self) -> String {
+        format!("mailbox_space_exists:{}", self.did)
+    }
+
+    fn has_cached_mailbox_space(&self) -> bool {
+        matches!(
+            self.placements.load(&self.mailbox_space_exists_key()),
+            Ok(Some(_))
+        )
+    }
+
+    fn record_mailbox_space_exists(&self) {
+        let key = self.mailbox_space_exists_key();
+        let _ = self.placements.compare_exchange(&key, None, b"1");
+    }
+
+    fn clear_mailbox_space_exists(&self) {
+        let _ = self.placements.delete(&self.mailbox_space_exists_key());
+    }
+
     /// Creates the account's personal mailbox Space on its PDS if it is not there yet.
     ///
     /// A PDS does not create a Space on first use: the Spaces reference PDS and Swan both
@@ -1198,11 +1218,14 @@ impl SessionDeps {
     /// does is read the mailbox. Without this step no account could ever enable its backup.
     /// The policy is `personalspace`: only the account itself can read or write it. A Space
     /// that already exists (another device, or an earlier attempt, created it) is left as
-    /// it is.
+    /// it is and remembered locally so repeated background drains do not spam `createSpace`.
     async fn ensure_mailbox_space(&self) -> Result<()> {
         let Some(space) = &self.space else {
             return Ok(());
         };
+        if self.has_cached_mailbox_space() {
+            return Ok(());
+        }
         let body = serde_json::json!({
             "spaceType": MAILBOX_SPACE_TYPE,
             "skey": MAILBOX_SKEY,
@@ -1215,8 +1238,14 @@ impl SessionDeps {
             .procedure("com.atproto.space.createSpace", &body)
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if e.error.as_deref() == Some("SpaceAlreadyExists") => Ok(()),
+            Ok(_) => {
+                self.record_mailbox_space_exists();
+                Ok(())
+            }
+            Err(e) if e.error.as_deref() == Some("SpaceAlreadyExists") => {
+                self.record_mailbox_space_exists();
+                Ok(())
+            }
             Err(e) => Err(OrchestratorError::Api(format!(
                 "labyrinth: createSpace for the history mailbox failed: HTTP {} {}{}",
                 e.status,
@@ -1244,8 +1273,14 @@ impl SessionDeps {
             .procedure("com.atproto.space.deleteSpace", &body)
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if e.status == 404 || e.error.as_deref() == Some("SpaceNotFound") => Ok(()),
+            Ok(_) => {
+                self.clear_mailbox_space_exists();
+                Ok(())
+            }
+            Err(e) if e.status == 404 || e.error.as_deref() == Some("SpaceNotFound") => {
+                self.clear_mailbox_space_exists();
+                Ok(())
+            }
             Err(e) => Err(OrchestratorError::Api(format!(
                 "labyrinth: deleteSpace for the history mailbox failed: HTTP {} {}{}",
                 e.status,
@@ -1420,18 +1455,31 @@ impl SessionDeps {
             return Ok(Some(s));
         }
         // Before the first read: a mailbox that does not exist cannot even be found empty.
+        let cached_space = self.has_cached_mailbox_space();
         self.ensure_mailbox_space().await?;
         if self.recovery_presence().await?.requires_recovery() {
             return Ok(None);
         }
         let placement = self.probe_placement().await?;
-        let fault = SignerFault::default();
-        let initialized = Labyrinth::initialize_with_report(
+        let mut fault = SignerFault::default();
+        let mut initialized = Labyrinth::initialize_with_report(
             &self.did,
             self.transport_signer(&fault),
             self.backends(placement)?,
         )
         .await;
+        if cached_space && matches!(initialized, Err(labyrinth::Error::NotFound("space"))) {
+            // The Space was deleted externally after we cached its existence; recreate it once.
+            self.clear_mailbox_space_exists();
+            self.ensure_mailbox_space().await?;
+            fault = SignerFault::default();
+            initialized = Labyrinth::initialize_with_report(
+                &self.did,
+                self.transport_signer(&fault),
+                self.backends(placement)?,
+            )
+            .await;
+        }
         surface(&fault)?;
         let (lab, unfinished) = initialized.map_err(map_error)?;
         self.save_placement(placement)?;
@@ -1515,6 +1563,7 @@ impl SessionDeps {
         now_ms: u64,
     ) -> Result<(labyrinth::otc::Initiator, String, u64, u32)> {
         let space_mb = self.space_store().ok_or_else(space_unreachable)?;
+        let cached_space = self.has_cached_mailbox_space();
         self.ensure_mailbox_space().await?;
         let ds_arc = Arc::new(self.ds_directory());
         let floors = Self::load_writer_rev_floors(&*self.placements, &self.did);
@@ -1539,7 +1588,15 @@ impl SessionDeps {
             expires_at: labyrinth::records::datetime_from_ms(expires_at_ms),
             created_at: labyrinth::records::datetime_from_ms(now_ms),
         };
-        mailbox.put_otc_session(&record).await.map_err(map_error)?;
+        match mailbox.put_otc_session(&record).await {
+            Ok(()) => {}
+            Err(labyrinth::Error::NotFound("space")) if cached_space => {
+                self.clear_mailbox_space_exists();
+                self.ensure_mailbox_space().await?;
+                mailbox.put_otc_session(&record).await.map_err(map_error)?;
+            }
+            Err(err) => return Err(map_error(err)),
+        }
         Self::persist_writer_rev_floors(
             &*self.placements,
             &self.did,

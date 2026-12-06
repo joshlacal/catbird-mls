@@ -1730,6 +1730,8 @@ impl CatbirdMlsClient {
     ) -> Result<Option<(u32, Option<String>)>, MLSError> {
         let mut page_cursor: Option<String> = None;
         let mut inventory_session_id: Option<String> = None;
+        let mut snapshot_event_cursor: Option<String> = None;
+        let mut snapshot_expires_at_ms: Option<i64> = None;
         let mut first_page = true;
         let mut pagination = crate::orchestrator::pagination::PaginationGuard::for_conversations(
             "live conversation inventory",
@@ -1762,6 +1764,16 @@ impl CatbirdMlsClient {
             };
             if first_page {
                 inventory_session_id = page_session_id;
+                snapshot_event_cursor = resp
+                    .get("snapshotEventCursor")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                snapshot_expires_at_ms = resp
+                    .get("snapshotExpiresAt")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| dt.timestamp_millis());
                 first_page = false;
             } else if page_session_id != inventory_session_id {
                 return Err(MLSError::Cryptography(
@@ -1873,6 +1885,29 @@ impl CatbirdMlsClient {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if snapshot_event_cursor.is_none() {
+                snapshot_event_cursor = page
+                    .get("snapshotEventCursor")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if snapshot_expires_at_ms.is_none() {
+                snapshot_expires_at_ms = page
+                    .get("snapshotExpiresAt")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| dt.timestamp_millis());
+            }
+        }
+
+        if let (Some(sid), Some(cursor)) = (
+            inventory_session_id.as_deref(),
+            snapshot_event_cursor.as_deref(),
+        ) {
+            let expires_at_ms = snapshot_expires_at_ms
+                .unwrap_or_else(|| inventory_read_at_ms.saturating_add(14 * 60 * 1_000));
+            self.record_completed_inventory_session(sid, cursor, expires_at_ms);
         }
 
         let mut count = 0u32;
@@ -2825,6 +2860,11 @@ impl CatbirdMlsClient {
             canonical_dev_id,
             signer,
         )?;
+        if let Some(sid) = inventory_session_id {
+            if resp.get("hasMore").and_then(Value::as_bool) != Some(true) {
+                self.mark_inventory_welcomes_consumed(sid);
+            }
+        }
         let Some(welcomes) = resp
             .get("items")
             .or_else(|| resp.get("welcomes"))
@@ -8722,6 +8762,482 @@ impl CatbirdMlsClient {
             _ => Err(MLSError::invalid_input(format!(
                 "unknown realtime event $type: {event_type}"
             ))),
+        }
+    }
+
+    fn record_completed_inventory_session(
+        &self,
+        inventory_session_id: &str,
+        snapshot_event_cursor: &str,
+        expires_at_ms: i64,
+    ) {
+        if let Ok(mut guard) = self.latest_inventory_session.lock() {
+            let preserve = guard.as_ref().filter(|existing| {
+                existing.inventory_session_id == inventory_session_id
+                    && existing.snapshot_event_cursor == snapshot_event_cursor
+            });
+            let (welcomes_consumed, recovery_consumed) = preserve
+                .map(|existing| (existing.welcomes_consumed, existing.recovery_consumed))
+                .unwrap_or((false, false));
+            *guard = Some(super::native_client::CachedInventorySession {
+                inventory_session_id: inventory_session_id.to_owned(),
+                snapshot_event_cursor: snapshot_event_cursor.to_owned(),
+                expires_at_ms,
+                welcomes_consumed,
+                recovery_consumed,
+            });
+        }
+    }
+
+    fn mark_inventory_welcomes_consumed(&self, inventory_session_id: &str) {
+        if let Ok(mut guard) = self.latest_inventory_session.lock() {
+            if let Some(session) = guard.as_mut() {
+                if session.inventory_session_id == inventory_session_id {
+                    session.welcomes_consumed = true;
+                }
+            }
+        }
+    }
+
+    fn mark_inventory_recovery_consumed(&self, inventory_session_id: &str) {
+        if let Ok(mut guard) = self.latest_inventory_session.lock() {
+            if let Some(session) = guard.as_mut() {
+                if session.inventory_session_id == inventory_session_id {
+                    session.recovery_consumed = true;
+                }
+            }
+        }
+    }
+
+    fn clear_cached_inventory_session(&self) {
+        if let Ok(mut guard) = self.latest_inventory_session.lock() {
+            *guard = None;
+        }
+    }
+
+    fn cached_live_inventory_session(
+        &self,
+    ) -> Option<super::native_client::CachedInventorySession> {
+        let now_ms = self.hooks.now_ms();
+        self.latest_inventory_session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|session| now_ms.saturating_add(30_000) < session.expires_at_ms)
+    }
+
+    /// Consume every page of `getConversations` to establish one complete server inventory
+    /// session (`conversations_complete && conversations_consumed`).
+    fn acquire_completed_inventory_session(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<super::native_client::CachedInventorySession, MLSError> {
+        let mut page_cursor: Option<String> = None;
+        let mut inventory_session_id: Option<String> = None;
+        let mut snapshot_event_cursor: Option<String> = None;
+        let mut snapshot_expires_at_ms: Option<i64> = None;
+        let mut pagination = crate::orchestrator::pagination::PaginationGuard::for_conversations(
+            "subscription inventory anchor",
+        );
+        let started_ms = self.hooks.now_ms();
+        loop {
+            let mut params = vec![
+                ("actorDeviceId", canonical_dev_id),
+                ("limit", "100"),
+                ("supportedProtocolVersions", "1"),
+                ("supportedProtocolVersions", "2"),
+            ];
+            if let Some(cursor) = page_cursor.as_deref() {
+                params.push(("pageCursor", cursor));
+            }
+            let Some(resp) = self.query_inventory_page(&params, canonical_dev_id, signer)? else {
+                return Err(MLSError::InvalidState("RateLimited".into()));
+            };
+            let page_sid = resp
+                .get("inventorySessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "conversation inventory missing inventorySessionId".into(),
+                    )
+                })?;
+            let page_event_cursor = resp
+                .get("snapshotEventCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "conversation inventory missing snapshotEventCursor".into(),
+                    )
+                })?;
+            match &inventory_session_id {
+                None => {
+                    inventory_session_id = Some(page_sid);
+                    snapshot_event_cursor = Some(page_event_cursor);
+                    snapshot_expires_at_ms = resp
+                        .get("snapshotExpiresAt")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                        .map(|dt| dt.timestamp_millis());
+                }
+                Some(existing) if existing != &page_sid => {
+                    return Err(MLSError::Cryptography(
+                        "conversation inventory changed snapshot session between pages".into(),
+                    ));
+                }
+                Some(_) => {}
+            }
+            let next_cursor = match resp.get("nextPageCursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(v)) if !v.is_empty() => Some(v.clone()),
+                _ => {
+                    return Err(MLSError::Cryptography(
+                        "conversation inventory has an invalid continuation cursor".into(),
+                    ));
+                }
+            };
+            let item_count = resp
+                .get("items")
+                .or_else(|| resp.get("conversations"))
+                .or_else(|| resp.get("states"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            pagination
+                .observe_page(item_count, next_cursor.as_deref())
+                .map_err(|error| MLSError::Cryptography(error.to_string()))?;
+            match next_cursor {
+                Some(next) => page_cursor = Some(next),
+                None => break,
+            }
+        }
+        let sid = inventory_session_id.ok_or_else(|| {
+            MLSError::Cryptography("conversation inventory missing inventorySessionId".into())
+        })?;
+        let cursor = snapshot_event_cursor.ok_or_else(|| {
+            MLSError::Cryptography("conversation inventory missing snapshotEventCursor".into())
+        })?;
+        let expires_at_ms =
+            snapshot_expires_at_ms.unwrap_or_else(|| started_ms.saturating_add(14 * 60 * 1_000));
+        self.record_completed_inventory_session(&sid, &cursor, expires_at_ms);
+        Ok(self.cached_live_inventory_session().unwrap_or(
+            super::native_client::CachedInventorySession {
+                inventory_session_id: sid,
+                snapshot_event_cursor: cursor,
+                expires_at_ms,
+                welcomes_consumed: false,
+                recovery_consumed: false,
+            },
+        ))
+    }
+
+    fn drain_inventory_domain_for_session(
+        &self,
+        nsid: &'static str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        inventory_session_id: &str,
+    ) -> Result<(), MLSError> {
+        let mut page_cursor: Option<String> = None;
+        let mut pagination =
+            crate::orchestrator::pagination::PaginationGuard::for_conversations(nsid);
+        loop {
+            let mut params = vec![
+                ("actorDeviceId", canonical_dev_id),
+                ("inventorySessionId", inventory_session_id),
+                ("limit", "100"),
+                ("supportedProtocolVersions", "1"),
+                ("supportedProtocolVersions", "2"),
+            ];
+            if let Some(cursor) = page_cursor.as_deref() {
+                params.push(("pageCursor", cursor));
+            }
+            let resp = self.query_signed_chat_ds(nsid, &params, canonical_dev_id, signer)?;
+            let next_cursor = match resp.get("nextPageCursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(v)) if !v.is_empty() => Some(v.clone()),
+                _ => {
+                    return Err(MLSError::Cryptography(format!(
+                        "{nsid} has an invalid continuation cursor"
+                    )));
+                }
+            };
+            let item_count = resp
+                .get("items")
+                .or_else(|| resp.get("welcomes"))
+                .or_else(|| resp.get("deliveries"))
+                .or_else(|| resp.get("requests"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            pagination
+                .observe_page(item_count, next_cursor.as_deref())
+                .map_err(|error| MLSError::Cryptography(error.to_string()))?;
+            match next_cursor {
+                Some(next) => page_cursor = Some(next),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    fn mint_subscription_ticket_for_session(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        session: &mut super::native_client::CachedInventorySession,
+    ) -> Result<String, MLSError> {
+        const TICKET_NSID: &str = "blue.catbird.chat.getSubscriptionTicket";
+        const MAX_TICKET_RESPONSE_BYTES: usize = 16_384;
+
+        if !session.welcomes_consumed {
+            self.drain_inventory_domain_for_session(
+                "blue.catbird.chat.getPendingWelcomes",
+                canonical_dev_id,
+                signer,
+                &session.inventory_session_id,
+            )?;
+            session.welcomes_consumed = true;
+            self.mark_inventory_welcomes_consumed(&session.inventory_session_id);
+        }
+        if !session.recovery_consumed {
+            self.drain_inventory_domain_for_session(
+                "blue.catbird.chat.getLeafRecoveryInbox",
+                canonical_dev_id,
+                signer,
+                &session.inventory_session_id,
+            )?;
+            session.recovery_consumed = true;
+            self.mark_inventory_recovery_consumed(&session.inventory_session_id);
+        }
+
+        let body = serde_json::to_vec(&json!({
+            "actorDeviceId": canonical_dev_id,
+            "inventorySessionId": session.inventory_session_id,
+            "eventCursor": session.snapshot_event_cursor,
+            "supportedProtocolVersions": ["1", "2"],
+        }))
+        .map_err(|e| MLSError::Internal(format!("encode getSubscriptionTicket body: {e}")))?;
+
+        let canonical_query = chat_wire::canonical_query_string(&[
+            ("eventCursor", session.snapshot_event_cursor.as_str()),
+            ("inventorySessionId", session.inventory_session_id.as_str()),
+        ]);
+        let mut headers = chat_wire::build_chat_read_headers(
+            TICKET_NSID,
+            &canonical_query,
+            &self.normalized_did,
+            canonical_dev_id,
+            signer,
+            self.hooks.now_ms(),
+        )?;
+        headers.push(super::PlatformHttpHeader {
+            name: "content-type".to_string(),
+            value: "application/json".to_string(),
+        });
+
+        let url = format!("{}/xrpc/{TICKET_NSID}", self.ds_base());
+        let resp = self.transport.execute_http(super::PlatformHttpRequest {
+            method: "POST".to_string(),
+            url: url.clone(),
+            headers,
+            body: Some(body),
+        })?;
+        if resp.status >= 400 {
+            return Err(super::live_plane::chat_response_error(
+                format_args!("POST {url}"),
+                &resp,
+            ));
+        }
+        if resp.body.is_empty() || resp.body.len() > MAX_TICKET_RESPONSE_BYTES {
+            return Err(MLSError::Internal(format!(
+                "getSubscriptionTicket response size {} out of bounds",
+                resp.body.len()
+            )));
+        }
+        let parsed: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| MLSError::Internal(format!("parse getSubscriptionTicket JSON: {e}")))?;
+        let ticket = parsed
+            .get("ticket")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MLSError::Internal("getSubscriptionTicket missing ticket".into()))?;
+        let expires_at = parsed
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let fallback_endpoint =
+            format!("{}/xrpc/blue.catbird.chat.subscribeEvents", self.ds_base());
+        let raw_endpoint = parsed
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fallback_endpoint);
+        let mut ws_url = url::Url::parse(raw_endpoint)
+            .map_err(|e| MLSError::InvalidState(format!("invalid subscription endpoint: {e}")))?;
+        let ws_scheme = match ws_url.scheme() {
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
+            other => {
+                return Err(MLSError::InvalidState(format!(
+                    "unsupported subscription endpoint scheme: {other}"
+                )));
+            }
+        };
+        ws_url
+            .set_scheme(ws_scheme)
+            .map_err(|_| MLSError::InvalidState("failed to normalize ws endpoint scheme".into()))?;
+        for (key, value) in [
+            ("cursor", session.snapshot_event_cursor.as_str()),
+            ("ticket", ticket),
+        ] {
+            if !ws_url.query_pairs().any(|(name, _)| name == key) {
+                ws_url.query_pairs_mut().append_pair(key, value);
+            }
+        }
+        serde_json::to_string(&json!({
+            "wsUrl": ws_url.as_str(),
+            "endpoint": raw_endpoint,
+            "ticket": ticket,
+            "cursor": session.snapshot_event_cursor,
+            "expiresAt": expires_at,
+        }))
+        .map_err(|e| MLSError::Internal(format!("serialize subscription ticket output: {e}")))
+    }
+
+    /// Mint a one-use `blue.catbird.chat.subscribeEvents` WebSocket ticket JSON bundle
+    /// (`{"wsUrl","endpoint","ticket","cursor","expiresAt"}`).
+    ///
+    /// Reuses the most recent live `getConversations` inventory session (consuming its
+    /// `getPendingWelcomes` and `getLeafRecoveryInbox` domains once as required by `mls-ds`)
+    /// so reconnects do not mint redundant 15-minute `inventory_sessions` rows.
+    pub fn prepare_subscription_ticket(&self) -> Result<String, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let canonical_dev_id = self.canonical_uuid_v4_device_id().ok_or_else(|| {
+            MLSError::invalid_input("subscription ticket requires UUIDv4 device_id")
+        })?;
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        let (mut session, from_cache) = match self.cached_live_inventory_session() {
+            Some(cached) => (cached, true),
+            None => (
+                self.acquire_completed_inventory_session(&canonical_dev_id, &signer)?,
+                false,
+            ),
+        };
+        match self.mint_subscription_ticket_for_session(&canonical_dev_id, &signer, &mut session) {
+            Ok(json) => Ok(json),
+            Err(error)
+                if from_cache
+                    && matches!(
+                        &error,
+                        MLSError::InvalidState(code)
+                            if matches!(
+                                code.as_str(),
+                                "InventorySessionExpired"
+                                    | "InventorySessionMismatch"
+                                    | "InventoryIncomplete"
+                                    | "CursorExpired"
+                                    | "InvalidCursor"
+                                    | "InvalidTicket"
+                                    | "InvalidRequest"
+                            )
+                    ) =>
+            {
+                self.clear_cached_inventory_session();
+                let mut fresh =
+                    self.acquire_completed_inventory_session(&canonical_dev_id, &signer)?;
+                self.mint_subscription_ticket_for_session(&canonical_dev_id, &signer, &mut fresh)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Decode and apply one WebSocket frame from `blue.catbird.chat.subscribeEvents`.
+    ///
+    /// Accepts both canonical ATProto DAG-CBOR binary frames (`{"op": 1, "t": ...}` + body)
+    /// emitted by `mls-ds` and UTF-8 JSON frames. Benign keepalive/unknown operations return
+    /// `Ok(0)`; server stream error frames (`op == -1`) return `Err(MLSError::InvalidState(...))`
+    /// so the caller closes and reconnects with a fresh ticket.
+    pub fn apply_realtime_event_frame(&self, frame_bytes: &[u8]) -> Result<u32, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        if frame_bytes.is_empty() {
+            return Err(MLSError::invalid_input("empty realtime event frame"));
+        }
+        if frame_bytes.len() > petrel_core::subscription::MAXIMUM_FRAME_BYTES {
+            return Err(MLSError::invalid_input(
+                "realtime event frame exceeds maximum size",
+            ));
+        }
+        if frame_bytes
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace())
+            == Some(b'{')
+        {
+            let text = std::str::from_utf8(frame_bytes).map_err(|e| {
+                MLSError::invalid_input(format!("invalid UTF-8 realtime event frame: {e}"))
+            })?;
+            return self.apply_realtime_event_json(text);
+        }
+        let decoded = petrel_core::subscription::decode_frame_with(
+            frame_bytes,
+            Some("blue.catbird.chat.defs"),
+        )
+        .map_err(|e| MLSError::invalid_input(format!("invalid realtime DAG-CBOR frame: {e}")))?;
+        match decoded {
+            petrel_core::subscription::SubscriptionFrame::UnknownOperation { .. } => Ok(0),
+            petrel_core::subscription::SubscriptionFrame::Error { error, message } => {
+                if matches!(
+                    error.as_str(),
+                    "CursorExpired"
+                        | "InvalidTicket"
+                        | "InventorySessionExpired"
+                        | "InventorySessionMismatch"
+                ) {
+                    self.clear_cached_inventory_session();
+                }
+                let detail = match message {
+                    Some(msg) if !msg.is_empty() => {
+                        format!("SubscriptionStreamError:{error}:{msg}")
+                    }
+                    _ => format!("SubscriptionStreamError:{error}"),
+                };
+                Err(MLSError::InvalidState(detail))
+            }
+            petrel_core::subscription::SubscriptionFrame::Message {
+                message_type,
+                payload,
+                ..
+            } => {
+                if matches!(
+                    message_type.as_str(),
+                    "blue.catbird.chat.defs#info"
+                        | "blue.catbird.chat.subscribeEvents#info"
+                        | "#info"
+                ) {
+                    return Ok(0);
+                }
+                let mut json_value = serde_json::to_value(&payload).map_err(|e| {
+                    MLSError::invalid_input(format!("convert realtime event to JSON: {e}"))
+                })?;
+                if let Some(inner) = json_value.get_mut("payload").and_then(Value::as_object_mut) {
+                    if let Some(raw_type) = inner.get("$type").and_then(Value::as_str) {
+                        if raw_type.starts_with('#') {
+                            let full = format!("blue.catbird.chat.defs{raw_type}");
+                            inner.insert("$type".to_string(), Value::String(full));
+                        }
+                    }
+                }
+                let json_str = serde_json::to_string(&json_value).map_err(|e| {
+                    MLSError::Internal(format!("serialize realtime event JSON: {e}"))
+                })?;
+                self.apply_realtime_event_json(&json_str)
+            }
         }
     }
 }

@@ -340,6 +340,23 @@ mod native_archive_space_auth {
             } else {
                 self.space_document(&writer)?.atproto_kem_did_key.clone()
             };
+            // A personal mailbox read that requires HPKE Export MAC verification cannot succeed
+            // without the account's `#atproto_kem` key. Fail immediately before wasting
+            // `getDelegationToken` and `authorizeSpaceSync` roundtrips.
+            let personal_needs_mac = personal
+                && matches!(
+                    request.nsid.as_str(),
+                    GET_RECORD
+                        | LIST_RECORDS
+                        | "com.atproto.space.getBlob"
+                        | LIST_WRITERS
+                        | LIST_OPS
+                        | GET_REPO
+                        | "com.atproto.space.getLatestCommit"
+                );
+            if personal_needs_mac && kem_key.is_none() {
+                return Err("native_space_writer_missing_atproto_kem".into());
+            }
             // Only the Space authority can deny membership: the account PDS for its personal
             // mailbox, over the account's own session; for a conversation Space, its signed denial
             // of this credential request (`verify_space_denial`), which a home DS relays byte for
@@ -694,6 +711,13 @@ mod native_archive_space_auth {
             did: &str,
         ) -> Result<std::sync::Arc<DidDocument>, String> {
             self.space_document_cached(did, false)
+        }
+
+        pub(super) fn account_has_atproto_kem(&self) -> Result<bool, String> {
+            Ok(self
+                .space_document(&self.config.account_did)?
+                .atproto_kem_did_key
+                .is_some())
         }
 
         fn space_document_fresh(&self, did: &str) -> Result<std::sync::Arc<DidDocument>, String> {
@@ -2971,14 +2995,23 @@ mod native_archive_space_auth {
                         .all(|h| !h.name.eq_ignore_ascii_case("authorization")));
                     let signing = encode_p256_did_key(&self.signing.public_key());
                     let kem = encode_p256_did_key(&self.kem.public_key());
+                    let mut methods = vec![json!({
+                        "id": format!("{did}#atproto"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": signing.strip_prefix("did:key:").unwrap(),
+                    })];
+                    if fault != "missing_atproto_kem" {
+                        methods.push(json!({
+                            "id": format!("{did}#atproto_kem"),
+                            "type": "Multikey",
+                            "controller": did,
+                            "publicKeyMultibase": kem.strip_prefix("did:key:").unwrap(),
+                        }));
+                    }
                     return Ok(response(json!({
                         "id": did,
-                        "verificationMethod": [
-                            {"id": format!("{did}#atproto"), "type": "Multikey", "controller": did,
-                             "publicKeyMultibase": signing.strip_prefix("did:key:").unwrap()},
-                            {"id": format!("{did}#atproto_kem"), "type": "Multikey", "controller": did,
-                             "publicKeyMultibase": kem.strip_prefix("did:key:").unwrap()},
-                        ],
+                        "verificationMethod": methods,
                         "service": [{"id": format!("{did}#atproto_pds"), "type": "AtprotoPersonalDataServer",
                                      "serviceEndpoint": "https://writer-pds.example"}],
                     })));
@@ -4495,6 +4528,27 @@ mod native_archive_space_auth {
                 count_requests(&host2, "blue.catbird.chat.relaySpaceCredential"),
                 2,
                 "mid-TTL 403 read refusal must evict cached credential and re-query authority once"
+            );
+        }
+
+        #[test]
+        fn personal_space_read_without_atproto_kem_fails_before_credential_exchange() {
+            let (_dir, gw, host) = gateway();
+            *host.fault.lock().unwrap() = "missing_atproto_kem";
+
+            assert!(!gw.account_has_atproto_kem().expect("resolved DID doc"));
+            let err = block_on_sync(gw.execute_authenticated_space(request(LIST_RECORDS, true)))
+                .expect_err("personal mailbox read without #atproto_kem must fail");
+            assert_eq!(err, "native_space_writer_missing_atproto_kem");
+            assert_eq!(
+                count_requests(&host, "com.atproto.space.getDelegationToken"),
+                0,
+                "must not request delegation token when account lacks #atproto_kem"
+            );
+            assert_eq!(
+                count_requests(&host, "com.atproto.space.authorizeSpaceSync"),
+                0,
+                "must not authorize Space sync when account lacks #atproto_kem"
             );
         }
     }
