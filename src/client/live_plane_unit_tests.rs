@@ -1565,6 +1565,7 @@ fn build_journaled_group_creation(
         retry_at_ms: 0,
         retry_count: 0,
         retry_code: None,
+        last_server_refusal: None,
     };
     (pending, create_body)
 }
@@ -2202,6 +2203,14 @@ fn live_plane_resolve_status_retry_and_cancel_group_creation_boundaries() {
         Err(MLSError::GroupCreationPending { last_error_code, .. })
             if last_error_code == "CreationAttemptsMayStillCommit"
     ));
+    // The retained journal reports what the delivery service actually answered.
+    assert_eq!(
+        client
+            .pending_group_creation_status(CONVO_ID)
+            .unwrap()
+            .and_then(|status| status.last_server_refusal),
+        Some("503 ServiceUnavailable".to_string())
+    );
 
     // 72 & 74: Expired attempt + 409 IdempotencyConflict + Exists + Foreign entry -> GroupCreationRejected("ForeignConversationCreation").
     save_journal(&base_pending.journal_id, &base_pending);
@@ -4407,4 +4416,22 @@ fn pending_archive_receipt_clamp_sql_matches_json_scan() {
         })
         .unwrap();
     assert!(plan.contains("idx_pending_ops_kind_conversation"), "{plan}");
+}
+
+#[test]
+fn group_creation_refusal_summary_keeps_only_short_ascii_codes() {
+    assert_eq!(
+        group_creation_refusal_summary(500, Some("InternalServerError")),
+        "500 InternalServerError"
+    );
+    assert_eq!(group_creation_refusal_summary(502, None), "502");
+    assert_eq!(group_creation_refusal_summary(500, Some("")), "500");
+    assert_eq!(
+        group_creation_refusal_summary(500, Some("bad code\n")),
+        "500"
+    );
+    assert_eq!(
+        group_creation_refusal_summary(500, Some(&"A".repeat(65))),
+        "500"
+    );
 }

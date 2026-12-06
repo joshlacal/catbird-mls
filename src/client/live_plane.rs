@@ -571,6 +571,17 @@ pub(super) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String
 }
 
 /// Parses a client-generated ID that must be a UUIDv4 (`InvalidInput` otherwise).
+/// `"<status> <code>"` for a refused creation attempt. The code comes from the server, so only
+/// a short ASCII identifier is kept; anything else is reported without a code.
+fn group_creation_refusal_summary(status: u16, code: Option<&str>) -> String {
+    match code.filter(|code| {
+        !code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric())
+    }) {
+        Some(code) => format!("{status} {code}"),
+        None => status.to_string(),
+    }
+}
+
 fn uuid_v4(raw: &str, field: &str) -> Result<uuid::Uuid, MLSError> {
     uuid::Uuid::parse_str(raw.trim())
         .ok()
@@ -3727,6 +3738,7 @@ impl CatbirdMlsClient {
             retry_at_ms: 0,
             retry_count: 0,
             retry_code: None,
+            last_server_refusal: None,
         };
         let payload = serde_json::to_string(&pending)?;
         self.db.write_tx(|tx| {
@@ -4413,6 +4425,7 @@ impl CatbirdMlsClient {
                     latest_code = "GroupCreationTransportUnavailable".into();
                     latest_retry_after = None;
                     latest_permanent = false;
+                    pending.last_server_refusal = Some("transport".into());
                     continue;
                 }
             };
@@ -4420,6 +4433,16 @@ impl CatbirdMlsClient {
                 let code = serde_json::from_slice::<ChatProtocolFailure<'_>>(&response.body)
                     .ok()
                     .map(|failure| failure.error.into_owned());
+                pending.last_server_refusal = Some(group_creation_refusal_summary(
+                    response.status,
+                    code.as_deref(),
+                ));
+                tracing::warn!(
+                    conversation_id,
+                    status = response.status,
+                    code = code.as_deref().unwrap_or("none"),
+                    "delivery service refused a replayed group creation attempt"
+                );
                 if chat_wire::group_creation_refusal_is_expired(response.status, code.as_deref()) {
                     pending.attempts[index].expired_confirmed = true;
                 }
