@@ -250,6 +250,11 @@ impl CatbirdMlsClient {
         self.pending_group_creation_status(&conversation_id)
     }
 
+    #[uniffi::method(name = "pending_group_creations")]
+    pub fn ffi_pending_group_creations(&self) -> Result<Vec<PendingGroupCreationStatus>, MLSError> {
+        self.pending_group_creations()
+    }
+
     #[uniffi::method(name = "retry_pending_group_creation")]
     pub fn ffi_retry_pending_group_creation(
         &self,

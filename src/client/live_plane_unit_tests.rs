@@ -4771,3 +4771,177 @@ fn device_not_registered_auth_classification_self_heal_and_group_creation_handli
 
     drop((dir, dir_b));
 }
+
+fn http_rate_limited(retry_after: &str) -> Result<PlatformHttpResponse, MLSError> {
+    let mut response = http_json(429, &json!({ "error": "RateLimited" }))?;
+    response.headers.push(PlatformHttpHeader {
+        name: "retry-after".to_string(),
+        value: retry_after.to_string(),
+    });
+    Ok(response)
+}
+
+fn count_route(
+    state: &Arc<Mutex<PlaneMockState>>,
+    route: &str,
+    response: fn() -> Result<PlatformHttpResponse, MLSError>,
+) -> Arc<Mutex<usize>> {
+    let calls = Arc::new(Mutex::new(0usize));
+    let counter = calls.clone();
+    state.lock().unwrap().route_handlers.push((
+        route.to_string(),
+        Box::new(move |_| {
+            *counter.lock().unwrap() += 1;
+            response()
+        }),
+    ));
+    calls
+}
+
+fn save_group_creation_journal(
+    client: &CatbirdMlsClient,
+    pending: &chat_wire::PendingGroupCreation,
+) {
+    let raw = serde_json::to_string(pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(
+                GROUP_CREATION_OP,
+                &pending.journal_id,
+                &raw,
+                pending.created_at_ms,
+            )
+        })
+        .unwrap();
+}
+
+#[test]
+fn live_plane_rate_limited_group_creation_stops_replaying_and_backs_off() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    register_pds_device(
+        &mut state.lock().unwrap(),
+        ALICE_DID,
+        DEV_A1,
+        signer.public(),
+    );
+
+    // Three attempts: the oldest already answered SignedOperationExpired, the other two not.
+    let (mut pending, _) = build_journaled_group_creation(
+        &client,
+        &signer,
+        CONVO_ID,
+        "77777777-7777-4777-8777-777777777771",
+        "2026-01-01T00:00:00.000Z",
+    );
+    for _ in 0..2 {
+        save_group_creation_journal(&client, &pending);
+        let raw = serde_json::to_string(&pending).unwrap();
+        let body = client.verified_pending_group_creation(&pending).unwrap()[0]
+            .body
+            .clone();
+        let journal_id = pending.journal_id.clone();
+        client
+            .resign_pending_group_creation(&journal_id, &raw, &mut pending, &body)
+            .unwrap();
+    }
+    assert_eq!(pending.attempts.len(), 3);
+    pending.attempts[0].expired_confirmed = true;
+    save_group_creation_journal(&client, &pending);
+
+    let creates = count_route(&state, "/xrpc/blue.catbird.chat.createConversation", || {
+        http_rate_limited("7")
+    });
+    let probes = count_route(
+        &state,
+        "/xrpc/blue.catbird.chat.getConversationState",
+        || http_json(400, &json!({ "error": "ConversationNotFound" })),
+    );
+
+    let before_ms = client.hooks.now_ms();
+    assert!(matches!(
+        client.retry_pending_group_creation(CONVO_ID),
+        Err(MLSError::GroupCreationPending { ref last_error_code, retry_at_ms, .. })
+            if last_error_code == "RateLimited"
+                && retry_at_ms >= before_ms + 60_000
+                && retry_at_ms <= client.hooks.now_ms() + 60_000
+    ));
+    // The confirmed-expired attempt is not replayed; the first 429 stops the replay and the
+    // presence probe.
+    assert_eq!(*creates.lock().unwrap(), 1);
+    assert_eq!(*probes.lock().unwrap(), 0);
+
+    let status = client
+        .pending_group_creation_status(CONVO_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.last_error_code.as_deref(), Some("RateLimited"));
+    let stored: chat_wire::PendingGroupCreation = serde_json::from_str(
+        &client
+            .db
+            .read_tx(|tx| group_creation_record(tx.conn(), CONVO_ID))
+            .unwrap()
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(stored.attempts.len(), 3);
+    assert_eq!(stored.retry_count, 1);
+
+    // Background passes honor the deferral and send nothing until it passes.
+    let (completed, retained, failures) = client.complete_pending_group_creations().unwrap();
+    assert_eq!(completed, 0);
+    assert!(retained.contains(CONVO_ID));
+    assert_eq!(failures.len(), 1);
+    assert_eq!(*creates.lock().unwrap(), 1);
+
+    // A cancel while rate limited cannot prove absence and keeps the journal.
+    assert!(matches!(
+        client.cancel_pending_group_creation(CONVO_ID),
+        Err(MLSError::GroupCreationCancellationUnproven { ref reason, .. }) if reason == "RateLimited"
+    ));
+    assert_eq!(*creates.lock().unwrap(), 2);
+    assert_eq!(*probes.lock().unwrap(), 0);
+    assert_eq!(client.pending_group_creations().unwrap().len(), 1);
+}
+
+#[test]
+fn live_plane_rate_limited_pass_skips_remaining_group_creations() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    register_pds_device(
+        &mut state.lock().unwrap(),
+        ALICE_DID,
+        DEV_A1,
+        signer.public(),
+    );
+
+    let now = client.hooks.now_rfc3339_millis();
+    for (cid, op_id) in [
+        (CONVO_ID, "77777777-7777-4777-8777-777777777781"),
+        (CONVO_ID_2, "77777777-7777-4777-8777-777777777782"),
+    ] {
+        let (pending, _) = build_journaled_group_creation(&client, &signer, cid, op_id, &now);
+        save_group_creation_journal(&client, &pending);
+    }
+    let listed = client.pending_group_creations().unwrap();
+    assert_eq!(listed.len(), 2);
+
+    let creates = count_route(&state, "/xrpc/blue.catbird.chat.createConversation", || {
+        http_rate_limited("120")
+    });
+    let (completed, retained, failures) = client.complete_pending_group_creations().unwrap();
+    assert_eq!(completed, 0);
+    assert_eq!(*creates.lock().unwrap(), 1);
+    assert_eq!(retained.len(), 2);
+    assert_eq!(failures.len(), 2);
+    for (_, error) in &failures {
+        assert!(matches!(
+            error,
+            MLSError::GroupCreationPending { last_error_code, .. } if last_error_code == "RateLimited"
+        ));
+    }
+    // Both journals remain for later passes.
+    assert_eq!(client.pending_group_creations().unwrap().len(), 2);
+}

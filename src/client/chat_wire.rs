@@ -588,6 +588,15 @@ pub fn group_creation_refusal_is_permanent(status: u16, code: Option<&str>) -> b
     }
 }
 
+/// A refusal from the delivery service's rate limiter (per-account quota or shared IP bucket).
+pub fn group_creation_refusal_is_rate_limited(status: u16, code: Option<&str>) -> bool {
+    status == 429 || code == Some("RateLimited")
+}
+
+/// Shortest wait after a rate-limited creation replay. The service's createConversation quota
+/// is counted per minute, so an earlier retry would only be refused again.
+pub const GROUP_CREATION_RATE_LIMIT_FLOOR_SECS: u64 = 60;
+
 /// One attempt per caller; retained failures wait exponentially from 1 s, capped at 300 s.
 /// A valid `Retry-After` replaces the exponential delay but is capped to the same bound.
 pub fn group_creation_retry_delay_ms(retry_count: u32, retry_after_secs: Option<u64>) -> i64 {
