@@ -264,6 +264,22 @@ mod native_archive_space_auth {
                     && request.nsid == "com.atproto.space.listSpaces"
                     && request.body.is_none())
             {
+                if request.method == "POST"
+                    && request.nsid == "com.atproto.space.createSpace"
+                    && request.body.as_deref().is_some_and(|raw| {
+                        serde_json::from_slice::<serde_json::Value>(raw)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("spaceType")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|st| st == "blue.catbird.labyrinth.mailbox")
+                            })
+                            .unwrap_or(false)
+                    })
+                    && matches!(self.account_has_atproto_kem(), Ok(false))
+                {
+                    return Err("native_space_writer_missing_atproto_kem".into());
+                }
                 if request.method == "POST" {
                     // Any write can change the mailbox: the next listing takes a fresh snapshot.
                     self.mailbox_snapshots
@@ -4549,6 +4565,30 @@ mod native_archive_space_auth {
                 count_requests(&host, "com.atproto.space.authorizeSpaceSync"),
                 0,
                 "must not authorize Space sync when account lacks #atproto_kem"
+            );
+
+            let create_req = LabyrinthSpaceRequest {
+                method: "POST".into(),
+                nsid: "com.atproto.space.createSpace".into(),
+                path: "/xrpc/com.atproto.space.createSpace".into(),
+                headers: Vec::new(),
+                body: Some(
+                    serde_json::to_vec(&serde_json::json!({
+                        "spaceType": "blue.catbird.labyrinth.mailbox",
+                        "skey": "self",
+                        "policy": { "$type": "com.atproto.personalspace.policy" },
+                    }))
+                    .unwrap(),
+                ),
+                content_type: Some("application/json".into()),
+            };
+            let create_err = block_on_sync(gw.execute_authenticated_space(create_req))
+                .expect_err("personal mailbox createSpace without #atproto_kem must fail fast");
+            assert_eq!(create_err, "native_space_writer_missing_atproto_kem");
+            assert_eq!(
+                count_requests(&host, "com.atproto.space.createSpace"),
+                0,
+                "must not POST createSpace for personal mailbox when account lacks #atproto_kem"
             );
         }
     }

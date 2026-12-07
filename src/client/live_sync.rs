@@ -9222,9 +9222,7 @@ impl CatbirdMlsClient {
                 ) {
                     return Ok(0);
                 }
-                let mut json_value = serde_json::to_value(&payload).map_err(|e| {
-                    MLSError::invalid_input(format!("convert realtime event to JSON: {e}"))
-                })?;
+                let mut json_value = petrel_value_to_chat_json(&payload, 0)?;
                 if let Some(inner) = json_value.get_mut("payload").and_then(Value::as_object_mut) {
                     if let Some(raw_type) = inner.get("$type").and_then(Value::as_str) {
                         if raw_type.starts_with('#') {
@@ -9239,6 +9237,56 @@ impl CatbirdMlsClient {
                 self.apply_realtime_event_json(&json_str)
             }
         }
+    }
+}
+
+/// Convert a DAG-CBOR-decoded `petrel_core::Value` into Catbird's canonical chat read-JSON
+/// representation.
+///
+/// `petrel_core::Value`'s `serde::Serialize` emits unpadded base64 (`STANDARD_NO_PAD`) inside
+/// `{"$bytes": ...}`, whereas `mls-ds` HTTP JSON (`encode_canonical_generated_chat_json_v1`) and
+/// `direct_request::normalize_read_presentation` require canonical padded `STANDARD` base64.
+/// Converting `petrel_core::Value::Bytes` directly emits padded `STANDARD` base64 for every CBOR
+/// byte string while still rejecting ambiguous single-key `$bytes`/`$link` CBOR maps.
+fn petrel_value_to_chat_json(value: &petrel_core::Value, depth: usize) -> Result<Value, MLSError> {
+    if depth > 64 {
+        return Err(MLSError::invalid_input(
+            "realtime DAG-CBOR frame exceeds nesting depth limit",
+        ));
+    }
+    match value {
+        petrel_core::Value::Null => Ok(Value::Null),
+        petrel_core::Value::Bool(flag) => Ok(Value::Bool(*flag)),
+        petrel_core::Value::Integer(number) => Ok(Value::Number((*number).into())),
+        petrel_core::Value::String(text) => Ok(Value::String(text.clone())),
+        petrel_core::Value::Bytes(bytes) => Ok(json!({ "$bytes": STANDARD.encode(bytes) })),
+        petrel_core::Value::Link(cid) => Ok(json!({ "$link": cid.to_string() })),
+        petrel_core::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(petrel_value_to_chat_json(item, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        petrel_core::Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some((key, _)) = map.iter().next() {
+                    if key == "$bytes" || key == "$link" {
+                        return Err(MLSError::invalid_input(format!(
+                            "realtime DAG-CBOR object whose only field is `{key}` is ambiguous in JSON"
+                        )));
+                    }
+                }
+            }
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, item) in map.iter() {
+                out.insert(key.clone(), petrel_value_to_chat_json(item, depth + 1)?);
+            }
+            Ok(Value::Object(out))
+        }
+        petrel_core::Value::Float(_) => Err(MLSError::invalid_input(
+            "realtime DAG-CBOR frame must not contain floating-point numbers",
+        )),
     }
 }
 
@@ -9415,6 +9463,41 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn petrel_value_to_chat_json_pads_cbor_bytes_for_normalize_read_presentation() {
+        let mut map = petrel_core::Map::new();
+        map.insert("sig64".into(), petrel_core::Value::Bytes(vec![0xAB; 64]));
+        map.insert("hash32".into(), petrel_core::Value::Bytes(vec![0xCD; 32]));
+        map.insert("one".into(), petrel_core::Value::Bytes(vec![0x01]));
+        map.insert("empty".into(), petrel_core::Value::Bytes(Vec::new()));
+        let converted = super::petrel_value_to_chat_json(&petrel_core::Value::Object(map), 0)
+            .expect("convert CBOR bytes");
+        assert_eq!(
+            converted["sig64"]["$bytes"].as_str(),
+            Some(
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![0xAB; 64])
+                    .as_str()
+            )
+        );
+        assert!(converted["sig64"]["$bytes"]
+            .as_str()
+            .unwrap()
+            .ends_with("=="));
+        assert!(converted["hash32"]["$bytes"]
+            .as_str()
+            .unwrap()
+            .ends_with('='));
+        assert_eq!(converted["one"]["$bytes"].as_str(), Some("AQ=="));
+        assert_eq!(converted["empty"]["$bytes"].as_str(), Some(""));
+
+        let mut ambiguous = petrel_core::Map::new();
+        ambiguous.insert("$bytes".into(), petrel_core::Value::String("AQ==".into()));
+        assert!(
+            super::petrel_value_to_chat_json(&petrel_core::Value::Object(ambiguous), 0).is_err(),
+            "raw CBOR map with sole key $bytes must be rejected"
+        );
     }
 }
 

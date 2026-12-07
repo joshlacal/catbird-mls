@@ -1846,11 +1846,15 @@ fn missing_atproto_kem_fails_cleanly_before_create_space_and_stops_queue_pileup(
         .expect("must report backup unavailable");
     assert!(reason.contains("LabyrinthMissingAtprotoKem"), "{reason}");
 
-    // 3. Explicit `prepare_labyrinth_archive` and `start_fresh_labyrinth_backup` also fail
-    //    cleanly with `OperationNotSupported` and 0 `createSpace` calls.
+    // 3. Explicit `prepare_labyrinth_archive`, `start_fresh_labyrinth_backup`, read-state, and
+    //    circle-owner mailbox calls all fail cleanly with `OperationNotSupported` and 0 `createSpace`.
     for op_err in [
         alice.prepare_labyrinth_archive().unwrap_err(),
         alice.start_fresh_labyrinth_backup().unwrap_err(),
+        alice.list_read_states().unwrap_err(),
+        alice.get_read_state(cid).unwrap_err(),
+        alice.advance_read_state(cid, 1).unwrap_err(),
+        alice.list_circle_owner_states().unwrap_err(),
     ] {
         assert!(
             matches!(&op_err, MLSError::OperationNotSupported { reason } if reason.contains("LabyrinthMissingAtprotoKem")),
@@ -1958,7 +1962,10 @@ fn prepare_subscription_ticket_reuses_inventory_session_and_applies_dag_cbor_fra
     assert_eq!(ds.inner.lock().unwrap().get_conversations_calls, 1);
 
     // 4. Binary ATProto DAG-CBOR frame (`{"op": 1, "t": "#eventEnvelope"}` + CBOR body) containing
-    //    an inline `messageAvailableEvent` applies in 0 HTTP RTTs and decrypts Alice's message!
+    //    an inline `messageAvailableEvent` encoded identically to prod `mls-ds` (where every byte
+    //    field of `signedRequest` and `sequencerReceipt` is a CBOR major-type-2 byte string, e.g.
+    //    32-byte hashes/keys and 64-byte Ed25519/ES256 signatures requiring base64 `=`/`==` padding)
+    //    applies in 0 HTTP RTTs and decrypts Alice's message!
     alice
         .send_message(
             cid,
@@ -1966,8 +1973,23 @@ fn prepare_subscription_ticket_reuses_inventory_session_and_applies_dag_cbor_fra
             "live dag-cbor push message",
         )
         .unwrap();
-    let (ev_cid, ev_seq, ev_entry, ev_rcpt) =
+    let (ev_cid, ev_seq, mut ev_entry, ev_rcpt) =
         ds.inner.lock().unwrap().last_sequenced.clone().unwrap();
+    // Mirror `mls-ds` `encode_canonical_generated_chat_json_v1` -> `petrel-catbird` DTO -> DAG-CBOR:
+    // wrap every schema-declared byte field in `signedRequest` as `{"$bytes": ...}` so
+    // `petrel_core::from_json` produces `petrel_core::Value::Bytes` (CBOR Major 2 byte strings).
+    let wrap_bytes = |slot: &mut Value| {
+        if let Some(b64) = slot.as_str() {
+            *slot = json!({ "$bytes": b64 });
+        }
+    };
+    wrap_bytes(&mut ev_entry["signedRequest"]["signature"]);
+    wrap_bytes(&mut ev_entry["signedRequest"]["body"]["prior"]["groupId"]);
+    wrap_bytes(&mut ev_entry["signedRequest"]["body"]["prior"]["groupContextHash"]);
+    wrap_bytes(&mut ev_entry["signedRequest"]["body"]["prior"]["confirmationTag"]);
+    wrap_bytes(&mut ev_entry["signedRequest"]["body"]["aad"]["archiveCommitment"]);
+    wrap_bytes(&mut ev_entry["signedRequest"]["body"]["applicationMessage"]["bytes"]);
+    wrap_bytes(&mut ev_entry["signedRequest"]["body"]["applicationMessage"]["sha256"]);
     let envelope_json = json!({
         "previousCursor": "wp-test-session-2",
         "cursor": "ev-cursor-2",
@@ -1981,16 +2003,36 @@ fn prepare_subscription_ticket_reuses_inventory_session_and_applies_dag_cbor_fra
         }
     });
     let header_val: petrel_core::Value =
-        petrel_core::from_json(br##"{"op":1,"t":"#eventEnvelope"}"##).unwrap();
+        petrel_core::from_json(br##"{"op":1,"t":"blue.catbird.chat.defs#eventEnvelope"}"##)
+            .unwrap();
     let body_val: petrel_core::Value =
         petrel_core::from_json(&serde_json::to_vec(&envelope_json).unwrap()).unwrap();
+    // Prove the fixture really encodes CBOR Major 2 byte strings (64-byte signature + 32-byte
+    // groupId) that would fail `STANDARD.decode` with `Invalid padding` under `STANDARD_NO_PAD`.
+    let sig_val = match &body_val {
+        petrel_core::Value::Object(env) => match env.get("payload") {
+            Some(petrel_core::Value::Object(p)) => match p.get("entry") {
+                Some(petrel_core::Value::Object(e)) => match e.get("signedRequest") {
+                    Some(petrel_core::Value::Object(sr)) => sr.get("signature"),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    assert!(
+        matches!(sig_val, Some(petrel_core::Value::Bytes(b)) if b.len() == 64),
+        "test fixture must encode signedRequest.signature as a 64-byte CBOR byte string"
+    );
     let mut cbor_frame = petrel_core::to_dag_cbor(&header_val).unwrap();
     cbor_frame.extend_from_slice(&petrel_core::to_dag_cbor(&body_val).unwrap());
 
     let _ = ds.take_counts();
     let applied = bob
         .apply_realtime_event_frame(&cbor_frame)
-        .expect("apply DAG-CBOR messageAvailableEvent frame");
+        .expect("apply prod-shaped DAG-CBOR messageAvailableEvent frame with CBOR Major 2 bytes");
     assert_eq!(applied, 1);
     assert_eq!(
         ds.take_counts().0,
@@ -2002,6 +2044,49 @@ fn prepare_subscription_ticket_reuses_inventory_session_and_applies_dag_cbor_fra
         .unwrap()
         .iter()
         .any(|m| m.plaintext_json.contains("live dag-cbor push message")));
+
+    // 4b. A `conversationChangedEvent` DAG-CBOR frame (e.g. control transition / commit) syncs
+    //     that single conversation via 1-RTT `getEntries` with 0 `getConversations` calls.
+    alice
+        .send_message(
+            cid,
+            "99999999-9999-4999-8999-999999999903",
+            "post-transition conversationChangedEvent message",
+        )
+        .unwrap();
+    let changed_hdr: petrel_core::Value =
+        petrel_core::from_json(br##"{"op":1,"t":"blue.catbird.chat.defs#eventEnvelope"}"##)
+            .unwrap();
+    let changed_body: petrel_core::Value = petrel_core::from_json(
+        &serde_json::to_vec(&json!({
+            "previousCursor": "ev-cursor-2",
+            "cursor": "ev-cursor-3",
+            "createdAt": "2026-12-06T18:00:01.000Z",
+            "payload": {
+                "$type": "blue.catbird.chat.defs#conversationChangedEvent",
+                "conversationId": cid,
+                "seq": 3,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut changed_frame = petrel_core::to_dag_cbor(&changed_hdr).unwrap();
+    changed_frame.extend_from_slice(&petrel_core::to_dag_cbor(&changed_body).unwrap());
+    ds.inner.lock().unwrap().get_conversations_calls = 0;
+    assert_eq!(
+        bob.apply_realtime_event_frame(&changed_frame)
+            .expect("apply conversationChangedEvent DAG-CBOR frame"),
+        1
+    );
+    assert_eq!(
+        ds.inner.lock().unwrap().get_conversations_calls,
+        0,
+        "conversationChangedEvent must reconcile via 1-RTT sync_conversation without getConversations"
+    );
+    assert!(bob.list_messages(cid, None, 10).unwrap().iter().any(|m| m
+        .plaintext_json
+        .contains("post-transition conversationChangedEvent message")));
 
     // 5. Benign typing frame returns Ok(0); `op: -1` error frame clears cached inventory session
     //    and returns `InvalidState("SubscriptionStreamError:...")`.

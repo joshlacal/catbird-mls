@@ -6066,6 +6066,7 @@ impl CatbirdMlsClient {
             }
         }
         let (mut deps, gateway) = self.native_archive_deps_with_gateway()?;
+        self.ensure_account_atproto_kem(&gateway, true)?;
         deps.epoch_sync_mark = Some(Arc::clone(&self.native_epoch_sync_mark));
         let session = deps.enable().await.map_err(native_archive_error)?;
         Ok((session, gateway))
@@ -6514,11 +6515,9 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
+            let (deps, gateway) = self.native_archive_deps_with_gateway()?;
+            self.ensure_account_atproto_kem(&gateway, true)?;
+            let mut session = deps.enable().await.map_err(native_archive_error)?;
             session
                 .list_invite_link_secrets()
                 .await
