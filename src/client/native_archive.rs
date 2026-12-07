@@ -3944,11 +3944,42 @@ impl CatbirdMlsClient {
             Ok((items.into_values().collect::<Vec<_>>(), queued_ids, skipped))
         })?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
+            let (deps, gateway) = self.native_archive_deps_with_gateway()?;
+            if let Err(error) = self.ensure_account_atproto_kem(&gateway, true) {
+                if matches!(error, MLSError::OperationNotSupported { .. }) {
+                    tracing::warn!(
+                        conversation_id,
+                        %error,
+                        "Labyrinth kick rescue skipped: account lacks #atproto_kem"
+                    );
+                    return Ok(0);
+                }
+                return Err(error);
+            }
+            let mut session = match deps.enable().await {
+                Ok(session) => session,
+                Err(crate::orchestrator::error::OrchestratorError::InvalidInput(msg))
+                    if msg == LABYRINTH_RESTORE_REQUIRED_MESSAGE =>
+                {
+                    tracing::warn!(
+                        conversation_id,
+                        "Labyrinth kick rescue skipped: encrypted backup awaits restore on this device"
+                    );
+                    return Ok(0);
+                }
+                Err(error) => {
+                    let mapped = native_archive_error(error);
+                    if matches!(mapped, MLSError::OperationNotSupported { .. }) {
+                        tracing::warn!(
+                            conversation_id,
+                            %mapped,
+                            "Labyrinth kick rescue skipped: encrypted backup unsupported on this account"
+                        );
+                        return Ok(0);
+                    }
+                    return Err(mapped);
+                }
+            };
             let mut rescued = 0u32;
             let mut completed = std::collections::BTreeSet::new();
             let mut skipped = skipped;

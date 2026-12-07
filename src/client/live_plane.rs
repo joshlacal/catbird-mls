@@ -7702,7 +7702,7 @@ impl CatbirdMlsClient {
             if tx.get_account_meta(&key)?.is_none() {
                 return Ok(false);
             }
-            super::archive_policy::enqueue(tx, &staged)?;
+            enqueue_labyrinth_archive(tx, &staged)?;
             tx.put_account_meta(&key, "archived", now_ms)?;
             Ok(true)
         })?;

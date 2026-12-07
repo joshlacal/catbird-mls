@@ -21,9 +21,11 @@ use catbird_mls::chat_v2::transcript::direct_request as dr_transcript;
 use catbird_mls::chat_v2::transcript::SignedMutationKind;
 use catbird_mls::client::chat_wire;
 use catbird_mls::client::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, PlatformHttpHeader, PlatformHttpRequest,
-    PlatformHttpResponse, PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    CatbirdMlsClient, CatbirdMlsClientConfig, PlatformChangeEvent, PlatformChangeObserver,
+    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
+    PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
+use catbird_mls::groups::lifecycle::MemberRole;
 use catbird_mls::MLSError;
 use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
 use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
@@ -713,6 +715,22 @@ impl SharedMockDs {
                             "deviceId": change["deviceId"],
                             "leafOrigin": "recovery",
                         }));
+                    } else if change["$type"] == "blue.catbird.chat.defs#removeLeaf" {
+                        leaves.retain(|leaf| {
+                            !(leaf["userDid"] == change["userDid"]
+                                && leaf["deviceId"] == change["deviceId"])
+                        });
+                    }
+                }
+                for change in b["participantChanges"].as_array().into_iter().flatten() {
+                    if change["$type"] == "blue.catbird.chat.defs#removeParticipant" {
+                        if let Some(parts) = st["participants"].as_array_mut() {
+                            for p in parts {
+                                if p["userDid"] == change["userDid"] {
+                                    p["status"] = json!("removed");
+                                }
+                            }
+                        }
                     }
                 }
                 let leaves_snap = st["leaves"].as_array().cloned().unwrap_or_default();
@@ -2360,5 +2378,149 @@ fn orphaned_pre_wipe_group_does_not_poison_healthy_peer_backup_and_live_omission
             .unwrap_or(0)
             >= 1,
         "reappearing in getConversations must self-heal and resume syncing dead_cid"
+    );
+}
+
+#[test]
+fn kicked_member_without_atproto_kem_completes_realtime_sync_and_notifies_ui() {
+    struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+    impl PlatformChangeObserver for RecordingObserver {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let bob_observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("alice").to_string_lossy().into_owned(),
+            account_did: ALICE_DID.to_string(),
+            device_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xA1)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(ALICE_DID)),
+        None,
+    )
+    .expect("open alice");
+
+    let bob = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("bob").to_string_lossy().into_owned(),
+            account_did: BOB_DID.to_string(),
+            device_id: "22222222-2222-4222-8222-222222222222".to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xB2)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(BOB_DID)),
+        Some(bob_observer.clone()),
+    )
+    .expect("open bob");
+
+    alice.enroll_device(&scopes).expect("enroll alice");
+    bob.enroll_device(&scopes).expect("enroll bob");
+
+    // Simulate a default Bluesky-hosted PDS account (no `#atproto_kem` in DID doc) for Bob.
+    *ds.strip_atproto_kem_for_did.lock().unwrap() = Some(BOB_DID.to_string());
+
+    let cid = "88888888-8888-4888-8888-888888888888";
+    alice
+        .create_group(
+            cid,
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Removal Banner Test".to_string()),
+            None,
+        )
+        .unwrap();
+    bob.sync().unwrap();
+    alice.sync().unwrap();
+    bob.sync().unwrap();
+
+    alice
+        .send_message(
+            cid,
+            "cccccccc-cccc-4ccc-8ccc-cccccccccc01",
+            "Hello before removal",
+        )
+        .unwrap();
+    assert_eq!(bob.sync_conversation(cid).unwrap(), 1);
+    assert!(bob
+        .list_members(cid)
+        .unwrap()
+        .contains(&BOB_DID.to_string()));
+
+    // Alice removes Bob from the group.
+    alice
+        .remove_group_member(MemberRole::Admin, cid, BOB_DID)
+        .expect("alice removes bob");
+
+    bob_observer.0.lock().unwrap().clear();
+    ds.inner.lock().unwrap().create_space_calls = 0;
+
+    // Deliver the live `conversationChangedEvent` DAG-CBOR frame to Bob. Even though Bob's DID
+    // document lacks `#atproto_kem`, kick rescue must NOT abort entry sync or crash the stream.
+    let changed_hdr: petrel_core::Value =
+        petrel_core::from_json(br##"{"op":1,"t":"blue.catbird.chat.defs#eventEnvelope"}"##)
+            .unwrap();
+    let changed_body: petrel_core::Value = petrel_core::from_json(
+        &serde_json::to_vec(&json!({
+            "previousCursor": "ev-cursor-1",
+            "cursor": "ev-cursor-2",
+            "createdAt": "2026-12-06T21:00:00.000Z",
+            "payload": {
+                "$type": "blue.catbird.chat.defs#conversationChangedEvent",
+                "conversationId": cid,
+                "seq": 5,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut changed_frame = petrel_core::to_dag_cbor(&changed_hdr).unwrap();
+    changed_frame.extend_from_slice(&petrel_core::to_dag_cbor(&changed_body).unwrap());
+
+    let applied = bob
+        .apply_realtime_event_frame(&changed_frame)
+        .expect("kick transition on account without #atproto_kem must not crash realtime stream");
+    assert!(
+        applied >= 1,
+        "removal commit + policy must apply cleanly, got applied={applied}"
+    );
+    assert_eq!(
+        ds.inner.lock().unwrap().create_space_calls,
+        0,
+        "kick rescue on account without #atproto_kem must make 0 createSpace calls"
+    );
+    assert!(
+        !bob.list_members(cid)
+            .unwrap()
+            .contains(&BOB_DID.to_string()),
+        "Bob must observe self removed from local group membership immediately"
+    );
+    assert!(
+        bob_observer
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PlatformChangeEvent::ConversationsUpdated)),
+        "live removal must emit ConversationsUpdated so UI shows removal banner immediately"
+    );
+    assert_eq!(
+        bob.rescue_conversation_on_kick(cid)
+            .expect("explicit rescue_conversation_on_kick without #atproto_kem returns Ok(0)"),
+        0
     );
 }

@@ -4743,11 +4743,31 @@ impl CatbirdMlsClient {
     fn finish_entry_pass(&self, cid: &str, pass: &EntryPass) -> Result<(), MLSError> {
         let ended = pass.was_closed || pass.was_retired;
         if pass.saw_c33_accept && !ended {
-            self.archive_accepted_opening_messages(cid)?;
+            match self.archive_accepted_opening_messages(cid) {
+                Ok(()) => {}
+                Err(MLSError::OperationNotSupported { reason }) => {
+                    tracing::warn!(
+                        conversation_id = cid,
+                        %reason,
+                        "skipping C33 opening archive: encrypted backup unsupported on this account"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
             self.notify_change(PlatformChangeEvent::RequestsUpdated);
         }
         if pass.was_kicked && !ended {
-            self.rescue_conversation_on_kick(cid)?;
+            match self.rescue_conversation_on_kick(cid) {
+                Ok(_) => {}
+                Err(MLSError::OperationNotSupported { reason }) => {
+                    tracing::warn!(
+                        conversation_id = cid,
+                        %reason,
+                        "skipping kick archive rescue: encrypted backup unsupported on this account"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
         if pass.max_seq >= 1 && pass.applied > 0 && !pass.was_kicked && !ended {
             match self.acknowledge_entries_up_to(cid, pass.max_seq) {
