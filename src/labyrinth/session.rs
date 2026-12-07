@@ -219,6 +219,18 @@ pub trait LocalConversationAuthority: MaybeSend + MaybeSync {
         Ok(None)
     }
 
+    /// Like [`Self::shared_group_leaf_keys`], retaining the local conversation ID
+    /// holding each live leaf so diagnostics identify the offending conversation.
+    async fn shared_group_leaf_entries(
+        &self,
+        did: &str,
+    ) -> Result<Option<Vec<(Option<String>, [u8; 32])>>> {
+        Ok(self
+            .shared_group_leaf_keys(did)
+            .await?
+            .map(|keys| keys.into_iter().map(|key| (None, key)).collect()))
+    }
+
     /// Earliest verified account deletion instant (`signed_at_ms`) recorded for `did`
     /// from an authenticated `accountDeletedEntry`, when known locally.
     async fn verified_deleted_account_ms(&self, did: &str) -> Result<Option<u64>> {
@@ -280,6 +292,12 @@ impl MailboxDirectory for LocallyCheckedDirectory {
 
     async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
         let mut reported = self.inner.device_transport_keys(did).await?;
+        // Snapshot the raw DS view before PDS filtering so mismatch diagnostics can distinguish
+        // `omitted_from_ds`, `revoked_on_ds_without_pds_revocation`, and `omitted_from_pds`.
+        let ds_raw_removed: std::collections::BTreeMap<[u8; 32], Option<u64>> = reported
+            .iter()
+            .map(|entry| (entry.key, entry.removed_at))
+            .collect();
         let verified_deleted_ms = self
             .authority
             .verified_deleted_account_ms(did)
@@ -345,12 +363,12 @@ impl MailboxDirectory for LocallyCheckedDirectory {
         if verified_deleted_ms.is_none() || !is_tombstoned || had_pds_device_list {
             if let Some(shared_leaves) = self
                 .authority
-                .shared_group_leaf_keys(did)
+                .shared_group_leaf_entries(did)
                 .await
                 .map_err(|error| labyrinth::Error::Backend(format!("shared MLS leaves: {error}")))?
             {
                 if is_tombstoned {
-                    for leaf_key in shared_leaves {
+                    for (_, leaf_key) in shared_leaves {
                         if !reported.iter().any(|entry| entry.key == leaf_key) {
                             return Err(labyrinth::Error::DirectoryIncomplete {
                                 pds_present: false,
@@ -364,15 +382,23 @@ impl MailboxDirectory for LocallyCheckedDirectory {
                         .filter(|entry| entry.removed_at.is_none())
                         .map(|entry| entry.key)
                         .collect();
-                    for leaf_key in shared_leaves {
-                        let accounted_as_revoked =
-                            reported.iter().any(|entry| entry.key == leaf_key)
-                                && revoked_times.contains_key(&leaf_key);
-                        if !active_reported.contains(&leaf_key) && !accounted_as_revoked {
-                            return Err(labyrinth::Error::Backend(
-                                "chat device directory omits or revokes a live shared MLS group leaf"
-                                    .into(),
-                            ));
+                    for (conversation_id, leaf_key) in shared_leaves {
+                        // A verified `#atproto`-signed PDS `blue.catbird.chat.deviceRevocation`
+                        // (`revoked_times`) independently proves this leaf is retired even if
+                        // `mls-ds` no longer retains that historical pre-wipe device row. Any
+                        // unrevoked leaf omitted or falsely revoked by `mls-ds` still fails closed.
+                        let pds_revoked = revoked_times.contains_key(&leaf_key);
+                        if !active_reported.contains(&leaf_key) && !pds_revoked {
+                            let mismatch_kind = match ds_raw_removed.get(&leaf_key) {
+                                None => "omitted_from_ds",
+                                Some(Some(_)) => "revoked_on_ds_without_pds_revocation",
+                                Some(None) => "omitted_from_pds",
+                            };
+                            let convo = conversation_id.as_deref().unwrap_or("unknown");
+                            return Err(labyrinth::Error::Backend(format!(
+                                "chat device directory omits or revokes a live shared MLS group leaf \
+                                 (kind={mismatch_kind}, peer={did}, conversation={convo})"
+                            )));
                         }
                     }
                 }
@@ -3430,6 +3456,141 @@ mod history_error_tests {
         assert!(directory.device_transport_keys(did).await.is_err());
         backend.register_chat_device(did, [2; 32]);
         assert_eq!(directory.device_transport_keys(did).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pds_revoked_pre_wipe_leaf_passes_while_unrevoked_mismatches_fail_closed_with_context()
+    {
+        use super::{
+            LocalConversationAuthority, LocalGroupSnapshot, LocallyCheckedDirectory, Result,
+        };
+        use labyrinth::store::{memory::MemoryBackend, MailboxDirectory};
+
+        struct PeerAuthority {
+            allowed: Vec<[u8; 32]>,
+            revoked: Vec<([u8; 32], u64)>,
+            leaves: Vec<(Option<String>, [u8; 32])>,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl LocalConversationAuthority for PeerAuthority {
+            async fn current_group_snapshot(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<LocalGroupSnapshot>> {
+                Ok(None)
+            }
+            async fn authorized_chat_device_keys(&self, _: &str) -> Result<Option<Vec<[u8; 32]>>> {
+                Ok(Some(self.allowed.clone()))
+            }
+            async fn revoked_chat_device_keys_with_times(
+                &self,
+                _: &str,
+            ) -> Result<Vec<([u8; 32], u64)>> {
+                Ok(self.revoked.clone())
+            }
+            async fn shared_group_leaf_entries(
+                &self,
+                _: &str,
+            ) -> Result<Option<Vec<(Option<String>, [u8; 32])>>> {
+                Ok(Some(self.leaves.clone()))
+            }
+        }
+
+        let peer = "did:plc:peer7nmnou7umkr46rp7u2hbd3nb";
+        let live_key = [0x11; 32];
+        let pds_revoked_pre_wipe_key = [0x22; 32];
+        let unrevoked_missing_key = [0x33; 32];
+
+        // 1. Pre-wipe leaf covered by a signed PDS `deviceRevocation` (`revoked_times`) passes even
+        //    though `mls-ds` no longer retains that historical row.
+        let backend = MemoryBackend::new();
+        backend.register_chat_device(peer, live_key);
+        let dir_ok = LocallyCheckedDirectory {
+            inner: Box::new(backend.directory()),
+            authority: std::sync::Arc::new(PeerAuthority {
+                allowed: vec![live_key],
+                revoked: vec![(pds_revoked_pre_wipe_key, 1_700_000_000_000)],
+                leaves: vec![
+                    (Some("convo-live".into()), live_key),
+                    (Some("convo-old".into()), pds_revoked_pre_wipe_key),
+                ],
+            }),
+        };
+        let keys = dir_ok
+            .device_transport_keys(peer)
+            .await
+            .expect("PDS-revoked pre-wipe leaf must not block active peer directory");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, live_key);
+
+        // 2. Unrevoked leaf omitted from `mls-ds` MUST still fail closed with `omitted_from_ds`.
+        let dir_omitted_ds = LocallyCheckedDirectory {
+            inner: Box::new(backend.directory()),
+            authority: std::sync::Arc::new(PeerAuthority {
+                allowed: vec![live_key, unrevoked_missing_key],
+                revoked: Vec::new(),
+                leaves: vec![
+                    (Some("convo-live".into()), live_key),
+                    (Some("convo-omitted-ds".into()), unrevoked_missing_key),
+                ],
+            }),
+        };
+        let err = dir_omitted_ds
+            .device_transport_keys(peer)
+            .await
+            .expect_err("unrevoked leaf omitted from DS must fail closed")
+            .to_string();
+        assert!(err.contains("kind=omitted_from_ds"), "{err}");
+        assert!(err.contains(peer), "{err}");
+        assert!(err.contains("conversation=convo-omitted-ds"), "{err}");
+
+        // 3. Leaf revoked on `mls-ds` WITHOUT a PDS revocation MUST fail closed with
+        //    `revoked_on_ds_without_pds_revocation`.
+        let backend_forged_revoke = MemoryBackend::new();
+        backend_forged_revoke.register_chat_device(peer, live_key);
+        backend_forged_revoke.remove_chat_device(peer, live_key, 1_700_000_000_001);
+        let dir_forged_revoke = LocallyCheckedDirectory {
+            inner: Box::new(backend_forged_revoke.directory()),
+            authority: std::sync::Arc::new(PeerAuthority {
+                allowed: vec![live_key],
+                revoked: Vec::new(),
+                leaves: vec![(Some("convo-ds-revoke".into()), live_key)],
+            }),
+        };
+        let err = dir_forged_revoke
+            .device_transport_keys(peer)
+            .await
+            .expect_err("DS revocation without PDS revocation must fail closed")
+            .to_string();
+        assert!(
+            err.contains("kind=revoked_on_ds_without_pds_revocation"),
+            "{err}"
+        );
+        assert!(err.contains(peer), "{err}");
+        assert!(err.contains("conversation=convo-ds-revoke"), "{err}");
+
+        // 4. Leaf active on `mls-ds` but missing from PDS `blue.catbird.chat.device` (with no PDS
+        //    revocation) MUST fail closed with `omitted_from_pds`.
+        let backend_pds_missing = MemoryBackend::new();
+        backend_pds_missing.register_chat_device(peer, live_key);
+        let dir_omitted_pds = LocallyCheckedDirectory {
+            inner: Box::new(backend_pds_missing.directory()),
+            authority: std::sync::Arc::new(PeerAuthority {
+                allowed: Vec::new(),
+                revoked: Vec::new(),
+                leaves: vec![(Some("convo-omitted-pds".into()), live_key)],
+            }),
+        };
+        let err = dir_omitted_pds
+            .device_transport_keys(peer)
+            .await
+            .expect_err("leaf omitted from PDS device list without revocation must fail closed")
+            .to_string();
+        assert!(err.contains("kind=omitted_from_pds"), "{err}");
+        assert!(err.contains(peer), "{err}");
+        assert!(err.contains("conversation=convo-omitted-pds"), "{err}");
     }
 
     #[test]

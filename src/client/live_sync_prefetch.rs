@@ -149,6 +149,7 @@ impl CatbirdMlsClient {
             .filter(|u| u.get_version_num() == 4)
             .is_none()
             || self.is_conversation_closed(&convo.conversation_id)?
+            || self.is_conversation_server_missing(&convo.conversation_id)?
         {
             return Ok(false);
         }

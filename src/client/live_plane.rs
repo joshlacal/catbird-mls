@@ -7761,24 +7761,75 @@ impl CatbirdMlsClient {
         Ok(())
     }
 
-    pub(crate) fn is_conversation_closed(&self, conversation_id: &str) -> Result<bool, MLSError> {
+    pub(crate) fn is_conversation_closed_tx(
+        tx: &crate::storage::SqlReadTx<'_>,
+        conversation_id: &str,
+    ) -> Result<bool, MLSError> {
         let cid = conversation_id.trim();
-        self.db.read_tx(|tx| {
-            if tx
-                .get_account_meta(&format!("conversation_closed:{cid}"))?
-                .is_some_and(|v| v == "true")
-            {
-                return Ok(true);
-            }
-            if let Some(raw) = tx.get_account_meta(&format!("conversation_coords:{cid}"))? {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                    if parsed.get("lifecycle").and_then(Value::as_str) == Some("superseded") {
-                        return Ok(true);
-                    }
+        if tx
+            .get_account_meta(&format!("conversation_closed:{cid}"))?
+            .is_some_and(|v| v == "true")
+        {
+            return Ok(true);
+        }
+        if let Some(raw) = tx.get_account_meta(&format!("conversation_coords:{cid}"))? {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if parsed.get("lifecycle").and_then(Value::as_str) == Some("superseded") {
+                    return Ok(true);
                 }
             }
-            Ok(false)
-        })
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn is_conversation_closed(&self, conversation_id: &str) -> Result<bool, MLSError> {
+        self.db
+            .read_tx(|tx| Self::is_conversation_closed_tx(tx, conversation_id))
+    }
+
+    pub(crate) fn conversation_server_missing_key(conversation_id: &str) -> String {
+        format!("conversation_server_missing:{}", conversation_id.trim())
+    }
+
+    pub(crate) fn is_conversation_server_missing_tx(
+        tx: &crate::storage::SqlReadTx<'_>,
+        conversation_id: &str,
+    ) -> Result<bool, MLSError> {
+        Ok(tx
+            .get_account_meta(&Self::conversation_server_missing_key(conversation_id))?
+            .is_some())
+    }
+
+    pub(crate) fn is_conversation_server_missing(
+        &self,
+        conversation_id: &str,
+    ) -> Result<bool, MLSError> {
+        self.db
+            .read_tx(|tx| Self::is_conversation_server_missing_tx(tx, conversation_id))
+    }
+
+    pub(crate) fn mark_conversation_server_missing(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(), MLSError> {
+        let key = Self::conversation_server_missing_key(conversation_id);
+        let now_ms = self.hooks.now_ms();
+        self.db
+            .write_tx(|tx| tx.put_account_meta(&key, &now_ms.to_string(), now_ms))
+    }
+
+    pub(crate) fn clear_conversation_server_missing(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(), MLSError> {
+        let key = Self::conversation_server_missing_key(conversation_id);
+        let present = self
+            .db
+            .read_tx(|tx| Ok(tx.get_account_meta(&key)?.is_some()))?;
+        if present {
+            self.db.write_tx(|tx| tx.delete_account_meta(&key))?;
+        }
+        Ok(())
     }
 
     /// Erase terminal conversation secrets and plaintext mutation journals in the

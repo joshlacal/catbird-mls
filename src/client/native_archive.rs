@@ -896,6 +896,76 @@ impl NativeLocalAuthority {
         });
         group.map_err(crate::orchestrator::error::OrchestratorError::Mls)
     }
+    /// Active, non-closed, non-server-missing local MLS group snapshot for shared-leaf checks.
+    ///
+    /// Closed conversations, conversations authoritatively reported absent by `mls-ds`
+    /// (`ConversationNotFound` and absent from completed inventory), and inactive/retired local
+    /// MLS groups are excluded so stale pre-wipe groups cannot poison active peer backups.
+    fn live_shared_group(
+        &self,
+        conversation_id: &str,
+    ) -> crate::orchestrator::error::Result<Option<NativeLocalGroup>> {
+        let group = self.db.read_tx(|tx| {
+            if CatbirdMlsClient::is_conversation_closed_tx(tx, conversation_id)?
+                || CatbirdMlsClient::is_conversation_server_missing_tx(tx, conversation_id)?
+            {
+                return Ok(None);
+            }
+            let Some(convo) = tx.get_conversation(conversation_id)? else {
+                return Ok(None);
+            };
+            if let Some(roster) = CatbirdMlsClient::load_cached_group_roster_shared(
+                &self.cached_group_rosters,
+                &self.hooks,
+                tx,
+                &convo.group_id,
+                convo.epoch,
+            )? {
+                if !roster.is_active {
+                    return Ok(None);
+                }
+                let leaves = roster
+                    .leaves
+                    .into_iter()
+                    .map(|(did, _, sig_key)| (did, sig_key))
+                    .collect();
+                return Ok(Some((
+                    convo.group_id,
+                    u64::try_from(convo.epoch.max(0)).unwrap_or(0),
+                    convo.last_seq,
+                    leaves,
+                )));
+            }
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = self.hooks.openmls_provider(storage);
+            let Some(group) =
+                MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                    .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+            else {
+                return Ok(None);
+            };
+            if !group.is_active() {
+                return Ok(None);
+            }
+            let leaves = group
+                .members()
+                .map(|member| {
+                    crate::push::root_did_from_credential_bytes(
+                        member.credential.serialized_content(),
+                    )
+                    .map(|(did, _)| (did, member.signature_key))
+                })
+                .collect::<Result<Vec<_>, MLSError>>()?;
+            Ok(Some((
+                convo.group_id,
+                group.epoch().as_u64(),
+                convo.last_seq,
+                leaves,
+            )))
+        });
+        group.map_err(crate::orchestrator::error::OrchestratorError::Mls)
+    }
+
     fn paginate_pds_collection(
         &self,
         pds_endpoint: &str,
@@ -1187,20 +1257,20 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
         Ok((allowed, cutoffs.into_iter().collect()))
     }
 
-    async fn shared_group_leaf_keys(
+    async fn shared_group_leaf_entries(
         &self,
         did: &str,
-    ) -> crate::orchestrator::error::Result<Option<Vec<[u8; 32]>>> {
+    ) -> crate::orchestrator::error::Result<Option<Vec<(Option<String>, [u8; 32])>>> {
         if did == self.account_did {
             return Ok(None);
         }
         // Snapshot IDs in one read transaction; display pagination is intentionally capped.
         let conversation_ids = super::all_local_conversation_ids(&self.db)
             .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
-        let mut shared = std::collections::BTreeSet::new();
+        let mut shared = std::collections::BTreeMap::<[u8; 32], String>::new();
         let mut saw_live_shared_group = false;
         for conversation_id in conversation_ids {
-            let Some((_, _, applied, leaves)) = self.group(&conversation_id)? else {
+            let Some((_, _, applied, leaves)) = self.live_shared_group(&conversation_id)? else {
                 continue;
             };
             if applied <= 0 || !leaves.iter().any(|(m, _)| *m == self.account_did) {
@@ -1215,7 +1285,7 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
                             "MLS leaf signing key is not Ed25519".into(),
                         )
                     })?;
-                    shared.insert(k);
+                    shared.entry(k).or_insert_with(|| conversation_id.clone());
                 }
             }
             if peer_present {
@@ -1225,7 +1295,22 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
         if !saw_live_shared_group {
             return Ok(None);
         }
-        Ok(Some(shared.into_iter().collect()))
+        Ok(Some(
+            shared
+                .into_iter()
+                .map(|(key, cid)| (Some(cid), key))
+                .collect(),
+        ))
+    }
+
+    async fn shared_group_leaf_keys(
+        &self,
+        did: &str,
+    ) -> crate::orchestrator::error::Result<Option<Vec<[u8; 32]>>> {
+        Ok(self
+            .shared_group_leaf_entries(did)
+            .await?
+            .map(|entries| entries.into_iter().map(|(_, key)| key).collect()))
     }
 
     async fn verified_deleted_account_ms(

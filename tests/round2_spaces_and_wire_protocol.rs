@@ -135,6 +135,8 @@ struct MockDsState {
     get_subscription_ticket_calls: usize,
     create_space_calls: usize,
     completed_recovery_sessions: std::collections::BTreeSet<String>,
+    get_entries_calls_by_cid: BTreeMap<String, usize>,
+    hidden_chat_device_keys: std::collections::BTreeSet<(String, String)>,
 }
 
 struct SharedMockDs {
@@ -187,6 +189,8 @@ impl SharedMockDs {
                 get_subscription_ticket_calls: 0,
                 create_space_calls: 0,
                 completed_recovery_sessions: std::collections::BTreeSet::new(),
+                get_entries_calls_by_cid: BTreeMap::new(),
+                hidden_chat_device_keys: std::collections::BTreeSet::new(),
             }),
             archive_auth: NativeArchiveAuthFixture::new(
                 ALICE_DID,
@@ -370,7 +374,12 @@ impl SharedMockDs {
             let items: Vec<Value> = g
                 .device_keys
                 .iter()
-                .filter(|((owner, _), _)| *owner == did)
+                .filter(|((owner, dev), _)| {
+                    *owner == did
+                        && !g
+                            .hidden_chat_device_keys
+                            .contains(&(did.clone(), dev.clone()))
+                })
                 .map(|(_, key)| {
                     json!({
                         "keyId": derive_key_id(key),
@@ -383,10 +392,28 @@ impl SharedMockDs {
 
         if url.contains("/xrpc/blue.catbird.labyrinth.getMemberDevices") {
             let did = q.get("did").cloned().unwrap_or_default();
+            let thread_id = q.get("threadId").cloned().unwrap_or_default();
+            let active_devs: Option<std::collections::BTreeSet<String>> = g
+                .conversations
+                .get(&thread_id)
+                .and_then(|st| st.get("leaves"))
+                .and_then(Value::as_array)
+                .map(|leaves| {
+                    leaves
+                        .iter()
+                        .filter(|l| l["userDid"].as_str() == Some(did.as_str()))
+                        .filter_map(|l| l["deviceId"].as_str().map(str::to_owned))
+                        .collect()
+                });
             let items: Vec<Value> = g
                 .device_keys
                 .iter()
-                .filter(|((owner, _), _)| *owner == did)
+                .filter(|((owner, dev), _)| {
+                    *owner == did
+                        && active_devs
+                            .as_ref()
+                            .is_none_or(|devs| devs.contains(dev.as_str()))
+                })
                 .map(|(_, key)| {
                     json!({
                         "signingPublicKey": { "$bytes": STANDARD.encode(key) },
@@ -895,6 +922,10 @@ impl SharedMockDs {
 
         if url.contains("/xrpc/blue.catbird.chat.getEntries") {
             let cid = q.get("conversationId").cloned().unwrap_or_default();
+            *g.get_entries_calls_by_cid.entry(cid.clone()).or_default() += 1;
+            if !g.conversations.contains_key(&cid) {
+                return xrpc_error(400, "ConversationNotFound", "conversation not found");
+            }
             let after: i64 = q.get("afterSeq").and_then(|s| s.parse().ok()).unwrap_or(0);
             let include_state = q.get("includeState").map(String::as_str) == Some("true");
             g.last_get_entries_include_state = include_state;
@@ -2107,5 +2138,227 @@ fn prepare_subscription_ticket_reuses_inventory_session_and_applies_dag_cbor_fra
     assert!(
         matches!(&stream_err, MLSError::InvalidState(msg) if msg.contains("SubscriptionStreamError:CursorExpired")),
         "expected SubscriptionStreamError:CursorExpired, got {stream_err:?}"
+    );
+}
+
+#[test]
+fn orphaned_pre_wipe_group_does_not_poison_healthy_peer_backup_and_live_omission_still_fails_closed(
+) {
+    let (tmp, ds, alice, bob_old, dead_cid) = setup_two_party_room();
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let bob_old_dev = "22222222-2222-4222-8222-222222222222";
+    let bob_new_dev = "22222222-2222-4222-8222-222222222299";
+
+    // Exchange one message in `dead_cid` so Alice holds `applied > 0` local MLS state with `bob_old`.
+    alice
+        .send_message(
+            dead_cid,
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+            "pre-wipe message in orphaned group",
+        )
+        .unwrap();
+    bob_old.sync_conversation(dead_cid).unwrap();
+    alice.flush_labyrinth_queue().unwrap();
+
+    // Enroll Bob's active post-wipe device (`bob_new`) and establish a second healthy room `live_cid`
+    // containing ONLY `alice` + `bob_new`, with `bob_new` publishing Bob's Labyrinth epoch head.
+    let bob_new = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("bob_new").to_string_lossy().into_owned(),
+            account_did: BOB_DID.to_string(),
+            device_id: bob_new_dev.to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xB9)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(BOB_DID)),
+        None,
+    )
+    .expect("open bob_new");
+    bob_new.enroll_device(&scopes).expect("enroll bob_new");
+
+    let live_cid = "77777777-7777-4777-8777-777777777777";
+    alice
+        .create_group(
+            live_cid,
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Healthy Active Room".to_string()),
+            None,
+        )
+        .unwrap();
+    // Hide `dead_cid` only while `bob_new` runs `sync()` (in prod, `bob_new` enrolled after the
+    // Dec-5 DB wipe, so `bob_new` never saw `dead_cid`), while keeping `dead_cid` visible during
+    // `alice.sync()` below so `alice` does not mark `dead_cid` server-missing until Step 2.
+    let paused_dead = ds
+        .inner
+        .lock()
+        .unwrap()
+        .conversations
+        .remove(dead_cid)
+        .unwrap();
+    bob_new.sync().unwrap();
+    ds.inner
+        .lock()
+        .unwrap()
+        .conversations
+        .insert(dead_cid.to_string(), paused_dead);
+    alice.sync().unwrap();
+    let paused_dead = ds
+        .inner
+        .lock()
+        .unwrap()
+        .conversations
+        .remove(dead_cid)
+        .unwrap();
+    bob_new.sync().unwrap();
+
+    // Have `bob_new` establish Bob's Labyrinth epoch head so Alice must verify Bob's chat device
+    // directory when backing up `live_cid`.
+    bob_new
+        .send_message(
+            live_cid,
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01",
+            "hello from bob_new",
+        )
+        .unwrap();
+    bob_new.flush_labyrinth_queue().unwrap();
+    alice.sync_conversation(live_cid).unwrap();
+
+    // Simulate the Dec-5 `mls-ds` DB wipe: `dead_cid` is absent from `mls-ds` (omitted from
+    // `getConversations`, `400 ConversationNotFound` on `getEntries`/`getConversationState`), and
+    // Bob's pre-wipe device row (`bob_old_dev`) is absent from `getChatDeviceKeys`.
+    let (saved_dead_convo, saved_dead_entries) = {
+        let mut g = ds.inner.lock().unwrap();
+        let entries = g.entries.remove(dead_cid).unwrap_or_default();
+        g.hidden_chat_device_keys
+            .insert((BOB_DID.to_string(), bob_old_dev.to_string()));
+        (paused_dead, entries)
+    };
+
+    // 1. Before `alice.sync()` observes `dead_cid` missing, flushing `live_cid` fails closed with
+    //    actionable diagnostics naming `kind=omitted_from_ds`, `peer=BOB_DID`, and `dead_cid`.
+    alice
+        .send_message(
+            live_cid,
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02",
+            "healthy chat message blocked before orphan detection",
+        )
+        .unwrap();
+    let pre_sync_err = alice
+        .flush_labyrinth_queue_report()
+        .expect_err("unmarked missing pre-wipe leaf must fail closed with diagnostics")
+        .to_string();
+    assert!(
+        pre_sync_err
+            .contains("chat device directory omits or revokes a live shared MLS group leaf"),
+        "{pre_sync_err}"
+    );
+    assert!(
+        pre_sync_err.contains("kind=omitted_from_ds"),
+        "{pre_sync_err}"
+    );
+    assert!(pre_sync_err.contains(BOB_DID), "{pre_sync_err}");
+    assert!(
+        pre_sync_err.contains(&format!("conversation={dead_cid}")),
+        "{pre_sync_err}"
+    );
+
+    // 2. Running `alice.sync()` observes `dead_cid` absent from `getConversations` + `400
+    //    ConversationNotFound` on `getEntries`, marks it server-missing non-destructively (local
+    //    messages stay intact!), and stops spamming `getEntries`/`getConversationState` on future
+    //    syncs.
+    alice.sync().unwrap();
+    assert!(
+        alice
+            .list_messages(dead_cid, None, 10)
+            .unwrap()
+            .iter()
+            .any(|m| m
+                .plaintext_json
+                .contains("pre-wipe message in orphaned group")),
+        "marking server-missing must never delete local conversation messages"
+    );
+    {
+        let mut g = ds.inner.lock().unwrap();
+        g.get_entries_calls_by_cid.clear();
+        g.get_conversation_state_calls = 0;
+    }
+    alice.sync().unwrap();
+    assert_eq!(
+        ds.inner
+            .lock()
+            .unwrap()
+            .get_entries_calls_by_cid
+            .get(dead_cid)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "subsequent sync must not spam getEntries 400s for server-missing orphaned groups"
+    );
+
+    // 3. Now `alice.flush_labyrinth_queue_report()` succeeds cleanly for `live_cid` (both Bob's
+    //    received message and Alice's sent message flush to Spaces)!
+    let report = alice.flush_labyrinth_queue_report().expect(
+        "healthy active conversation must back up once orphaned pre-wipe group is marked missing",
+    );
+    assert_eq!(report.flushed_count, 2);
+    assert!(alice
+        .list_pending_labyrinth_queue(None, 100)
+        .unwrap()
+        .is_empty());
+
+    // 4. Byzantine check: omitting `bob_new`'s ACTIVE unrevoked leaf in `live_cid` MUST still
+    //    fail closed with actionable diagnostics naming `live_cid`.
+    ds.inner
+        .lock()
+        .unwrap()
+        .hidden_chat_device_keys
+        .insert((BOB_DID.to_string(), bob_new_dev.to_string()));
+    alice
+        .send_message(
+            live_cid,
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03",
+            "message under Byzantine DS omission",
+        )
+        .unwrap();
+    let byzantine_err = alice
+        .flush_labyrinth_queue_report()
+        .expect_err("omitting active live leaf from DS must still fail closed")
+        .to_string();
+    assert!(
+        byzantine_err.contains("kind=omitted_from_ds"),
+        "{byzantine_err}"
+    );
+    assert!(byzantine_err.contains(BOB_DID), "{byzantine_err}");
+    assert!(
+        byzantine_err.contains(&format!("conversation={live_cid}")),
+        "{byzantine_err}"
+    );
+
+    // 5. Self-healing: if `dead_cid` reappears in `getConversations` inventory, `alice.sync()`
+    //    clears `conversation_server_missing` and resumes querying `dead_cid`.
+    {
+        let mut g = ds.inner.lock().unwrap();
+        g.conversations
+            .insert(dead_cid.to_string(), saved_dead_convo);
+        g.entries.insert(dead_cid.to_string(), saved_dead_entries);
+        g.get_entries_calls_by_cid.clear();
+    }
+    alice.sync().unwrap();
+    assert!(
+        ds.inner
+            .lock()
+            .unwrap()
+            .get_entries_calls_by_cid
+            .get(dead_cid)
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "reappearing in getConversations must self-heal and resume syncing dead_cid"
     );
 }

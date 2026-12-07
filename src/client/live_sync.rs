@@ -94,6 +94,8 @@ struct EntryPass {
     was_closed: bool,
     /// A verified reset activation retired this device's leaf.
     was_retired: bool,
+    /// `getEntries` returned `ConversationNotFound` on the first page (`sorted_entries` empty).
+    not_found_on_server: bool,
 }
 
 #[path = "live_integrity.rs"]
@@ -1394,8 +1396,10 @@ impl CatbirdMlsClient {
             }
         };
         let mut welcomed = BTreeSet::new();
+        let mut seen_in_inventory = BTreeSet::new();
         let entries_only = inventory.is_none();
-        let deferred_entries = if let Some((conv_applied, inventory_session_id)) = inventory {
+        let deferred_entries = if let Some((conv_applied, inventory_session_id, seen)) = inventory {
+            seen_in_inventory = seen;
             total_applied = total_applied.saturating_add(conv_applied);
 
             // Phase 2: `getPendingWelcomes` -> StagedWelcome join + acknowledgeWelcome.
@@ -1536,6 +1540,19 @@ impl CatbirdMlsClient {
                         }
                         continue;
                     }
+                    let absent_from_inventory = !entries_only
+                        && !seen_in_inventory.contains(&convo.conversation_id)
+                        && !pending_creations.contains(&convo.conversation_id)
+                        && !welcomed.contains(&convo.conversation_id);
+                    if self
+                        .is_conversation_server_missing(&convo.conversation_id)
+                        .unwrap_or(false)
+                        && !seen_in_inventory.contains(&convo.conversation_id)
+                        && !pending_creations.contains(&convo.conversation_id)
+                        && !welcomed.contains(&convo.conversation_id)
+                    {
+                        continue;
+                    }
                     let page = prefetched.remove(&convo.conversation_id);
                     let outcome = if entries_only {
                         self.sync_joined_entries(&canonical_dev_id, &signer, convo, page)
@@ -1547,6 +1564,7 @@ impl CatbirdMlsClient {
                             convo,
                             welcomed.contains(&convo.conversation_id),
                             page,
+                            absent_from_inventory,
                         )
                     };
                     match outcome {
@@ -1634,17 +1652,25 @@ impl CatbirdMlsClient {
         convo: &ConversationRow,
         welcome_pending: bool,
         prefetched: Option<PrefetchedEntryPage>,
+        allow_mark_server_missing: bool,
     ) -> Result<u32, MLSError> {
         let cid = convo.conversation_id.as_str();
         let mut applied = 0;
         if !self.is_retired(convo)? {
-            let (entry_applied, inline_state) = self.sync_conversation_entries_prefetched(
-                canonical_dev_id,
-                signer,
-                convo,
-                prefetched,
-            )?;
+            let (entry_applied, inline_state, not_found_on_server) = self
+                .sync_conversation_entries_with_outcome(
+                    canonical_dev_id,
+                    signer,
+                    convo,
+                    prefetched,
+                )?;
             applied = entry_applied;
+            if not_found_on_server {
+                if allow_mark_server_missing {
+                    self.mark_conversation_server_missing(cid)?;
+                }
+                return Ok(applied);
+            }
             // Within its entries either a verified reset moves the row to another group or a
             // self-removing Commit marks this device's local MLS group inactive in place.
             let retired = match self.db.read_tx(|tx| tx.get_conversation(cid))? {
@@ -1727,7 +1753,7 @@ impl CatbirdMlsClient {
         owed: &mut Vec<(String, Value)>,
         hints: &mut HashMap<String, InventoryHint>,
         failures: &mut Vec<ConversationSyncFailure>,
-    ) -> Result<Option<(u32, Option<String>)>, MLSError> {
+    ) -> Result<Option<(u32, Option<String>, BTreeSet<String>)>, MLSError> {
         let mut page_cursor: Option<String> = None;
         let mut inventory_session_id: Option<String> = None;
         let mut snapshot_event_cursor: Option<String> = None;
@@ -1927,7 +1953,7 @@ impl CatbirdMlsClient {
                 }),
             }
         }
-        Ok(Some((count, inventory_session_id)))
+        Ok(Some((count, inventory_session_id, seen)))
     }
 
     /// One inventory conversation: pin an unknown group authority, import an incoming `C33`
@@ -1945,6 +1971,7 @@ impl CatbirdMlsClient {
         state: &Value,
         owed: &mut Vec<(String, Value)>,
     ) -> Result<u32, MLSError> {
+        self.clear_conversation_server_missing(cid)?;
         let coords = state.get("coordinates").unwrap_or(&Value::Null);
         let kind = state
             .get("conversationKind")
@@ -4514,6 +4541,17 @@ impl CatbirdMlsClient {
         convo: &ConversationRow,
         prefetched: Option<PrefetchedEntryPage>,
     ) -> Result<(u32, Option<Value>), MLSError> {
+        self.sync_conversation_entries_with_outcome(canonical_dev_id, signer, convo, prefetched)
+            .map(|(applied, state, _)| (applied, state))
+    }
+
+    fn sync_conversation_entries_with_outcome(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        convo: &ConversationRow,
+        prefetched: Option<PrefetchedEntryPage>,
+    ) -> Result<(u32, Option<Value>, bool), MLSError> {
         let mut pass = EntryPass {
             max_seq: convo.last_seq,
             ..EntryPass::default()
@@ -4696,7 +4734,7 @@ impl CatbirdMlsClient {
                 Ok(())
             })?;
         }
-        Ok((pass.applied, latest_state))
+        Ok((pass.applied, latest_state, pass.not_found_on_server))
     }
 
     /// The end of an entry pass, over the entries it applied: the accepted opening's archive, the
@@ -4914,7 +4952,10 @@ impl CatbirdMlsClient {
                 ),
             };
             let mut resp = match answer {
-                Ok(Some(resp)) => resp,
+                Ok(Some(resp)) => {
+                    self.clear_conversation_server_missing(cid)?;
+                    resp
+                }
                 Ok(None) if request_inline_state => {
                     // The previous service rejects unknown query fields before reading entries.
                     // Rebuild the read proof for the minimal URL at the same position.
@@ -4924,6 +4965,7 @@ impl CatbirdMlsClient {
                 Ok(None) => return Err(MLSError::InvalidState("InvalidRequest".into())),
                 Err(MLSError::InvalidState(code)) if code == "ConversationNotFound" => {
                     if sorted_entries.is_empty() {
+                        pass.not_found_on_server = true;
                         break;
                     }
                     return Err(MLSError::Cryptography(
@@ -4982,7 +5024,7 @@ impl CatbirdMlsClient {
             }
             cursor_seq = page_max_seq;
         }
-        if !request_inline_state {
+        if !request_inline_state && !pass.not_found_on_server {
             *latest_state = match self.query_signed_chat_ds(
                 "blue.catbird.chat.getConversationState",
                 &[
@@ -8353,6 +8395,7 @@ impl CatbirdMlsClient {
             &convo,
             false,
             None,
+            false,
         )?;
         if applied > 0 {
             self.notify_change(PlatformChangeEvent::ConversationsUpdated);
