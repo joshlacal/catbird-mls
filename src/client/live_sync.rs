@@ -1583,6 +1583,9 @@ impl CatbirdMlsClient {
         }
 
         drop(deferred_entries);
+        if !entries_only {
+            self.maybe_replenish_key_packages(failures.is_empty());
+        }
         if let Err(error) = self.retry_pending_invite_secret_uploads() {
             tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
         }
@@ -2128,23 +2131,6 @@ impl CatbirdMlsClient {
             .unwrap_or(0);
         let mut next = prior.clone();
         next["stateVersion"] = json!(prior_sv + 1);
-        let transition_id = self.hooks.uuid_v4().to_string();
-        let recovery_request_id = self.hooks.uuid_v4().to_string();
-        let body = json!({
-            "$type": "blue.catbird.chat.defs#participantAcceptanceBody",
-            "signatureDomain": "CATBIRD-CHAT-ACCEPT\0",
-            "transitionId": transition_id,
-            "recoveryRequestId": recovery_request_id,
-            "idempotencyKey": transition_id,
-            "actorDid": self.normalized_did,
-            "actorDeviceId": canonical_dev_id,
-            "keyId": derive_key_id(signer.public()),
-            "authGeneration": auth_generation,
-            "signedAt": self.hooks.now_rfc3339_millis(),
-            "prior": prior,
-            "next": next,
-            "invitationProvenance": invitation_provenance,
-        });
         let sequencer_did = self
             .db
             .read_tx(|tx| tx.get_conversation(cid))?
@@ -2152,14 +2138,54 @@ impl CatbirdMlsClient {
             .filter(|authority| !authority.is_empty())
             .or_else(|| state_sequencer_did.map(|authority| authority.to_owned()))
             .unwrap_or_else(|| self.config.home_ds_did.clone());
-        let (answer, _) = self.submit_own_control_for_authority(
-            canonical_dev_id,
-            auth_generation,
-            CanonicalOperation::AcceptConversation,
-            &body,
-            signer,
-            Some(&sequencer_did),
-        )?;
+        let (answer, recovery_request_id) = {
+            let mut outcome = None;
+            for attempt in 0..2 {
+                let epoch_before = self.current_kp_replenish_epoch();
+                let transition_id = self.hooks.uuid_v4().to_string();
+                let recovery_request_id = self.hooks.uuid_v4().to_string();
+                let body = json!({
+                    "$type": "blue.catbird.chat.defs#participantAcceptanceBody",
+                    "signatureDomain": "CATBIRD-CHAT-ACCEPT\0",
+                    "transitionId": transition_id,
+                    "recoveryRequestId": recovery_request_id,
+                    "idempotencyKey": transition_id,
+                    "actorDid": self.normalized_did,
+                    "actorDeviceId": canonical_dev_id,
+                    "keyId": derive_key_id(signer.public()),
+                    "authGeneration": auth_generation,
+                    "signedAt": self.hooks.now_rfc3339_millis(),
+                    "prior": prior,
+                    "next": next,
+                    "invitationProvenance": invitation_provenance,
+                });
+                match self.submit_own_control_for_authority(
+                    canonical_dev_id,
+                    auth_generation,
+                    CanonicalOperation::AcceptConversation,
+                    &body,
+                    signer,
+                    Some(&sequencer_did),
+                ) {
+                    Ok((answer, _)) => {
+                        self.decrement_known_available_key_packages(1);
+                        outcome = Some((answer, recovery_request_id));
+                        break;
+                    }
+                    Err(MLSError::InvalidState(code))
+                        if code == "KeyPackageUnavailable" && attempt == 0 =>
+                    {
+                        tracing::warn!(
+                            cid,
+                            "acceptConversation returned KeyPackageUnavailable; replenishing KeyPackages and retrying once"
+                        );
+                        self.replenish_key_packages_after_unavailable(epoch_before)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            outcome.ok_or_else(|| MLSError::InvalidState("KeyPackageUnavailable".into()))?
+        };
         let record = self.own_request_record(
             &answer["recovery"],
             cid,
@@ -2260,36 +2286,60 @@ impl CatbirdMlsClient {
             .into_iter()
             .flatten()
             .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
-        let recovery_request_id = self.hooks.uuid_v4().to_string();
-        let body = chat_wire::leaf_recovery_request_body(
-            &recovery_request_id,
-            &self.normalized_did,
-            canonical_dev_id,
-            &derive_key_id(signer.public()),
-            auth_generation,
-            &current,
-            if holds_leaf { "replace" } else { "add" },
-            &self.hooks.now_rfc3339_millis(),
-        )?;
-        let record = match self.submit_signed_chat_op(
-            canonical_dev_id,
-            Some(auth_generation),
-            CanonicalOperation::RequestLeafRecovery,
-            &body,
-            signer,
-        ) {
-            Ok(answer) => self.own_request_record(
-                &answer["recovery"],
-                cid,
-                canonical_dev_id,
-                &recovery_request_id,
-                &current,
-            )?,
-            Err(MLSError::InvalidState(code)) if code == "LeafRecoveryAlreadyOpen" => {
-                json!({ "boundCoordinate": current, "expiresAtMs": now_ms + 300_000 })
+        let recovery_kind = if holds_leaf { "replace" } else { "add" };
+        let record = {
+            let mut outcome = None;
+            for attempt in 0..2 {
+                let epoch_before = self.current_kp_replenish_epoch();
+                let recovery_request_id = self.hooks.uuid_v4().to_string();
+                let body = chat_wire::leaf_recovery_request_body(
+                    &recovery_request_id,
+                    &self.normalized_did,
+                    canonical_dev_id,
+                    &derive_key_id(signer.public()),
+                    auth_generation,
+                    &current,
+                    recovery_kind,
+                    &self.hooks.now_rfc3339_millis(),
+                )?;
+                match self.submit_signed_chat_op(
+                    canonical_dev_id,
+                    Some(auth_generation),
+                    CanonicalOperation::RequestLeafRecovery,
+                    &body,
+                    signer,
+                ) {
+                    Ok(answer) => {
+                        self.decrement_known_available_key_packages(1);
+                        outcome = Some(self.own_request_record(
+                            &answer["recovery"],
+                            cid,
+                            canonical_dev_id,
+                            &recovery_request_id,
+                            &current,
+                        )?);
+                        break;
+                    }
+                    Err(MLSError::InvalidState(code))
+                        if code == "KeyPackageUnavailable" && attempt == 0 =>
+                    {
+                        tracing::warn!(
+                            cid,
+                            "requestLeafRecovery returned KeyPackageUnavailable; replenishing KeyPackages and retrying once"
+                        );
+                        self.replenish_key_packages_after_unavailable(epoch_before)?;
+                    }
+                    Err(MLSError::InvalidState(code)) if code == "LeafRecoveryAlreadyOpen" => {
+                        outcome = Some(
+                            json!({ "boundCoordinate": current, "expiresAtMs": now_ms + 300_000 }),
+                        );
+                        break;
+                    }
+                    Err(error) if error.is_stale_coordinates() => return Ok(()),
+                    Err(error) => return Err(error),
+                }
             }
-            Err(error) if error.is_stale_coordinates() => return Ok(()),
-            Err(error) => return Err(error),
+            outcome.ok_or_else(|| MLSError::InvalidState("KeyPackageUnavailable".into()))?
         };
         self.db
             .write_tx(|tx| tx.put_account_meta(&key, &record.to_string(), now_ms))
@@ -3286,7 +3336,7 @@ impl CatbirdMlsClient {
         let next_str =
             serde_json::to_string(&next).map_err(|e| MLSError::Internal(e.to_string()))?;
 
-        self.db.write_tx(|tx| {
+        let had_tracked_recovery = self.db.write_tx(|tx| {
             let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
             let provider = self.hooks.openmls_provider(storage);
             let msg_in = MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
@@ -3390,9 +3440,16 @@ impl CatbirdMlsClient {
             )?;
             store_invite_links(tx, cid, &invite_link_baseline, now_ms)?;
             // The fulfillment answered this device's own request.
-            tx.delete_account_meta(&chat_wire::own_leaf_recovery_key(cid))?;
-            tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)
+            let own_recovery_key = chat_wire::own_leaf_recovery_key(cid);
+            let had_tracked_recovery = tx.get_account_meta(&own_recovery_key)?.is_some();
+            tx.delete_account_meta(&own_recovery_key)?;
+            tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
+            Ok(had_tracked_recovery)
         })?;
+
+        if !had_tracked_recovery {
+            self.decrement_known_available_key_packages(1);
+        }
 
         if !welcome_id.is_empty() {
             let ack_body = json!({

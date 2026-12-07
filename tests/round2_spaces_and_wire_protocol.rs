@@ -139,6 +139,9 @@ struct MockDsState {
     completed_recovery_sessions: std::collections::BTreeSet<String>,
     get_entries_calls_by_cid: BTreeMap<String, usize>,
     hidden_chat_device_keys: std::collections::BTreeSet<(String, String)>,
+    replenish_calls: BTreeMap<(String, String), usize>,
+    fail_next_replenish: bool,
+    request_leaf_recovery_calls: usize,
 }
 
 struct SharedMockDs {
@@ -193,6 +196,9 @@ impl SharedMockDs {
                 completed_recovery_sessions: std::collections::BTreeSet::new(),
                 get_entries_calls_by_cid: BTreeMap::new(),
                 hidden_chat_device_keys: std::collections::BTreeSet::new(),
+                replenish_calls: BTreeMap::new(),
+                fail_next_replenish: false,
+                request_leaf_recovery_calls: 0,
             }),
             archive_auth: NativeArchiveAuthFixture::new(
                 ALICE_DID,
@@ -494,10 +500,21 @@ impl SharedMockDs {
             let b = &body_json["signedRequest"]["body"];
             let did = b["actorDid"].as_str().unwrap().to_string();
             let dev = b["actorDeviceId"].as_str().unwrap().to_string();
+            *g.replenish_calls
+                .entry((did.clone(), dev.clone()))
+                .or_default() += 1;
+            if std::mem::take(&mut g.fail_next_replenish) {
+                return xrpc_error(503, "CapacityUnavailable", "temporary replenish outage");
+            }
             let kps = b["keyPackages"].as_array().cloned().unwrap_or_default();
             let n = kps.len();
-            g.convo_kps.entry((did, dev)).or_default().extend(kps);
-            return ok_json(json!({ "acceptedCount": n }));
+            let pool = g.convo_kps.entry((did, dev)).or_default();
+            pool.extend(kps);
+            let total = pool.len();
+            return ok_json(json!({
+                "acceptedCount": n,
+                "device": { "availablePackageCount": total },
+            }));
         }
 
         if url.contains("/xrpc/blue.catbird.chat.publishDirectRequestKeys") {
@@ -579,11 +596,13 @@ impl SharedMockDs {
             let invitee_did = b["actorDid"].as_str().unwrap().to_string();
             let invitee_dev = b["actorDeviceId"].as_str().unwrap().to_string();
             let rec_req_id = b["recoveryRequestId"].as_str().unwrap().to_string();
-            let kp = g
+            let Some(kp) = g
                 .convo_kps
                 .get_mut(&(invitee_did.clone(), invitee_dev.clone()))
                 .and_then(Vec::pop)
-                .expect("invitee KP");
+            else {
+                return xrpc_error(400, "KeyPackageUnavailable", "KeyPackageUnavailable");
+            };
             if let Some(st) = g.conversations.get_mut(&cid) {
                 st["coordinates"] = next_coords.clone();
                 if let Some(arr) = st["participants"].as_array_mut() {
@@ -645,6 +664,79 @@ impl SharedMockDs {
                 "entry": entry,
                 "recovery": view,
             }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.requestLeafRecovery") {
+            g.request_leaf_recovery_calls += 1;
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["prior"]["conversationId"].as_str().unwrap().to_string();
+            let did = b["actorDid"].as_str().unwrap().to_string();
+            let dev = b["actorDeviceId"].as_str().unwrap().to_string();
+            let Some(state) = g.conversations.get(&cid) else {
+                return xrpc_error(400, "ConversationNotFound", "conversation not found");
+            };
+            if state["coordinates"] != b["prior"] {
+                return xrpc_error(400, "StaleCoordinates", "StaleCoordinates");
+            }
+            let holds_leaf = state["leaves"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|leaf| leaf["userDid"] == did && leaf["deviceId"] == dev);
+            if holds_leaf != (b["recoveryKind"] == "replace") {
+                return xrpc_error(400, "RecoveryKindMismatch", "RecoveryKindMismatch");
+            }
+            if g.leaf_recoveries
+                .get(&cid)
+                .into_iter()
+                .flatten()
+                .any(|request| {
+                    request["status"] == "open"
+                        && request["requesterDid"] == did
+                        && request["requesterDeviceId"] == dev
+                })
+            {
+                return xrpc_error(409, "LeafRecoveryAlreadyOpen", "LeafRecoveryAlreadyOpen");
+            }
+            let Some(kp) = g
+                .convo_kps
+                .get_mut(&(did.clone(), dev.clone()))
+                .and_then(Vec::pop)
+            else {
+                return xrpc_error(400, "KeyPackageUnavailable", "KeyPackageUnavailable");
+            };
+            let expires_at = "2099-01-01T00:00:00.000Z";
+            let view = json!({
+                "$type": "blue.catbird.chat.defs#leafRecoveryView",
+                "conversationId": cid,
+                "recoveryRequestId": b["recoveryRequestId"],
+                "requesterDid": did,
+                "requesterDeviceId": dev,
+                "recoveryKind": b["recoveryKind"],
+                "boundCoordinate": b["prior"],
+                "status": "open",
+                "requestedAt": b["signedAt"],
+                "expiresAt": expires_at,
+                "signedRequest": sr,
+                "reservation": {
+                    "conversationId": cid,
+                    "recoveryRequestId": b["recoveryRequestId"],
+                    "boundCoordinate": b["prior"],
+                    "requesterDid": did,
+                    "requesterDeviceId": dev,
+                    "requesterKeyId": b["keyId"],
+                    "requesterAuthGeneration": b["authGeneration"],
+                    "keyPackageRef": kp["keyPackageRef"],
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
+                    "purpose": "leafRecovery",
+                    "status": "active",
+                    "expiresAt": expires_at,
+                    "keyPackage": kp,
+                },
+            });
+            g.leaf_recoveries.entry(cid).or_default().push(view.clone());
+            return ok_json(json!({ "recovery": view }));
         }
 
         if url.contains("/xrpc/blue.catbird.chat.submitTransition") {
@@ -2522,5 +2614,307 @@ fn kicked_member_without_atproto_kem_completes_realtime_sync_and_notifies_ui() {
         bob.rescue_conversation_on_kick(cid)
             .expect("explicit rescue_conversation_on_kick without #atproto_kem returns Ok(0)"),
         0
+    );
+}
+
+#[test]
+fn auto_replenishes_key_packages_when_pool_drops_below_low_water() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let alice_dev = "11111111-1111-4111-8111-111111111111";
+    let bob_dev = "22222222-2222-4222-8222-222222222222";
+
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("alice").to_string_lossy().into_owned(),
+            account_did: ALICE_DID.to_string(),
+            device_id: alice_dev.to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xA1)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(ALICE_DID)),
+        None,
+    )
+    .expect("open alice");
+
+    let bob = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("bob").to_string_lossy().into_owned(),
+            account_did: BOB_DID.to_string(),
+            device_id: bob_dev.to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xB2)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(BOB_DID)),
+        None,
+    )
+    .expect("open bob");
+
+    alice.enroll_device(&scopes).expect("enroll alice");
+    bob.enroll_device(&scopes).expect("enroll bob");
+
+    let bob_key = (BOB_DID.to_string(), bob_dev.to_string());
+    // Fresh enrollment uploads 2 inline KPs + 16 replenished KPs = 18 available.
+    assert_eq!(
+        bob.available_key_package_count().expect("initial count"),
+        18
+    );
+    assert_eq!(ds.inner.lock().unwrap().replenish_calls[&bob_key], 1);
+
+    // Join 12 groups in sequence without any manual `replenish_key_packages` calls.
+    // The first 10 joins draw the pool from 18 down to 8 (at low-water, no extra replenish yet).
+    // The 11th join drops available to 7 (< 8), triggering automatic replenishment back to 20.
+    for idx in 0..12u8 {
+        let cid = format!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa{idx:02x}");
+        alice
+            .create_group(
+                &cid,
+                DS_DID,
+                vec![BOB_DID.to_string()],
+                Some(format!("Group {idx}")),
+                None,
+            )
+            .expect("alice creates group");
+        bob.sync().expect("bob accepts invitation");
+        alice.sync().expect("alice fulfills bob's add");
+        bob.sync().expect("bob joins welcome");
+
+        let bob_replenish_calls = ds.inner.lock().unwrap().replenish_calls[&bob_key];
+        if idx < 10 {
+            assert_eq!(
+                bob_replenish_calls, 1,
+                "pool still >= 8 after join #{idx}, should not replenish early"
+            );
+        } else {
+            assert_eq!(
+                bob_replenish_calls, 2,
+                "pool dropped below 8 on join #10 (11th group) and must auto-replenish once"
+            );
+        }
+    }
+
+    // After 12 joins (10 + 1 triggering refill to 20 + 1 more join = 19 left):
+    assert_eq!(
+        bob.available_key_package_count()
+            .expect("post-replenish count"),
+        19
+    );
+    assert_eq!(
+        bob.list_conversations(None, 50)
+            .expect("bob conversations")
+            .len(),
+        12,
+        "bob must cleanly join all 12 groups without running out of KeyPackages"
+    );
+}
+
+#[test]
+fn accept_conversation_and_leaf_recovery_self_heal_on_key_package_unavailable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let alice_dev = "11111111-1111-4111-8111-111111111111";
+    let bob_dev1 = "22222222-2222-4222-8222-222222222222";
+    let bob_dev2 = "33333333-3333-4333-8333-333333333333";
+
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("alice").to_string_lossy().into_owned(),
+            account_did: ALICE_DID.to_string(),
+            device_id: alice_dev.to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xA1)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(ALICE_DID)),
+        None,
+    )
+    .expect("open alice");
+
+    let bob1 = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("bob1").to_string_lossy().into_owned(),
+            account_did: BOB_DID.to_string(),
+            device_id: bob_dev1.to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xB1)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(BOB_DID)),
+        None,
+    )
+    .expect("open bob1");
+
+    alice.enroll_device(&scopes).expect("enroll alice");
+    bob1.enroll_device(&scopes).expect("enroll bob1");
+
+    // 1. Reactive self-heal on `acceptConversation`: drain Bob's server-side KP pool to 0 even
+    // though Bob's local cache thinks it still holds 18 KPs.
+    let bob1_key = (BOB_DID.to_string(), bob_dev1.to_string());
+    ds.inner
+        .lock()
+        .unwrap()
+        .convo_kps
+        .entry(bob1_key.clone())
+        .or_default()
+        .clear();
+
+    let cid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
+    alice
+        .create_group(
+            cid,
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Self-Heal Group".to_string()),
+            None,
+        )
+        .expect("alice creates group");
+
+    bob1.sync()
+        .expect("acceptConversation must replenish and retry once on KeyPackageUnavailable");
+    assert_eq!(
+        ds.inner.lock().unwrap().replenish_calls[&bob1_key],
+        2,
+        "bob1 must have replenished reactively after KeyPackageUnavailable"
+    );
+    assert_eq!(
+        bob1.available_key_package_count().expect("bob1 count"),
+        19,
+        "20 replenished minus 1 reserved by the retried acceptConversation"
+    );
+    alice.sync().expect("alice fulfills bob1 add");
+    bob1.sync().expect("bob1 joins welcome");
+    assert!(bob1
+        .list_members(cid)
+        .expect("bob1 members")
+        .contains(&BOB_DID.to_string()));
+
+    // 2. Reactive self-heal on `requestLeafRecovery` (`ensure_own_leaf_recovery`): enroll Bob's
+    // second device (active participant without a local leaf), drain its server KP pool to 0, and
+    // verify `sync()` replenishes and retries `requestLeafRecovery` once cleanly.
+    let bob2 = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("bob2").to_string_lossy().into_owned(),
+            account_did: BOB_DID.to_string(),
+            device_id: bob_dev2.to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xB2)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(BOB_DID)),
+        None,
+    )
+    .expect("open bob2");
+    bob2.enroll_device(&scopes).expect("enroll bob2");
+
+    let bob2_key = (BOB_DID.to_string(), bob_dev2.to_string());
+    {
+        let mut g = ds.inner.lock().unwrap();
+        g.convo_kps.entry(bob2_key.clone()).or_default().clear();
+        g.request_leaf_recovery_calls = 0;
+    }
+
+    bob2.sync()
+        .expect("ensure_own_leaf_recovery must replenish and retry once on KeyPackageUnavailable");
+    {
+        let g = ds.inner.lock().unwrap();
+        assert_eq!(
+            g.request_leaf_recovery_calls, 2,
+            "first requestLeafRecovery hit KeyPackageUnavailable; single retry succeeded"
+        );
+        assert_eq!(
+            g.replenish_calls[&bob2_key], 2,
+            "bob2 must have replenished reactively once"
+        );
+    }
+    assert_eq!(bob2.available_key_package_count().expect("bob2 count"), 19);
+
+    alice.sync().expect("alice fulfills bob2 recovery");
+    bob2.sync().expect("bob2 joins recovered group");
+    alice
+        .send_message(
+            cid,
+            "dddddddd-dddd-4ddd-8ddd-dddddddddd01",
+            "Welcome bob2 after self-heal",
+        )
+        .expect("alice sends message");
+    assert_eq!(bob2.sync_conversation(cid).expect("bob2 syncs msg"), 1);
+    assert!(bob2
+        .list_messages(cid, None, 20)
+        .expect("bob2 messages")
+        .iter()
+        .any(|m| m.plaintext_json.contains("Welcome bob2 after self-heal")));
+}
+
+#[test]
+fn background_key_package_replenish_failure_is_non_fatal_and_debounced() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let bob_dev = "22222222-2222-4222-8222-222222222222";
+
+    let bob = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("bob").to_string_lossy().into_owned(),
+            account_did: BOB_DID.to_string(),
+            device_id: bob_dev.to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new(0xB2)),
+        catbird_mls::client::traits::in_memory_public_reads(ds.for_account(BOB_DID)),
+        None,
+    )
+    .expect("open bob");
+
+    bob.enroll_device(&scopes).expect("enroll bob");
+    let bob_key = (BOB_DID.to_string(), bob_dev.to_string());
+
+    // Simulate an upgraded device that enrolled before local KP tracking existed and has only 2
+    // KPs left on the server, while `replenishKeyPackages` suffers a transient 503 outage.
+    bob.db()
+        .write_tx(|tx| tx.delete_account_meta("key_package_known_available_count"))
+        .unwrap();
+    {
+        let mut g = ds.inner.lock().unwrap();
+        g.convo_kps.entry(bob_key.clone()).or_default().truncate(2);
+        g.fail_next_replenish = true;
+    }
+
+    assert_eq!(
+        bob.sync()
+            .expect("transient background KP replenish failure must be non-fatal to sync()"),
+        0
+    );
+    assert_eq!(
+        ds.inner.lock().unwrap().replenish_calls[&bob_key],
+        2,
+        "first sync attempted background replenish once after detecting 2 available KPs"
+    );
+
+    // Immediate back-to-back sync within the failure cooldown must be debounced (0 extra calls).
+    assert_eq!(bob.sync().expect("debounced sync succeeds"), 0);
+    assert_eq!(
+        ds.inner.lock().unwrap().replenish_calls[&bob_key],
+        2,
+        "subsequent sync within failure cooldown must not spam replenishKeyPackages"
     );
 }

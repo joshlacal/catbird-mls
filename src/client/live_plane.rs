@@ -52,6 +52,25 @@ use crate::orchestrator::direct_request_keys::{
 use crate::orchestrator::direct_request_shared_crypto::build_request_key_publication;
 use crate::push::{AuthorizedPeerDeviceKey, NSE_DEFERRED_CONTROL_OP};
 const ORDINARY_KP_LIFETIME_SECS: u64 = 29 * 86_400;
+/// Number of ordinary recovery KeyPackages uploaded right after device enrollment (in addition to
+/// the 2 inline packages in `enrollDevice`), starting fresh devices safely above the low-water mark.
+pub(super) const INITIAL_ENROLLMENT_KEY_PACKAGE_REPLENISH_COUNT: u32 = 16;
+/// Automatically top up ordinary recovery KeyPackages whenever available count drops below this mark.
+pub(super) const KEY_PACKAGE_LOW_WATER: u64 = 8;
+/// Target ordinary recovery KeyPackage pool size on `mls-ds` (well below the 1000 live-package cap
+/// and within `replenish_key_packages`'s 1..=32 single-batch clamp).
+pub(super) const KEY_PACKAGE_TARGET_POOL: u64 = 20;
+/// Periodic interval for re-checking server `availablePackageCount` via `getOwnDevices` during
+/// clean full syncs, catching server-side expiries without adding an extra RTT to every sync.
+const KEY_PACKAGE_SERVER_RECHECK_INTERVAL_MS: i64 = 15 * 60 * 1_000;
+/// Debounce window after a transient background KeyPackage check/replenish failure.
+const KEY_PACKAGE_REPLENISH_FAILURE_COOLDOWN_MS: i64 = 60 * 1_000;
+/// Longer debounce window when `mls-ds` reports `RateLimited` or `KeyPackageInventoryLimitReached`.
+const KEY_PACKAGE_REPLENISH_BACKOFF_COOLDOWN_MS: i64 = 5 * 60 * 1_000;
+
+const KEY_PACKAGE_KNOWN_AVAILABLE_META: &str = "key_package_known_available_count";
+const KEY_PACKAGE_LAST_CHECKED_META: &str = "key_package_last_checked_ms";
+const KEY_PACKAGE_COOLDOWN_UNTIL_META: &str = "key_package_replenish_cooldown_until_ms";
 use crate::storage::driver_native::map_rusqlite_err;
 use crate::storage::{
     ConversationRow, GroupMetadataRow, KvWriteBatch, KvWriteOverlay, MessageRow, OpenMlsKvStorage,
@@ -2055,6 +2074,11 @@ impl CatbirdMlsClient {
             let _ = self.execute_json_post(dr_keys_url, dr_exact_request)?;
         }
 
+        let enroll_available_kps = enroll_resp
+            .pointer("/device/availablePackageCount")
+            .or_else(|| enroll_resp.get("availablePackageCount"))
+            .and_then(Value::as_u64);
+
         // 5. Persist the authoritative completion binding atomically. The generation, exact
         // canonical device, and signer key must all match before a future call is a local no-op.
         self.db.write_tx(|tx| {
@@ -2065,10 +2089,14 @@ impl CatbirdMlsClient {
             } else if was_pending_approval || was_unregistered {
                 tx.delete_account_meta("enrollment_status")?;
             }
+            if let Some(count) = enroll_available_kps {
+                tx.put_account_meta(KEY_PACKAGE_KNOWN_AVAILABLE_META, &count.to_string(), now_ms)?;
+                tx.put_account_meta(KEY_PACKAGE_LAST_CHECKED_META, &now_ms.to_string(), now_ms)?;
+            }
             tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)
         })?;
         if !is_pending_approval {
-            self.replenish_key_packages(4)?;
+            self.replenish_key_packages(INITIAL_ENROLLMENT_KEY_PACKAGE_REPLENISH_COUNT)?;
         }
         Ok(())
     }
@@ -2493,9 +2521,211 @@ impl CatbirdMlsClient {
         let device = self.live_device_id()?;
         let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
         let item = self.own_enrolled_device(&device, &signer)?;
-        item.get("device").unwrap_or(&item)["availablePackageCount"]
+        let count = item.get("device").unwrap_or(&item)["availablePackageCount"]
             .as_u64()
-            .ok_or_else(|| MLSError::InvalidState("Invalid available key-package count".into()))
+            .ok_or_else(|| MLSError::InvalidState("Invalid available key-package count".into()))?;
+        self.record_known_available_key_packages(count);
+        Ok(count)
+    }
+
+    pub(super) fn record_known_available_key_packages(&self, count: u64) {
+        let now_ms = self.hooks.now_ms();
+        let _ = self.db.write_tx(|tx| {
+            tx.put_account_meta(KEY_PACKAGE_KNOWN_AVAILABLE_META, &count.to_string(), now_ms)?;
+            tx.put_account_meta(KEY_PACKAGE_LAST_CHECKED_META, &now_ms.to_string(), now_ms)?;
+            if count >= KEY_PACKAGE_LOW_WATER {
+                tx.delete_account_meta(KEY_PACKAGE_COOLDOWN_UNTIL_META)?;
+            }
+            Ok(())
+        });
+    }
+
+    pub(super) fn decrement_known_available_key_packages(&self, consumed: u64) {
+        if consumed == 0 {
+            return;
+        }
+        let now_ms = self.hooks.now_ms();
+        let _ = self.db.write_tx(|tx| {
+            let Some(raw) = tx.get_account_meta(KEY_PACKAGE_KNOWN_AVAILABLE_META)? else {
+                return Ok(());
+            };
+            let Ok(current) = raw.parse::<u64>() else {
+                return Ok(());
+            };
+            let updated = current.saturating_sub(consumed);
+            tx.put_account_meta(
+                KEY_PACKAGE_KNOWN_AVAILABLE_META,
+                &updated.to_string(),
+                now_ms,
+            )
+        });
+    }
+
+    fn record_replenish_key_packages_success(
+        &self,
+        server_available: Option<u64>,
+        uploaded_count: u64,
+    ) {
+        self.kp_replenish_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let now_ms = self.hooks.now_ms();
+        let _ = self.db.write_tx(|tx| {
+            let updated = match server_available {
+                Some(exact) => exact,
+                None => tx
+                    .get_account_meta(KEY_PACKAGE_KNOWN_AVAILABLE_META)?
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .saturating_add(uploaded_count),
+            };
+            tx.put_account_meta(
+                KEY_PACKAGE_KNOWN_AVAILABLE_META,
+                &updated.to_string(),
+                now_ms,
+            )?;
+            tx.put_account_meta(KEY_PACKAGE_LAST_CHECKED_META, &now_ms.to_string(), now_ms)?;
+            tx.delete_account_meta(KEY_PACKAGE_COOLDOWN_UNTIL_META)
+        });
+    }
+
+    fn record_replenish_key_packages_failure_cooldown(&self, error: &MLSError) {
+        let now_ms = self.hooks.now_ms();
+        let cooldown_ms = match error {
+            MLSError::InvalidState(code)
+                if matches!(
+                    code.as_str(),
+                    "RateLimited" | "KeyPackageInventoryLimitReached"
+                ) =>
+            {
+                KEY_PACKAGE_REPLENISH_BACKOFF_COOLDOWN_MS
+            }
+            _ => KEY_PACKAGE_REPLENISH_FAILURE_COOLDOWN_MS,
+        };
+        let until_ms = now_ms.saturating_add(cooldown_ms);
+        let _ = self.db.write_tx(|tx| {
+            tx.put_account_meta(
+                KEY_PACKAGE_COOLDOWN_UNTIL_META,
+                &until_ms.to_string(),
+                now_ms,
+            )
+        });
+    }
+
+    pub(super) fn current_kp_replenish_epoch(&self) -> u64 {
+        self.kp_replenish_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Reactive self-heal when `mls-ds` rejects `acceptConversation` or `requestLeafRecovery`
+    /// with `KeyPackageUnavailable`: synchronize on `kp_replenish_lock`, skip duplicate upload if
+    /// another caller already completed a replenish after `epoch_before`, otherwise upload a full
+    /// batch so the caller can retry once.
+    pub(super) fn replenish_key_packages_after_unavailable(
+        &self,
+        epoch_before: u64,
+    ) -> Result<u32, MLSError> {
+        let _guard = self
+            .kp_replenish_lock
+            .lock()
+            .map_err(|_| MLSError::LockPoisoned {
+                message: "key package replenish".into(),
+            })?;
+        if self.current_kp_replenish_epoch() != epoch_before {
+            return Ok(0);
+        }
+        self.record_known_available_key_packages(0);
+        match self.replenish_key_packages(KEY_PACKAGE_TARGET_POOL as u32) {
+            Ok(uploaded) => Ok(uploaded),
+            Err(error) => {
+                self.record_replenish_key_packages_failure_cooldown(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Proactive, debounced, non-fatal background KeyPackage replenishment after full `sync()`.
+    ///
+    /// - If the locally tracked available pool dropped below [`KEY_PACKAGE_LOW_WATER`], tops up to
+    ///   [`KEY_PACKAGE_TARGET_POOL`] directly (no extra `getOwnDevices` round-trip).
+    /// - Otherwise, when `allow_server_recheck` is true and either no count has ever been recorded
+    ///   (e.g., an upgraded device enrolled before this check existed) or the last server check is
+    ///   older than [`KEY_PACKAGE_SERVER_RECHECK_INTERVAL_MS`], reads server `availablePackageCount`
+    ///   and tops up if below [`KEY_PACKAGE_LOW_WATER`].
+    pub(super) fn maybe_replenish_key_packages(&self, allow_server_recheck: bool) {
+        if self.is_handle_closed()
+            || self.canonical_uuid_v4_device_id().is_none()
+            || self.is_device_pending_approval().unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(_guard) = self.kp_replenish_lock.try_lock() else {
+            return;
+        };
+        let Ok((known, last_checked_ms, cooldown_until_ms)) = self.db.read_tx(|tx| {
+            let known = tx
+                .get_account_meta(KEY_PACKAGE_KNOWN_AVAILABLE_META)?
+                .and_then(|raw| raw.parse::<u64>().ok());
+            let last_checked_ms = tx
+                .get_account_meta(KEY_PACKAGE_LAST_CHECKED_META)?
+                .and_then(|raw| raw.parse::<i64>().ok());
+            let cooldown_until_ms = tx
+                .get_account_meta(KEY_PACKAGE_COOLDOWN_UNTIL_META)?
+                .and_then(|raw| raw.parse::<i64>().ok());
+            Ok((known, last_checked_ms, cooldown_until_ms))
+        }) else {
+            return;
+        };
+        let now_ms = self.hooks.now_ms();
+        if cooldown_until_ms.is_some_and(|until| now_ms < until) {
+            return;
+        }
+        let effective_available = match known {
+            Some(count) if count < KEY_PACKAGE_LOW_WATER => count,
+            Some(count) => {
+                let is_stale = last_checked_ms.is_none_or(|ts| {
+                    now_ms.saturating_sub(ts) >= KEY_PACKAGE_SERVER_RECHECK_INTERVAL_MS
+                });
+                if !allow_server_recheck || !is_stale {
+                    return;
+                }
+                match self.available_key_package_count() {
+                    Ok(server_count) => server_count,
+                    Err(error) => {
+                        tracing::warn!(%error, cached = count, "background KeyPackage count check failed");
+                        self.record_replenish_key_packages_failure_cooldown(&error);
+                        return;
+                    }
+                }
+            }
+            None => {
+                if !allow_server_recheck {
+                    return;
+                }
+                match self.available_key_package_count() {
+                    Ok(server_count) => server_count,
+                    Err(error) => {
+                        tracing::warn!(%error, "initial KeyPackage count check failed");
+                        self.record_replenish_key_packages_failure_cooldown(&error);
+                        return;
+                    }
+                }
+            }
+        };
+        if effective_available >= KEY_PACKAGE_LOW_WATER {
+            return;
+        }
+        let needed = KEY_PACKAGE_TARGET_POOL
+            .saturating_sub(effective_available)
+            .clamp(1, 32) as u32;
+        if let Err(error) = self.replenish_key_packages(needed) {
+            tracing::warn!(
+                %error,
+                available = effective_available,
+                requested = needed,
+                "background KeyPackage replenishment failed"
+            );
+            self.record_replenish_key_packages_failure_cooldown(&error);
+        }
     }
 
     /// Read the full conversation state using the current enrolled device, including paged deletions.
@@ -2682,13 +2912,18 @@ impl CatbirdMlsClient {
                 "signaturePublicKey": { "$bytes": STANDARD.encode(pub_key) },
                 "signedAt": self.hooks.now_rfc3339_millis(),
             });
-            let _ = self.submit_signed_chat_op(
+            let response = self.submit_signed_chat_op(
                 &canonical_dev_id,
                 Some(auth_generation),
                 CanonicalOperation::ReplenishKeyPackages,
                 &body,
                 &signer,
             )?;
+            let server_available = response
+                .pointer("/device/availablePackageCount")
+                .or_else(|| response.get("availablePackageCount"))
+                .and_then(Value::as_u64);
+            self.record_replenish_key_packages_success(server_available, u64::from(clamped));
         }
 
         Ok(clamped)

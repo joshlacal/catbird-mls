@@ -972,6 +972,12 @@ pub(crate) mod native_client {
         pub(super) latest_inventory_session: Mutex<Option<CachedInventorySession>>,
         // A simultaneous wake or manual refresh can share an in-flight deferred entry pass.
         pub(super) deferred_entries_lock: Mutex<()>,
+        // Serialize automatic and reactive KeyPackage replenishment so overlapping syncs never
+        // upload duplicate batches.
+        pub(super) kp_replenish_lock: Mutex<()>,
+        // Monotonic counter incremented on every successful `replenish_key_packages` upload so
+        // reactive `KeyPackageUnavailable` recovery detects concurrent uploads without clock races.
+        pub(super) kp_replenish_epoch: std::sync::atomic::AtomicU64,
         outbox_flush_lock: Mutex<()>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
@@ -1193,6 +1199,8 @@ pub(crate) mod native_client {
                 inventory_read_lock: Mutex::new(()),
                 latest_inventory_session: Mutex::new(None),
                 deferred_entries_lock: Mutex::new(()),
+                kp_replenish_lock: Mutex::new(()),
+                kp_replenish_epoch: std::sync::atomic::AtomicU64::new(0),
                 outbox_flush_lock: Mutex::new(()),
                 pending_otc_offer_digits: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
