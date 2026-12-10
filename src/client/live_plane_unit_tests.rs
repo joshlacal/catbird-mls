@@ -1565,6 +1565,7 @@ fn build_journaled_group_creation(
         retry_at_ms: 0,
         retry_count: 0,
         retry_code: None,
+        rate_limited_until_ms: None,
         last_server_refusal: None,
     };
     (pending, create_body)
@@ -4944,4 +4945,112 @@ fn live_plane_rate_limited_pass_skips_remaining_group_creations() {
     }
     // Both journals remain for later passes.
     assert_eq!(client.pending_group_creations().unwrap().len(), 2);
+}
+
+fn stored_group_creation(client: &CatbirdMlsClient, cid: &str) -> chat_wire::PendingGroupCreation {
+    serde_json::from_str(
+        &client
+            .db
+            .read_tx(|tx| group_creation_record(tx.conn(), cid))
+            .unwrap()
+            .unwrap()
+            .1,
+    )
+    .unwrap()
+}
+
+#[test]
+fn live_plane_explicit_retry_skips_backoff_but_honors_rate_limit_deadline() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    register_pds_device(
+        &mut state.lock().unwrap(),
+        ALICE_DID,
+        DEV_A1,
+        signer.public(),
+    );
+
+    // Ordinary exponential backoff from an earlier transport failure, not a rate limit.
+    let now = client.hooks.now_rfc3339_millis();
+    let (mut pending, _) = build_journaled_group_creation(
+        &client,
+        &signer,
+        CONVO_ID,
+        "77777777-7777-4777-8777-777777777791",
+        &now,
+    );
+    pending.retry_count = 3;
+    pending.retry_at_ms = client.hooks.now_ms() + 120_000;
+    pending.retry_code = Some("GroupCreationTransportUnavailable".into());
+    save_group_creation_journal(&client, &pending);
+
+    let creates = count_route(&state, "/xrpc/blue.catbird.chat.createConversation", || {
+        http_rate_limited("90")
+    });
+    let probes = count_route(
+        &state,
+        "/xrpc/blue.catbird.chat.getConversationState",
+        || http_json(400, &json!({ "error": "ConversationNotFound" })),
+    );
+
+    // Background resolution waits out the backoff and sends nothing.
+    assert!(matches!(
+        client.resume_pending_group_creation(CONVO_ID),
+        Err(MLSError::GroupCreationPending { ref last_error_code, .. })
+            if last_error_code == "GroupCreationTransportUnavailable"
+    ));
+    assert_eq!(*creates.lock().unwrap(), 0);
+
+    // An explicit retry skips ordinary backoff and sends at once.
+    let before_ms = client.hooks.now_ms();
+    let rate_limited_until_ms = match client.retry_pending_group_creation(CONVO_ID) {
+        Err(MLSError::GroupCreationPending {
+            last_error_code,
+            retry_at_ms,
+            ..
+        }) if last_error_code == chat_wire::GROUP_CREATION_RATE_LIMITED_CODE => retry_at_ms,
+        other => panic!("expected a rate-limited deferral, got {other:?}"),
+    };
+    assert!(rate_limited_until_ms >= before_ms + 90_000);
+    assert!(rate_limited_until_ms <= client.hooks.now_ms() + 90_000);
+    assert_eq!(*creates.lock().unwrap(), 1);
+    assert_eq!(*probes.lock().unwrap(), 0);
+    let stored = stored_group_creation(&client, CONVO_ID);
+    assert_eq!(stored.rate_limited_until_ms, Some(rate_limited_until_ms));
+    assert_eq!(stored.retry_at_ms, rate_limited_until_ms);
+
+    // Tapping retry again before the rate-limit deadline sends nothing and reports the same
+    // deadline, so the app can say how long to wait.
+    for _ in 0..3 {
+        assert!(matches!(
+            client.retry_pending_group_creation(CONVO_ID),
+            Err(MLSError::GroupCreationPending { ref last_error_code, retry_at_ms, .. })
+                if last_error_code == chat_wire::GROUP_CREATION_RATE_LIMITED_CODE
+                    && retry_at_ms == rate_limited_until_ms
+        ));
+    }
+    assert_eq!(*creates.lock().unwrap(), 1);
+    assert_eq!(*probes.lock().unwrap(), 0);
+    let status = client
+        .pending_group_creation_status(CONVO_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.retry_at_ms, Some(rate_limited_until_ms));
+    assert_eq!(
+        status.last_error_code.as_deref(),
+        Some(chat_wire::GROUP_CREATION_RATE_LIMITED_CODE)
+    );
+
+    // Once the rate-limit deadline has passed, an explicit retry sends again even though the
+    // ordinary retry deadline is still ahead.
+    let mut elapsed = stored_group_creation(&client, CONVO_ID);
+    elapsed.rate_limited_until_ms = Some(client.hooks.now_ms() - 1);
+    elapsed.retry_at_ms = client.hooks.now_ms() + 120_000;
+    save_group_creation_journal(&client, &elapsed);
+    assert!(matches!(
+        client.retry_pending_group_creation(CONVO_ID),
+        Err(MLSError::GroupCreationPending { ref last_error_code, .. })
+            if last_error_code == chat_wire::GROUP_CREATION_RATE_LIMITED_CODE
+    ));
+    assert_eq!(*creates.lock().unwrap(), 2);
 }

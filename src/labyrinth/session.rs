@@ -562,8 +562,8 @@ fn restart_epoch_is_taken(unfinished: Option<&labyrinth::Error>, restart_epoch: 
 
 /// The account's public key publisher as the mailbox Space store holds it. The store ends
 /// its purge by retracting the published keys and has no way to say "these cannot be
-/// retracted". A publisher that answers so (the gateway keeps the public key records
-/// create-only) leaves nothing more to remove, so the purge of everything else stands.
+/// retracted". A publisher that answers so (the PDS refused to delete the public key
+/// records) leaves nothing more to remove, so the purge of everything else stands.
 struct MailboxSpaceKeyPublisher(PdsPublisher);
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -1380,8 +1380,9 @@ impl SessionDeps {
     /// ("Start fresh") and establishes a brand-new unchained genesis at `restartEpochNumber`.
     ///
     /// Order of operations is fail-closed:
-    /// 1. `mls-ds` `purgeMailbox` runs FIRST (admitting `pending_approval` only after its 72-hour
-    ///    hold with no awake active sibling) and returns the monotonic `restartEpochNumber`.
+    /// 1. `mls-ds` `purgeMailbox` runs FIRST (admitting `pending_approval` only after its
+    ///    pending-device hold, one hour unless the operator extends it, with no awake active
+    ///    sibling) and returns the monotonic `restartEpochNumber`.
     ///    If `mls-ds` refuses, neither the PDS Space nor local state is modified.
     /// 2. Every public `blue.catbird.labyrinth.mailboxKeys` record in the account's PDS repo
     ///    (`self` and each epoch snapshot) is deleted. The new chain restarts at an epoch number

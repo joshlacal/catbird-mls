@@ -36,6 +36,7 @@ fn sample_pending_group_creation(
         retry_at_ms,
         retry_count,
         retry_code: retry_code.map(str::to_owned),
+        rate_limited_until_ms: None,
         last_server_refusal: None,
     }
 }
@@ -459,4 +460,30 @@ fn own_recovery_welcome_binding_follows_recovery_kind() {
         &moved_epoch,
         &[6u8; 32]
     ));
+}
+
+#[test]
+fn group_creation_rate_limit_deadline_is_bounded_and_separate_from_backoff() {
+    let now_ms = 10_000_000;
+    let mut pending = sample_pending_group_creation(
+        Vec::new(),
+        now_ms + 60_000,
+        2,
+        Some("GroupCreationTransportUnavailable"),
+    );
+    // Ordinary backoff defers background resolution but sets no rate-limit deadline.
+    assert!(pending.retry_is_deferred_at(now_ms));
+    assert_eq!(pending.rate_limited_until_at(now_ms), None);
+
+    pending.rate_limited_until_ms = Some(now_ms + 60_000);
+    assert_eq!(pending.rate_limited_until_at(now_ms), Some(now_ms + 60_000));
+    assert_eq!(pending.rate_limited_until_at(now_ms + 60_000), None);
+    // A deadline beyond the maximum delay (a backward clock jump) is ignored.
+    pending.rate_limited_until_ms = Some(now_ms + GROUP_CREATION_MAX_RETRY_MS + 1);
+    assert_eq!(pending.rate_limited_until_at(now_ms), None);
+
+    // An absent deadline is not serialized.
+    pending.rate_limited_until_ms = None;
+    let raw = serde_json::to_value(&pending).unwrap();
+    assert!(raw.get("rate_limited_until_ms").is_none());
 }

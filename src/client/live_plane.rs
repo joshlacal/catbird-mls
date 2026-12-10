@@ -2010,7 +2010,8 @@ impl CatbirdMlsClient {
         let is_pending_approval = enrolled_status == "pending_approval";
 
         // 3. Publish ADR-009 PDS `blue.catbird.chat.device/{device_id}` + `blue.catbird.chat.declaration/self`
-        //    via `com.atproto.repo.createRecord` (append-only; `nest` forbids `putRecord`/`deleteRecord`).
+        //    via `com.atproto.repo.createRecord`. They are created, never overwritten: an existing
+        //    record must already match, because peers pin and verify device history.
         let dev_record_body = chat_wire::build_pds_device_put_record_body_at(
             &self.normalized_did,
             canonical_device_id,
@@ -4101,6 +4102,7 @@ impl CatbirdMlsClient {
             retry_at_ms: 0,
             retry_count: 0,
             retry_code: None,
+            rate_limited_until_ms: None,
             last_server_refusal: None,
         };
         let payload = serde_json::to_string(&pending)?;
@@ -4582,6 +4584,43 @@ impl CatbirdMlsClient {
                     retry_after_secs(retry_after),
                 ));
         pending.retry_code = Some(retry_code);
+        // The service answered without rate limiting this pass, so no rate-limit deadline holds.
+        pending.rate_limited_until_ms = None;
+        self.store_group_creation_deferral(journal_id, expected_payload, pending)
+    }
+
+    /// Defer after the delivery service's rate limiter refused a replay. The deadline is its
+    /// `Retry-After`, floored at [`chat_wire::GROUP_CREATION_RATE_LIMIT_FLOOR_SECS`], and is kept
+    /// apart from ordinary backoff so an explicit retry honors it too.
+    fn defer_rate_limited_group_creation(
+        &self,
+        journal_id: &str,
+        expected_payload: &str,
+        pending: &mut chat_wire::PendingGroupCreation,
+        retry_after: Option<&str>,
+    ) -> Result<(), MLSError> {
+        let delay_secs = retry_after_secs(retry_after)
+            .unwrap_or(0)
+            .max(chat_wire::GROUP_CREATION_RATE_LIMIT_FLOOR_SECS);
+        pending.retry_count = pending.retry_count.saturating_add(1);
+        pending.retry_at_ms =
+            self.hooks
+                .now_ms()
+                .saturating_add(chat_wire::group_creation_retry_delay_ms(
+                    pending.retry_count,
+                    Some(delay_secs),
+                ));
+        pending.retry_code = Some(chat_wire::GROUP_CREATION_RATE_LIMITED_CODE.into());
+        pending.rate_limited_until_ms = Some(pending.retry_at_ms);
+        self.store_group_creation_deferral(journal_id, expected_payload, pending)
+    }
+
+    fn store_group_creation_deferral(
+        &self,
+        journal_id: &str,
+        expected_payload: &str,
+        pending: &chat_wire::PendingGroupCreation,
+    ) -> Result<(), MLSError> {
         let updated = serde_json::to_string(pending)
             .map_err(|e| MLSError::Internal(format!("serialize group creation journal: {e}")))?;
         let changed = self.db.write_tx(|tx| {
@@ -4765,11 +4804,25 @@ impl CatbirdMlsClient {
                 "unsupported or mismatched group creation journal".into(),
             ));
         }
-        if matches!(mode, GroupCreationResolutionMode::Retry)
-            && pending.retry_count > 0
-            && pending.retry_is_deferred_at(self.hooks.now_ms())
-        {
-            return Err(Self::pending_group_creation_error(&pending));
+        let now_ms = self.hooks.now_ms();
+        match mode {
+            // Background resolution waits out every deferral, ordinary backoff included.
+            GroupCreationResolutionMode::Retry if pending.retry_is_deferred_at(now_ms) => {
+                return Err(Self::pending_group_creation_error(&pending));
+            }
+            // An explicit retry skips ordinary backoff but sends nothing before a rate-limit
+            // deadline: the service would refuse it again and spend its per-minute quota. The
+            // error carries the deadline so the app can say how long to wait.
+            GroupCreationResolutionMode::ExplicitRetry => {
+                if let Some(rate_limited_until_ms) = pending.rate_limited_until_at(now_ms) {
+                    return Err(MLSError::GroupCreationPending {
+                        conversation_id: conversation_id.to_string(),
+                        retry_at_ms: rate_limited_until_ms,
+                        last_error_code: chat_wire::GROUP_CREATION_RATE_LIMITED_CODE.into(),
+                    });
+                }
+            }
+            _ => {}
         }
 
         let endpoint = self.pending_group_creation_endpoint(&pending)?;
@@ -4910,21 +4963,16 @@ impl CatbirdMlsClient {
         }
 
         if rate_limited {
-            let delay_secs = retry_after_secs(latest_retry_after.as_deref())
-                .unwrap_or(0)
-                .max(chat_wire::GROUP_CREATION_RATE_LIMIT_FLOOR_SECS)
-                .to_string();
-            self.defer_pending_group_creation_retry(
+            self.defer_rate_limited_group_creation(
                 &journal_id,
                 &payload,
                 &mut pending,
-                "RateLimited".into(),
-                Some(delay_secs.as_str()),
+                latest_retry_after.as_deref(),
             )?;
             if matches!(mode, GroupCreationResolutionMode::Cancel) {
                 return Err(MLSError::GroupCreationCancellationUnproven {
                     conversation_id: conversation_id.to_string(),
-                    reason: "RateLimited".into(),
+                    reason: chat_wire::GROUP_CREATION_RATE_LIMITED_CODE.into(),
                 });
             }
             return Err(Self::pending_group_creation_error(&pending));
@@ -5284,7 +5332,7 @@ impl CatbirdMlsClient {
                     MLSError::GroupCreationPending {
                         conversation_id,
                         retry_at_ms,
-                        last_error_code: "RateLimited".into(),
+                        last_error_code: chat_wire::GROUP_CREATION_RATE_LIMITED_CODE.into(),
                     },
                 ));
                 continue;
@@ -5299,7 +5347,7 @@ impl CatbirdMlsClient {
                         ..
                     } = &error
                     {
-                        if last_error_code == "RateLimited" {
+                        if last_error_code == chat_wire::GROUP_CREATION_RATE_LIMITED_CODE {
                             rate_limited_until = Some(*retry_at_ms);
                         }
                     }
