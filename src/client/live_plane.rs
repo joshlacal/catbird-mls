@@ -4784,7 +4784,19 @@ impl CatbirdMlsClient {
         let mut saw_exists_evidence = false;
         let mut saw_unverifiable_success = false;
         let mut saw_transport_error = false;
+        let mut rate_limited = false;
         for (index, attempt) in attempts.iter().enumerate() {
+            if pending.attempts[index].expired_confirmed {
+                // The service already answered SignedOperationExpired for this exact operation:
+                // its terminal non-acceptance proof (no claim existed under the operation lock,
+                // and an expired signature can never first-execute). Replaying it can only
+                // repeat that answer while spending the per-account createConversation quota,
+                // so record the known answer instead of posting it again.
+                latest_code = "SignedOperationExpired".into();
+                latest_retry_after = None;
+                latest_permanent = false;
+                continue;
+            }
             let response = match self.post_json_raw(&url, pending.attempts[index].request.clone()) {
                 Ok(response) => response,
                 Err(_) => {
@@ -4823,6 +4835,15 @@ impl CatbirdMlsClient {
                 );
                 latest_code = code.unwrap_or_else(|| "GroupCreationRefused".into());
                 latest_retry_after = response.header("retry-after").map(str::to_owned);
+                if chat_wire::group_creation_refusal_is_rate_limited(
+                    response.status,
+                    Some(latest_code.as_str()),
+                ) {
+                    // Every further replay and the presence probe would hit the same per-account
+                    // and per-IP limits, and keep the inventory read limited too. Stop here.
+                    rate_limited = true;
+                    break;
+                }
                 continue;
             }
 
@@ -4886,6 +4907,27 @@ impl CatbirdMlsClient {
                     saw_unverifiable_success = true;
                 }
             }
+        }
+
+        if rate_limited {
+            let delay_secs = retry_after_secs(latest_retry_after.as_deref())
+                .unwrap_or(0)
+                .max(chat_wire::GROUP_CREATION_RATE_LIMIT_FLOOR_SECS)
+                .to_string();
+            self.defer_pending_group_creation_retry(
+                &journal_id,
+                &payload,
+                &mut pending,
+                "RateLimited".into(),
+                Some(delay_secs.as_str()),
+            )?;
+            if matches!(mode, GroupCreationResolutionMode::Cancel) {
+                return Err(MLSError::GroupCreationCancellationUnproven {
+                    conversation_id: conversation_id.to_string(),
+                    reason: "RateLimited".into(),
+                });
+            }
+            return Err(Self::pending_group_creation_error(&pending));
         }
 
         let presence = match self.pending_group_creation_presence(&pending, &attempts[0].body) {
@@ -5096,6 +5138,34 @@ impl CatbirdMlsClient {
         Ok(Some(status))
     }
 
+    /// Every durable group creation this account still holds, oldest first, so an app can show
+    /// stuck creations and offer to cancel them. Reads only local state; sends nothing.
+    pub fn pending_group_creations(
+        &self,
+    ) -> Result<Vec<chat_wire::PendingGroupCreationStatus>, MLSError> {
+        let conversation_ids = self.db.read_tx(|tx| {
+            let mut statement = tx
+                .conn()
+                .prepare(
+                    "SELECT json_extract(payload_json, '$.conversation_id') FROM pending_ops \
+                     WHERE op_kind = ?1 ORDER BY created_at_ms, op_key",
+                )
+                .map_err(|e| map_rusqlite_err("prepare list group creations", &e))?;
+            let rows = statement
+                .query_map([GROUP_CREATION_OP], |row| row.get::<_, String>(0))
+                .map_err(|e| map_rusqlite_err("query group creations", &e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_rusqlite_err("read group creations", &e))
+        })?;
+        let mut statuses = Vec::with_capacity(conversation_ids.len());
+        for conversation_id in conversation_ids {
+            if let Some(status) = self.pending_group_creation_status(&conversation_id)? {
+                statuses.push(status);
+            }
+        }
+        Ok(statuses)
+    }
+
     pub fn retry_pending_group_creation(
         &self,
         conversation_id: &str,
@@ -5203,11 +5273,36 @@ impl CatbirdMlsClient {
         let mut completed = 0u32;
         let mut retained = BTreeSet::new();
         let mut failures = Vec::new();
+        let mut rate_limited_until = None;
         for conversation_id in conversation_ids {
+            if let Some(retry_at_ms) = rate_limited_until {
+                // The service already rate-limited this pass. Leave the remaining journals
+                // untouched and retained; the next pass after the deadline reaches them.
+                retained.insert(conversation_id.clone());
+                failures.push((
+                    conversation_id.clone(),
+                    MLSError::GroupCreationPending {
+                        conversation_id,
+                        retry_at_ms,
+                        last_error_code: "RateLimited".into(),
+                    },
+                ));
+                continue;
+            }
             match self.resume_pending_group_creation(&conversation_id) {
                 Ok(Some(_)) => completed = completed.saturating_add(1),
                 Ok(None) => {}
                 Err(error) => {
+                    if let MLSError::GroupCreationPending {
+                        retry_at_ms,
+                        last_error_code,
+                        ..
+                    } = &error
+                    {
+                        if last_error_code == "RateLimited" {
+                            rate_limited_until = Some(*retry_at_ms);
+                        }
+                    }
                     if self
                         .db
                         .read_tx(|tx| group_creation_record(tx.conn(), &conversation_id))?
