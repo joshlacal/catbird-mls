@@ -2520,11 +2520,58 @@ fn live_plane_send_reserve_finish_commit_removal_and_metadata_boundaries() {
         .finish_application_send(bad_gen, &app_receipt, &msg_id_str, None, false)
         .is_err());
 
+    // The own echo commits while the original HTTP response is in flight.
+    let in_flight = clone_pending(&reserved_pending);
     let (finished_row, gap) = client
-        .finish_application_send(reserved_pending, &app_receipt, &msg_id_str, None, false)
+        .finish_application_send(reserved_pending, &app_receipt, &msg_id_str, Some(2), true)
         .unwrap();
-    assert_eq!(finished_row.message_id, msg_id_str);
+    assert_eq!(finished_row.unwrap().message_id, msg_id_str);
     assert!(!gap);
+
+    client
+        .db
+        .write_tx(|tx| {
+            let erased = crate::client::message_erase::erase_message_content(
+                tx,
+                CONVO_ID,
+                &msg_id_str,
+                Some(ALICE_DID),
+                crate::client::message_erase::EraseKind::DeletedForMe { published: false },
+                100,
+            )?;
+            assert!(erased.existed);
+            Ok(())
+        })
+        .unwrap();
+    // The late successful response still verifies, but returns no plaintext and cannot
+    // recreate the display row, its verified evidence, or work to archive its content.
+    let (late_row, gap) = client
+        .finish_application_send_with_ack(in_flight, &app_receipt, &msg_id_str, None, false, None)
+        .unwrap();
+    assert!(late_row.is_none());
+    assert!(!gap);
+    client
+        .db
+        .read_tx(|tx| {
+            assert_eq!(tx.get_conversation(CONVO_ID)?.unwrap().last_seq, 2);
+            assert!(tx
+                .get_message_pending_op("application_send", CONVO_ID, &msg_id_str)?
+                .is_none());
+            assert!(tx
+                .get_conversation_message(CONVO_ID, &msg_id_str)?
+                .is_none());
+            for prefix in ["native.message", "push.verified_receipt"] {
+                assert!(tx
+                    .get_labyrinth_state(&format!("{prefix}:{CONVO_ID}:{msg_id_str}"))?
+                    .is_none());
+            }
+            assert!(tx
+                .list_labyrinth_queue(Some(CONVO_ID), 500)?
+                .iter()
+                .all(|row| row.item_id != msg_id_str));
+            Ok(())
+        })
+        .unwrap();
 
     // 85-87. send_message_live stale-coordinates retry + stale-send watermark vs non-stale refusal.
     let counter_key = chat_wire::send_counter_key(CONVO_ID);

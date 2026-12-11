@@ -19,6 +19,7 @@ cargo test --lib native_restore_tests        # verified restore, witness copies,
 cargo test --lib native_archive_space_auth   # Space credential PoP / KEM / MAC / CID checks
 cargo test --features sim --test client_labyrinth_fault_lines    # test-only Space archive harness
 cargo test --features sim --test push_processor_memory_and_gap   # NSE push processor
+python3 scripts/quint-chat.py run --traces 8 --steps 20          # native delivery, restart and retry
 
 # Lint
 cargo fmt --check && cargo clippy --all-targets --all-features
@@ -136,6 +137,8 @@ MLSOrchestrator<S, A, C, M>
 
 On iOS/Android: each trait is a UniFFI callback interface (Swift/Kotlin provides the impl).
 On WASM/CLI: Rust implementations used directly.
+
+**Native message retries.** For an established conversation, retry a lost reply with the same message ID and content. The SDK resubmits the journaled bytes while the outcome is unknown. Once an own echo confirms the send, the retry returns the original receipt-backed local row and sequence. Preserve the saved Quint schedule when investigating a failure. [Delivery stress and replay guide](tests/README.md#quint-delivery-and-retry-stress-tests)
 
 **Send order (seed 2323/3966 contract).** Every application send signs `(generation, epoch, sendCounter)`. Every send path (`CatbirdMlsClient`, `MLSOrchestrator`, web `WasmMlsClient`) reserves the per-conversation `sendCounter`, advances the OpenMLS sender ratchet and writes the immutable pre-HTTP send journal in `pending_ops`, all in one storage transaction. A timeout may still publish that ciphertext. On the first `StaleSend` the refused journal is deleted and the message is re-encrypted once at a fresh counter. On any further `StaleSend`, or a failed reservation, the refused journal is deleted immediately; refused bytes are never resubmitted. `GroupConfig` uses a sender-ratchet window of 10 out of order / 2,000 forward on every live create/join path.
 

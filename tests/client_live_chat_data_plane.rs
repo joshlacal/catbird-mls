@@ -32,6 +32,8 @@ mod leaf_recovery_signed;
 #[allow(dead_code)]
 #[path = "support/native_archive_auth.rs"]
 mod native_archive_auth;
+#[path = "client_live_chat_data_plane/quint_delivery.rs"]
+mod quint_delivery;
 #[path = "client_live_chat_data_plane/reset_activation.rs"]
 mod reset_activation;
 #[path = "client_live_chat_data_plane/verified_roster.rs"]
@@ -15808,25 +15810,27 @@ fn group_creation_signed_operation_expired_resigns_without_date_header_and_caps_
     assert_eq!(second.attempts.len(), 2);
     assert_eq!(second.attempts[0].0, initial.operation_id);
 
-    // Push past GROUP_CREATION_MAX_ATTEMPTS (8): attempts[0] (the journal_id anchor) must stay
-    // pinned at index 0 while total stored attempts never exceed 8.
+    // Expire the one outstanding signature each round. Previously expired attempts stay in
+    // the journal but never consume another create request. The anchor survives eviction.
     for _ in 0..9 {
-        let current_len = staged_creation_fingerprint(&alice, &cid).attempts.len();
+        let before = staged_creation_fingerprint(&alice, &cid);
+        let posted = create_request_count(&ds);
         r4fix3_advance_server_and_client(&ds, &clock, 1_000);
-        {
-            let mut state = ds.inner.lock().unwrap();
-            for _ in 0..current_len {
-                state.xrpc_failures.push((
-                    "/blue.catbird.chat.createConversation",
-                    400,
-                    "SignedOperationExpired",
-                    None,
-                ));
-            }
-        }
+        ds.inner.lock().unwrap().xrpc_failures.push((
+            "/blue.catbird.chat.createConversation",
+            400,
+            "SignedOperationExpired",
+            None,
+        ));
         alice
             .retry_pending_group_creation(&cid)
-            .expect_err("all attempts expired -> appends bounded fresh signature");
+            .expect_err("the latest attempt expired and a fresh one is staged");
+        assert_eq!(create_request_count(&ds), posted + 1);
+        assert_eq!(
+            creation_requests_for(&ds, &cid).last(),
+            before.attempts.last().map(|attempt| &attempt.1),
+            "only the newest signed attempt may be posted"
+        );
     }
     let capped = staged_creation_fingerprint(&alice, &cid);
     assert_eq!(
@@ -15841,22 +15845,16 @@ fn group_creation_signed_operation_expired_resigns_without_date_header_and_caps_
     assert_eq!(capped.group_id, initial.group_id);
     assert_eq!(capped.epoch_authenticator, initial.epoch_authenticator);
 
-    // Now let the newest attempt succeed after the earlier 7 return SignedOperationExpired.
-    {
-        let mut state = ds.inner.lock().unwrap();
-        for _ in 0..(chat_wire::GROUP_CREATION_MAX_ATTEMPTS - 1) {
-            state.xrpc_failures.push((
-                "/blue.catbird.chat.createConversation",
-                400,
-                "SignedOperationExpired",
-                None,
-            ));
-        }
-    }
+    let posted = create_request_count(&ds);
     alice
         .retry_pending_group_creation(&cid)
         .expect("latest attempt commits")
         .expect("adopted conversation");
+    assert_eq!(create_request_count(&ds), posted + 1);
+    assert_eq!(
+        creation_requests_for(&ds, &cid).last(),
+        capped.attempts.last().map(|attempt| &attempt.1)
+    );
     assert_eq!(group_creation_journal_count(&alice), 0);
     assert_eq!(
         adopted_epoch_authenticator(&alice, &cid),
