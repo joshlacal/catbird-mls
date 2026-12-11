@@ -464,6 +464,19 @@ impl LiveTransport {
                     None => reply(404, json!({ "error": "RecordNotFound", "message": "none" })),
                 }
             }
+            "blue.catbird.labyrinth.purgeMailbox" => {
+                // mls-ds drops the heads and raises the floor: the next
+                // genesis must start above every epoch it ever held.
+                let restart = st
+                    .heads
+                    .remove(&self.did)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|e| e["epochNumber"].as_u64())
+                    .max()
+                    .map_or(0, |n| n + 1);
+                ok(json!({ "restartEpochNumber": restart }))
+            }
             "blue.catbird.labyrinth.deleteAccountData" => {
                 st.heads.remove(&self.did);
                 st.chat_keys.remove(&self.did);

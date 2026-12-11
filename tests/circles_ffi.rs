@@ -1010,6 +1010,21 @@ fn member_device_directory_failure_excludes_member_not_wrap() {
     assert_eq!(wrapped.excluded_reasons.len(), 1);
 }
 
+/// An owner whose backup chain restarted ("Start fresh") has no epoch before
+/// its restart genesis. Wrapping must not need that missing predecessor.
+#[test]
+fn wrap_after_owner_start_fresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = circles_live_platform::LiveWorld::default();
+    let (owner, _member) = live_pair(&world, tmp.path());
+    let status = owner.start_fresh_labyrinth_backup().expect("start fresh");
+    eprintln!("after start fresh: {status:?}");
+    let wrapped = owner
+        .circle_key_wrap(live_wrap_request(1, &[LIVE_MEMBER]), owner.circle_key_generate())
+        .expect("wrap after start fresh");
+    assert!(wrapped.excluded_dids.is_empty(), "{:?}", wrapped.excluded_reasons);
+}
+
 /// Two enrolled live clients (owner, member) with Labyrinth enabled.
 fn live_pair(
     world: &circles_live_platform::LiveWorld,
