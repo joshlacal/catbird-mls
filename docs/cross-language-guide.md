@@ -1,4 +1,4 @@
-> **Out of date.** This guide describes an earlier API (`CatbirdMls`, `OrchestratorStorageCallback`, `WasmCatbirdClient`) that the library no longer exposes. All platforms now use `CatbirdMlsClient` with the `PlatformKeyStore`, `PlatformTransport` and `PlatformChangeObserver` traits. See the [Catbird MLS book](https://joshlacal.github.io/catbird-mls/guide/integrating.html), or `docs/book/` in this repository.
+> **Historical API guide.** These examples use an earlier client interface. For the native SDK, start with [Integrating the client](book/src/guide/integrating.md). Browser applications use `WasmMlsClient` in [catbird-mls-web](https://github.com/joshlacal/catbird-mls-web).
 
 # catbird-mls Cross-Language Usage Guide
 

@@ -22,7 +22,7 @@
 
 ## Sources
 
-These pages summarize the code at the time of writing. Where they and the code disagree, the code wins. The governing protocol document the source cites (`MLS_CLIENT_PROTOCOL.md`, "Spec §n", invariants `I1`–`I16`) is not published yet; [Invariants](reference/invariants.md) summarizes how the code uses each one.
+In the Catbird+Petrel workspace, `docs/mls-v2/CHAT_PROTOCOL.md` describes the current `blue.catbird.chat.*` protocol. The workspace’s `docs/INVARIANTS.md` defines the numbered safety rules that appear in code comments and tests. For a standalone checkout, see the [invariant summary](reference/invariants.md).
 
 ## Reporting a vulnerability
 

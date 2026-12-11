@@ -1,6 +1,6 @@
 # Client API by area
 
-`CatbirdMlsClient` is the only object apps use. This page groups its methods; the [API reference](../reference/api.md) has their full signatures. Every method returns a `Result` that becomes a thrown error in Swift and Kotlin.
+`CatbirdMlsClient` is the native client entry point. Methods that return a Rust `Result` can throw in Swift and Kotlin. Use the API reference for exact signatures. [Rust API reference](../reference/api.md)
 
 ## Lifecycle and identity
 
@@ -25,7 +25,7 @@ Free functions: `account_did_hash_hex`, `wipe_pre_cutover_local_artifacts`, `eva
 | `list_messages(conversation_id, before_seq, limit)` | Message history, page by page |
 | `list_members`, `get_group_metadata` | Members and decrypted title, description and avatar |
 | `create_group(...)` | Creates a group or a direct conversation |
-| `pending_group_creation_status`, `retry_pending_group_creation`, `cancel_pending_group_creation` | Interrupted creations |
+| `pending_group_creations`, `pending_group_creation_status`, `retry_pending_group_creation`, `cancel_pending_group_creation` | Interrupted creations |
 | `update_group_metadata(...)` | Changes the title, description or avatar |
 | `add_group_members`, `remove_group_member` | Membership |
 | `leave_conversation`, `close_conversation`, `fulfill_pending_group_leaves` | Leaving and closing |

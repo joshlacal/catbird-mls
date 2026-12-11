@@ -2,18 +2,20 @@
 
 ## Prerequisites
 
-- **Rust 1.85 or newer**, stable. (The release builds use 1.97.1.)
-- **Sibling checkouts.** `Cargo.toml` takes three repositories by path, so clone them next to this one:
+- **Rust.** The Apple release workflow pins Rust 1.97.1. The documentation workflows use stable Rust.
+- **Sibling checkouts.** Cargo resolves crates from four sibling repositories. Keep the directory names shown here.
 
   ```text
   workspace/
-  ├── catbird-atproto/   # also provides atproto-spaces
+  ├── Petrel/            # rust/petrel, petrel-api and petrel-core
+  ├── PetrelCatbird/     # rust/petrel-catbird
+  ├── catbird-atproto/   # atproto-spaces
   ├── labyrinth/         # also provides labyrinth-protocol
   └── catbird-mls/
   ```
 
-  The commits a release was built from are recorded in `CatbirdMLSCore`'s `Scripts/ffi-release-inputs.json`. Labyrinth is an optional dependency, but Cargo resolves its path even when the feature is off, so it must be present.
-- **Git dependencies.** OpenMLS comes from a fork (`github.com/joshlacal/openmls`, pinned by revision in `Cargo.toml`), and a transitive dependency is fetched from `tangled.org`. If Cargo's built-in git client stalls, set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
+  For an Apple release, use the Rust source revisions recorded in CatbirdMLSCore’s `Scripts/ffi-release-inputs.json`, including the `Petrel-rust` and `PetrelCatbird-rust` entries. Labyrinth is an optional dependency, but Cargo resolves its path even when the feature is off, so it must be present.
+- **Git dependencies.** Cargo fetches the OpenMLS fork pinned by revision in `Cargo.toml`. If Cargo's built-in git client stalls, set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
 - **C toolchain and CMake.** SQLCipher is compiled from source (`rusqlite` with `bundled-sqlcipher`; Android uses its vendored OpenSSL), and libopus is built statically through CMake for voice messages. `.cargo/config.toml` sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` for it. On Linux you also need OpenSSL headers and `pkg-config`.
 
 ## Host build and tests
@@ -25,13 +27,13 @@ cargo fmt --check
 cargo clippy --all-targets
 ```
 
-Some integration tests need the deterministic-simulation feature, for example:
+Enable deterministic simulation to exercise the live chat test harness.
 
 ```bash
 cargo test --release --features sim --test client_live_chat_data_plane
 ```
 
-`tests/README.md` lists them. About 70 older test targets need `--features legacy-orchestrator` and exercise the previous client.
+The test inventory in `tests/README.md` lists the current client targets. Older tests marked with `required-features = ["legacy-orchestrator"]` in the manifest exercise the previous client.
 
 ## Feature flags
 

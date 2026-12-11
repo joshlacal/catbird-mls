@@ -23,7 +23,7 @@ Use storage that the push extension can read (on iOS, a Keychain access group sh
 
 ## `PlatformChangeObserver`
 
-`on_change(event)` receives `ConversationsUpdated`, `MessagesUpdated { conversation_id }`, `RequestsUpdated`, `GroupMetadataUpdated { conversation_id }`, `SpacesEligibilityChanged { eligible }`, `LabyrinthStatusChanged { epoch_seq }`, `Backgrounded` and `Resumed`. Dispatch to the UI thread yourself.
+`on_change(event)` receives `ConversationsUpdated`, `MessagesUpdated { conversation_id }`, `RequestsUpdated`, `GroupMetadataUpdated { conversation_id }`, `InviteLinksUpdated { conversation_id }`, `JoinRequestsUpdated { conversation_id, kind, join_request_id }`, `SpacesEligibilityChanged { eligible }`, `LabyrinthStatusChanged { epoch_seq }`, `Backgrounded` and `Resumed`. Dispatch to the UI thread yourself.
 
 ## For the push extension
 

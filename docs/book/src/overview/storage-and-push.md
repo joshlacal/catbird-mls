@@ -7,7 +7,7 @@ Each account has one database per device at `<storage_root>/catbird-mls/<sha256(
 - **Key.** The platform supplies a 32-byte key (`PlatformKeyStore::load_or_create_db_key`), kept in the iOS Keychain or Android Keystore. Its storage and accessibility class are the app's responsibility.
 - **Cipher settings.** The key is used as a raw SQLCipher key, so there is no password-based key derivation. The salt is derived from the key with HKDF-SHA256 (`catbird-mls-sqlcipher-salt-v1`). The first 32 bytes of the file are left unencrypted (`cipher_plaintext_header_size = 32`) so iOS can recognise it as a SQLite database while the app is suspended; the WAL journal is used with `synchronous = FULL`.
 - **Web.** The browser build uses SQLite3 Multiple Ciphers with ChaCha20 over the Origin Private File System.
-- **Format versions.** There are no migrations between local format versions: a client that finds an older format reports `LocalStateFormatUnsupported`, and the app must wipe and re-enrol. Opening the client also removes files left by the pre-release client.
+- **Format versions.** There are no migrations between local format versions: a native client that finds an incompatible nonempty database reports `LocalStateFormatUnsupported`. The browser wrapper automatically resets recognized pre-cutover generations and exposes `localStateWasReset()` to the host. Opening the client also removes files left by the pre-release client.
 
 The database holds the device's MLS group state, its signing key (also in the keychain), decrypted messages, read state and the Labyrinth client state. `sign_out_and_wipe` deletes the database files and the device's keychain entries.
 
@@ -31,8 +31,9 @@ The Notification Service Extension (or Android's push handler) never opens a ful
 
 - opens the shared database in a low-memory mode with a short lock timeout;
 - fetches missing entries if it can (the extension never refreshes OAuth tokens, `I10`; without a cached token it can't fetch);
-- verifies and decrypts the message, and returns a `NotificationPreview`;
-- posts the Darwin notification `blue.catbird.mls.nseDidCommit` after it commits, so the app can reload.
+- verifies and decrypts the message and returns a `NotificationPreview`.
+
+On Apple platforms the Swift extension adapter posts `blue.catbird.mls.nseDidCommit` after a verified commit so the app can reload.
 
 If it can't decrypt, the preview says "New encrypted message".
 

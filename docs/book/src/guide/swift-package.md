@@ -1,6 +1,6 @@
 # The Swift package
 
-Catbird's Apple apps use [`CatbirdMLSCore`](https://github.com/joshlacal/CatbirdMLSCore), a Swift package (Swift tools 6.0; iOS 18 and macOS 15) with three layers:
+Catbird's Apple apps use [`CatbirdMLSCore`](https://github.com/joshlacal/CatbirdMLSCore), a Swift package for iOS 18 and macOS 15 or later. Its manifest declares Swift tools 6.0. The pinned Petrel packages require Swift 6.4, so the Apple CI workflows use Xcode 27. The client has three layers.
 
 | Target | Contents |
 |---|---|
@@ -10,7 +10,7 @@ Catbird's Apple apps use [`CatbirdMLSCore`](https://github.com/joshlacal/Catbird
 
 ## Using a local build
 
-`Package.swift` uses a local XCFramework instead of the release if one is present in `Sources/` and carries a matching build manifest, or if `CATBIRD_MLS_FFI_PATH` points at one. `CATBIRD_MLS_LOCAL_INTEGRATION=1` also switches Petrel to sibling checkouts. `Scripts/rebuild-ffi.sh` rebuilds the framework from sibling repositories.
+`Package.swift` uses a local XCFramework instead of the release if one is present in `Sources/` and carries a matching build manifest, or if `CATBIRD_MLS_FFI_PATH` points at one. SwiftPM uses the Petrel and PetrelCatbird sibling checkouts when both are present. To use the published binary and remote pins, unset `CATBIRD_MLS_FFI_PATH` and set `CATBIRD_MLS_LOCAL_INTEGRATION=0`. `Scripts/rebuild-ffi.sh` rebuilds the framework from sibling repositories.
 
 ## Releases
 

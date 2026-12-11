@@ -28,7 +28,7 @@
 
 ## Who does what
 
-**The client** holds every secret. It runs the MLS state machine, encrypts and decrypts messages, verifies everything the servers return, keeps its state in an encrypted local database, and archives history with Labyrinth. All platforms drive the same Rust object, `CatbirdMlsClient`.
+**The client** holds every secret. It runs the MLS state machine, encrypts and decrypts messages, verifies everything the servers return, keeps its state in an encrypted local database, and archives history with Labyrinth. Native apps drive `CatbirdMlsClient`. Browsers drive `WasmMlsClient` in a dedicated worker. The browser wrapper uses the shared Rust protocol and storage modules with an encrypted SQLite database in the origin-private file system.
 
 **The home delivery service.** Each account names one delivery service in a public record on its PDS (`blue.catbird.chat.declaration/self`). The client talks only to that service. It:
 
@@ -40,7 +40,7 @@
 
 The service that created a conversation is its **sequencer**: it assigns every entry's sequence number and signs its receipt. Other members' home services keep mirrors that only the sequencer can extend. mls-ds never holds MLS secrets; it checks the public parts of MLS messages and the signatures on each request.
 
-**The PDS** publishes the account's chat devices (`blue.catbird.chat.device`) and their revocations, so other clients can check that a device key really belongs to an account. It also hosts the account's Labyrinth mailbox and its writes to each conversation's archive, in AT Protocol Spaces.
+**The PDS** publishes the account's chat devices (`blue.catbird.chat.device`) and their revocations, so other clients can check that a device key really belongs to an account. It hosts the account’s personal Labyrinth mailbox. The client writes encrypted message batches to the conversation Space pinned for that conversation.
 
 ## Inside the crate
 
@@ -56,7 +56,7 @@ The service that created a conversation is its **sequencer**: it assigns every e
 | FFI | `src/ffi/` | The UniFFI exports |
 | Legacy engine | `src/orchestrator/`, `src/mls_engine_context.rs`, `src/engine.rs` | The previous generation of the client. Compiled only with the `legacy-orchestrator` feature and not used by the apps. |
 
-The ciphersuite is `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (`0x0010`), using a fork of [OpenMLS](https://github.com/openmls/openmls) (`0.10.0-rc.1`) with libcrux providing the cryptography.
+The ciphersuite is `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (`0x0010`), using a fork of [OpenMLS](https://github.com/joshlacal/openmls) (`0.10.0-rc.1`) with libcrux providing the cryptography.
 
 ## What lives where
 
@@ -64,7 +64,7 @@ The ciphersuite is `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (`0x0010`),
 |---|---|
 | MLS group state, device signing key, local message history | The device's encrypted database (and the platform keychain for the database key and signing key) |
 | MLS ciphertext of each message | mls-ds, until every recipient has acknowledged it (and at least 72 hours), and never more than 30 days |
-| Encrypted long-term history, recovery bundles | The account's PDS, in Spaces, through Labyrinth |
+| Encrypted long-term history, recovery bundles | Encrypted batches in the conversation Space, recovery data in the account’s mailbox Space |
 | Encrypted group title, description and avatar pointer | mls-ds, as the latest metadata snapshot |
 | Encrypted avatar images and attachments | Blobs in the uploader's Space on its PDS |
 | Device public keys | The PDS (public records) and mls-ds |

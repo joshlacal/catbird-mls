@@ -32,16 +32,15 @@ On iOS, `storageRoot` must be the App Group container the Notification Service E
 ## 3. Enroll the device
 
 ```swift
-let status = client.checkSpacesEligibility(grantedOauthScopes: scopes)
-let receipt = try client.enrollDevice(grantedOauthScopes: scopes)
+let status = try client.checkSpacesEligibility(grantedOauthScopes: scopes)
+if status.eligible {
+    _ = try client.enrollDevice(grantedOauthScopes: scopes)
+}
 ```
 
 `enroll_device` is idempotent. It needs the OAuth scopes for Spaces, `blue.catbird.chat.device`, `blue.catbird.chat.deviceRevocation` and `blue.catbird.labyrinth.mailboxKeys`; `MLSAppGroupStorage.requiredSpacesScopes` in CatbirdMLSCore lists them. On a second device, `is_device_pending_approval()` is true until another device calls `approve_device`.
 
-Then:
-
-- top up KeyPackages with `replenish_key_packages(count)` (Catbird uses 10);
-- register for push: build the registration with `build_signed_push_gateway_registration` and send it.
+The native client replenishes ordinary KeyPackages at enrollment and during sync. For push notifications, build and send the registration with `build_signed_push_gateway_registration`.
 
 ## 4. Conversations and messages
 
@@ -53,7 +52,7 @@ let row = try client.sendMessage(conversationId: convo.conversationId,
                                  messageId: UUID().uuidString.lowercased(), text: "hi")
 ```
 
-Conversation and message IDs must be UUIDv4. If `create_group` throws `GroupCreationPending` or `GroupCreationNeedsUserAction`, the creation is journaled: use `pending_group_creation_status`, `retry_pending_group_creation` or `cancel_pending_group_creation`.
+Conversation and message IDs must be UUIDv4. If `create_group` throws `GroupCreationPending` or `GroupCreationNeedsUserAction`, keep the conversation ID. On restart, `pending_group_creations()` lists the journaled operations. Inspect `pending_group_creation_status` for one conversation before retrying or cancelling it. When the service rate-limits creation, the SDK records the delay and defers further attempts.
 
 ## 5. Receive
 
