@@ -1004,7 +1004,10 @@ fn member_device_directory_failure_excludes_member_not_wrap() {
         .fail_device_keys_for
         .insert(LIVE_MEMBER.to_owned());
     let wrapped = owner
-        .circle_key_wrap(live_wrap_request(1, &[LIVE_MEMBER]), owner.circle_key_generate())
+        .circle_key_wrap(
+            live_wrap_request(1, &[LIVE_MEMBER]),
+            owner.circle_key_generate(),
+        )
         .expect("a member's directory failure must not fail the owner's wrap");
     assert_eq!(wrapped.excluded_dids, vec![LIVE_MEMBER.to_owned()]);
     assert_eq!(wrapped.excluded_reasons.len(), 1);
@@ -1020,9 +1023,16 @@ fn wrap_after_owner_start_fresh() {
     let status = owner.start_fresh_labyrinth_backup().expect("start fresh");
     eprintln!("after start fresh: {status:?}");
     let wrapped = owner
-        .circle_key_wrap(live_wrap_request(1, &[LIVE_MEMBER]), owner.circle_key_generate())
+        .circle_key_wrap(
+            live_wrap_request(1, &[LIVE_MEMBER]),
+            owner.circle_key_generate(),
+        )
         .expect("wrap after start fresh");
-    assert!(wrapped.excluded_dids.is_empty(), "{:?}", wrapped.excluded_reasons);
+    assert!(
+        wrapped.excluded_dids.is_empty(),
+        "{:?}",
+        wrapped.excluded_reasons
+    );
 }
 
 /// Two enrolled live clients (owner, member) with Labyrinth enabled.

@@ -486,7 +486,10 @@ impl LiveTransport {
             | "blue.catbird.labyrinth.getMemberDevices" => {
                 let did = q.get("did").cloned().unwrap_or_default();
                 if st.fail_device_keys_for.contains(&did) {
-                    return reply(500, json!({ "error": "InternalServerError", "message": "injected" }));
+                    return reply(
+                        500,
+                        json!({ "error": "InternalServerError", "message": "injected" }),
+                    );
                 }
                 let items: Vec<Value> = st
                     .chat_keys
