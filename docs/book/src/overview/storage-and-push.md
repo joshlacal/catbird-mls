@@ -9,7 +9,7 @@ Each account has one database per device at `<storage_root>/catbird-mls/<sha256(
 - **Web.** The browser build uses SQLite3 Multiple Ciphers with ChaCha20 over the Origin Private File System.
 - **Format versions.** There are no migrations between local format versions: a native client that finds an incompatible nonempty database reports `LocalStateFormatUnsupported`. The browser wrapper automatically resets recognized pre-cutover generations and exposes `localStateWasReset()` to the host. Opening the client also removes files left by the pre-release client.
 
-The database holds the device's MLS group state, its signing key (also in the keychain), decrypted messages, read state and the Labyrinth client state. `sign_out_and_wipe` deletes the database files and the device's keychain entries.
+The database holds the device's MLS group state, its signing key (also in the keychain), decrypted messages, read state and the Labyrinth client state. `sign_out_and_wipe` deletes the database files and the device's keychain entries. Apps call it when the user chooses to erase chats from the device, not on every sign-out, so signing back in on the same device restores the same chat identity.
 
 ### Background and shared access
 

@@ -81,5 +81,6 @@ Show `preview`. If `preview.receiptVerified` is false, label it as unconfirmed (
 ## 8. Background, sign-out, deletion
 
 - `prepare_for_background()` before suspension; `resume_from_background()` on return.
-- `sign_out_and_wipe()` on sign-out deletes local state and keys.
+- Signing out keeps this device's chat identity. Call `prepare_for_background()` and drop the client: the database, its keys and the device's enrolment stay, so the device keeps receiving messages and signing back in opens the same client. The database is protected by the device's keychain or keystore and its passcode.
+- Erasing chats from the device is a separate, explicit choice (selling or handing off the phone, removing the account). Call `retire_current_device()` first so other devices stop encrypting to it, then `sign_out_and_wipe()`, which deletes local state and keys.
 - `delete_account_data()` deletes the account: it publishes this device's revocation on the PDS, purges the account's history mailbox and its delivery-service state, then wipes local state. It keeps retry state, so an interrupted deletion can be resumed by calling it again.
