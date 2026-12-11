@@ -42,6 +42,9 @@ pub struct LiveState {
     /// Refuse `com.atproto.identity.resolveDid` at the transport, as
     /// CatbirdMLSCore's outbound validator does on a device.
     pub refuse_resolve_did: bool,
+    /// DIDs whose mls-ds chat-device reads fail (HTTP 500), as when the
+    /// directory cross-check refuses a peer's device list.
+    pub fail_device_keys_for: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -469,6 +472,9 @@ impl LiveTransport {
             "blue.catbird.labyrinth.getChatDeviceKeys"
             | "blue.catbird.labyrinth.getMemberDevices" => {
                 let did = q.get("did").cloned().unwrap_or_default();
+                if st.fail_device_keys_for.contains(&did) {
+                    return reply(500, json!({ "error": "InternalServerError", "message": "injected" }));
+                }
                 let items: Vec<Value> = st
                     .chat_keys
                     .get(&did)

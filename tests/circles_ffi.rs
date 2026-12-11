@@ -989,6 +989,27 @@ fn production_circles_session_has_pds_backend_and_composite_directory() {
     );
 }
 
+/// D15 on the production session: a member whose directory read fails for an
+/// operational reason (here mls-ds refuses its device list) is excluded with
+/// a reason; the owner's wrap still succeeds.
+#[test]
+fn member_device_directory_failure_excludes_member_not_wrap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = circles_live_platform::LiveWorld::default();
+    let (owner, _member) = live_pair(&world, tmp.path());
+    world
+        .state
+        .lock()
+        .unwrap()
+        .fail_device_keys_for
+        .insert(LIVE_MEMBER.to_owned());
+    let wrapped = owner
+        .circle_key_wrap(live_wrap_request(1, &[LIVE_MEMBER]), owner.circle_key_generate())
+        .expect("a member's directory failure must not fail the owner's wrap");
+    assert_eq!(wrapped.excluded_dids, vec![LIVE_MEMBER.to_owned()]);
+    assert_eq!(wrapped.excluded_reasons.len(), 1);
+}
+
 /// Two enrolled live clients (owner, member) with Labyrinth enabled.
 fn live_pair(
     world: &circles_live_platform::LiveWorld,
