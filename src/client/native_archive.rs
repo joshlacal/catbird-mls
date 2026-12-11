@@ -6,6 +6,16 @@ const PENDING_DEVICE_ACTIVATION_REFRESH_STATE: &str = "pending_device_activation
 /// failed pass. Read only to decide whether an empty-queue pass may stay local.
 #[cfg(feature = "labyrinth")]
 const IDLE_ARCHIVE_REFRESH_STATE: &str = "idle_archive_refresh_at_ms";
+/// `labyrinth_state` key: `{failures, last_failure_ms}` of consecutive failed idle archive
+/// refreshes, so a failing empty-queue flush backs off instead of reopening on every drain.
+#[cfg(feature = "labyrinth")]
+const IDLE_ARCHIVE_REFRESH_BACKOFF_STATE: &str = "idle_archive_refresh_backoff";
+/// First retry delay after a failed archive refresh; doubles per consecutive failure.
+#[cfg(feature = "labyrinth")]
+const IDLE_ARCHIVE_REFRESH_BACKOFF_BASE_MS: i64 = 30 * 1000;
+/// Longest retry delay after consecutive failed archive refreshes.
+#[cfg(feature = "labyrinth")]
+const IDLE_ARCHIVE_REFRESH_BACKOFF_MAX_MS: i64 = 5 * 60 * 1000;
 /// Per-database receipt high-water mark retained when the archive status resets.
 #[cfg(feature = "labyrinth")]
 const RECOVERY_GENERATION_HIGH_WATER: &str = "recovery_generation_high_water";
@@ -158,6 +168,15 @@ impl NativeSpaceAuthCache {
             g.clear();
         }
     }
+}
+
+/// Retry delay after `failures` consecutive failed archive refreshes.
+#[cfg(feature = "labyrinth")]
+fn idle_archive_refresh_backoff_ms(failures: u32) -> i64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    IDLE_ARCHIVE_REFRESH_BACKOFF_BASE_MS
+        .saturating_mul(1_i64 << doublings)
+        .min(IDLE_ARCHIVE_REFRESH_BACKOFF_MAX_MS)
 }
 
 /// An enabled Labyrinth session parked between archive operations (`B1`).
@@ -1737,6 +1756,7 @@ impl CatbirdMlsClient {
     /// Clear cached PoP Space credentials and Space DID documents on this handle.
     pub fn clear_space_auth_cache(&self) {
         self.space_auth_cache.clear();
+        self.clear_spaces_probe_cache();
     }
 
     fn native_archive_deps(&self) -> Result<crate::labyrinth::SessionDeps, MLSError> {
@@ -1781,49 +1801,6 @@ impl CatbirdMlsClient {
             .ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))
     }
 
-    /// Retry only a durably recorded held publication/activation completion. Status reads are
-    /// otherwise local-only, and callers already holding the archive lifecycle lock keep their
-    /// existing operation responsible for the retry.
-    fn refresh_pending_native_archive_publication_if_due(&self) {
-        let due = self
-            .db
-            .read_tx(|tx| {
-                let pending = tx
-                    .get_labyrinth_state("status_json")?
-                    .and_then(|raw| {
-                        serde_json::from_slice::<LabyrinthBackupStatus>(&raw)
-                            .ok()
-                            .and_then(|status| status.pending_directory_epoch)
-                    })
-                    .is_some();
-                Ok(pending
-                    || tx
-                        .get_labyrinth_state(PENDING_DEVICE_ACTIVATION_REFRESH_STATE)?
-                        .is_some())
-            })
-            .unwrap_or(false);
-        if !due {
-            return;
-        }
-        let Ok(_guard) = self.outbox_flush_lock.try_lock() else {
-            return;
-        };
-        if let Err(error) = self.native_archive_run(async {
-            let Some(session) = self
-                .native_archive_deps()?
-                .open()
-                .await
-                .map_err(native_archive_error)?
-            else {
-                return Ok(());
-            };
-            self.save_native_archive_status(&session, false)?;
-            Ok::<_, MLSError>(())
-        }) {
-            tracing::warn!(%error, "held archive directory publication refresh failed");
-        }
-    }
-
     /// Whether an empty-queue flush may return without opening the session: local state
     /// records no held or failed directory publication and no pending device activation
     /// refresh, and a full pass succeeded less than `IDLE_ARCHIVE_REFRESH_INTERVAL_MS` ago.
@@ -1859,12 +1836,38 @@ impl CatbirdMlsClient {
             .is_some_and(|age_ms| (0..IDLE_ARCHIVE_REFRESH_INTERVAL_MS).contains(&age_ms)))
     }
 
+    /// Whether an empty-queue flush is inside the retry delay of a failed archive refresh:
+    /// 30 s after the first consecutive failure, doubling to at most 5 min. Anything unreadable,
+    /// and a failure time ahead of the clock, counts as not backing off.
+    fn idle_archive_refresh_backoff_active(&self) -> Result<bool, MLSError> {
+        let backoff = self.db.read_tx(|tx| {
+            Ok(tx
+                .get_labyrinth_state(IDLE_ARCHIVE_REFRESH_BACKOFF_STATE)?
+                .and_then(|raw| serde_json::from_slice::<(u32, i64)>(&raw).ok()))
+        })?;
+        let Some((failures, last_failure_ms)) = backoff else {
+            return Ok(false);
+        };
+        Ok(self
+            .hooks
+            .now_ms()
+            .checked_sub(last_failure_ms)
+            .is_some_and(|age_ms| (0..idle_archive_refresh_backoff_ms(failures)).contains(&age_ms)))
+    }
+
     /// Record the outcome of a full flush pass for `idle_archive_refresh_is_fresh`. A failed
-    /// pass forgets the last success, so no later empty-queue pass skips the retry.
+    /// pass forgets the last success and extends the failure backoff, so later empty-queue
+    /// passes retry on a 30 s .. 5 min schedule rather than on every drain or status read.
     fn record_idle_archive_refresh(&self, succeeded: bool) {
         let recorded = self.db.write_tx(|tx| {
+            let now_ms = self.hooks.now_ms();
             if succeeded {
-                let now_ms = self.hooks.now_ms();
+                tx.conn()
+                    .execute(
+                        "DELETE FROM labyrinth_state WHERE state_key = ?1",
+                        [IDLE_ARCHIVE_REFRESH_BACKOFF_STATE],
+                    )
+                    .map_err(|e| MLSError::Internal(format!("clear archive backoff: {e}")))?;
                 return tx.put_labyrinth_state(
                     IDLE_ARCHIVE_REFRESH_STATE,
                     now_ms.to_string().as_bytes(),
@@ -1877,7 +1880,16 @@ impl CatbirdMlsClient {
                     [IDLE_ARCHIVE_REFRESH_STATE],
                 )
                 .map_err(|e| MLSError::Internal(format!("clear idle archive refresh: {e}")))?;
-            Ok(())
+            let failures = tx
+                .get_labyrinth_state(IDLE_ARCHIVE_REFRESH_BACKOFF_STATE)?
+                .and_then(|raw| serde_json::from_slice::<(u32, i64)>(&raw).ok())
+                .map_or(0, |(failures, _)| failures);
+            tx.put_labyrinth_state(
+                IDLE_ARCHIVE_REFRESH_BACKOFF_STATE,
+                &serde_json::to_vec(&(failures.saturating_add(1), now_ms))
+                    .map_err(|e| MLSError::Internal(e.to_string()))?,
+                now_ms,
+            )
         });
         if let Err(error) = recorded {
             tracing::warn!(%error, "could not record the archive flush outcome");
@@ -2168,6 +2180,13 @@ impl CatbirdMlsClient {
                 .map(|session| self.save_native_archive_status(session, false))
                 .transpose()
         })
+        .inspect(|prepared| {
+            // The open just reconciled the directory and caught up with the mailbox: the
+            // empty-queue flush that follows preparation need not repeat it.
+            if prepared.is_some() {
+                self.record_idle_archive_refresh(true);
+            }
+        })
     }
 
     /// Destructively clears the account's old Labyrinth backup mailbox and head chain ("Start fresh"),
@@ -2274,6 +2293,7 @@ impl CatbirdMlsClient {
                         "pending_otc_offer",
                         "pending_otc_digits",
                         IDLE_ARCHIVE_REFRESH_STATE,
+                        IDLE_ARCHIVE_REFRESH_BACKOFF_STATE,
                         RECOVERY_REQUIRED_BACKOFF_STATE,
                     ] {
                         tx.conn()
@@ -2370,11 +2390,13 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         let list = self.native_archive_run(async {
-            self.open_archive_session()
+            let (mut session, gateway) = self
+                .checkout_existing_native_session()
                 .await?
-                .list_threads()
-                .await
-                .map_err(native_archive_error)
+                .ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))?;
+            let list = session.list_threads().await;
+            self.park_native_session(session, gateway, list.is_ok());
+            list.map_err(native_archive_error)
         })?;
         Ok(ArchivedThreadList {
             threads: list
@@ -2417,20 +2439,18 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let session = self
-                .native_archive_deps()?
-                .open()
-                .await
-                .map_err(native_archive_error)?
-                .ok_or_else(|| {
-                    MLSError::InvalidState(
-                        "Labyrinth must be restored before listing recovery methods".into(),
-                    )
-                })?;
+            let (session, gateway) =
+                self.checkout_existing_native_session()
+                    .await?
+                    .ok_or_else(|| {
+                        MLSError::InvalidState(
+                            "Labyrinth must be restored before listing recovery methods".into(),
+                        )
+                    })?;
             let now_ms = self.hooks.now_ms().max(0) as u64;
-            session
-                .list_recovery_methods()
-                .await
+            let methods = session.list_recovery_methods().await;
+            self.park_native_session(session, gateway, methods.is_ok());
+            methods
                 .map_err(native_archive_error)
                 .map(|methods| {
                     methods
@@ -3266,7 +3286,8 @@ impl CatbirdMlsClient {
         if !has_missing_kem_marker
             && conversations.is_empty()
             && pending_deletes.is_empty()
-            && self.idle_archive_refresh_is_fresh()?
+            && (self.idle_archive_refresh_is_fresh()?
+                || self.idle_archive_refresh_backoff_active()?)
         {
             return Ok(LabyrinthFlushReport {
                 state: LabyrinthFlushState::IdleFresh,
@@ -6157,6 +6178,25 @@ impl CatbirdMlsClient {
     async fn checkout_native_session(
         &self,
     ) -> Result<(crate::labyrinth::LabyrinthSession, Arc<NativeArchiveGateway>), MLSError> {
+        self.checkout_native_session_inner(true)
+            .await?
+            .ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))
+    }
+
+    /// Like [`Self::checkout_native_session`] but never creates an archive: `None` when this
+    /// device has no saved session (the `open` semantics read-only listings rely on).
+    async fn checkout_existing_native_session(
+        &self,
+    ) -> Result<Option<(crate::labyrinth::LabyrinthSession, Arc<NativeArchiveGateway>)>, MLSError>
+    {
+        self.checkout_native_session_inner(false).await
+    }
+
+    async fn checkout_native_session_inner(
+        &self,
+        create: bool,
+    ) -> Result<Option<(crate::labyrinth::LabyrinthSession, Arc<NativeArchiveGateway>)>, MLSError>
+    {
         let cached = self
             .cached_native_session
             .lock()
@@ -6177,14 +6217,21 @@ impl CatbirdMlsClient {
                     .refresh_epochs_if_due()
                     .await
                     .map_err(native_archive_error)?;
-                return Ok((session, cached.gateway));
+                return Ok(Some((session, cached.gateway)));
             }
         }
         let (mut deps, gateway) = self.native_archive_deps_with_gateway()?;
-        self.ensure_account_atproto_kem(&gateway, true)?;
         deps.epoch_sync_mark = Some(Arc::clone(&self.native_epoch_sync_mark));
+        if !create {
+            return Ok(deps
+                .open()
+                .await
+                .map_err(native_archive_error)?
+                .map(|session| (session, gateway)));
+        }
+        self.ensure_account_atproto_kem(&gateway, true)?;
         let session = deps.enable().await.map_err(native_archive_error)?;
-        Ok((session, gateway))
+        Ok(Some((session, gateway)))
     }
 
     /// Keeps a session for the next operation when the one it served succeeded; a failure
@@ -6441,18 +6488,19 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            let found = session
-                .get_circle_owner_state(circle_id)
-                .await
-                .map_err(native_archive_error)?;
-            found
-                .map(|(state, cid)| Self::circle_owner_state_to_dto(state, cid))
-                .transpose()
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                let found = session
+                    .get_circle_owner_state(circle_id)
+                    .await
+                    .map_err(native_archive_error)?;
+                found
+                    .map(|(state, cid)| Self::circle_owner_state_to_dto(state, cid))
+                    .transpose()
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
@@ -6469,15 +6517,16 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            session
-                .put_circle_owner_state(&parsed, expected_cid.as_deref())
-                .await
-                .map_err(native_archive_error)
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                session
+                    .put_circle_owner_state(&parsed, expected_cid.as_deref())
+                    .await
+                    .map_err(native_archive_error)
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
@@ -6492,16 +6541,17 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            let (merged, cid) = session
-                .merge_circle_owner_state(&parsed)
-                .await
-                .map_err(native_archive_error)?;
-            Self::circle_owner_state_to_dto(merged, Some(cid))
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                let (merged, cid) = session
+                    .merge_circle_owner_state(&parsed)
+                    .await
+                    .map_err(native_archive_error)?;
+                Self::circle_owner_state_to_dto(merged, Some(cid))
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
@@ -6515,20 +6565,21 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            let cleared = session
-                .clear_circle_acl_tombstone(circle_id, member_did)
-                .await
-                .map_err(native_archive_error)?;
-            cleared
-                .map(|(state, cid)| {
-                    Self::circle_owner_state_to_dto(state, (!cid.is_empty()).then_some(cid))
-                })
-                .transpose()
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                let cleared = session
+                    .clear_circle_acl_tombstone(circle_id, member_did)
+                    .await
+                    .map_err(native_archive_error)?;
+                cleared
+                    .map(|(state, cid)| {
+                        Self::circle_owner_state_to_dto(state, (!cid.is_empty()).then_some(cid))
+                    })
+                    .transpose()
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
@@ -6538,18 +6589,19 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            let list = session
-                .list_circle_owner_states()
-                .await
-                .map_err(native_archive_error)?;
-            list.into_iter()
-                .map(|state| Self::circle_owner_state_to_dto(state, None))
-                .collect()
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                let list = session
+                    .list_circle_owner_states()
+                    .await
+                    .map_err(native_archive_error)?;
+                list.into_iter()
+                    .map(|state| Self::circle_owner_state_to_dto(state, None))
+                    .collect::<Result<Vec<_>, MLSError>>()
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
@@ -6583,15 +6635,16 @@ impl CatbirdMlsClient {
         })?;
         if let Some(record) = record {
             self.native_archive_run(async {
-                let mut session = self
-                    .native_archive_deps()?
-                    .enable()
-                    .await
-                    .map_err(native_archive_error)?;
-                session
-                    .put_invite_link_secret(&record, &now)
-                    .await
-                    .map_err(native_archive_error)
+                let (mut session, gateway) = self.checkout_native_session().await?;
+                let outcome = async {
+                    session
+                        .put_invite_link_secret(&record, &now)
+                        .await
+                        .map_err(native_archive_error)
+                }
+                .await;
+                self.park_native_session(session, gateway, outcome.is_ok());
+                outcome
             })?;
         }
         if pending {
@@ -6610,15 +6663,16 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            session
-                .get_invite_link_secret(invite_link_id)
-                .await
-                .map_err(native_archive_error)
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                session
+                    .get_invite_link_secret(invite_link_id)
+                    .await
+                    .map_err(native_archive_error)
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
@@ -6630,13 +6684,16 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let (deps, gateway) = self.native_archive_deps_with_gateway()?;
-            self.ensure_account_atproto_kem(&gateway, true)?;
-            let mut session = deps.enable().await.map_err(native_archive_error)?;
-            session
-                .list_invite_link_secrets()
-                .await
-                .map_err(native_archive_error)
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                session
+                    .list_invite_link_secrets()
+                    .await
+                    .map_err(native_archive_error)
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
@@ -6649,15 +6706,16 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.native_archive_run(async {
-            let mut session = self
-                .native_archive_deps()?
-                .enable()
-                .await
-                .map_err(native_archive_error)?;
-            session
-                .delete_invite_link_secret(invite_link_id)
-                .await
-                .map_err(native_archive_error)
+            let (mut session, gateway) = self.checkout_native_session().await?;
+            let outcome = async {
+                session
+                    .delete_invite_link_secret(invite_link_id)
+                    .await
+                    .map_err(native_archive_error)
+            }
+            .await;
+            self.park_native_session(session, gateway, outcome.is_ok());
+            outcome
         })
     }
 
