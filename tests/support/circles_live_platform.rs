@@ -42,6 +42,9 @@ pub struct LiveState {
     /// Refuse `com.atproto.identity.resolveDid` at the transport, as
     /// CatbirdMLSCore's outbound validator does on a device.
     pub refuse_resolve_did: bool,
+    /// DIDs whose mls-ds chat-device reads fail (HTTP 500), as when the
+    /// directory cross-check refuses a peer's device list.
+    pub fail_device_keys_for: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -461,6 +464,19 @@ impl LiveTransport {
                     None => reply(404, json!({ "error": "RecordNotFound", "message": "none" })),
                 }
             }
+            "blue.catbird.labyrinth.purgeMailbox" => {
+                // mls-ds drops the heads and raises the floor: the next
+                // genesis must start above every epoch it ever held.
+                let restart = st
+                    .heads
+                    .remove(&self.did)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|e| e["epochNumber"].as_u64())
+                    .max()
+                    .map_or(0, |n| n + 1);
+                ok(json!({ "restartEpochNumber": restart }))
+            }
             "blue.catbird.labyrinth.deleteAccountData" => {
                 st.heads.remove(&self.did);
                 st.chat_keys.remove(&self.did);
@@ -469,6 +485,9 @@ impl LiveTransport {
             "blue.catbird.labyrinth.getChatDeviceKeys"
             | "blue.catbird.labyrinth.getMemberDevices" => {
                 let did = q.get("did").cloned().unwrap_or_default();
+                if st.fail_device_keys_for.contains(&did) {
+                    return reply(500, json!({ "error": "InternalServerError", "message": "injected" }));
+                }
                 let items: Vec<Value> = st
                     .chat_keys
                     .get(&did)
