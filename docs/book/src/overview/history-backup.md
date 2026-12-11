@@ -8,7 +8,7 @@ Whether a conversation is backed up is a **conversation policy**, visible to eve
 
 While backup is on and the account has it enabled, each message the device sends or receives is queued for the archive with its frame, frame nonce, sequencer receipt and the sender's attestation. The app writes the queue out with `flush_labyrinth_queue`; nothing is flushed on the send path itself, so apps should call it after sending and syncing and before suspending. A failed flush keeps the queued rows.
 
-Archived messages are encrypted under keys only the account's enrolled devices and recovery methods hold, and stored in the conversation's Space in the sender's (or a witness's) own repository. The archive commitment and receipt let a reader check that the archived copy is the message that was sequenced. The account's history keys live in its personal mailbox Space on its PDS.
+The client encrypts each archive batch for the verified conversation roster and writes it to the pinned conversation Space. A receiving device can write a witness copy. The archive commitment and receipt let a reader check that the archived copy is the message that was sequenced. The account's history keys live in its personal mailbox Space on its PDS.
 
 ## Recovery and new devices
 
@@ -27,6 +27,6 @@ After restoring, `restore_conversation_from_owner_mailbox`, `import_conversation
 
 To archive a message for other members, the client needs their current history keys. It accepts them only when the member's public PDS record and the delivery service's copy agree exactly. If a member's history keys are reset from scratch, the client won't accept the new chain silently: `propose_peer_repin` returns the old and new safety numbers and a 72-hour hold, and `repin_peer` accepts it once the hold has passed.
 
-## Status
+## Verification scope
 
-The archive contract between `catbird-mls` and Labyrinth is not sealed. The live test of Space reads against real hosts is recorded as pending. See the Labyrinth book's [residual limitations](https://joshlacal.github.io/labyrinth/overview/security-model.html#residual-limitations).
+The source contract describes how the client verifies and stores history. Restoring from a deployed Space host also depends on the account’s granted scopes, host support and the selected Apple or browser artifact. For the archive’s security assumptions, see the Labyrinth book’s [residual limitations](https://joshlacal.github.io/labyrinth/overview/security-model.html#residual-limitations).

@@ -11,6 +11,7 @@ Shared Rust client engine behind Catbird's end-to-end encrypted 1:1 and group ch
 
 ## Documentation
 
-- Architecture & developer book (`docs/book/`): <https://docs.catbird.blue/mls/07-catbird-mls.html>
+- [Developer book](docs/book/src/SUMMARY.md) with [build prerequisites](docs/book/src/guide/building.md) and a [client integration guide](docs/book/src/guide/integrating.md).
+- [Catbird documentation hub](https://docs.catbird.blue/mls/07-catbird-mls) for the messaging stack.
 - Rust API reference (rustdoc, rebuilt from `main`): <https://joshlacal.github.io/catbird-mls/> (start at `catbird_mls`)
 - Android JNI build workflow: [ANDROID_BUILD_GUIDE.md](ANDROID_BUILD_GUIDE.md)

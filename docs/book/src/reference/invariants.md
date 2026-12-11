@@ -1,9 +1,10 @@
 # Invariants
 
-The source code cites numbered invariants, `I1` to `I16`, from Catbird's chat protocol specification. That specification is not published yet. This table summarizes how the code uses each one, so readers can follow the citations; it is not the specification itself.
+These are the numbered safety rules referenced by the client and its tests. The full definitions and verification methods live in `docs/INVARIANTS.md` in the Catbird+Petrel workspace.
 
 | Invariant | As used in the code |
 |---|---|
+| `I1` | The conversation ID stays fixed when recovery rotates its MLS group ID |
 | `I2` | Entries are applied in sequence order through a single cursor per conversation |
 | `I3` | The delivery service accepts a change before any client merges it locally |
 | `I4` | Every MLS leaf's signature key must match a device the account published on its PDS |
@@ -17,7 +18,5 @@ The source code cites numbered invariants, `I1` to `I16`, from Catbird's chat pr
 | `I12` | A push wake inlines ciphertext of at most 2,200 bytes |
 | `I13` | Each entry carries a sequencer receipt that binds a blinded archive commitment |
 | `I14` | The delivery service is a directory and sequencer, not a content store |
-| `I15` | Spaces access is gated on the granted OAuth scopes |
-| `I16` | The post-quantum profile (X-Wing for MLS; hybrid KEMs in Labyrinth) |
-
-`I1` is not cited in the live client.
+| `I15` | Enrollment requires a compatible Spaces host and the required OAuth scopes |
+| `I16` | The MLS ciphersuite uses ML-KEM-768 and X25519 (`0x0010`). Labyrinth also uses hybrid key establishment. |

@@ -19,7 +19,7 @@ This is the primary workflow inside the monorepo. The script now:
 4. Applies a deterministic Kotlin post-process for UniFFI exception variants whose Rust field name is `message`
 5. Deletes legacy top-level Android staging directories from previous workflows so only the canonical staged layout remains
 6. Stages the generated artifacts in `build/android/mlsffi/`
-7. Syncs `src/main/kotlin` and `src/main/jniLibs` into `../android/Catbird/mlsffi/` when that module exists
+7. Records the build inputs and output hashes in `mlsffi/native-build-manifest.json` under the output directory. When the Android module exists, the script syncs the generated Kotlin, native libraries and manifest into that module.
 
 ### From the Android module
 
@@ -51,7 +51,7 @@ catbird-mls/build/android/mlsffi/
                         └── catbird_mls.kt
 ```
 
-Those staged files are the exact artifacts copied into `android/Catbird/mlsffi/src/main/`.
+The script copies the Kotlin and JNI directories into `android/Catbird/mlsffi/src/main/` and places the build manifest at the module root. The staged Android manifest stays in the staging directory.
 
 ## Package and library names
 

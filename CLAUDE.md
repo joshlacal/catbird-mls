@@ -2,7 +2,7 @@
 
 ## Overview
 
-`catbird-mls` is the core MLS (Messaging Layer Security) SDK for all Catbird clients. It implements OpenMLS group cryptography (pinned at `=0.10.0-rc.1`, rev `8724162888dc9d9d71d84e997286cadfb1084d83`, hybrid PQ suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`; do not change the pin), the `CatbirdMlsClient` SDK with its Labyrinth history archive, a platform-agnostic orchestrator (sync, recovery, messaging policy), and UniFFI bindings, so Swift and Kotlin call one Rust library. It also contains voice encoding (Opus/OGG) and blob crypto (AES-256-GCM), which makes it a monolith that should eventually be split. The spec that governs all behavior is `docs/MLS_CLIENT_PROTOCOL.md` in the Catbird+Petrel workspace root, not in this repo.
+`catbird-mls` is the core MLS (Messaging Layer Security) SDK for all Catbird clients. It implements OpenMLS group cryptography (pinned at `=0.10.0-rc.1`, rev `8724162888dc9d9d71d84e997286cadfb1084d83`, hybrid PQ suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`; do not change the pin), the `CatbirdMlsClient` SDK with its Labyrinth history archive, a platform-agnostic orchestrator (sync, recovery, messaging policy), and UniFFI bindings, so Swift and Kotlin call one Rust library. It also contains voice encoding (Opus/OGG) and blob crypto (AES-256-GCM), which makes it a monolith that should eventually be split. For the current chat contract, read `docs/mls-v2/CHAT_PROTOCOL.md` and `docs/INVARIANTS.md` in the Catbird+Petrel workspace. The earlier `docs/MLS_CLIENT_PROTOCOL.md` describes the retired `blue.catbird.mlsChat.*` API.
 
 ## Build & Test Commands
 
@@ -14,7 +14,7 @@ cd catbird-mls && cargo build
 cargo test
 cargo test --test two_user_messaging_test -- --nocapture
 cargo test --test persistence_repro -- --nocapture
-cargo test --test member_removal_test -- --nocapture
+cargo test --features legacy-orchestrator --test member_removal_test -- --nocapture
 cargo test --lib native_restore_tests        # verified restore, witness copies, account deletion
 cargo test --lib native_archive_space_auth   # Space credential PoP / KEM / MAC / CID checks
 cargo test --features sim --test client_labyrinth_fault_lines    # test-only Space archive harness
@@ -238,7 +238,7 @@ can reserve a sender ratchet step.
 ### Native archive contract (Labyrinth over Spaces)
 
 **Status (2026-12-03).** Shipped Catbird 1.0 contract on `main` (OpenMLS `0.10.0-rc.1` suite `0x0010`, Labyrinth Space backups, and encrypted group invite links).
-- The bookmark `clean-slate-2026-10-31` is R0 (`79a40b5f`). The latest reviewed cut is `bb43b958`, built against `labyrinth@276c0972` (path dependency `../labyrinth`).
+- The bookmark `clean-slate-2026-10-31` is R0 (`79a40b5f`). That historical review covered `bb43b958`, built against `labyrinth@276c0972` (path dependency `../labyrinth`).
 - The independent R3 review of that cut failed. Fix Round 4 is changing this contract as described below; nothing is sealed.
 
 Protocol detail is in `../labyrinth/docs/SPACE_CONVERSATIONS.md` and `../labyrinth/docs/MLSDS_BACKEND.md`.
@@ -304,9 +304,9 @@ exchange remains authoritative and fails closed without dequeuing archive work.
 
 UniFFI callbacks are synchronous. The orchestrator is async. Bridge: `async_runtime::block_on` (`src/lib.rs`), which uses `tokio::task::block_in_place` inside Tokio or falls back to the crate-internal 4-thread runtime. **Keep callbacks fast — they block a thread.**
 
-### Recovery State Machine
+### Legacy orchestrator recovery states
 
-This crate exposes a **7-variant** `ConversationState` enum
+The `legacy-orchestrator` feature exposes a seven-variant `ConversationState` enum
 (`src/orchestrator/types.rs`, search `pub enum ConversationState`) tracking
 **per-conversation, orchestrator-internal** lifecycle:
 
@@ -336,59 +336,11 @@ It's stored in `MLSOrchestrator.conversation_states`
 (`Mutex<HashMap<ConversationId, ConversationState>>`) and read/written by
 `messaging.rs`, `recovery.rs`, and `groups.rs`.
 
-### Layering: Rust 5 states vs spec 7 states
+### Recovery in the current client
 
-**The `ConversationState` enum here is NOT the same state machine as the
-7-state conversation recovery machine in `docs/MLS_CLIENT_PROTOCOL.md §8.1`** (that spec
-lives in the Catbird+Petrel workspace root).
+Native apps use `CatbirdMlsClient` in `src/client/`. The browser uses `WasmMlsClient` in `catbird-mls-web`. For current admission, leaf recovery and admin-authorized reset, see the [conversation guide](docs/book/src/overview/conversations.md).
 
-The spec's 7-state machine (`HEALTHY`, `EPOCH_BEHIND`, `GROUP_MISSING`,
-`NEEDS_REJOIN`, `RECOVERING`, `UNRECOVERABLE_LOCAL`, `RESET_PENDING`) is a
-**client-layer, cross-platform contract**. Each platform's own docs describe where it keeps
-that view.
-
-Every platform drives `CatbirdMlsClient` (`src/client/`): CatbirdMLSCore, android, catmos,
-catmos-cli, BIRDaemon, and browser WASM through `WasmMlsClient` in catbird-mls-web. `MlsContext`
-(`src/mls_context.rs`, `src/mls_engine_context.rs`) is now a crate-private engine, not a
-UniFFI object. The old Swift files `ConversationRecoveryState.swift` and
-`MLSConversationManager+Sync.swift` no longer exist.
-
-The orchestrator's `ConversationState` belongs to `MLSOrchestrator` embedders (`src/engine.rs`,
-the `echo-bot` binary). It is a separate internal bookkeeping enum, and the spec's 7 states
-map onto it only loosely. Concretely:
-  - `Initializing` has no spec equivalent (pre-creation).
-  - `Active` ≈ `HEALTHY`.
-  - `ForkDetected` is a **Rust-specific** fork-readd path for
-    `recover_fork_by_readding`; the spec treats forks as a flavor of
-    `NEEDS_REJOIN`.
-  - `NeedsRejoin` ≈ `NEEDS_REJOIN`.
-  - `Failed` ≈ `UNRECOVERABLE_LOCAL`.
-  - `ResetPending` ≈ `RESET_PENDING` (server-issued reset adoption).
-  - `Quarantined` is **Rust-specific** (Layer 3 peer-fault quarantine) —
-    no spec-7 equivalent.
-  - `EPOCH_BEHIND`, `GROUP_MISSING`, and `RECOVERING` have **no direct
-    Rust equivalent** — they're observed indirectly via counters in
-    `RecoveryTracker` (in-flight rejoin = `RECOVERING`; group-not-found
-    propagates from `get_epoch` failures of the crate-private MLS engine).
-
-**Why two machines?** The Rust orchestrator's state tracks the attempt
-lifecycle inside its own sync loop: "am I currently allowed to try a
-rejoin?" It needs a small vocabulary (5 states) because its only
-side-effects are "try to send an External Commit" or "drop the message."
-The platform-layer state tracks what to show the user, what persists on
-disk, and when to escalate to server-mediated recovery (`S1.1`
-pyramid) — concerns that don't exist in the Rust core.
-
-**Do not conflate them in code reviews.** If a PR talks about "the 7
-states," it's the client-layer machine. If it talks about `ConversationState`
-or `ForkDetected`, it's the orchestrator.
-
-**Drift to watch:** when the spec or client implementation diverges from
-what `messaging.rs` writes into `conversation_states`, check whether the
-client/server mapping is still semantically correct. The `RecoveryTracker`
-counters (`failed_rejoins`, `last_global_rejoin_at`) are the actual
-enforcement mechanism for the S1 rate-limits; the `ConversationState`
-enum is just diagnostic bookkeeping.
+The legacy orchestrator keeps `ConversationState` in its own sync loop. Its `RecoveryTracker` counters enforce retry limits for legacy embedders such as the echo bot. The seven UI recovery states in the workspace’s historical `docs/MLS_CLIENT_PROTOCOL.md` refer to that earlier client generation.
 
 Key `RecoveryTracker` properties:
 - **Global 30s minimum** between any External Commit across all conversations
@@ -470,6 +422,6 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 - **SQLCipher plaintext header = 32 bytes.** Non-standard config for iOS GRDB WAL compat. Changing the key or salt derivation makes old databases unreadable.
 - **Own-commit dedup = SHA-256(ciphertext).** TTL 300s. If you change commit construction, verify the hash still matches echoed commits.
 - **`groups_being_created` set prevents sync from deleting nascent groups.** Group is added before server call, removed after. Sync must check this set.
-- **Voice encoding compiles on all native targets including WASM.** `audiopus_sys` builds statically even for WASM builds. The WASM facade doesn't expose voice, but the code links.
+- **Voice encoding is native-only.** Cargo includes `audiopus_sys` and the Opus codec on non-WASM targets.
 - **Android NDK linkers must be on PATH.** `.cargo/config.toml` specifies per-ABI linkers. `build-android.sh` auto-detects from `~/Library/Android/sdk/ndk`.
 - **`uniffi-bindgen` must match the library version.** If you update UniFFI in Cargo.toml, rebuild bindgen before regenerating Swift/Kotlin.

@@ -44,12 +44,12 @@ A device that has been inactive for 60 days is treated as dormant: it no longer 
 KeyPackages let others add a device to a group while it is offline.
 
 - **Lifetime:** 29 days. The server rejects lifetimes over 30 days and one hour.
-- **Upload:** two at enrollment, four more right after, then on request with `replenish_key_packages(count)` (1 to 32 per call). The client sets no low-water mark of its own; the app decides when to top up (Catbird's Apple app asks for 10).
+- **Supply.** The native client sends two ordinary KeyPackages with enrollment and requests 16 more immediately afterward. During full sync, it tops up toward 20 when fewer than eight remain. It periodically checks the delivery service’s count to account for expiration. Apps can also call `replenish_key_packages(count)` for a batch of 1 to 32.
 - **Use:** the delivery service reserves one KeyPackage per device when a member is to be added, and expires the matching Welcome when that KeyPackage expires.
 - **No last-resort KeyPackages.** The live client rejects them.
 
-Requests from people who haven't talked before use a separate set of longer-lived KeyPackages (40 days by default), published with `publishDirectRequestKeys`.
+Requests from people who haven't talked before use a separate set of longer-lived KeyPackages published with `publishDirectRequestKeys`.
 
 ## Capabilities
 
-Every leaf advertises MLS 1.0, the one ciphersuite (`0x0010`), basic credentials, and no extensions or extra proposal types. The live path uses no GroupContext extensions. Each GroupInfo carries exactly the ratchet tree and the external public key; external commits are forbidden by protocol policy.
+Every leaf advertises MLS 1.0, the one ciphersuite (`0x0010`), basic credentials, and no extensions or extra proposal types. The live path uses no GroupContext extensions. The core protocol profile requires the ratchet tree and external public key in GroupInfo. A recovery Welcome can also carry a private roster attestation signed by the fulfilling member. Protocol policy forbids external commits.

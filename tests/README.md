@@ -6,7 +6,7 @@ The crate pins OpenMLS `=0.10.0-rc.1` (rev `8724162888dc9d9d71d84e997286cadfb108
 
 ## Client and archive contract targets
 
-The archive contract these targets pin is described in `CLAUDE.md`, under "Native archive contract". The commands below match the ones the Task 4 report used. Nothing was run for this README update.
+The archive contract these targets pin is described in `CLAUDE.md`, under "Native archive contract". Run the target that exercises the client behavior you changed.
 
 | Target | Covers | Command |
 |---|---|---|
@@ -32,7 +32,7 @@ cargo test --lib native_archive_space_auth
 ```bash
 cargo test --test two_user_messaging_test -- --nocapture
 cargo test --test persistence_repro -- --nocapture
-cargo test --test member_removal_test -- --nocapture
+cargo test --features legacy-orchestrator --test member_removal_test -- --nocapture
 ```
 
 ## Debugging
