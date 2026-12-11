@@ -139,6 +139,29 @@ pub(crate) struct PendingApplicationSend {
     pub(crate) piggybacked_ack: Option<(i64, i64)>,
 }
 
+type ReservedApplicationSend = (
+    std::sync::Arc<SignatureKeyPair>,
+    i64,
+    PendingApplicationSend,
+    bool,
+);
+
+enum ApplicationSendReservation {
+    Submit(ReservedApplicationSend),
+    Confirmed(MessageRow, Option<ConversationRow>),
+    CatchUpControls,
+}
+
+// Hosts can reserialize the same structured message on retry (for example, with reordered keys).
+// Only the comparison uses parsed JSON. The signed bytes in the pending journal are immutable.
+fn same_display_payload(original: &str, retry: &str) -> bool {
+    original == retry
+        || matches!(
+            (serde_json::from_str::<Value>(original), serde_json::from_str::<Value>(retry)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
 /// The AEAD/exporter construction of an authenticated metadata snapshot.
 enum MetadataCarryScheme {
     Legacy,
@@ -5679,63 +5702,69 @@ impl CatbirdMlsClient {
                 )
             })
         };
-        let (mut signer, mut auth_generation, mut pending, mut send_retry) = match reserve(true)? {
-            Some(reserved) => reserved,
-            None => {
-                catch_up_controls()?;
-                reserve(false)?.expect("deferred-control check disabled after catch-up")
-            }
-        };
-        let resp_val = match submit(&signer, auth_generation, &pending) {
-            // A concurrent control or a journal older than the NSE marker reached the DS first.
-            // Its semantic refusal proves these bytes were not sequenced, so catch up and retry
-            // this message id once from fresh coordinates.
-            Err((error, _)) if error.is_stale_coordinates() => {
-                discard_refused(&pending, false)?;
-                catch_up_controls()?;
-                (signer, auth_generation, pending, send_retry) =
-                    reserve(false)?.expect("deferred-control check disabled");
-                match submit(&signer, auth_generation, &pending) {
-                    Err((error, _)) if chat_wire::is_stale_send(&error) => {
-                        discard_refused(&pending, true)?;
+        let mut check_deferred_control = true;
+        let mut retried_refusal = false;
+        let (signer, pending, send_retry, resp_val) = loop {
+            let (signer, auth_generation, pending, send_retry) =
+                match reserve(check_deferred_control)? {
+                    ApplicationSendReservation::CatchUpControls => {
+                        catch_up_controls()?;
+                        check_deferred_control = false;
+                        continue;
+                    }
+                    ApplicationSendReservation::Confirmed(row, None) => return Ok(row),
+                    ApplicationSendReservation::Confirmed(_, Some(convo)) => {
+                        // A previous send can commit its receipt and then fail to close an earlier
+                        // gap. Finish that sync without encrypting or submitting this message again.
+                        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+                        self.sync_conversation_entries(&canonical_dev_id, &signer, &convo)?;
+                        // The intervening sync could also have erased this row.
+                        return self.db.read_tx(|tx| {
+                            let row = self
+                                .confirmed_application_send(
+                                    tx,
+                                    &canonical_convo_id,
+                                    &canonical_msg_id,
+                                    &canonical_dev_id,
+                                    &display_json,
+                                )?
+                                .ok_or_else(|| {
+                                    MLSError::InvalidState(
+                                        "accepted send no longer available".into(),
+                                    )
+                                })?;
+                            let current = tx
+                                .get_conversation(&canonical_convo_id)?
+                                .ok_or_else(|| MLSError::group_not_found(&canonical_convo_id))?;
+                            if current.last_seq < row.seq {
+                                return Err(MLSError::InvalidState(
+                                    "accepted send is still ahead of the synchronized conversation"
+                                        .into(),
+                                ));
+                            }
+                            Ok(row)
+                        });
+                    }
+                    ApplicationSendReservation::Submit(reserved) => reserved,
+                };
+            match submit(&signer, auth_generation, &pending) {
+                Ok(response) => break (signer, pending, send_retry, response),
+                Err((error, terminal)) => {
+                    let stale_send = chat_wire::is_stale_send(&error);
+                    let stale_coordinates = error.is_stale_coordinates();
+                    if terminal || stale_send || (!retried_refusal && stale_coordinates) {
+                        discard_refused(&pending, stale_send)?;
+                    }
+                    if retried_refusal || !(stale_send || stale_coordinates) {
                         return Err(error);
                     }
-                    Err((error, terminal)) => {
-                        if terminal {
-                            discard_refused(&pending, false)?;
-                        }
-                        return Err(error);
+                    if stale_coordinates {
+                        catch_up_controls()?;
                     }
-                    Ok(response) => response,
+                    retried_refusal = true;
+                    check_deferred_control = false;
                 }
             }
-            // `mls-ds` already sequenced this counter or a newer one. Retire these bytes,
-            // advance the confirmed watermark, then try this message id once as a fresh frame.
-            Err((error, _)) if chat_wire::is_stale_send(&error) => {
-                discard_refused(&pending, true)?;
-                (signer, auth_generation, pending, send_retry) =
-                    reserve(false)?.expect("deferred-control check disabled");
-                match submit(&signer, auth_generation, &pending) {
-                    Err((error, _)) if chat_wire::is_stale_send(&error) => {
-                        discard_refused(&pending, true)?;
-                        return Err(error);
-                    }
-                    Err((error, terminal)) => {
-                        if terminal {
-                            discard_refused(&pending, false)?;
-                        }
-                        return Err(error);
-                    }
-                    Ok(response) => response,
-                }
-            }
-            Err((error, terminal)) => {
-                if terminal {
-                    discard_refused(&pending, false)?;
-                }
-                return Err(error);
-            }
-            Ok(response) => response,
         };
 
         // Mandatory `I13` ES256 `sequencerReceipt`, verified under the method its `kid` names.
@@ -5778,12 +5807,67 @@ impl CatbirdMlsClient {
             }
         }
 
+        let row = final_row.ok_or_else(|| MLSError::invalid_input("message was erased"))?;
+        if needs_gap_sync
+            && self.db.read_tx(|tx| {
+                super::message_erase::is_frame_erased(
+                    tx,
+                    &canonical_convo_id,
+                    &canonical_msg_id,
+                    &self.normalized_did,
+                    &display_json,
+                )
+            })?
+        {
+            return Err(MLSError::invalid_input("message was erased"));
+        }
         self.notify_change(PlatformChangeEvent::MessagesUpdated {
             conversation_id: canonical_convo_id,
         });
-        Ok(final_row)
+        Ok(row)
     }
 
+    // Resolve an already accepted send in the same transaction that would reserve a new
+    // sender counter. Sync may have finished the original send and retired its journal.
+    fn confirmed_application_send(
+        &self,
+        tx: &crate::storage::SqlReadTx<'_>,
+        cid: &str,
+        mid: &str,
+        device_id: &str,
+        display_json: &str,
+    ) -> Result<Option<MessageRow>, MLSError> {
+        if super::message_erase::is_frame_erased(tx, cid, mid, &self.normalized_did, display_json)?
+        {
+            return Err(MLSError::invalid_input("message was erased"));
+        }
+        let Some(row) = tx.get_conversation_message(cid, mid)? else {
+            return Ok(None);
+        };
+        if !row.is_own
+            || row.sender_did != self.normalized_did
+            || row.sender_device_id != device_id
+            || !same_display_payload(&row.plaintext_json, display_json)
+        {
+            return Err(MLSError::invalid_input(
+                "message_id already used for a different send",
+            ));
+        }
+        // The visible row alone is insufficient: a push preview or an imported history row
+        // can exist without local confirmation that the live sequencer accepted this send.
+        if tx
+            .get_labyrinth_state(&format!("push.verified_receipt:{cid}:{mid}"))?
+            .as_deref()
+            != Some(b"1".as_slice())
+        {
+            return Err(MLSError::InvalidState(
+                "existing message lacks a verified live receipt".into(),
+            ));
+        }
+        Ok(Some(row))
+    }
+
+    #[cfg(test)]
     fn reserve_application_send(
         &self,
         convo_uuid: uuid::Uuid,
@@ -5791,30 +5875,22 @@ impl CatbirdMlsClient {
         canonical_dev_id: &str,
         display_json: &str,
         frame_json: &str,
-    ) -> Result<
-        (
-            std::sync::Arc<SignatureKeyPair>,
-            i64,
-            PendingApplicationSend,
-            bool,
-        ),
-        MLSError,
-    > {
-        self.try_reserve_application_send(
+    ) -> Result<ReservedApplicationSend, MLSError> {
+        match self.try_reserve_application_send(
             convo_uuid,
             msg_uuid,
             canonical_dev_id,
             display_json,
             frame_json,
             false,
-        )
-        .map(|opt| opt.expect("deferred-control check disabled"))
+        )? {
+            ApplicationSendReservation::Submit(reserved) => Ok(reserved),
+            _ => Err(MLSError::InvalidState("expected a pending send".into())),
+        }
     }
 
-    /// Reserve the sender generation, candidate `sendCounter` and immutable recovery material
-    /// atomically before HTTP. Returns `Ok(None)` when `check_deferred_control` sees a pending
-    /// NSE-deferred control op (after validating local coordinates and `I7` cache eviction) so
-    /// the caller can foreground-sync outside `write_tx` (`I6`) before reserving sender state.
+    /// Resolve a confirmed send or reserve its immutable signed body before network I/O.
+    /// A deferred control can require a foreground sync outside the transaction.
     fn try_reserve_application_send(
         &self,
         convo_uuid: uuid::Uuid,
@@ -5823,15 +5899,7 @@ impl CatbirdMlsClient {
         display_json: &str,
         frame_json: &str,
         check_deferred_control: bool,
-    ) -> Result<
-        Option<(
-            std::sync::Arc<SignatureKeyPair>,
-            i64,
-            PendingApplicationSend,
-            bool,
-        )>,
-        MLSError,
-    > {
+    ) -> Result<ApplicationSendReservation, MLSError> {
         let frame_nonce = self.hooks.random_array::<32>();
         let now_ms = self.hooks.now_ms();
 
@@ -5839,17 +5907,25 @@ impl CatbirdMlsClient {
         let canonical_msg_id = msg_uuid.hyphenated().to_string();
 
         self.db.write_tx(|tx| {
-            // Existing journal retry takes precedence over `NSE_DEFERRED_CONTROL_OP` preflight.
+            let convo = tx
+                .get_conversation(&canonical_convo_id)?
+                .ok_or_else(|| MLSError::group_not_found(&canonical_convo_id))?;
+            // A receipt and the removal of the corresponding journal are one atomic write.
+            // Prefer an outstanding journal to any provisional local display row.
             if let Some(raw) = tx.get_message_pending_op(
                 "application_send",
                 &canonical_convo_id,
                 &canonical_msg_id,
             )? {
-                let _convo = tx.get_conversation(&canonical_convo_id)?.ok_or_else(|| {
-                    MLSError::GroupNotFound {
-                        message: format!("conversation {canonical_convo_id} not found"),
-                    }
-                })?;
+                if super::message_erase::is_frame_erased(
+                    tx,
+                    &canonical_convo_id,
+                    &canonical_msg_id,
+                    &self.normalized_did,
+                    display_json,
+                )? {
+                    return Err(MLSError::invalid_input("message was erased"));
+                }
                 let signer_json =
                     tx.get_account_meta("enrolled_signer_json")?
                         .ok_or_else(|| {
@@ -5865,7 +5941,7 @@ impl CatbirdMlsClient {
                     None,
                 )?;
                 if pending.archive.conversation_id != canonical_convo_id
-                    || pending.archive.plaintext_json != display_json
+                    || !same_display_payload(&pending.archive.plaintext_json, display_json)
                     || pending.archive.sender_device_id != canonical_dev_id
                 {
                     return Err(MLSError::invalid_input(
@@ -5875,16 +5951,23 @@ impl CatbirdMlsClient {
                 let auth_gen = pending.body["authGeneration"].as_i64().ok_or_else(|| {
                     MLSError::Internal("pending send missing authGeneration".into())
                 })?;
-                return Ok(Some((signer, auth_gen, pending, true)));
+                return Ok(ApplicationSendReservation::Submit((
+                    signer, auth_gen, pending, true,
+                )));
             }
 
+            if let Some(row) = self.confirmed_application_send(
+                tx,
+                &canonical_convo_id,
+                &canonical_msg_id,
+                canonical_dev_id,
+                display_json,
+            )? {
+                let gap = (row.seq > convo.last_seq).then_some(convo);
+                return Ok(ApplicationSendReservation::Confirmed(row, gap));
+            }
             let prior_coords =
                 self.load_or_build_conversation_coords_in_tx(tx, &canonical_convo_id)?;
-            let convo = tx.get_conversation(&canonical_convo_id)?.ok_or_else(|| {
-                MLSError::GroupNotFound {
-                    message: format!("conversation {canonical_convo_id} not found"),
-                }
-            })?;
             if check_deferred_control {
                 let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                 let provider = self.hooks.openmls_provider(storage);
@@ -5901,7 +5984,7 @@ impl CatbirdMlsClient {
                     .get_pending_op(NSE_DEFERRED_CONTROL_OP, &canonical_convo_id)?
                     .is_some()
                 {
-                    return Ok(None);
+                    return Ok(ApplicationSendReservation::CatchUpControls);
                 }
             }
 
@@ -6088,7 +6171,9 @@ impl CatbirdMlsClient {
             let payload = serde_json::to_string(&pending)
                 .map_err(|e| MLSError::Internal(format!("serialize pending send: {e}")))?;
             tx.put_pending_op("application_send", &canonical_msg_id, &payload, now_ms)?;
-            Ok(Some((signer, auth_gen, pending, false)))
+            Ok(ApplicationSendReservation::Submit((
+                signer, auth_gen, pending, false,
+            )))
         })
     }
 
@@ -6099,7 +6184,7 @@ impl CatbirdMlsClient {
         entry_id: &str,
         ordered_seq: Option<i64>,
         send_retry: bool,
-    ) -> Result<(MessageRow, bool), MLSError> {
+    ) -> Result<(Option<MessageRow>, bool), MLSError> {
         self.finish_application_send_with_ack(
             pending,
             receipt,
@@ -6118,7 +6203,7 @@ impl CatbirdMlsClient {
         ordered_seq: Option<i64>,
         send_retry: bool,
         acknowledged_seq: Option<i64>,
-    ) -> Result<(MessageRow, bool), MLSError> {
+    ) -> Result<(Option<MessageRow>, bool), MLSError> {
         let send_counter = pending.body["sendCounter"]
             .as_u64()
             .ok_or_else(|| MLSError::Internal("pending send missing valid sendCounter".into()))?;
@@ -6217,14 +6302,24 @@ impl CatbirdMlsClient {
                 &queued.message_id,
                 self.hooks.now_ms(),
             )?;
-            let suppressed = crate::client::deletion_authority::suppress_local_frame(
+            // The HTTP response may arrive after an own echo finalized the send and the
+            // user erased it. The receipt still confirms its position, even with no display row.
+            let erased = super::message_erase::is_frame_erased(
                 tx,
                 &queued.conversation_id,
+                &queued.message_id,
                 &queued.sender_did,
-                &queued.sender_device_id,
-                seq,
-                receipt["issuedAtMs"].as_i64(),
+                &queued.plaintext_json,
             )?;
+            let suppressed = erased
+                || crate::client::deletion_authority::suppress_local_frame(
+                    tx,
+                    &queued.conversation_id,
+                    &queued.sender_did,
+                    &queued.sender_device_id,
+                    seq,
+                    receipt["issuedAtMs"].as_i64(),
+                )?;
             if !suppressed {
                 tx.insert_message(&row)?;
                 tx.put_labyrinth_state(
@@ -6284,7 +6379,7 @@ impl CatbirdMlsClient {
                 &queued.conversation_id,
                 &queued.message_id,
             )?;
-            Ok((row, gap))
+            Ok(((!erased).then_some(row), gap))
         })
     }
 
