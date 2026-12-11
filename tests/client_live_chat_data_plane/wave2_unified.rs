@@ -906,8 +906,8 @@ fn unified_revoke_device_retire_current_device_and_fail_closed_delete_account_da
     // deletion remains quarantined until historical non-revocation can be proved:
     // survivors retain the cursor, plaintext and exact unverified evidence.
     let deletion_cursor = last_seq(&alice_d1, &grp_cid);
-    // Carol has published public mailbox keys. The gateway keeps that collection
-    // create-only, so the deletion below can never remove them and must not stop there.
+    // Carol has published public mailbox keys. This harness's PDS refuses to delete that
+    // collection, so the deletion below can never remove them and must not stop there.
     let carol_public_keys = ds.archive_auth.mailbox_keys_rkeys(CAROL_DID);
     assert!(
         carol_public_keys.iter().any(|rkey| rkey == "self"),

@@ -576,9 +576,8 @@ impl labyrinth::store::pds::PublicRepoBackend for NativeArchiveGateway {
             "repo": did, "collection": labyrinth::records::nsid::MAILBOX_KEYS, "rkey": rkey, "record": record,
         });
         // Only the `self` pointer is ever overwritten. A per-epoch snapshot is written once
-        // and never changed, so it is created, not put: the gateway refuses `putRecord` on
-        // any other rkey of this collection (`Y-6` / `B4`), and `createRecord` cannot
-        // overwrite a snapshot that already exists.
+        // and never changed (peers pin and verify the chain), so it is created, not put:
+        // `createRecord` cannot overwrite a snapshot that already exists.
         let method = if rkey == labyrinth::store::pds::SELF_RKEY {
             if let Some(cid) = swap_cid {
                 body["swapRecord"] = cid.into();
@@ -680,13 +679,13 @@ impl labyrinth::store::pds::PublicRepoBackend for NativeArchiveGateway {
                     Some(body),
                 ) {
                     Ok(_) => {}
-                    // The gateway keeps this collection create-only (a transparency rule), so it
-                    // refuses to delete any of its records. They hold public keys only, and an
-                    // account deletion must not stop here: report the records as not retractable,
-                    // which the deletion counts and continues past.
+                    // The PDS refused the delete, for example under a session whose OAuth grant
+                    // does not cover deleting this collection. The records hold public keys only,
+                    // and an account deletion must not stop here: report the records as not
+                    // retractable, which the deletion counts and continues past.
                     Err(labyrinth::Error::Forbidden) => {
                         return Err(labyrinth::Error::NotSupported(
-                            "the gateway keeps public mailbox key records create-only",
+                            "the PDS refused to delete public mailbox key records",
                         ))
                     }
                     Err(error) => return Err(error),

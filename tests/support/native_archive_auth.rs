@@ -1136,8 +1136,9 @@ impl NativeArchiveAuthFixture {
                     return Ok(reply(403, json!({"error": "NotAuthorized"})));
                 }
                 rkey.ok_or_else(|| failure("mailbox rkey missing"))?;
-                // The production gateway keeps this collection create-only: it refuses
-                // `deleteRecord` for every rkey, the `self` pointer included.
+                // Model a PDS that refuses `deleteRecord` on this collection for every rkey,
+                // the `self` pointer included (for example a session whose OAuth grant does not
+                // cover deletes), so account deletion must continue past unretractable keys.
                 Ok(reply(
                     403,
                     json!({"error": "Forbidden", "message": "Deleting blue.catbird.labyrinth.mailboxKeys records is forbidden"}),
