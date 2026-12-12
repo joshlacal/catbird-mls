@@ -303,6 +303,18 @@ pub fn probe_and_check_spaces_eligibility(
     granted_oauth_scopes: &[String],
     transport: &dyn super::traits::PlatformTransport,
 ) -> Result<SpacesEligibilityStatus, MLSError> {
+    let pds_supports_spaces = probe_pds_supports_spaces(pds_endpoint, transport)?;
+    Ok(evaluate_spaces_with_probe(
+        account_did,
+        pds_endpoint,
+        granted_oauth_scopes,
+        pds_supports_spaces,
+    ))
+}
+
+/// Normalized PDS endpoint (no trailing slash) after the URL-shape check every probe runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn validated_pds_endpoint(pds_endpoint: &str) -> Result<&str, MLSError> {
     let trimmed_pds = pds_endpoint.trim_end_matches('/');
     if !trimmed_pds.starts_with("https://")
         && !trimmed_pds.starts_with("http://127.0.0.1")
@@ -312,7 +324,16 @@ pub fn probe_and_check_spaces_eligibility(
             "invalid PDS endpoint URL `{pds_endpoint}`"
         )));
     }
+    Ok(trimmed_pds)
+}
 
+/// One unauthenticated `getSpace` round trip: whether the PDS implements `com.atproto.space.*`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_pds_supports_spaces(
+    pds_endpoint: &str,
+    transport: &dyn super::traits::PlatformTransport,
+) -> Result<bool, MLSError> {
+    let trimmed_pds = validated_pds_endpoint(pds_endpoint)?;
     let probe_url = format!("{trimmed_pds}/xrpc/com.atproto.space.getSpace");
     let response = transport.execute_http(super::traits::PlatformHttpRequest {
         method: "GET".to_string(),
@@ -330,14 +351,24 @@ pub fn probe_and_check_spaces_eligibility(
             error.as_ref().and_then(|value| value["error"].as_str()),
             Some("XRPCNotSupported" | "MethodNotImplemented")
         );
-    let pds_supports_spaces = !not_implemented && response.status < 500;
+    Ok(!not_implemented && response.status < 500)
+}
 
-    Ok(evaluate_spaces_eligibility(&SpacesEligibilityInput {
+/// Full `I15` evaluation from a (possibly cached) PDS probe result. Scopes are always
+/// re-evaluated, so a scope upgrade takes effect without a new probe.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn evaluate_spaces_with_probe(
+    account_did: &str,
+    pds_endpoint: &str,
+    granted_oauth_scopes: &[String],
+    pds_supports_spaces: bool,
+) -> SpacesEligibilityStatus {
+    evaluate_spaces_eligibility(&SpacesEligibilityInput {
         account_did: account_did.to_string(),
-        pds_endpoint: trimmed_pds.to_string(),
+        pds_endpoint: pds_endpoint.trim_end_matches('/').to_string(),
         pds_supports_spaces,
         granted_oauth_scopes: granted_oauth_scopes.to_vec(),
-    }))
+    })
 }
 
 #[cfg(test)]

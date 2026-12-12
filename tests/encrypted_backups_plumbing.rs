@@ -2176,3 +2176,265 @@ fn start_fresh_labyrinth_backup_invalidates_local_status_when_recreate_fails_aft
         .unwrap();
     assert!(!acknowledged.recovery_needs_attention);
 }
+
+// ---------------------------------------------------------------------------
+// Spaces/Labyrinth latency: request-count regressions
+// ---------------------------------------------------------------------------
+
+fn request_log_len(world: &PlumbingWorld) -> usize {
+    world.state.lock().unwrap().log.len()
+}
+
+fn requests_since(world: &PlumbingWorld, start: usize) -> Vec<String> {
+    world.state.lock().unwrap().log[start..].to_vec()
+}
+
+fn mark_directory_publication_pending(dir: &std::path::Path, clock: &FixedStepClock) {
+    let db = open_account_db(dir, ALICE);
+    db.write_tx(|tx| {
+        let raw = tx.get_labyrinth_state("status_json")?.unwrap();
+        let mut st: LabyrinthBackupStatus = serde_json::from_slice(&raw).unwrap();
+        st.pending_directory_epoch = Some(st.epoch_seq + 1);
+        tx.put_labyrinth_state(
+            "status_json",
+            &serde_json::to_vec(&st).unwrap(),
+            clock.now_ms(),
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+fn labyrinth_status_reads_are_local_even_with_a_held_publication() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .ffi_prepare_labyrinth_archive()
+        .unwrap()
+        .expect("fresh archive");
+    mark_directory_publication_pending(dir.path(), &clock);
+
+    let start = request_log_len(&world);
+    for _ in 0..10 {
+        let status = alice.labyrinth_status().unwrap();
+        assert!(status.pending_directory_epoch.is_some());
+    }
+    let requests = requests_since(&world, start);
+    println!(
+        "labyrinth_status x10 with a held publication: {} requests",
+        requests.len()
+    );
+    assert!(
+        requests.is_empty(),
+        "status reads must not touch the network: {requests:?}"
+    );
+
+    // The held publication is retried by the flush path instead.
+    let start = request_log_len(&world);
+    let _ = alice.flush_labyrinth_queue_report();
+    let flush_requests = requests_since(&world, start).len();
+    println!("flush retrying the held publication: {flush_requests} requests");
+    assert!(flush_requests > 0, "flush must retry the held publication");
+}
+
+#[test]
+fn prepared_archive_makes_the_following_idle_flush_local() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .ffi_prepare_labyrinth_archive()
+        .unwrap()
+        .expect("fresh archive");
+
+    let start = request_log_len(&world);
+    let report = alice.flush_labyrinth_queue_report().unwrap();
+    let requests = requests_since(&world, start);
+    println!(
+        "idle flush right after prepare: {} requests",
+        requests.len()
+    );
+    assert_eq!(report.state, LabyrinthFlushState::IdleFresh);
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[test]
+fn failed_idle_flush_backs_off_instead_of_reopening_every_drain() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .ffi_prepare_labyrinth_archive()
+        .unwrap()
+        .expect("fresh archive");
+    // Past the 10-minute idle freshness window, so the next empty-queue flush reopens.
+    clock.advance_ms(11 * 60 * 1000);
+
+    for _ in 0..500 {
+        world.push_json_fault("/xrpc/", 503, json!({ "error": "Unavailable" }));
+    }
+    let start = request_log_len(&world);
+    alice
+        .flush_labyrinth_queue_report()
+        .expect_err("server unavailable fails the refresh");
+    let failed_open = requests_since(&world, start).len();
+    assert!(failed_open > 0);
+
+    // Inside the 30 s backoff: nine more drains send nothing.
+    let start = request_log_len(&world);
+    for _ in 0..9 {
+        let report = alice.flush_labyrinth_queue_report().unwrap();
+        assert_eq!(report.state, LabyrinthFlushState::IdleFresh);
+    }
+    let backed_off = requests_since(&world, start).len();
+    println!("failed idle flush: {failed_open} requests; 9 drains in backoff: {backed_off}");
+    assert_eq!(backed_off, 0);
+
+    // After the delay the refresh is retried, and a success clears the backoff.
+    world.state.lock().unwrap().faults.clear();
+    clock.advance_ms(31 * 1000);
+    let start = request_log_len(&world);
+    let report = alice.flush_labyrinth_queue_report().unwrap();
+    assert_eq!(report.state, LabyrinthFlushState::Flushed);
+    assert!(requests_since(&world, start).len() > 0);
+    let report = alice.flush_labyrinth_queue_report().unwrap();
+    assert_eq!(report.state, LabyrinthFlushState::IdleFresh);
+
+    // A second failure after a success starts the schedule again at 30 s.
+    clock.advance_ms(11 * 60 * 1000);
+    for _ in 0..500 {
+        world.push_json_fault("/xrpc/", 503, json!({ "error": "Unavailable" }));
+    }
+    alice.flush_labyrinth_queue_report().unwrap_err();
+    clock.advance_ms(31 * 1000);
+    let start = request_log_len(&world);
+    let _ = alice.flush_labyrinth_queue_report();
+    assert!(
+        requests_since(&world, start).len() > 0,
+        "the backoff restarts at 30 s after a success"
+    );
+}
+
+#[test]
+fn circle_owner_state_calls_reuse_one_archive_session() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .ffi_prepare_labyrinth_archive()
+        .unwrap()
+        .expect("fresh archive");
+
+    let circle_id = "01982b6e-a100-7000-8000-000000000001";
+    let mut per_call = Vec::new();
+    for _ in 0..3 {
+        let start = request_log_len(&world);
+        assert!(alice.get_circle_owner_state(circle_id).unwrap().is_none());
+        per_call.push(requests_since(&world, start));
+    }
+    let counts: Vec<usize> = per_call.iter().map(Vec::len).collect();
+    println!("get_circle_owner_state x3 requests per call: {counts:?}");
+    let mailbox_key_reads = |requests: &[String]| {
+        requests
+            .iter()
+            .filter(|url| url.contains(MAILBOX_KEYS))
+            .count()
+    };
+    assert!(
+        mailbox_key_reads(&per_call[0]) > 0,
+        "the first call opens the archive"
+    );
+    for later in &per_call[1..] {
+        assert_eq!(
+            mailbox_key_reads(later),
+            0,
+            "a reused session does not re-read the directory: {later:?}"
+        );
+        assert!(later.len() < per_call[0].len());
+    }
+}
+
+#[test]
+fn archive_listings_reuse_one_archive_session() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .ffi_prepare_labyrinth_archive()
+        .unwrap()
+        .expect("fresh archive");
+
+    let mut counts = Vec::new();
+    for _ in 0..3 {
+        let start = request_log_len(&world);
+        alice.list_recovery_methods().unwrap();
+        counts.push(requests_since(&world, start).len());
+    }
+    println!("list_recovery_methods x3 requests per call: {counts:?}");
+    assert!(counts[1] < counts[0] && counts[2] < counts[0], "{counts:?}");
+
+    let mut counts = Vec::new();
+    for _ in 0..3 {
+        let start = request_log_len(&world);
+        let _: ArchivedThreadList = alice.list_archived_threads().unwrap();
+        counts.push(requests_since(&world, start).len());
+    }
+    println!("list_archived_threads x3 requests per call: {counts:?}");
+    assert!(
+        counts[1] <= counts[0] && counts[2] <= counts[0],
+        "{counts:?}"
+    );
+}
+
+#[test]
+fn spaces_eligibility_probe_is_cached_per_handle() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
+    let probes = |world: &PlumbingWorld| {
+        world
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|url| url.ends_with("/xrpc/com.atproto.space.getSpace"))
+            .count()
+    };
+
+    // Launch: coordinator open, MLS init and enrollment each check eligibility.
+    assert!(
+        alice
+            .check_spaces_eligibility(&all_scopes())
+            .unwrap()
+            .eligible
+    );
+    assert!(
+        alice
+            .check_spaces_eligibility(&all_scopes())
+            .unwrap()
+            .eligible
+    );
+    alice.enroll_device(&all_scopes()).unwrap();
+    println!(
+        "launch eligibility checks x3: {} getSpace probes",
+        probes(&world)
+    );
+    assert_eq!(probes(&world), 1);
+
+    // Scopes are evaluated on every call, without a new probe.
+    let missing = alice.check_spaces_eligibility(&[]).unwrap();
+    assert!(!missing.eligible);
+    assert_eq!(probes(&world), 1);
+
+    // The positive answer expires after 5 minutes.
+    clock.advance_ms(5 * 60 * 1000 + 1);
+    alice.check_spaces_eligibility(&all_scopes()).unwrap();
+    assert_eq!(probes(&world), 2);
+}

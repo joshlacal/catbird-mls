@@ -222,7 +222,7 @@ fn idle_flush_refreshes_the_session_once_per_interval() {
 }
 
 #[test]
-fn a_failed_pass_keeps_every_later_idle_flush_on_the_full_pass_until_one_succeeds() {
+fn a_failed_pass_retries_the_full_pass_after_its_backoff_until_one_succeeds() {
     let f = idle_flush_fixture();
     assert_idle_flush_is_local(&f, "baseline");
 
@@ -243,6 +243,9 @@ fn a_failed_pass_keeps_every_later_idle_flush_on_the_full_pass_until_one_succeed
         .write_tx(|tx| tx.dequeue_labyrinth_item(&id))
         .unwrap();
     assert!(queue_is_empty(&f.alice));
-    assert_flush_runs_the_full_pass(&f, "the last pass failed");
+    // Inside the 30 s failure backoff an idle drain stays local instead of reopening.
+    assert_idle_flush_is_local(&f, "the failed pass is backing off");
+    f.clock.advance_ms(31_000);
+    assert_flush_runs_the_full_pass(&f, "the last pass failed and its backoff elapsed");
     assert_idle_flush_is_local(&f, "a pass succeeded since");
 }

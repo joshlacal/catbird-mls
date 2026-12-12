@@ -803,9 +803,9 @@ pub(crate) mod native_client {
     use super::ArchivedThreadSummary;
     use super::{
         account_db_path, account_did_hash_hex, normalize_account_did, personal_mailbox_space_uri,
-        probe_and_check_spaces_eligibility, wipe_pre_cutover_local_artifacts, ArchivedThreadList,
-        CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport, EnrollmentReceipt,
-        GeneratedRecoveryCode, LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthFlushState,
+        wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClientConfig,
+        CircleOwnerStateDto, DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode,
+        LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthFlushState,
         LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence, LabyrinthRevocationOutcome,
         LabyrinthRotationExclusion, MailboxReadStateRecord, OtcInitiatedPairing,
         OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer, OtcPairingPollOutcome,
@@ -817,6 +817,8 @@ pub(crate) mod native_client {
     };
 
     const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
+    /// How long a PDS that answered the `getSpace` probe as Spaces-capable stays cached.
+    const SPACES_PROBE_POSITIVE_TTL_MS: i64 = 5 * 60 * 1000;
     const ACK_ENTRIES_SIGNATURE_DOMAIN: &[u8] = b"CATBIRD-CHAT-ACK-ENTRIES\0";
     const PUSH_GATEWAY_SIGNATURE_DOMAIN: &[u8] = b"CATBIRD-CHAT-PUSH-GATEWAY\0";
 
@@ -960,6 +962,11 @@ pub(crate) mod native_client {
         /// When this handle's Labyrinth session last caught up with the mailbox (`B2`).
         #[cfg(feature = "labyrinth")]
         native_epoch_sync_mark: crate::labyrinth::EpochSyncMark,
+        /// Last positive `I15` PDS Spaces probe `(pds_endpoint, probed_at_ms)`, kept 5 min. Only
+        /// the unauthenticated `getSpace` capability answer is cached, and only when the PDS
+        /// supports Spaces, so a PDS that gains Spaces is seen on the next check; granted
+        /// scopes are evaluated on every call. Per handle, so per account.
+        spaces_probe_cache: Mutex<Option<(String, i64)>>,
         /// Cached deserialized `enrolled_signer_json -> Arc<SignatureKeyPair>`.
         cached_enrolled_signer: Arc<Mutex<Option<(String, Arc<SignatureKeyPair>)>>>,
         /// Short-TTL (`60s`) in-memory cache of verified `I4` PDS device keys `(fetched_at_ms, keys)`.
@@ -1196,6 +1203,7 @@ pub(crate) mod native_client {
                 #[cfg(feature = "labyrinth")]
                 native_epoch_sync_mark: Arc::new(Mutex::new(None)),
                 cached_pds_device_keys,
+                spaces_probe_cache: Mutex::new(None),
                 inventory_read_lock: Mutex::new(()),
                 latest_inventory_session: Mutex::new(None),
                 deferred_entries_lock: Mutex::new(()),
@@ -1434,16 +1442,51 @@ pub(crate) mod native_client {
             &self,
             granted_oauth_scopes: &[String],
         ) -> Result<SpacesEligibilityStatus, MLSError> {
-            let status = probe_and_check_spaces_eligibility(
+            let pds_supports_spaces = self.pds_supports_spaces_cached()?;
+            let status = super::spaces_gate::evaluate_spaces_with_probe(
                 &self.normalized_did,
                 &self.config.pds_endpoint,
                 granted_oauth_scopes,
-                self.transport.as_ref(),
-            )?;
+                pds_supports_spaces,
+            );
             self.notify(PlatformChangeEvent::SpacesEligibilityChanged {
                 eligible: status.eligible,
             });
             Ok(status)
+        }
+
+        /// The PDS Spaces capability probe, served from `spaces_probe_cache` inside its TTL.
+        /// Launch checks eligibility several times in a row (coordinator open, MLS init,
+        /// `enroll_device`); only the first pays the `getSpace` round trip. A transport error is
+        /// never cached, and neither is a "no Spaces" answer.
+        fn pds_supports_spaces_cached(&self) -> Result<bool, MLSError> {
+            let endpoint = super::spaces_gate::validated_pds_endpoint(&self.config.pds_endpoint)?;
+            let now_ms = self.hooks.now_ms();
+            if let Ok(guard) = self.spaces_probe_cache.lock() {
+                if let Some((cached_endpoint, probed_at_ms)) = guard.as_ref() {
+                    if cached_endpoint == endpoint
+                        && now_ms
+                            .checked_sub(*probed_at_ms)
+                            .is_some_and(|age| (0..SPACES_PROBE_POSITIVE_TTL_MS).contains(&age))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            let supported =
+                super::spaces_gate::probe_pds_supports_spaces(endpoint, self.transport.as_ref())?;
+            if let Ok(mut guard) = self.spaces_probe_cache.lock() {
+                *guard = supported.then(|| (endpoint.to_owned(), now_ms));
+            }
+            Ok(supported)
+        }
+
+        #[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
+        /// Forget the cached PDS Spaces probe so the next eligibility check asks the PDS again.
+        pub(crate) fn clear_spaces_probe_cache(&self) {
+            if let Ok(mut guard) = self.spaces_probe_cache.lock() {
+                *guard = None;
+            }
         }
 
         /// Enroll this device (`I15` Spaces gate + `I16` `X-Wing` KeyPackages + `D4` Labyrinth default-on + live `mls-ds` & PDS publication).
@@ -2948,8 +2991,8 @@ pub(crate) mod native_client {
         // ---------------------------------------------------------------------
 
         pub fn labyrinth_status(&self) -> Result<LabyrinthBackupStatus, MLSError> {
-            #[cfg(feature = "labyrinth")]
-            self.refresh_pending_native_archive_publication_if_due();
+            // Local-only: a held directory publication or device-activation refresh is retried
+            // by `flush_labyrinth_queue` (with failure backoff), never by a status read.
             self.db.read_tx(|tx| {
                 let bytes = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
                     MLSError::InvalidState("Labyrinth status not initialized".to_string())
