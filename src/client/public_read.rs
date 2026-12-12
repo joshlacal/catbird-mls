@@ -1,7 +1,11 @@
 //! Anonymous native HTTP for federation. No account cookies, proxy or transport callback
 //! participate in a public fetch. The validated addresses are the connector's only answers.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use super::{PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
 use crate::MLSError;
@@ -37,9 +41,10 @@ impl reqwest::dns::Resolve for PublicDns {
     }
 }
 
-async fn native_get(url: reqwest::Url, limit: usize) -> Result<PlatformHttpResponse, MLSError> {
-    // One exchange. Preserve the hostname for SNI and certificate checks.
-    let client = reqwest::Client::builder()
+static PUBLIC_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    // Reuse TLS/HTTP2 connections across public CAR and record reads while keeping
+    // the SSRF-checked DNS resolver and hostname SNI/cert verification intact.
+    reqwest::Client::builder()
         .use_rustls_tls()
         .https_only(true)
         .no_proxy()
@@ -50,7 +55,15 @@ async fn native_get(url: reqwest::Url, limit: usize) -> Result<PlatformHttpRespo
         .no_zstd()
         .dns_resolver(Arc::new(PublicDns))
         .build()
-        .map_err(network_error)?;
+        .map_err(|e| e.to_string())
+});
+
+fn public_client() -> Result<&'static reqwest::Client, MLSError> {
+    PUBLIC_CLIENT.as_ref().map_err(network_error)
+}
+
+async fn native_get(url: reqwest::Url, limit: usize) -> Result<PlatformHttpResponse, MLSError> {
+    let client = public_client()?;
     let response = client
         .get(url)
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
@@ -199,6 +212,13 @@ mod tests {
         let redirect = read_public_response(reply(302, None), 0).await.unwrap();
         assert_eq!(redirect.status, 302);
         assert!(redirect.body.is_empty());
+    }
+
+    #[test]
+    fn public_client_is_reused_across_calls() {
+        let first = public_client().unwrap() as *const reqwest::Client;
+        let second = public_client().unwrap() as *const reqwest::Client;
+        assert_eq!(first, second);
     }
 
     #[test]
