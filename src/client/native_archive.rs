@@ -1837,10 +1837,26 @@ impl CatbirdMlsClient {
     }
 
     /// Whether an empty-queue flush is inside the retry delay of a failed archive refresh:
-    /// 30 s after the first consecutive failure, doubling to at most 5 min. Anything unreadable,
-    /// and a failure time ahead of the clock, counts as not backing off.
+    /// 30 s after the first consecutive failure, doubling to at most 5 min. Held directory
+    /// publications or device-activation refreshes bypass the backoff so flushes remain their
+    /// retry path. Anything unreadable, and a failure time ahead of the clock, counts as not
+    /// backing off.
     fn idle_archive_refresh_backoff_active(&self) -> Result<bool, MLSError> {
         let backoff = self.db.read_tx(|tx| {
+            let held_publication = tx
+                .get_labyrinth_state("status_json")?
+                .and_then(|raw| serde_json::from_slice::<LabyrinthBackupStatus>(&raw).ok())
+                .is_some_and(|status| {
+                    status.pending_directory_epoch.is_some()
+                        || status.directory_publication_error.is_some()
+                });
+            if held_publication
+                || tx
+                    .get_labyrinth_state(PENDING_DEVICE_ACTIVATION_REFRESH_STATE)?
+                    .is_some()
+            {
+                return Ok(None);
+            }
             Ok(tx
                 .get_labyrinth_state(IDLE_ARCHIVE_REFRESH_BACKOFF_STATE)?
                 .and_then(|raw| serde_json::from_slice::<(u32, i64)>(&raw).ok()))
