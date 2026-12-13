@@ -7019,11 +7019,12 @@ impl CatbirdMlsClient {
             .unwrap_or_default()
     }
 
-    /// Clean single-device sign-out (`#29` §c / `Y-8`): leaves active MLS conversations when
-    /// this device is the account's sole active device, best-effort removes this device's PDS
-    /// `blue.catbird.chat.device/<device_id>` record, revokes this device on `mls-ds`, and wipes
-    /// local SQLCipher + Keychain state WITHOUT touching the account's `OwnerMailbox` Space or
-    /// recovery methods.
+    /// Clean single-device retirement (`#29` §c / `Y-8` / `P0-6`): leaves active MLS conversations
+    /// when this device is the account's sole active device, unconditionally publishes this
+    /// device's PDS `blue.catbird.chat.deviceRevocation/<device_id>` record before revoking this
+    /// device on `mls-ds` (even when `>= 2` active devices exist, preventing
+    /// `revoked_on_ds_without_pds_revocation`), and wipes local SQLCipher + Keychain state WITHOUT
+    /// touching the account's `OwnerMailbox` Space or recovery methods.
     ///
     /// The `mls-ds` self-revocation matters: a wiped device whose row stays `active` keeps
     /// vetoing every pending sibling's recovery while it still looks awake, and then holds it
@@ -7043,7 +7044,7 @@ impl CatbirdMlsClient {
                         &signer,
                     )
                     .ok();
-                if let Some(inventory) = own_devices_opt.as_ref().filter(|inventory| {
+                if own_devices_opt.as_ref().is_some_and(|inventory| {
                     super::chat_wire::is_only_active_device(inventory, &own_device_id)
                 }) {
                     if let Ok(convs) = self.list_conversations(None, 500) {
@@ -7051,8 +7052,10 @@ impl CatbirdMlsClient {
                             let _ = self.leave_conversation(&conv.conversation_id);
                         }
                     }
-                    let mut enrolled_map = std::collections::BTreeMap::new();
-                    enrolled_map.insert(own_device_id.clone(), signer.public().to_vec());
+                }
+                let mut enrolled_map = std::collections::BTreeMap::new();
+                enrolled_map.insert(own_device_id.clone(), signer.public().to_vec());
+                if let Some(inventory) = own_devices_opt.as_ref() {
                     for item in Self::extract_own_device_views(inventory) {
                         if let Some(dev_id) = item["deviceId"].as_str() {
                             let pk = Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
@@ -7061,32 +7064,32 @@ impl CatbirdMlsClient {
                             }
                         }
                     }
-                    let created_at = self.hooks.now_rfc3339_millis();
-                    if let Ok(body) =
-                        super::chat_wire::build_pds_device_revocation_create_record_body_at(
-                            &self.normalized_did,
-                            &own_device_id,
-                            &own_device_id,
-                            &created_at,
-                            &signer,
-                            Some("retired"),
-                        )
-                    {
-                        let _ = self.publish_pds_record_create_only(
-                            "blue.catbird.chat.deviceRevocation",
-                            &own_device_id,
-                            body,
-                            |existing_val| {
-                                super::chat_wire::verify_pds_device_revocation_record(
-                                    &self.normalized_did,
-                                    &own_device_id,
-                                    existing_val,
-                                    &enrolled_map,
-                                )
-                                .is_ok()
-                            },
-                        );
-                    }
+                }
+                let created_at = self.hooks.now_rfc3339_millis();
+                if let Ok(body) =
+                    super::chat_wire::build_pds_device_revocation_create_record_body_at(
+                        &self.normalized_did,
+                        &own_device_id,
+                        &own_device_id,
+                        &created_at,
+                        &signer,
+                        Some("retired"),
+                    )
+                {
+                    let _ = self.publish_pds_record_create_only(
+                        "blue.catbird.chat.deviceRevocation",
+                        &own_device_id,
+                        body,
+                        |existing_val| {
+                            super::chat_wire::verify_pds_device_revocation_record(
+                                &self.normalized_did,
+                                &own_device_id,
+                                existing_val,
+                                &enrolled_map,
+                            )
+                            .is_ok()
+                        },
+                    );
                 }
                 if let Err(error) = self.revoke_own_device_on_ds(&own_device_id, &signer, auth_gen)
                 {

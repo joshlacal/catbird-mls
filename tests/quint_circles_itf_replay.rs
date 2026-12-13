@@ -112,10 +112,7 @@ fn parse_actor_u64_map(v: &Value) -> BTreeMap<String, u64> {
 fn parse_key_wraps(v: &Value) -> BTreeMap<u64, BTreeSet<String>> {
     itf_map(v)
         .map(|(ver, set)| {
-            let actors = itf_set(set)
-                .iter()
-                .map(|a| itf_str(a).to_owned())
-                .collect();
+            let actors = itf_set(set).iter().map(|a| itf_str(a).to_owned()).collect();
             (itf_u64(ver), actors)
         })
         .collect()
@@ -290,7 +287,10 @@ fn assert_owner_state_invariants(
     let d2 = &devs["d2"];
     let m12 = d1.merge(d2).expect("d1.merge(d2)");
     let m21 = d2.merge(d1).expect("d2.merge(d1)");
-    assert_eq!(m12, m21, "step {step_idx}: CircleOwnerState::merge commutative");
+    assert_eq!(
+        m12, m21,
+        "step {step_idx}: CircleOwnerState::merge commutative"
+    );
     assert_eq!(
         m12.merge(&m12).expect("idempotent"),
         m12,
@@ -322,7 +322,10 @@ fn assert_owner_state_invariants(
         .block_on(owner.get_circle_owner_state(CIRCLE_ID))
         .expect("get_circle_owner_state")
         .expect("persisted circleOwnerState");
-    assert_eq!(fetched, persisted, "step {step_idx}: encrypted owner state round-trip");
+    assert_eq!(
+        fetched, persisted,
+        "step {step_idx}: encrypted owner state round-trip"
+    );
 }
 
 #[test]
@@ -440,7 +443,10 @@ fn replay_circles_crypto_itf() {
                     actor_opened.get_mut("owner").unwrap().insert(cur_ver, key);
                 } else {
                     // History-visible AddMember: re-wrap every version whose recipient set changed.
-                    assert_eq!(kind, "AddMember", "step {step_idx}: only AddMember skips rotation");
+                    assert_eq!(
+                        kind, "AddMember",
+                        "step {step_idx}: only AddMember skips rotation"
+                    );
                     for v in 1..=cur_ver {
                         if cur_wraps[&v] != prev_wraps[&v] {
                             let existing = circle_keys[&v];
@@ -515,10 +521,8 @@ fn replay_circles_crypto_itf() {
                     )
                     .expect("open_circle_key should not fail");
                     let in_wrap = cur_wraps[&v].contains(op_actor);
-                    let in_window = can_trial_decrypt(
-                        wrap_epochs[&v][op_actor],
-                        mailbox_epochs[op_actor],
-                    );
+                    let in_window =
+                        can_trial_decrypt(wrap_epochs[&v][op_actor], mailbox_epochs[op_actor]);
                     if in_wrap && in_window {
                         let opened = res.unwrap_or_else(|| {
                             panic!(
@@ -540,8 +544,7 @@ fn replay_circles_crypto_itf() {
                         );
                     }
                 }
-                let actual_vers: BTreeSet<u64> =
-                    actor_opened[op_actor].keys().copied().collect();
+                let actual_vers: BTreeSet<u64> = actor_opened[op_actor].keys().copied().collect();
                 assert_eq!(
                     actual_vers, expected_opened[op_actor],
                     "step {step_idx}: opened keys for {op_actor}"
@@ -648,7 +651,10 @@ fn replay_circles_crypto_itf() {
     let final_state = states.last().unwrap();
     let final_posts = final_state["posts"].as_array().expect("final posts");
     assert_eq!(sealed_posts.len(), final_posts.len());
-    assert!(!sealed_posts.is_empty(), "trace must publish at least one post");
+    assert!(
+        !sealed_posts.is_empty(),
+        "trace must publish at least one post"
+    );
     let final_removed = parse_actor_u64_map(&final_state["removed_at_version"]);
     let final_opened = parse_opened_keys(&final_state["member_opened_keys"]);
 

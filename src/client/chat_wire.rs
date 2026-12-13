@@ -1066,12 +1066,152 @@ pub fn own_leaf_recovery_record(
     Ok(record)
 }
 
+/// Leaf-recovery kind (`CHAT_PROTOCOL §5`, `Spec §5.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryKind {
+    Add,
+    Replace,
+    JoinAdd,
+}
+
+impl RecoveryKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "add" => Some(Self::Add),
+            "replace" => Some(Self::Replace),
+            "joinAdd" => Some(Self::JoinAdd),
+            _ => None,
+        }
+    }
+}
+
+/// Borrowed canonical wire coordinate view for leaf-recovery and Welcome admission checks.
+///
+/// Mirrors `mls-ds` `ConversationCoordinate` (`core.rs` `hydrate_locked_reserved_recovery_package`
+/// and `recovery.rs` `validate_replay_projection_binding`) without heap or JSON allocation so
+/// client Welcome admission and inviter reservation checks evaluate the exact same predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryCoordinate<'a> {
+    pub conversation_id: &'a str,
+    pub generation: i64,
+    pub state_version: i64,
+    pub epoch: i64,
+    pub group_id: &'a [u8],
+    pub group_context_hash: &'a [u8],
+    pub confirmation_tag: &'a [u8],
+    pub lifecycle: &'a str,
+}
+
+/// Exact client/server coordinate admission rule (`ctl #53`, `Spec §5.5`):
+/// - `JoinAdd`: binds `(conversation_id, generation, group_id, lifecycle)` and admits
+///   monotone forward progress (`bound.state_version <= candidate.state_version` and
+///   `bound.epoch <= candidate.epoch`) within that generation so sibling burst `joinAdd`
+///   fulfillments remain valid while epoch/state-version regressions or group swaps fail.
+/// - `Add` / `Replace`: binds the exact full coordinate (`bound == candidate`).
+#[inline]
+pub fn recovery_coordinate_admissible(
+    kind: RecoveryKind,
+    bound: &RecoveryCoordinate<'_>,
+    candidate: &RecoveryCoordinate<'_>,
+) -> bool {
+    match kind {
+        RecoveryKind::JoinAdd => {
+            bound.conversation_id == candidate.conversation_id
+                && bound.generation == candidate.generation
+                && bound.group_id == candidate.group_id
+                && bound.lifecycle == candidate.lifecycle
+                && bound.state_version <= candidate.state_version
+                && bound.epoch <= candidate.epoch
+        }
+        RecoveryKind::Add | RecoveryKind::Replace => bound == candidate,
+    }
+}
+
+fn wire_recovery_coordinate_admissible(
+    kind: RecoveryKind,
+    bound: &Value,
+    candidate: &Value,
+    cid_override: Option<&str>,
+) -> bool {
+    let Ok(bound_canon) = canonicalize_wire_coordinate(bound, cid_override) else {
+        return false;
+    };
+    let Ok(cand_canon) = canonicalize_wire_coordinate(candidate, cid_override) else {
+        return false;
+    };
+    let (
+        Ok(b_gid),
+        Ok(b_gch),
+        Ok(b_tag),
+        Some(b_cid),
+        Some(b_gen),
+        Some(b_sv),
+        Some(b_ep),
+        Some(b_lc),
+    ) = (
+        json_bytes(&bound_canon["groupId"]),
+        json_bytes(&bound_canon["groupContextHash"]),
+        json_bytes(&bound_canon["confirmationTag"]),
+        bound_canon["conversationId"].as_str(),
+        bound_canon["generation"].as_i64(),
+        bound_canon["stateVersion"].as_i64(),
+        bound_canon["epoch"].as_i64(),
+        bound_canon["lifecycle"].as_str(),
+    )
+    else {
+        return false;
+    };
+    let (
+        Ok(c_gid),
+        Ok(c_gch),
+        Ok(c_tag),
+        Some(c_cid),
+        Some(c_gen),
+        Some(c_sv),
+        Some(c_ep),
+        Some(c_lc),
+    ) = (
+        json_bytes(&cand_canon["groupId"]),
+        json_bytes(&cand_canon["groupContextHash"]),
+        json_bytes(&cand_canon["confirmationTag"]),
+        cand_canon["conversationId"].as_str(),
+        cand_canon["generation"].as_i64(),
+        cand_canon["stateVersion"].as_i64(),
+        cand_canon["epoch"].as_i64(),
+        cand_canon["lifecycle"].as_str(),
+    )
+    else {
+        return false;
+    };
+    let bound_view = RecoveryCoordinate {
+        conversation_id: b_cid,
+        generation: b_gen,
+        state_version: b_sv,
+        epoch: b_ep,
+        group_id: &b_gid,
+        group_context_hash: &b_gch,
+        confirmation_tag: &b_tag,
+        lifecycle: b_lc,
+    };
+    let cand_view = RecoveryCoordinate {
+        conversation_id: c_cid,
+        generation: c_gen,
+        state_version: c_sv,
+        epoch: c_ep,
+        group_id: &c_gid,
+        group_context_hash: &c_gch,
+        confirmation_tag: &c_tag,
+        lifecycle: c_lc,
+    };
+    recovery_coordinate_admissible(kind, &bound_view, &cand_view)
+}
+
 /// Whether the recorded own request `record` is still open at `current` (`cid`'s coordinate as
 /// mls-ds now presents it) at `now_ms`:
 /// - For `add` / `replace`: bound to the exact coordinate and unexpired (every coordinate-changing
 ///   transition supersedes it per `CHAT_PROTOCOL` §5).
-/// - For `joinAdd`: bound to `(cid, generation)` and unexpired (immune to sibling
-///   `stateVersion`/`epoch` steps within the same generation per `Spec §5.5`).
+/// - For `joinAdd`: bound to `(cid, generation, groupId, lifecycle)` with monotone forward
+///   `stateVersion`/`epoch` progress (`Spec §5.5`, `ctl #53`), mirroring `mls-ds`.
 pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms: i64) -> bool {
     let unexpired = record["expiresAtMs"]
         .as_i64()
@@ -1082,22 +1222,40 @@ pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms
     let Ok(current) = canonicalize_wire_coordinate(current, Some(cid)) else {
         return false;
     };
-    if record["recoveryKind"].as_str() == Some("joinAdd") {
+    let kind = record["recoveryKind"]
+        .as_str()
+        .and_then(RecoveryKind::parse)
+        .unwrap_or(RecoveryKind::Add);
+    if kind == RecoveryKind::JoinAdd {
+        let has_bound_coord = record.get("boundCoordinate").is_some_and(|v| !v.is_null());
         let bound_gen = record
             .get("boundGeneration")
             .and_then(Value::as_i64)
             .or_else(|| record["boundCoordinate"]["generation"].as_i64());
-        return bound_gen.is_some() && bound_gen == current["generation"].as_i64();
+        if bound_gen.is_none() || bound_gen != current["generation"].as_i64() {
+            return false;
+        }
+        if has_bound_coord {
+            return wire_recovery_coordinate_admissible(
+                RecoveryKind::JoinAdd,
+                &record["boundCoordinate"],
+                &current,
+                Some(cid),
+            );
+        }
+        return true;
     }
-    record["boundCoordinate"] == current
+    wire_recovery_coordinate_admissible(kind, &record["boundCoordinate"], &current, Some(cid))
 }
 
 /// Whether a recovery Welcome whose signed fulfillment `body` names `prior` contradicts this
 /// device's own recorded request `own` (see [`own_leaf_recovery_open`] for the binding):
-/// - `add` / `replace`: the request binds the exact `prior` coordinate.
-/// - `joinAdd`: the request binds only its generation. `Spec §5.5` makes a joinAdd immune to
-///   `stateVersion`/`epoch` steps within that generation, such as the inviter fulfilling
-///   sibling joinAdds one after another.
+/// - `add` / `replace`: the request binds the exact `prior` coordinate (failing closed on
+///   malformed wire coordinates).
+/// - `joinAdd`: the request claims its generation and admits only Welcomes whose `prior` satisfies
+///   [`recovery_coordinate_admissible`] (`Spec §5.5`, `ctl #53`: same `conversationId`,
+///   `generation`, `groupId`, and `lifecycle`, with `bound.stateVersion <= prior.stateVersion`
+///   and `bound.epoch <= prior.epoch`).
 ///
 /// For every kind, a Welcome that answers the same binding or the same request must answer this
 /// request (`recoveryRequestId`) to the reserved KeyPackage (`keyPackageRef`), when recorded.
@@ -1110,19 +1268,36 @@ pub fn own_recovery_welcome_conflicts(
     let Some(id) = own["recoveryRequestId"].as_str() else {
         return false;
     };
-    let bound = if own["recoveryKind"].as_str() == Some("joinAdd") {
+    let kind = own["recoveryKind"]
+        .as_str()
+        .and_then(RecoveryKind::parse)
+        .unwrap_or(RecoveryKind::Add);
+    let same_request = body["recoveryRequestId"] == id;
+    let (claims_scope, admissible) = if kind == RecoveryKind::JoinAdd {
         let bound_gen = own
             .get("boundGeneration")
             .and_then(Value::as_i64)
             .or_else(|| own["boundCoordinate"]["generation"].as_i64());
-        bound_gen.is_some() && bound_gen == prior["generation"].as_i64()
+        let same_gen = bound_gen.is_some() && bound_gen == prior["generation"].as_i64();
+        let coord_ok = if own.get("boundCoordinate").is_some_and(|v| !v.is_null()) {
+            same_gen
+                && wire_recovery_coordinate_admissible(
+                    RecoveryKind::JoinAdd,
+                    &own["boundCoordinate"],
+                    prior,
+                    None,
+                )
+        } else {
+            same_gen
+        };
+        (same_gen, coord_ok)
     } else {
-        own["boundCoordinate"] == *prior
+        let exact = wire_recovery_coordinate_admissible(kind, &own["boundCoordinate"], prior, None);
+        (exact, exact)
     };
-    let same_request = body["recoveryRequestId"] == id;
-    (bound || same_request)
+    (claims_scope || same_request)
         && (!same_request
-            || !bound
+            || !admissible
             || own
                 .get("keyPackageRef")
                 .is_some_and(|reference| !json_bytes(reference).is_ok_and(|r| r == recipient_ref)))
@@ -1134,9 +1309,11 @@ pub fn own_recovery_welcome_conflicts(
 /// device's verified current coordinate) and:
 /// - For `add` / `replace`: `authorization`, `request`, and `reservation` all bound to exact
 ///   `coordinate`.
-/// - For `joinAdd`: `authorization`, `request`, and `reservation` bound to `(cid, generation)`
-///   matching `coordinate.generation` (immune to sibling `stateVersion`/`epoch` steps in the same
-///   generation), AND `reservation.keyPackageRef` matching the signed `authorization.keyPackageRef`.
+/// - For `joinAdd`: `authorization` bound to `coordinate.generation`, `request` and `reservation`
+///   admissible at `coordinate` via [`recovery_coordinate_admissible`] (same `cid`, `generation`,
+///   `groupId`, `lifecycle`, and `bound.{stateVersion,epoch} <= coordinate.{stateVersion,epoch}`),
+///   AND `reservation.keyPackageRef` matching the signed `authorization.keyPackageRef`.
+///
 /// Returns the reservation's KeyPackage bytes and reference, which [`require_recovery_key_package`]
 /// binds to the requester device.
 pub fn authorized_recovery_reservation(
@@ -1188,6 +1365,16 @@ pub fn authorized_recovery_reservation(
                     "joinAdd request boundCoordinate generation mismatch",
                 ));
             }
+            if !wire_recovery_coordinate_admissible(
+                RecoveryKind::JoinAdd,
+                &req_bound_coord,
+                &current,
+                Some(cid),
+            ) {
+                return Err(refused(
+                    "joinAdd request boundCoordinate not admissible at current coordinate",
+                ));
+            }
             if let Some(req_bound_gen) = request.get("boundGeneration").and_then(Value::as_i64) {
                 if req_bound_gen != current_gen {
                     return Err(refused("joinAdd request boundGeneration mismatch"));
@@ -1198,6 +1385,16 @@ pub fn authorized_recovery_reservation(
             if res_bound_coord["generation"].as_i64() != Some(current_gen) {
                 return Err(refused(
                     "joinAdd reservation boundCoordinate generation mismatch",
+                ));
+            }
+            if !wire_recovery_coordinate_admissible(
+                RecoveryKind::JoinAdd,
+                &res_bound_coord,
+                &current,
+                Some(cid),
+            ) {
+                return Err(refused(
+                    "joinAdd reservation boundCoordinate not admissible at current coordinate",
                 ));
             }
             let expected_kp_ref = json_bytes(&authorization["keyPackageRef"])?;

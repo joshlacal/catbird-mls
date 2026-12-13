@@ -460,6 +460,45 @@ fn own_recovery_welcome_binding_follows_recovery_kind() {
         &moved_epoch,
         &[6u8; 32]
     ));
+
+    // (d) joinAdd rejects epoch/stateVersion regression, groupId swap, lifecycle mismatch, and malformed coordinates.
+    let regressed_epoch = sample_coordinate(cid, 3, 12, 3);
+    assert!(own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &body,
+        &regressed_epoch,
+        &kp_ref
+    ));
+    let regressed_sv = sample_coordinate(cid, 3, 9, 6);
+    assert!(own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &body,
+        &regressed_sv,
+        &kp_ref
+    ));
+    let mut swapped_group = moved_epoch.clone();
+    swapped_group["groupId"] = json!({ "$bytes": STANDARD.encode([0xFFu8; 16]) });
+    assert!(own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &body,
+        &swapped_group,
+        &kp_ref
+    ));
+    let mut retired_lc = moved_epoch.clone();
+    retired_lc["lifecycle"] = json!("superseded");
+    assert!(own_recovery_welcome_conflicts(
+        &own("joinAdd"),
+        &body,
+        &retired_lc,
+        &kp_ref
+    ));
+    let malformed = json!({ "conversationId": cid, "generation": 3, "groupId": "not-bytes" });
+    let mut own_malformed = own("add");
+    own_malformed["boundCoordinate"] = malformed.clone();
+    assert!(
+        own_recovery_welcome_conflicts(&own_malformed, &body, &malformed, &kp_ref),
+        "malformed boundCoordinate must fail closed rather than falling back to raw JSON equality"
+    );
 }
 
 #[test]

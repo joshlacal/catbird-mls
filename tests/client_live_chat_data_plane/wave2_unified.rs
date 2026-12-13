@@ -892,6 +892,19 @@ fn unified_revoke_device_retire_current_device_and_fail_closed_delete_account_da
         Some("revoked"),
         "retire_current_device must revoke its own mls-ds device row"
     );
+    assert!(
+        ds.inner.lock().unwrap().pds_records.contains_key(&(
+            BOB_DID.to_string(),
+            "blue.catbird.chat.deviceRevocation".to_string(),
+            bob_d2_dev.clone(),
+        )),
+        "retire_current_device must publish PDS blue.catbird.chat.deviceRevocation even when >=2 active devices exist (preventing revoked_on_ds_without_pds_revocation)"
+    );
+    // Before peers sync and remove bob_d2's MLS leaf, Labyrinth flush on alice_d1 must NOT hit
+    // `revoked_on_ds_without_pds_revocation` because bob_d2's PDS deviceRevocation record is live.
+    alice_d1
+        .flush_labyrinth_queue()
+        .expect("alice_d1 Labyrinth flush succeeds after multi-device retire_current_device");
     alice_d1.sync().expect("alice_d1 syncs after bob_d2 retire");
     bob_d1
         .sync()
