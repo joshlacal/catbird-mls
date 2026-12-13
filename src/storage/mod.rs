@@ -14,6 +14,8 @@ pub mod orchestrator_backend;
 pub mod queries;
 pub mod schema;
 pub mod space_uri_rewrite;
+#[cfg(all(feature = "sim", unix, not(target_arch = "wasm32")))]
+pub mod torn_write_vfs;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use driver_native::{

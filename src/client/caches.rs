@@ -1,0 +1,311 @@
+//! Production in-memory caches owned by [`super::CatbirdMlsClient`].
+//!
+//! Parameterized directly on [`crate::sync_primitives`] so Shuttle concurrency
+//! torture (`tests/shuttle_sync_and_circles_cas.rs`) exercises these exact
+//! production structs with zero shadow copies.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::sync_primitives::{AtomicU64, Ordering, StdMutex as Mutex};
+
+/// Error returned when a cache's internal synchronization primitive was poisoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLockPoisoned;
+
+impl fmt::Display for CacheLockPoisoned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cache lock poisoned")
+    }
+}
+
+impl std::error::Error for CacheLockPoisoned {}
+
+/// Default TTL (`5 min`) for positive `I15` PDS Spaces capability probes.
+pub const SPACES_PROBE_POSITIVE_TTL_MS: i64 = 5 * 60 * 1000;
+
+/// Per-handle cache for positive `I15` PDS Spaces capability probes.
+///
+/// Only positive ("PDS supports Spaces") responses are cached; negative answers
+/// and transport errors are never cached so a PDS that gains Spaces is observed
+/// immediately.
+pub struct SpacesProbeCache {
+    slot: Mutex<Option<(String, i64)>>,
+    clear_gen: AtomicU64,
+}
+
+impl Default for SpacesProbeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpacesProbeCache {
+    pub fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            clear_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Return a cached positive Spaces probe for `endpoint` if still within `ttl_ms`,
+    /// otherwise invoke `probe(endpoint)` strictly outside the cache lock.
+    pub fn get_or_probe<F, E>(
+        &self,
+        endpoint: &str,
+        ttl_ms: i64,
+        now_ms: impl Fn() -> i64,
+        probe: F,
+    ) -> Result<bool, E>
+    where
+        F: FnOnce(&str) -> Result<bool, E>,
+    {
+        let now_before = now_ms();
+        let gen_before = {
+            let guard = self.slot.lock();
+            if let Ok(guard) = guard {
+                if let Some((cached_endpoint, probed_at_ms)) = guard.as_ref() {
+                    if cached_endpoint == endpoint
+                        && now_before
+                            .checked_sub(*probed_at_ms)
+                            .is_some_and(|age| (0..ttl_ms).contains(&age))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            self.clear_gen.load(Ordering::Acquire)
+        };
+        let supported = probe(endpoint)?;
+        if let Ok(mut guard) = self.slot.lock() {
+            if self.clear_gen.load(Ordering::Acquire) == gen_before {
+                let probed_at_after = now_ms();
+                *guard = supported.then(|| (endpoint.to_owned(), probed_at_after));
+            }
+        }
+        Ok(supported)
+    }
+
+    /// Forget the cached PDS Spaces probe so the next eligibility check asks the PDS again.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            self.clear_gen.fetch_add(1, Ordering::AcqRel);
+            *guard = None;
+        }
+    }
+
+    /// Inspect current cached endpoint (test/diagnostics helper).
+    pub fn peek_cached_endpoint(&self) -> Option<String> {
+        self.slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(ep, _)| ep.clone()))
+    }
+}
+
+/// An enabled native archive session parked between operations (`B1`).
+pub struct ParkedNativeSession<S, G> {
+    pub session: S,
+    pub gateway: G,
+    pub did: String,
+    pub device_id: String,
+}
+
+/// Shared monotonic timestamp mark tracking when the handle last reconciled
+/// archive epochs with the mailbox (`B2`).
+pub type SharedEpochSyncMark = Arc<Mutex<Option<Instant>>>;
+
+struct NativeSessionInner<S, G> {
+    parked: Option<ParkedNativeSession<S, G>>,
+    epoch_sync_mark: SharedEpochSyncMark,
+}
+
+/// Per-handle cache of the active native Labyrinth session plus its epoch-sync mark.
+///
+/// The parked slot, eviction generation, and active `SharedEpochSyncMark` `Arc` are
+/// synchronized together under one mutex so `take_for_checkout` always pairs its
+/// `checkout_gen` with the exact `SharedEpochSyncMark` of that generation, and `evict`
+/// atomically bumps `evict_gen`, clears the old mark, and swaps in a fresh detached
+/// `Arc`. Any in-flight pre-eviction session that finishes `sync_epochs_healing_squats`
+/// after `evict()` writes only to its detached pre-eviction `Arc` and can never mark
+/// the post-eviction generation fresh.
+pub struct NativeSessionCache<S, G> {
+    inner: Mutex<NativeSessionInner<S, G>>,
+    evict_gen: AtomicU64,
+}
+
+impl<S, G> Default for NativeSessionCache<S, G> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S, G> NativeSessionCache<S, G> {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(NativeSessionInner {
+                parked: None,
+                epoch_sync_mark: Arc::new(Mutex::new(None)),
+            }),
+            evict_gen: AtomicU64::new(0),
+        }
+    }
+
+    pub fn epoch_sync_mark(&self) -> SharedEpochSyncMark {
+        self.inner
+            .lock()
+            .map(|g| Arc::clone(&g.epoch_sync_mark))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner().epoch_sync_mark))
+    }
+
+    /// Check out any currently parked session atomically alongside the current eviction
+    /// generation and that generation's `SharedEpochSyncMark`.
+    pub fn take_for_checkout(
+        &self,
+    ) -> Result<(Option<ParkedNativeSession<S, G>>, u64, SharedEpochSyncMark), CacheLockPoisoned>
+    {
+        let mut inner = self.inner.lock().map_err(|_| CacheLockPoisoned)?;
+        let gen_at_checkout = self.evict_gen.load(Ordering::Acquire);
+        let mark = Arc::clone(&inner.epoch_sync_mark);
+        Ok((inner.parked.take(), gen_at_checkout, mark))
+    }
+
+    /// Park a session for reuse after a successful operation.
+    ///
+    /// Rejects parking if the operation failed, the client handle was closed
+    /// (`prepare_for_background`), or an eviction (`evict` / `I7` DB hook)
+    /// advanced `evict_gen` after `checkout_gen`.
+    /// Returns `true` if parked, `false` if discarded.
+    pub fn park(
+        &self,
+        entry: ParkedNativeSession<S, G>,
+        checkout_gen: u64,
+        succeeded: bool,
+        handle_closed: bool,
+    ) -> bool {
+        if !succeeded || handle_closed {
+            return false;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            if self.evict_gen.load(Ordering::Acquire) != checkout_gen {
+                return false;
+            }
+            inner.parked = Some(entry);
+            return true;
+        }
+        false
+    }
+
+    /// Explicit eviction (account data deleted, backup restarted, or restored).
+    ///
+    /// Atomically bumps `evict_gen`, drops any parked session, and clears+detaches
+    /// the current `epoch_sync_mark` `Arc` so concurrent pre-eviction sessions
+    /// cannot write a stale freshness timestamp into the post-eviction generation.
+    pub fn evict(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            self.evict_gen.fetch_add(1, Ordering::AcqRel);
+            inner.parked = None;
+            if let Ok(mut old_val) = inner.epoch_sync_mark.lock() {
+                *old_val = None;
+            }
+            inner.epoch_sync_mark = Arc::new(Mutex::new(None));
+        }
+    }
+
+    /// Eviction triggered by `MlsAccountDb` cache-eviction hooks (`I7` external
+    /// commit or `I9` `prepare_for_background`).
+    pub fn evict_from_db_hook(&self) {
+        self.evict();
+    }
+
+    pub fn has_parked_session(&self) -> bool {
+        self.inner.lock().ok().is_some_and(|g| g.parked.is_some())
+    }
+
+    pub fn has_epoch_sync_mark(&self) -> bool {
+        self.epoch_sync_mark()
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some())
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn spaces_probe_cache_discards_stale_in_flight_result_after_clear() {
+        let cache = SpacesProbeCache::new();
+        let now = Cell::new(1_000i64);
+        let result = cache
+            .get_or_probe(
+                "https://pds.example",
+                SPACES_PROBE_POSITIVE_TTL_MS,
+                || now.get(),
+                |_| -> Result<bool, ()> {
+                    // Concurrent `clear()` lands while the PDS probe is in flight.
+                    cache.clear();
+                    now.set(1_050);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert!(result);
+        assert!(
+            cache.peek_cached_endpoint().is_none(),
+            "stale pre-clear positive probe must not populate cache after clear()"
+        );
+    }
+
+    #[test]
+    fn native_session_cache_rejects_stale_park_after_evict_and_clears_sync_mark() {
+        let cache = NativeSessionCache::<u64, ()>::new();
+        let (_, g0, _) = cache.take_for_checkout().unwrap();
+        assert!(cache.park(
+            ParkedNativeSession {
+                session: 1,
+                gateway: (),
+                did: "did:plc:alice".to_owned(),
+                device_id: "dev-1".to_owned(),
+            },
+            g0,
+            true,
+            false,
+        ));
+        *cache.epoch_sync_mark().lock().unwrap() = Some(Instant::now());
+
+        let (entry, g1, in_flight_mark) = cache.take_for_checkout().unwrap();
+        let entry = entry.expect("parked session");
+
+        // DB eviction hook (`I7` / `prepare_for_background`) fires while session is checked out.
+        cache.evict_from_db_hook();
+        assert!(!cache.has_epoch_sync_mark());
+
+        // Even if the in-flight pre-eviction session writes its detached mark after `evict()`,
+        // the post-eviction generation's `epoch_sync_mark` MUST remain cleared.
+        *in_flight_mark.lock().unwrap() = Some(Instant::now());
+        assert!(!cache.has_epoch_sync_mark());
+
+        // Returning the pre-eviction session must be rejected even if handle is still open.
+        assert!(!cache.park(entry, g1, true, false));
+        assert!(!cache.has_parked_session());
+
+        // Returning any session when handle is closed must also be rejected.
+        let (_, g2, _) = cache.take_for_checkout().unwrap();
+        assert!(!cache.park(
+            ParkedNativeSession {
+                session: 2,
+                gateway: (),
+                did: "did:plc:alice".to_owned(),
+                device_id: "dev-1".to_owned(),
+            },
+            g2,
+            true,
+            true,
+        ));
+        assert!(!cache.has_parked_session());
+    }
+}

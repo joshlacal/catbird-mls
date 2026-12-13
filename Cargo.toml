@@ -41,6 +41,14 @@ name = "push_processor_memory_and_gap"
 required-features = ["sim"]
 
 [[test]]
+name = "torn_write_sqlcipher_durability"
+required-features = ["sim"]
+
+[[test]]
+name = "shuttle_sync_and_circles_cas"
+required-features = ["shuttle"]
+
+[[test]]
 name = "adversarial_m1_tests"
 required-features = ["legacy-orchestrator"]
 
@@ -400,6 +408,8 @@ test-utils = ["openmls/test-utils", "openmls_rust_crypto/test-utils", "openmls_m
 labyrinth = ["dep:labyrinth"]
 # Deterministic simulation testing (DST) fault-injection (`buggify!`) and `SimClock` KP lifetime hooks.
 sim = ["openmls/unchecked-conversions", "labyrinth?/sim"]
+# Deterministic concurrency schedule exploration via Shuttle (`Verification v2 §6.2`, `ctl #258`).
+shuttle = ["dep:shuttle"]
 plant_p1 = ["sim"]
 plant_p2 = ["sim"]
 plant_p3 = ["sim"]
@@ -423,6 +433,7 @@ plant_oversized_inline_push = ["sim"]
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 petrel = { path = "../Petrel/rust/petrel", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+shuttle = { version = "0.8.1", optional = true }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

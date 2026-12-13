@@ -13,8 +13,11 @@
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync_primitives::{
+    current_thread_id, AtomicBool, AtomicU64, Ordering, StdMutex as Mutex, ThreadId, TryLockError,
+};
 use std::time::Duration;
 
 use hkdf::Hkdf;
@@ -693,6 +696,7 @@ pub struct MlsAccountDb {
     conn_open: AtomicBool,
     conn_in_tx: AtomicBool,
     write_tx_active: AtomicBool,
+    tx_owner_thread: Mutex<Option<ThreadId>>,
     /// Committed write transactions that changed at least one row, i.e. each one a WAL
     /// durability barrier (`synchronous = FULL` + `fullfsync`, `I8`). Diagnostics and tests only.
     durable_commits: AtomicU64,
@@ -722,6 +726,7 @@ impl MlsAccountDb {
             conn_open: AtomicBool::new(true),
             conn_in_tx: AtomicBool::new(false),
             write_tx_active: AtomicBool::new(false),
+            tx_owner_thread: Mutex::new(None),
             durable_commits: AtomicU64::new(0),
             state: Mutex::new(AccountDbConnState {
                 conn: Some(conn),
@@ -762,6 +767,7 @@ impl MlsAccountDb {
             conn_open: AtomicBool::new(true),
             conn_in_tx: AtomicBool::new(false),
             write_tx_active: AtomicBool::new(false),
+            tx_owner_thread: Mutex::new(None),
             durable_commits: AtomicU64::new(0),
             state: Mutex::new(AccountDbConnState {
                 conn: Some(conn),
@@ -859,8 +865,8 @@ impl MlsAccountDb {
                 .conn
                 .as_ref()
                 .is_some_and(|conn| !conn.is_autocommit()),
-            Err(std::sync::TryLockError::WouldBlock) => self.conn_in_tx.load(Ordering::SeqCst),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned
+            Err(TryLockError::WouldBlock) => self.conn_in_tx.load(Ordering::SeqCst),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned
                 .into_inner()
                 .conn
                 .as_ref()
@@ -874,12 +880,35 @@ impl MlsAccountDb {
         self.is_open() && self.write_tx_active.load(Ordering::SeqCst) && self.is_in_transaction()
     }
 
+    /// Returns `true` when the calling thread currently owns an open SQLite transaction
+    /// on this database (`I6`/`O1` thread-scoped check free of cross-thread false positives).
+    pub fn is_current_thread_in_transaction(&self) -> bool {
+        let me = current_thread_id();
+        self.tx_owner_thread
+            .lock()
+            .map(|g| *g == Some(me))
+            .unwrap_or(false)
+    }
+
     /// Build a cloneable [`crate::sim_hooks::TxAutocommitProbe`] bound to this database handle
     /// so `PlatformTransport::execute_http` implementations can assert `I6` (`!probe.is_in_transaction()`).
     pub fn autocommit_probe(self: &Arc<Self>) -> crate::sim_hooks::TxAutocommitProbe {
         let weak = Arc::downgrade(self);
         crate::sim_hooks::TxAutocommitProbe::new(Arc::new(move || {
             weak.upgrade().is_some_and(|db| db.is_in_transaction())
+        }))
+    }
+
+    /// Build a thread-scoped [`crate::sim_hooks::TxAutocommitProbe`] checking whether the
+    /// calling thread itself holds an open SQLite transaction on this database (`I6`/`O1`),
+    /// safe under multi-threaded concurrent Shuttle schedules without TOCTOU races.
+    pub fn current_thread_autocommit_probe(
+        self: &Arc<Self>,
+    ) -> crate::sim_hooks::TxAutocommitProbe {
+        let weak = Arc::downgrade(self);
+        crate::sim_hooks::TxAutocommitProbe::new(Arc::new(move || {
+            weak.upgrade()
+                .is_some_and(|db| db.is_current_thread_in_transaction())
         }))
     }
 
@@ -912,9 +941,13 @@ impl MlsAccountDb {
             .map_err(|e| map_rusqlite_err("read_tx BEGIN DEFERRED", &e))?;
         self.conn_in_tx
             .store(!conn.is_autocommit(), Ordering::SeqCst);
+        if let Ok(mut owner) = self.tx_owner_thread.lock() {
+            *owner = Some(current_thread_id());
+        }
         struct EndRead<'a> {
             conn: &'a Connection,
             conn_in_tx: &'a AtomicBool,
+            tx_owner_thread: &'a Mutex<Option<ThreadId>>,
         }
         impl Drop for EndRead<'_> {
             fn drop(&mut self) {
@@ -923,11 +956,15 @@ impl MlsAccountDb {
                 }
                 self.conn_in_tx
                     .store(!self.conn.is_autocommit(), Ordering::SeqCst);
+                if let Ok(mut owner) = self.tx_owner_thread.lock() {
+                    *owner = None;
+                }
             }
         }
         let end_guard = EndRead {
             conn,
             conn_in_tx: &self.conn_in_tx,
+            tx_owner_thread: &self.tx_owner_thread,
         };
         let rx = SqlReadTx {
             conn,
@@ -940,6 +977,9 @@ impl MlsAccountDb {
             .map_err(|e| map_rusqlite_err("read_tx COMMIT", &e))?;
         self.conn_in_tx
             .store(!conn.is_autocommit(), Ordering::SeqCst);
+        if let Ok(mut owner) = self.tx_owner_thread.lock() {
+            *owner = None;
+        }
         std::mem::forget(end_guard);
         Ok(out)
     }
@@ -971,6 +1011,9 @@ impl MlsAccountDb {
             self.conn_in_tx
                 .store(!conn.is_autocommit(), Ordering::SeqCst);
             self.write_tx_active.store(true, Ordering::SeqCst);
+            if let Ok(mut owner) = self.tx_owner_thread.lock() {
+                *owner = Some(current_thread_id());
+            }
             match conn
                 .prepare_cached("PRAGMA data_version;")
                 .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
@@ -981,6 +1024,9 @@ impl MlsAccountDb {
                     self.conn_in_tx
                         .store(!conn.is_autocommit(), Ordering::SeqCst);
                     self.write_tx_active.store(false, Ordering::SeqCst);
+                    if let Ok(mut owner) = self.tx_owner_thread.lock() {
+                        *owner = None;
+                    }
                     return Err(map_rusqlite_err("write_tx PRAGMA data_version", &e));
                 }
             }
@@ -1001,6 +1047,7 @@ impl MlsAccountDb {
                 conn: &'a Connection,
                 conn_in_tx: &'a AtomicBool,
                 write_tx_active: &'a AtomicBool,
+                tx_owner_thread: &'a Mutex<Option<ThreadId>>,
                 disarmed: bool,
             }
             impl Drop for UnwindWrite<'_> {
@@ -1012,6 +1059,9 @@ impl MlsAccountDb {
                         self.conn_in_tx
                             .store(!self.conn.is_autocommit(), Ordering::SeqCst);
                         self.write_tx_active.store(false, Ordering::SeqCst);
+                        if let Ok(mut owner) = self.tx_owner_thread.lock() {
+                            *owner = None;
+                        }
                     }
                 }
             }
@@ -1019,6 +1069,7 @@ impl MlsAccountDb {
                 conn,
                 conn_in_tx: &self.conn_in_tx,
                 write_tx_active: &self.write_tx_active,
+                tx_owner_thread: &self.tx_owner_thread,
                 disarmed: false,
             };
             let tx = SqlTx {
@@ -1045,6 +1096,9 @@ impl MlsAccountDb {
                         self.conn_in_tx
                             .store(!conn.is_autocommit(), Ordering::SeqCst);
                         self.write_tx_active.store(false, Ordering::SeqCst);
+                        if let Ok(mut owner) = self.tx_owner_thread.lock() {
+                            *owner = None;
+                        }
                         guard.last_reconciled_data_version = 0;
                         self.fire_eviction_hooks();
                         return Err(map_rusqlite_err("write_tx COMMIT", &e));
@@ -1052,6 +1106,9 @@ impl MlsAccountDb {
                     self.conn_in_tx
                         .store(!conn.is_autocommit(), Ordering::SeqCst);
                     self.write_tx_active.store(false, Ordering::SeqCst);
+                    if let Ok(mut owner) = self.tx_owner_thread.lock() {
+                        *owner = None;
+                    }
                     if conn.total_changes() != changes_before {
                         self.durable_commits.fetch_add(1, Ordering::SeqCst);
                     }
@@ -1071,6 +1128,9 @@ impl MlsAccountDb {
                     self.conn_in_tx.store(false, Ordering::SeqCst);
                 }
                 self.write_tx_active.store(false, Ordering::SeqCst);
+                if let Ok(mut owner) = self.tx_owner_thread.lock() {
+                    *owner = None;
+                }
                 guard.last_reconciled_data_version = 0;
                 self.fire_eviction_hooks();
                 Err(err)
@@ -1216,6 +1276,20 @@ impl MlsAccountDb {
                 .map_err(|e| map_rusqlite_err("hold_read_snapshot_for_test", &e))?;
             f();
             Ok(())
+        })
+    }
+
+    /// Simulation-only helper to switch `PRAGMA synchronous` outside any active transaction
+    /// (used by `torn_write_sqlcipher_durability` to compare `FULL` vs. `NORMAL` for `ctl #57`).
+    #[cfg(feature = "sim")]
+    pub fn set_synchronous_for_test(&self, mode: &str) -> Result<(), MLSError> {
+        assert!(
+            matches!(mode, "OFF" | "NORMAL" | "FULL" | "EXTRA"),
+            "invalid SQLite synchronous mode: {mode}"
+        );
+        self.with_raw_conn(|conn| {
+            conn.execute_batch(&format!("PRAGMA synchronous = {mode};"))
+                .map_err(|e| map_rusqlite_err("set_synchronous_for_test", &e))
         })
     }
 }

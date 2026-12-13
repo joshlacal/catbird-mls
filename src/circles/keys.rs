@@ -7,9 +7,9 @@
 //! member learns neither the roster nor its size beyond the bucket. Members
 //! find their entry by trial decryption.
 
-use ::labyrinth::encoding::random;
-use ::labyrinth::hpke::hawk::{hawk_decrypt, hawk_enc_keygen, hawk_encrypt};
-use ::labyrinth::mailbox::{EpochPublic, MailboxKeys};
+use labyrinth::encoding::random;
+use labyrinth::hpke::hawk::{hawk_decrypt, hawk_enc_keygen, hawk_encrypt};
+use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use zeroize::Zeroizing;
 
 use super::error::CircleError;
@@ -119,8 +119,43 @@ pub fn circle_key_generate() -> [u8; 32] {
     key
 }
 
+/// Pure AAD framing kernel for [`circle_key_aad`] over the formatted decimal
+/// `key_version` and lowercase-hex 32-byte epoch heads.
+pub(crate) fn circle_key_aad_from_encoded(
+    circle_id: &str,
+    key_version_dec: &str,
+    recipient_hex: &[u8],
+    sender_hex: &[u8],
+    space_uri: &str,
+) -> Vec<u8> {
+    const STATIC_PREFIX_LEN: usize = 32 + 13 + 17 + 14 + 7;
+    let mut out = Vec::with_capacity(
+        STATIC_PREFIX_LEN
+            + circle_id.len()
+            + key_version_dec.len()
+            + recipient_hex.len()
+            + sender_hex.len()
+            + space_uri.len(),
+    );
+    out.extend_from_slice(b"catbird.circle.key.v1:circle_id=");
+    out.extend_from_slice(circle_id.as_bytes());
+    out.extend_from_slice(b";key_version=");
+    out.extend_from_slice(key_version_dec.as_bytes());
+    out.extend_from_slice(b";recipient_epoch=");
+    out.extend_from_slice(recipient_hex);
+    out.extend_from_slice(b";sender_epoch=");
+    out.extend_from_slice(sender_hex);
+    out.extend_from_slice(b";space=");
+    out.extend_from_slice(space_uri.as_bytes());
+    out
+}
+
 /// The Hawk AAD binding one wrap to its Circle, key version, recipient epoch,
 /// sender epoch, and Space (spec §4.2).
+///
+/// Injectivity relies on ATProto rkey syntax guaranteeing `circle_id` contains no `';'`
+/// delimiter (so `;key_version=<decimal>;recipient_epoch=<64-hex>;sender_epoch=<64-hex>;space=`
+/// uniquely parses all 5 fields even if the trailing `space_uri` contains `';'` or `'='`).
 pub fn circle_key_aad(
     circle_id: &str,
     key_version: u64,
@@ -128,29 +163,48 @@ pub fn circle_key_aad(
     sender_head: &[u8; 32],
     space_uri: &str,
 ) -> Vec<u8> {
-    format!(
-        "catbird.circle.key.v1:circle_id={circle_id};key_version={key_version};recipient_epoch={};sender_epoch={};space={space_uri}",
-        hex::encode(recipient_head),
-        hex::encode(sender_head),
-    )
-    .into_bytes()
+    let mut r_hex = [0u8; 64];
+    let mut s_hex = [0u8; 64];
+    let _ = hex::encode_to_slice(recipient_head, &mut r_hex);
+    let _ = hex::encode_to_slice(sender_head, &mut s_hex);
+    let ver = key_version.to_string();
+    circle_key_aad_from_encoded(circle_id, &ver, &r_hex, &s_hex, space_uri)
 }
 
 fn crypto(e: ::labyrinth::Error) -> CircleError {
     CircleError::Crypto(e.to_string())
 }
 
+/// Largest positive multiple of `bound` (`bound >= 1`) representable in `u64`.
+///
+/// Because `0..zone` contains `zone = q * bound` equiprobable draws (`q >= 1`), every residue
+/// in `0..bound` appears with identical multiplicity `q = zone / bound` (zero modulo bias).
+#[inline]
+pub(crate) const fn rejection_sampling_zone(bound: u64) -> u64 {
+    debug_assert!(bound >= 1);
+    u64::MAX - (u64::MAX % bound)
+}
+
+/// Single draw step of unbiased rejection sampling in `0..bound` (`bound >= 1`).
+#[inline]
+pub(crate) const fn rejection_sample_step(bound: u64, draw: u64) -> Option<usize> {
+    let zone = rejection_sampling_zone(bound);
+    if draw < zone {
+        Some((draw % bound) as usize)
+    } else {
+        None
+    }
+}
+
 /// Uniform index in `0..bound` (`bound >= 1`) by rejection sampling.
 fn random_index(bound: usize) -> Result<usize, CircleError> {
     let bound = bound as u64;
-    // Largest multiple of `bound` that fits; values at or above it are rejected.
-    let zone = u64::MAX - (u64::MAX % bound);
     loop {
         let mut b = [0u8; 8];
         random(&mut b).map_err(crypto)?;
         let v = u64::from_le_bytes(b);
-        if v < zone {
-            return Ok((v % bound) as usize);
+        if let Some(idx) = rejection_sample_step(bound, v) {
+            return Ok(idx);
         }
     }
 }
@@ -353,10 +407,10 @@ pub fn open_circle_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::labyrinth::hpke::hawk::{hawk_decrypt, hawk_encrypt};
-    use ::labyrinth::mailbox::{EpochPublic, MailboxKeys};
-    use ::labyrinth::sign::TransportSigner;
     use ed25519_dalek::Signer as _;
+    use labyrinth::hpke::hawk::{hawk_decrypt, hawk_encrypt};
+    use labyrinth::mailbox::{EpochPublic, MailboxKeys};
+    use labyrinth::sign::TransportSigner;
 
     const SPACE: &str = "at://did:plc:owner/blue.catbird.circle.encrypted/3kcircle";
     const CIRCLE_ID: &str = "3kcircleid22a";

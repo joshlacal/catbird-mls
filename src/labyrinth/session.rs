@@ -1894,7 +1894,7 @@ const EPOCH_SYNC_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// When one client handle last caught its device's epochs up with the mailbox. Shared by the
 /// sessions that handle opens; `None` in [`SessionDeps`] disables the TTL (always sync).
-pub type EpochSyncMark = Arc<std::sync::Mutex<Option<std::time::Instant>>>;
+pub type EpochSyncMark = Arc<crate::sync_primitives::StdMutex<Option<std::time::Instant>>>;
 
 fn epoch_sync_is_fresh(mark: &Option<EpochSyncMark>) -> bool {
     mark.as_ref().is_some_and(|mark| {

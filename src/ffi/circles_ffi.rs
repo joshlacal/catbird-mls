@@ -754,4 +754,27 @@ mod tests {
             }
         ));
     }
+
+    /// Exercise UniFFI `RustBuffer` raw allocation, pointer provenance, lift/lower, and
+    /// deallocation across empty, small, and multi-field Circle DTO values under Miri.
+    #[test]
+    fn uniffi_rust_buffer_roundtrip_provenance_and_drop() {
+        use uniffi::RustBuffer;
+
+        for payload in [
+            Vec::new(),
+            vec![0u8],
+            b"at:space/did:plc:alice/blue.catbird.circle.encrypted/c1".to_vec(),
+            vec![0xA5u8; 257],
+        ] {
+            let expected_len = payload.len();
+            let buf = RustBuffer::from_vec(payload.clone());
+            assert_eq!(buf.len(), expected_len);
+            let lifted = buf.destroy_into_vec();
+            assert_eq!(lifted, payload);
+        }
+
+        let buf_drop = RustBuffer::from_vec(vec![0x42u8; 64]);
+        RustBuffer::destroy(buf_drop);
+    }
 }
