@@ -1585,8 +1585,11 @@ mod native_archive_space_auth {
                     .add_inventory_entry(&row.did, &row.repo_rev, &row.space_rev, &row.data)
                     .map_err(|error| format!("native_space_inventory_hash: {error}"))?;
             }
-            if inventory_hash.commitment() != expected_data {
-                return Err("native_space_inventory_commitment_mismatch".into());
+            {
+                use subtle::ConstantTimeEq as _;
+                if !bool::from(inventory_hash.commitment().ct_eq(&expected_data)) {
+                    return Err("native_space_inventory_commitment_mismatch".into());
+                }
             }
 
             let mut verified = VerifiedArchiveInventory::default();
@@ -1656,8 +1659,11 @@ mod native_archive_space_auth {
                     .as_ref()
                     .ok_or("native_space_missing_request_secret")?,
             )?;
-            if repo.rev != row.repo_rev || repo.data != expected_data {
-                return Err("native_space_inventory_star_head_mismatch".into());
+            {
+                use subtle::ConstantTimeEq as _;
+                if repo.rev != row.repo_rev || !bool::from(repo.data.ct_eq(&expected_data)) {
+                    return Err("native_space_inventory_star_head_mismatch".into());
+                }
             }
 
             let mut ops_params = params;
@@ -1680,8 +1686,14 @@ mod native_archive_space_auth {
                 &ops_params,
                 Some(&repo),
             )?;
-            if head.rev != row.repo_rev || head.data.as_slice() != expected_data.as_slice() {
-                return Err("native_space_inventory_oplog_head_mismatch".into());
+            {
+                use subtle::ConstantTimeEq as _;
+                if head.rev != row.repo_rev
+                    || head.data.len() != expected_data.len()
+                    || !bool::from(head.data.as_slice().ct_eq(expected_data.as_slice()))
+                {
+                    return Err("native_space_inventory_oplog_head_mismatch".into());
+                }
             }
             let mut records = Vec::with_capacity(repo.records.len());
             let mut coordinates = BTreeSet::new();

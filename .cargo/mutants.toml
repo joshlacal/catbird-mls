@@ -1,0 +1,23 @@
+# Scoped mutation testing configuration for catbird-mls security-critical wire & circles modules.
+examine_globs = [
+    "src/circles/keys.rs",
+    "src/client/chat_wire.rs",
+]
+
+# Scope to all functions in src/circles/keys.rs plus the security-critical wire/recovery/commit/welcome/receipt/I4 validators in src/client/chat_wire.rs.
+examine_re = [
+    "^src/circles/keys\\.rs:",
+    "^src/client/chat_wire\\.rs:.*(?:in |replace )(?:RecoveryKind::parse|recovery_coordinate_admissible|wire_recovery_coordinate_admissible|canonicalize_wire_coordinate|own_leaf_recovery_record|own_leaf_recovery_open|own_recovery_welcome_conflicts|authorized_recovery_reservation|require_recovery_key_package|leaf_recovery_authorization|leaf_recovery_request_authorization|recovery_request_entitled|fulfillment_welcome_next|require_coordinate_names_group|verify_coordinate_step|verify_state_version_step|steps_from_local|reset_successor|signed_entry_kind|verify_signed_mutation_body_and_digest|verify_signed_mutation_body|verify_own_commit_body_and_digest|verify_own_commit_body|authorized_leaf_key|authorized_device_key|verify_leaf_pds_map_i4|verify_staged_commit_pds_map_i4|verify_leaf_slice_i4|verify_staged_commit_slice_i4|parse_scoped_credential_did_device|require_active_admin|attested_roster|attested_history_backup|attested_active_invite_links|recovery_attestation_value|invitation_provenance|roster_from_participants|roster_active|roster_has_pending_invitation|verify_control_sequencer_receipt|verify_pruned_application_receipt|parse_and_verify_i13_sequencer_receipt|account_deleted_entry_key_id|verify_account_deleted_entry_signature)(?: |$)",
+]
+
+# Compile and run only lib + targeted killer test binary (skip compiling 80+ legacy test binaries).
+additional_cargo_args = [
+    "--lib",
+    "--test", "mutants_wire_and_circles_killers",
+]
+additional_cargo_test_args = ["--", "chat_wire"]
+
+# Provably equivalent / non-functional mutants documented with 1-line justifications:
+exclude_re = [
+    # Default::default() on OpenedCircleKey is never reached when open_circle_key returns Ok(None), only listed here if any equivalent mutant arises during triage.
+]

@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: rustdoc-pages-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: rustdoc-pages-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-site:
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/catbird-atproto
-          ref: bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f
+          ref: 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
           path: catbird-atproto
           persist-credentials: false
       # Sibling repos, referenced by relative path dependencies: Petrel Rust
@@ -42,20 +42,20 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
+          ref: 5e67a9da6379853b96a81febe3348ad337c07e5b
           path: Petrel
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: d0de61f1abf1b15defb09b9d6312c978ba345a7f
+          ref: 07d7d7d66693b50a3b671b7a2519759096330f8e
           path: PetrelCatbird
           persist-credentials: false
       # Sibling repo, referenced by a relative path dependency.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: fb3a0e9567f37ae6b6362d743fa4ccba560b2abd
+          ref: cc6e9ffa0c2d26b46068e9669cda3fa86a610a4d
           path: labyrinth
           persist-credentials: false
       - name: Install Rust toolchain

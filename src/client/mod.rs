@@ -1120,35 +1120,52 @@ pub(crate) mod native_client {
             #[cfg(feature = "labyrinth")]
             let space_auth_cache = Arc::new(NativeSpaceAuthCache::default());
             {
-                let titles_ref = Arc::clone(&cached_group_titles);
-                let groups_ref = Arc::clone(&cached_groups);
-                let rosters_ref = Arc::clone(&cached_group_rosters);
-                let signer_ref = Arc::clone(&cached_enrolled_signer);
+                // Hold `Weak` references in the DB eviction hook so `db` -> hook ->
+                // `cached_native_session` -> `NativeArchiveGateway`/`NativeArchiveVault` -> `db`
+                // cannot form a reference cycle that leaks `MlsAccountDb` and SQLCipher heap.
+                let titles_ref = Arc::downgrade(&cached_group_titles);
+                let groups_ref = Arc::downgrade(&cached_groups);
+                let rosters_ref = Arc::downgrade(&cached_group_rosters);
+                let signer_ref = Arc::downgrade(&cached_enrolled_signer);
                 #[cfg(feature = "labyrinth")]
-                let native_session_ref = Arc::clone(&cached_native_session);
-                let pds_keys_ref = Arc::clone(&cached_pds_device_keys);
+                let native_session_ref = Arc::downgrade(&cached_native_session);
+                let pds_keys_ref = Arc::downgrade(&cached_pds_device_keys);
                 #[cfg(feature = "labyrinth")]
-                let space_auth_ref = Arc::clone(&space_auth_cache);
+                let space_auth_ref = Arc::downgrade(&space_auth_cache);
                 db.register_cache_eviction_hook(Arc::new(move || {
-                    if let Ok(mut guard) = titles_ref.lock() {
-                        guard.clear();
+                    if let Some(titles_ref) = titles_ref.upgrade() {
+                        if let Ok(mut guard) = titles_ref.lock() {
+                            guard.clear();
+                        }
                     }
-                    if let Ok(mut guard) = groups_ref.lock() {
-                        guard.clear();
+                    if let Some(groups_ref) = groups_ref.upgrade() {
+                        if let Ok(mut guard) = groups_ref.lock() {
+                            guard.clear();
+                        }
                     }
-                    if let Ok(mut guard) = rosters_ref.lock() {
-                        guard.clear();
+                    if let Some(rosters_ref) = rosters_ref.upgrade() {
+                        if let Ok(mut guard) = rosters_ref.lock() {
+                            guard.clear();
+                        }
                     }
-                    if let Ok(mut guard) = signer_ref.lock() {
-                        *guard = None;
+                    if let Some(signer_ref) = signer_ref.upgrade() {
+                        if let Ok(mut guard) = signer_ref.lock() {
+                            *guard = None;
+                        }
                     }
                     #[cfg(feature = "labyrinth")]
-                    native_session_ref.evict_from_db_hook();
-                    if let Ok(mut guard) = pds_keys_ref.lock() {
-                        guard.clear();
+                    if let Some(native_session_ref) = native_session_ref.upgrade() {
+                        native_session_ref.evict_from_db_hook();
+                    }
+                    if let Some(pds_keys_ref) = pds_keys_ref.upgrade() {
+                        if let Ok(mut guard) = pds_keys_ref.lock() {
+                            guard.clear();
+                        }
                     }
                     #[cfg(feature = "labyrinth")]
-                    space_auth_ref.clear();
+                    if let Some(space_auth_ref) = space_auth_ref.upgrade() {
+                        space_auth_ref.clear();
+                    }
                 }));
             }
 
@@ -1413,6 +1430,11 @@ pub(crate) mod native_client {
 
         pub fn db(&self) -> &Arc<MlsAccountDb> {
             &self.db
+        }
+
+        #[doc(hidden)]
+        pub fn transport_handle(&self) -> &Arc<dyn PlatformTransport> {
+            &self.transport
         }
 
         pub fn sim_hooks(&self) -> &crate::sim_hooks::SimClientHooks {

@@ -18,7 +18,8 @@ use labyrinth::mailbox::EpochPublic;
 use labyrinth::records::{EpochPublicDef, MailboxKeysRecord};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use subtle::ConstantTimeEq as _;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::circles::error::CircleError;
 use crate::circles::keys::{
@@ -60,15 +61,109 @@ pub struct CircleKeyWrapResult {
     pub excluded_reasons: Vec<String>,
 }
 
+macro_rules! impl_zeroizing_uniffi_record {
+    (
+        struct_name: $ty:ident,
+        const_ident: $const_ident:ident,
+        static_ident: $static_ident:ident,
+        doc: $doc:expr,
+        fields_len: $fields_len:expr,
+        fields: [
+            $(($field:ident : $fty:ty, $fdoc:expr)),* $(,)?
+        ]
+    ) => {
+        #[automatically_derived]
+        unsafe impl<UT> ::uniffi::FfiConverter<UT> for $ty {
+            ::uniffi::ffi_converter_rust_buffer_lift_and_lower!(crate::UniFfiTag);
+
+            fn write(obj: Self, buf: &mut ::std::vec::Vec<u8>) {
+                $(
+                    <$fty as ::uniffi::Lower<crate::UniFfiTag>>::write(obj.$field.clone(), buf);
+                )*
+            }
+
+            fn try_read(buf: &mut &[::std::primitive::u8]) -> ::uniffi::deps::anyhow::Result<Self> {
+                ::std::result::Result::Ok(Self {
+                    $(
+                        $field: <$fty as ::uniffi::Lift<crate::UniFfiTag>>::try_read(buf)?,
+                    )*
+                })
+            }
+
+            const TYPE_ID_META: ::uniffi::MetadataBuffer =
+                ::uniffi::MetadataBuffer::from_code(::uniffi::metadata::codes::TYPE_RECORD)
+                    .concat_str("catbird_mls")
+                    .concat_str(::std::stringify!($ty));
+        }
+
+        ::uniffi::derive_ffi_traits!(blanket $ty);
+
+        const $const_ident: ::uniffi::MetadataBuffer =
+            ::uniffi::MetadataBuffer::from_code(::uniffi::metadata::codes::RECORD)
+                .concat_str("catbird_mls")
+                .concat_str(::std::stringify!($ty))
+                .concat_value($fields_len)
+                $(
+                    .concat_str(::std::stringify!($field))
+                    .concat(<$fty as ::uniffi::TypeId<crate::UniFfiTag>>::TYPE_ID_META)
+                    .concat_bool(false)
+                    .concat_long_str($fdoc)
+                )*
+                .concat_long_str($doc);
+
+        #[no_mangle]
+        #[doc(hidden)]
+        pub static $static_ident: [u8; $const_ident.size] = $const_ident.into_array();
+    };
+}
+
 /// An opened Circle key and the identity its wrap authenticated
 /// (`circle_id`/`key_version` from the verified AAD, never from the record's
 /// unauthenticated fields).
-#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone)]
 pub struct CircleKeyOpenResult {
     pub circle_key: Vec<u8>,
     pub circle_id: String,
     pub key_version: u64,
 }
+
+impl_zeroizing_uniffi_record! {
+    struct_name: CircleKeyOpenResult,
+    const_ident: UNIFFI_META_CONST_CATBIRD_MLS_RECORD_CIRCLEKEYOPENRESULT,
+    static_ident: UNIFFI_META_CATBIRD_MLS_RECORD_CIRCLEKEYOPENRESULT,
+    doc: "An opened Circle key and the identity its wrap authenticated\n(`circle_id`/`key_version` from the verified AAD, never from the record's\nunauthenticated fields).",
+    fields_len: 3u8,
+    fields: [
+        (circle_key: Vec<u8>, ""),
+        (circle_id: String, ""),
+        (key_version: u64, ""),
+    ]
+}
+
+impl PartialEq for CircleKeyOpenResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.circle_key.len() == other.circle_key.len()
+            && bool::from(self.circle_key.ct_eq(&other.circle_key))
+            && self.circle_id == other.circle_id
+            && self.key_version == other.key_version
+    }
+}
+
+impl Eq for CircleKeyOpenResult {}
+
+impl Zeroize for CircleKeyOpenResult {
+    fn zeroize(&mut self) {
+        self.circle_key.zeroize();
+    }
+}
+
+impl Drop for CircleKeyOpenResult {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CircleKeyOpenResult {}
 
 impl std::fmt::Debug for CircleKeyOpenResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -81,7 +176,7 @@ impl std::fmt::Debug for CircleKeyOpenResult {
 }
 
 /// Inputs for sealing a `blue.catbird.circle.post` record as this account.
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
 pub struct CirclePostSealRequest {
     pub circle_id: String,
     pub key_version: u64,
@@ -97,13 +192,69 @@ pub struct CirclePostSealRequest {
     pub attachments_json: Vec<String>,
 }
 
+impl_zeroizing_uniffi_record! {
+    struct_name: CirclePostSealRequest,
+    const_ident: UNIFFI_META_CONST_CATBIRD_MLS_RECORD_CIRCLEPOSTSEALREQUEST,
+    static_ident: UNIFFI_META_CATBIRD_MLS_RECORD_CIRCLEPOSTSEALREQUEST,
+    doc: "Inputs for sealing a `blue.catbird.circle.post` record as this account.",
+    fields_len: 9u8,
+    fields: [
+        (circle_id: String, ""),
+        (key_version: u64, ""),
+        (circle_key: Vec<u8>, ""),
+        (post_uri: String, ""),
+        (author_did: String, ""),
+        (created_at: String, ""),
+        (payload_json: String, "The inner `CirclePostPayload` JSON (`post`, `media`, `created_at`)."),
+        (reply_json: Option<String>, "Plaintext `replyRef`; must equal the payload post's `reply`."),
+        (attachments_json: Vec<String>, "Plaintext `$type: blob` refs (at most [`MAX_ATTACHMENTS`])."),
+    ]
+}
+
+impl Zeroize for CirclePostSealRequest {
+    fn zeroize(&mut self) {
+        self.circle_key.zeroize();
+        self.payload_json.zeroize();
+    }
+}
+
+impl Drop for CirclePostSealRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CirclePostSealRequest {}
+
+impl std::fmt::Debug for CirclePostSealRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CirclePostSealRequest")
+            .field("circle_id", &self.circle_id)
+            .field("key_version", &self.key_version)
+            .field("circle_key", &"<redacted>")
+            .field("post_uri", &self.post_uri)
+            .field("author_did", &self.author_did)
+            .field("created_at", &self.created_at)
+            .field("payload_json", &"<redacted>")
+            .field(
+                "reply_json",
+                &self.reply_json.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "attachments_json",
+                &format_args!("<{} attachments>", self.attachments_json.len()),
+            )
+            .finish()
+    }
+}
+
 /// Inputs for opening a stored `blue.catbird.circle.post` record.
 ///
 /// Raw-bytes contract: `record_json` is the record's raw canonical JSON as
 /// fetched from the PDS / AppView, passed through untouched. Re-encoding it
 /// through another codec (e.g. Petrel's typed models) injects nested `$type`
 /// fields and changes the bytes, which breaks the AAD/signature checks.
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
 pub struct CirclePostOpenRequest {
     pub record_json: String,
     /// The URI the record was read from (bound into the AAD).
@@ -114,6 +265,45 @@ pub struct CirclePostOpenRequest {
     /// The author's `mailboxKeys` record (or bare `epochPublic`) whose head
     /// is the record's `authorEpochHead`, fetched by the caller.
     pub author_epoch_json: String,
+}
+
+impl_zeroizing_uniffi_record! {
+    struct_name: CirclePostOpenRequest,
+    const_ident: UNIFFI_META_CONST_CATBIRD_MLS_RECORD_CIRCLEPOSTOPENREQUEST,
+    static_ident: UNIFFI_META_CATBIRD_MLS_RECORD_CIRCLEPOSTOPENREQUEST,
+    doc: "Inputs for opening a stored `blue.catbird.circle.post` record.\n\nRaw-bytes contract: `record_json` is the record's raw canonical JSON as\nfetched from the PDS / AppView, passed through untouched. Re-encoding it\nthrough another codec (e.g. Petrel's typed models) injects nested `$type`\nfields and changes the bytes, which breaks the AAD/signature checks.",
+    fields_len: 5u8,
+    fields: [
+        (record_json: String, ""),
+        (post_uri: String, "The URI the record was read from (bound into the AAD)."),
+        (author_did: String, "The repo the record was read from (bound into the AAD)."),
+        (circle_key: Vec<u8>, ""),
+        (author_epoch_json: String, "The author's `mailboxKeys` record (or bare `epochPublic`) whose head\nis the record's `authorEpochHead`, fetched by the caller."),
+    ]
+}
+
+impl Zeroize for CirclePostOpenRequest {
+    fn zeroize(&mut self) {
+        self.circle_key.zeroize();
+    }
+}
+
+impl Drop for CirclePostOpenRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CirclePostOpenRequest {}
+
+impl std::fmt::Debug for CirclePostOpenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CirclePostOpenRequest")
+            .field("post_uri", &self.post_uri)
+            .field("author_did", &self.author_did)
+            .field("circle_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Every Circle failure, typed for the caller's UI. `reason` is short
@@ -429,7 +619,7 @@ pub async fn open_circle_key_for_session(
     )?;
     Ok(opened.map(|o| CircleKeyOpenResult {
         circle_key: Zeroizing::new(o.key).to_vec(),
-        circle_id: o.circle_id,
+        circle_id: o.circle_id.clone(),
         key_version: o.key_version,
     }))
 }
@@ -464,11 +654,11 @@ pub async fn seal_circle_post_for_session(
         .map(|a| parse_json("attachment", a))
         .collect::<Result<_, _>>()?;
     let header = CirclePostHeader {
-        circle_id: req.circle_id,
+        circle_id: req.circle_id.clone(),
         key_version: req.key_version,
-        post_uri: req.post_uri,
-        author_did: req.author_did,
-        created_at: req.created_at,
+        post_uri: req.post_uri.clone(),
+        author_did: req.author_did.clone(),
+        created_at: req.created_at.clone(),
     };
 
     let latest = session.latest_public()?;

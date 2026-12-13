@@ -1,0 +1,1 @@
+{"conversationId": "convo-fuzz-canonical-01", "generation": 1, "stateVersion": 2, "epoch": 2, "groupId": {"$bytes": "AQIDBA=="}, "groupContextHash": {"$bytes": "BQYHCA=="}, "confirmationTag": {"$bytes": "CQ0ODw=="}, "lifecycle": "active"}

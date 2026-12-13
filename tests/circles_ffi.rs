@@ -352,18 +352,18 @@ async fn two_clients_wrap_and_open() {
         .as_ref()
         .map(|o| (o.circle_id.clone(), o.key_version));
     assert_eq!(ids, Some((CIRCLE_ID.to_owned(), 1)));
-    assert_eq!(opened.map(|o| o.circle_key), Some(key.clone()));
+    assert_eq!(opened.map(|o| o.circle_key.clone()), Some(key.clone()));
 
     // Owner's self-wrap opens on the owner's own session.
     let self_opened = open_circle_key_for_session(&mut owner, &wrapped.record_json, SPACE, OWNER)
         .await
         .expect("owner open");
-    assert_eq!(self_opened.map(|o| o.circle_key), Some(key.clone()));
+    assert_eq!(self_opened.map(|o| o.circle_key.clone()), Some(key.clone()));
 
     let none = open_circle_key_for_session(&mut outsider, &wrapped.record_json, SPACE, OWNER)
         .await
         .expect("outsider open");
-    assert_eq!(none.map(|o| o.circle_key), None);
+    assert_eq!(none.map(|o| o.circle_key.clone()), None);
 
     // A different Space binds a different AAD: nothing opens.
     let wrong_space = open_circle_key_for_session(
@@ -374,7 +374,7 @@ async fn two_clients_wrap_and_open() {
     )
     .await
     .expect("open under another space");
-    assert_eq!(wrong_space.map(|o| o.circle_key), None);
+    assert_eq!(wrong_space.map(|o| o.circle_key.clone()), None);
 
     // After the owner rotates, the record's (older) sender epoch is accepted
     // only through the prev_sig chain to the owner's verified latest epoch.
@@ -385,7 +385,10 @@ async fn two_clients_wrap_and_open() {
         open_circle_key_for_session(&mut member, &wrapped.record_json, SPACE, OWNER)
             .await
             .expect("open after owner rotation");
-    assert_eq!(after_rotation.map(|o| o.circle_key), Some(key.clone()));
+    assert_eq!(
+        after_rotation.map(|o| o.circle_key.clone()),
+        Some(key.clone())
+    );
 }
 
 #[tokio::test]
@@ -688,19 +691,15 @@ async fn revoked_circle_attester_requires_a_prior_observation_of_the_exact_post(
         circle_key: key.clone(),
         author_epoch_json: world.mailbox_keys_json(OWNER).await,
     };
-    let unseen = CirclePostOpenRequest {
-        record_json: seal_circle_post_for_session(&mut owner, seal_request(&key, None))
-            .await
-            .unwrap(),
-        ..open.clone()
-    };
+    let mut unseen = open.clone();
+    unseen.record_json = seal_circle_post_for_session(&mut owner, seal_request(&key, None))
+        .await
+        .unwrap();
     let payload = open_circle_post_for_session(&mut member, open.clone())
         .await
         .unwrap();
-    let wrong_key = CirclePostOpenRequest {
-        circle_key: vec![0; 32],
-        ..unseen.clone()
-    };
+    let mut wrong_key = unseen.clone();
+    wrong_key.circle_key = vec![0; 32];
     assert!(matches!(
         open_circle_post_for_session(&mut member, wrong_key).await,
         Err(CircleFfiError::NotOpenable { .. })
@@ -716,19 +715,15 @@ async fn revoked_circle_attester_requires_a_prior_observation_of_the_exact_post(
         .revoked_at
         .insert(chat_key(11), "2026-11-10T00:00:00.000Z".into());
     let mut wire: Value = serde_json::from_str(&open.record_json).unwrap();
-    let pretty = CirclePostOpenRequest {
-        record_json: serde_json::to_string_pretty(&wire).unwrap(),
-        ..open.clone()
-    };
+    let mut pretty = open.clone();
+    pretty.record_json = serde_json::to_string_pretty(&wire).unwrap();
     let historical = open_circle_post_for_session(&mut member, pretty)
         .await
         .unwrap();
     assert_eq!(historical, payload);
     wire["attachments"] = json!([{"ref": "different"}]);
-    let changed = CirclePostOpenRequest {
-        record_json: wire.to_string(),
-        ..open.clone()
-    };
+    let mut changed = open.clone();
+    changed.record_json = wire.to_string();
     assert!(matches!(
         open_circle_post_for_session(&mut member, changed).await,
         Err(CircleFfiError::Untrusted { .. })
@@ -800,14 +795,14 @@ async fn wrap_excludes_member_with_broken_chain_and_still_writes() {
         open_circle_key_for_session(&mut outsider, &wrapped.record_json, SPACE, OWNER)
             .await
             .expect("outsider-member open")
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         Some(key2.clone())
     );
     assert_eq!(
         open_circle_key_for_session(&mut owner, &wrapped.record_json, SPACE, OWNER)
             .await
             .expect("owner self open")
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         Some(key2)
     );
 }
@@ -827,7 +822,7 @@ async fn open_refuses_unchained_later_owner_epoch() {
         open_circle_key_for_session(&mut member, &genuine.record_json, SPACE, OWNER)
             .await
             .unwrap()
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         Some(key.clone())
     );
 
@@ -886,7 +881,7 @@ async fn open_refuses_unchained_later_owner_epoch() {
         open_circle_key_for_session(&mut member, &genuine.record_json, SPACE, OWNER)
             .await
             .expect("genuine record after forgery")
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         Some(key)
     );
 }
@@ -968,7 +963,7 @@ fn production_circles_session_has_pds_backend_and_composite_directory() {
         member
             .circle_key_open(first.record_json.clone(), space.clone(), LIVE_OWNER.into())
             .expect("member open v1")
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         None
     );
     assert!(world.mailbox_keys(LIVE_MEMBER, "self").is_some());
@@ -984,7 +979,7 @@ fn production_circles_session_has_pds_backend_and_composite_directory() {
         member
             .circle_key_open(second.record_json, space, LIVE_OWNER.into())
             .expect("member open v2")
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         Some(key)
     );
 }
@@ -1079,7 +1074,7 @@ fn foreign_pds_reads_fall_back_when_transport_refuses_resolve_did() {
         member
             .circle_key_open(first.record_json, live_space(), LIVE_OWNER.into())
             .expect("member open v1 resolves the owner's PDS via plc.directory")
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         None
     );
     // The owner reads the member's foreign PDS record to wrap to it.
@@ -1095,7 +1090,7 @@ fn foreign_pds_reads_fall_back_when_transport_refuses_resolve_did() {
         member
             .circle_key_open(second.record_json, live_space(), LIVE_OWNER.into())
             .expect("member open v2")
-            .map(|o| o.circle_key),
+            .map(|o| o.circle_key.clone()),
         Some(key)
     );
     let log = world.state.lock().unwrap().log.clone();

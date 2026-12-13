@@ -5419,10 +5419,19 @@ impl CatbirdMlsClient {
                         .map_err(|e| MLSError::Internal(e.to_string()))?,
                     now_ms,
                 )?;
-                if candidate_digest != expected_digest {
-                    return Ok(Err(MLSError::insufficient_permissions(
-                        "OTC code does not match active offer",
-                    )));
+                {
+                    use subtle::ConstantTimeEq as _;
+                    let digest_eq = candidate_digest.len() == expected_digest.len()
+                        && bool::from(
+                            candidate_digest
+                                .as_bytes()
+                                .ct_eq(expected_digest.as_bytes()),
+                        );
+                    if !digest_eq {
+                        return Ok(Err(MLSError::insufficient_permissions(
+                            "OTC code does not match active offer",
+                        )));
+                    }
                 }
                 return Ok(Ok(zeroize::Zeroizing::new(candidate)));
             }

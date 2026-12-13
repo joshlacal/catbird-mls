@@ -10,7 +10,8 @@
 use labyrinth::encoding::random;
 use labyrinth::hpke::hawk::{hawk_decrypt, hawk_enc_keygen, hawk_encrypt};
 use labyrinth::mailbox::{EpochPublic, MailboxKeys};
-use zeroize::Zeroizing;
+use subtle::ConstantTimeEq as _;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::error::CircleError;
 
@@ -63,12 +64,36 @@ pub struct CircleKeyRecordBody {
 /// A Circle key opened from a `blue.catbird.circle.key` record, with the
 /// identity its wrap authenticated: `circle_id` and `key_version` are exactly
 /// the values in the AAD the Hawk ciphertext verified under.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct OpenedCircleKey {
     pub key: [u8; 32],
     pub circle_id: String,
     pub key_version: u64,
 }
+
+impl PartialEq for OpenedCircleKey {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.key.ct_eq(&other.key))
+            && self.circle_id == other.circle_id
+            && self.key_version == other.key_version
+    }
+}
+
+impl Eq for OpenedCircleKey {}
+
+impl Zeroize for OpenedCircleKey {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for OpenedCircleKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OpenedCircleKey {}
 
 impl std::fmt::Debug for OpenedCircleKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md']
+  pull_request:
+    paths-ignore: ['docs/**', '**/*.md']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CATBIRD_ATPROTO_REV: 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
+  PETREL_REV: 5e67a9da6379853b96a81febe3348ad337c07e5b
+  PETREL_CATBIRD_REV: 07d7d7d66693b50a3b671b7a2519759096330f8e
+  LABYRINTH_REV: cc6e9ffa0c2d26b46068e9669cda3fa86a610a4d
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Check out sibling repositories
+        run: |
+          set -euo pipefail
+          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
+            name="${pair%%:*}"; rev="${pair#*:}"
+            git init -q "../$name"
+            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
+            git -C "../$name" checkout -q FETCH_HEAD
+          done
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --lib --locked -- -D warnings
+      - run: cargo test --lib --locked

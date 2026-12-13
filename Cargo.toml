@@ -23,6 +23,11 @@ name = "circle-report-decrypt"
 path = "src/bin/circle-report-decrypt.rs"
 required-features = ["labyrinth"]
 
+[[bin]]
+name = "ffi_trace_runner"
+path = "src/bin/ffi_trace_runner.rs"
+required-features = ["labyrinth"]
+
 [[example]]
 name = "generate_mls_chat_crypto_wire"
 path = "examples/generate_mls_chat_crypto_wire.rs"
@@ -386,7 +391,9 @@ uniffi = { version = "0.28", features = ["build"] }
 
 [dev-dependencies]
 blake3 = "1.8.7"
+ciborium = "0.2"
 env_logger = "0.11"
+proptest = "1.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros"] }
 

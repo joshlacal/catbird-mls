@@ -61,8 +61,8 @@ pub fn encrypt_payload(
     if root_key.len() != KEY_LEN {
         return Err(FieldEncryptionError::InvalidKeyLength(root_key.len()));
     }
-    let key_bytes = derive_content_key(root_key, conversation_id)?;
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let key_bytes = zeroize::Zeroizing::new(derive_content_key(root_key, conversation_id)?);
+    let cipher = Aes256Gcm::new_from_slice(&*key_bytes)
         .map_err(|_| FieldEncryptionError::InvalidKeyLength(key_bytes.len()))?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -98,8 +98,8 @@ pub fn decrypt_payload(
         .try_into()
         .expect("slice length checked above");
     let ciphertext = &wire[1 + NONCE_LEN..];
-    let key_bytes = derive_content_key(root_key, conversation_id)?;
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let key_bytes = zeroize::Zeroizing::new(derive_content_key(root_key, conversation_id)?);
+    let cipher = Aes256Gcm::new_from_slice(&*key_bytes)
         .map_err(|_| FieldEncryptionError::InvalidKeyLength(key_bytes.len()))?;
     cipher
         .decrypt(&Nonce::from(nonce_bytes), ciphertext)
@@ -116,9 +116,9 @@ pub fn compute_entry_hmac(
     if root_key.len() != KEY_LEN {
         return Err(FieldEncryptionError::InvalidKeyLength(root_key.len()));
     }
-    let hmac_key = derive_hmac_key(root_key, conversation_id)?;
+    let hmac_key = zeroize::Zeroizing::new(derive_hmac_key(root_key, conversation_id)?);
     let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(&hmac_key).expect("HMAC accepts any key length");
+        <Hmac<Sha256> as Mac>::new_from_slice(&*hmac_key).expect("HMAC accepts any key length");
     let prev = prev_hmac.unwrap_or(&HMAC_SEED);
     mac.update(prev);
     mac.update(message_id.as_bytes());

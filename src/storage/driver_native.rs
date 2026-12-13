@@ -144,6 +144,27 @@ pub(crate) fn configure_apple_fullfsync(conn: &Connection) -> Result<(), rusqlit
     Ok(())
 }
 
+/// Under `feature = "sim"`, allow tests and chaos harnesses to toggle
+/// `PRAGMA synchronous = FULL|NORMAL` via `CATBIRD_SIM_SQLITE_SYNCHRONOUS`
+/// across all `MlsAccountDb::open_native` and `resume_from_background` connections.
+#[cfg(feature = "sim")]
+fn apply_sim_sqlite_synchronous(conn: &Connection) -> Result<(), MLSError> {
+    if let Ok(mode) = std::env::var("CATBIRD_SIM_SQLITE_SYNCHRONOUS") {
+        let pragma = match mode.trim().to_ascii_uppercase().as_str() {
+            "FULL" => "PRAGMA synchronous = FULL;",
+            "NORMAL" => "PRAGMA synchronous = NORMAL;",
+            other => {
+                return Err(MLSError::invalid_input(format!(
+                    "unsupported CATBIRD_SIM_SQLITE_SYNCHRONOUS={other} (expected FULL or NORMAL)"
+                )));
+            }
+        };
+        conn.execute_batch(pragma)
+            .map_err(|e| map_rusqlite_err("CATBIRD_SIM_SQLITE_SYNCHRONOUS pragma", &e))?;
+    }
+    Ok(())
+}
+
 fn initialize_native_schema(conn: &Connection) -> Result<(), MLSError> {
     conn.execute_batch(NATIVE_MESSAGE_TABLES_DDL)
         .and_then(|()| conn.execute_batch(UNIFIED_SCHEMA_DDL))
@@ -653,6 +674,8 @@ fn open_configured_connection(
         .map_err(|e| map_rusqlite_err("secure_delete pragma", &e))?;
     configure_apple_fullfsync(&conn)
         .map_err(|e| map_rusqlite_err("Apple fullfsync pragmas", &e))?;
+    #[cfg(feature = "sim")]
+    apply_sim_sqlite_synchronous(&conn)?;
 
     // Read-only key verification & schema presence check:
     // Fails immediately with SQLITE_NOTADB on wrong key without issuing writes on already-initialized DBs.

@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
 
+concurrency:
+  group: archive-policy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   direct-enqueue-gate:
     runs-on: ubuntu-latest

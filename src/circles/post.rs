@@ -10,7 +10,7 @@ use ::labyrinth::mailbox::MailboxKeys;
 use ::labyrinth::padding::{pad, unpad};
 use ::labyrinth::sign::XVerifyingKey;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::error::CircleError;
 
@@ -72,7 +72,7 @@ fn validate_created_at(created_at: &str) -> Result<(), CircleError> {
 }
 
 /// Decryption key and integrity data for one encrypted media blob.
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
 pub struct CircleMediaKey {
     pub cid: String,
     pub key: Vec<u8>,
@@ -84,13 +84,51 @@ pub struct CircleMediaKey {
     pub height: Option<u32>,
 }
 
+impl Zeroize for CircleMediaKey {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+        self.iv.zeroize();
+    }
+}
+
+impl Drop for CircleMediaKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for CircleMediaKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleMediaKey")
+            .field("cid", &self.cid)
+            .field("key", &"<redacted>")
+            .field("iv", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .field("mime_type", &self.mime_type)
+            .field("alt", &self.alt)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
 /// The inner payload, serialized as JSON before padding and encryption.
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
 pub struct CirclePostPayload {
     /// An `app.bsky.feed.post` record minus blob refs.
     pub post: serde_json::Value,
     pub media: Vec<CircleMediaKey>,
     pub created_at: String,
+}
+
+impl std::fmt::Debug for CirclePostPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CirclePostPayload")
+            .field("post", &"<redacted>")
+            .field("media", &self.media)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// The cleartext fields of a `blue.catbird.circle.post` record, bound into the AAD.

@@ -479,8 +479,11 @@ dependencies = [
 name = "catbird-mls-fuzz"
 version = "0.0.0"
 dependencies = [
+ "arbitrary",
  "atproto-spaces",
+ "base64 0.22.1",
  "catbird_mls",
+ "ed25519-dalek 3.0.0",
  "labyrinth",
  "labyrinth-protocol",
  "libfuzzer-sys",

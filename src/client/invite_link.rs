@@ -27,7 +27,8 @@ use hkdf::Hkdf;
 use ipld_core::ipld::Ipld;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use subtle::ConstantTimeEq as _;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::chat_v2::ids::{BareDid, CanonicalTimestamp, CanonicalUuid};
 use crate::chat_v2::transcript::{verify_ed25519_strict, CanonicalBody, CanonicalValue};
@@ -1679,7 +1680,7 @@ impl PendingInviteLinkCreate {
 
 /// Record stored in admin `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`,
 /// `rkey = inviteLinkId`) and cached in local SQLCipher (`Spec §5.3`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdminInviteLinkSecretRecord {
     pub invite_link_id: String,
@@ -1689,6 +1690,45 @@ pub struct AdminInviteLinkSecretRecord {
     #[serde(rename = "inviteSecret")]
     pub invite_secret_b64: String,
     pub created_at: String,
+}
+
+impl PartialEq for AdminInviteLinkSecretRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.invite_link_id == other.invite_link_id
+            && self.conversation_id == other.conversation_id
+            && self.sequencer_did == other.sequencer_did
+            && self.invite_secret_b64.len() == other.invite_secret_b64.len()
+            && bool::from(
+                self.invite_secret_b64
+                    .as_bytes()
+                    .ct_eq(other.invite_secret_b64.as_bytes()),
+            )
+            && self.created_at == other.created_at
+    }
+}
+
+impl Zeroize for AdminInviteLinkSecretRecord {
+    fn zeroize(&mut self) {
+        self.invite_secret_b64.zeroize();
+    }
+}
+
+impl Drop for AdminInviteLinkSecretRecord {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for AdminInviteLinkSecretRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminInviteLinkSecretRecord")
+            .field("invite_link_id", &self.invite_link_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("sequencer_did", &self.sequencer_did)
+            .field("invite_secret_b64", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 impl AdminInviteLinkSecretRecord {

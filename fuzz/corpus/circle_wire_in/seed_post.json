@@ -1,0 +1,1 @@
+{"$type": "blue.catbird.circle.post", "circleId": "3kcirclefuzz01", "keyVersion": 1, "createdAt": "2026-11-07T12:05:00.000Z", "ciphertext": {"$bytes": "AgAA"}, "sig": {"$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}, "authorEpochHead": {"$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}

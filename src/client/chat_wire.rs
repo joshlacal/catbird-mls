@@ -1288,7 +1288,7 @@ pub fn own_recovery_welcome_conflicts(
                     None,
                 )
         } else {
-            same_gen
+            same_gen && canonicalize_wire_coordinate(prior, None).is_ok()
         };
         (same_gen, coord_ok)
     } else {
@@ -3182,16 +3182,26 @@ pub fn unavailable_placeholder_matches_restore_copy(
             .get("senderDeviceId")
             .and_then(serde_json::Value::as_str)
             != Some(unavailable.sender_device_id.as_str())
-        || json_bytes(wire.get("archiveCommitment").ok_or_else(|| {
-            MLSError::Cryptography("unavailable receipt missing archiveCommitment".into())
-        })?)?
-            != receipt.archive_commitment
+        || {
+            let wire_commitment = json_bytes(wire.get("archiveCommitment").ok_or_else(|| {
+                MLSError::Cryptography("unavailable receipt missing archiveCommitment".into())
+            })?)?;
+            wire_commitment.len() != receipt.archive_commitment.len()
+                || !bool::from(
+                    wire_commitment
+                        .as_slice()
+                        .ct_eq(receipt.archive_commitment.as_slice()),
+                )
+        }
         || wire.get("issuedAtMs").and_then(serde_json::Value::as_i64) != Some(receipt.issued_at_ms)
         || wire.get("kid").and_then(serde_json::Value::as_str) != Some(receipt.key_id.as_str())
-        || json_bytes(wire.get("signature").ok_or_else(|| {
-            MLSError::Cryptography("unavailable receipt missing signature".into())
-        })?)?
-            != receipt.signature
+        || {
+            let wire_sig = json_bytes(wire.get("signature").ok_or_else(|| {
+                MLSError::Cryptography("unavailable receipt missing signature".into())
+            })?)?;
+            wire_sig.len() != receipt.signature.len()
+                || !bool::from(wire_sig.as_slice().ct_eq(receipt.signature.as_slice()))
+        }
     {
         return Ok(false);
     }

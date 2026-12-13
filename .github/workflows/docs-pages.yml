@@ -14,6 +14,12 @@ name: Docs
 'on':
   push:
     branches: [main]
+    paths:
+      - 'docs/book/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/docs-pages.yml'
   pull_request:
     paths:
       - 'docs/book/**'
@@ -27,8 +33,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: docs-pages-${{ github.ref }}
-  cancel-in-progress: false
+  group: docs-pages-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,11 +43,11 @@ env:
   # Sibling repositories that Cargo.toml takes by path. These are the at:space/
   # commits the next CatbirdMLSCore release is built from
   # (Scripts/ffi-release-inputs.json); move them together with it.
-  CATBIRD_ATPROTO_REV: bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f
+  CATBIRD_ATPROTO_REV: 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
   # Petrel Rust (AT Protocol types) and its Catbird overlay.
-  PETREL_REV: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
-  PETREL_CATBIRD_REV: d0de61f1abf1b15defb09b9d6312c978ba345a7f
-  LABYRINTH_REV: fb3a0e9567f37ae6b6362d743fa4ccba560b2abd
+  PETREL_REV: 5e67a9da6379853b96a81febe3348ad337c07e5b
+  PETREL_CATBIRD_REV: 07d7d7d66693b50a3b671b7a2519759096330f8e
+  LABYRINTH_REV: cc6e9ffa0c2d26b46068e9669cda3fa86a610a4d
 
 jobs:
   build-site:

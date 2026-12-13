@@ -10,6 +10,9 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+arbitrary = "1.5"
+base64 = "0.22"
+ed25519-dalek = "3"
 libfuzzer-sys = "0.4"
 catbird_mls = { path = "..", features = ["sim"] }
 atproto-spaces = { path = "../../catbird-atproto/atproto-spaces", default-features = false }
@@ -56,6 +59,34 @@ bench = false
 [[bin]]
 name = "dag_cbor_canonical"
 path = "fuzz_targets/dag_cbor_canonical.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "circle_wire_in"
+path = "fuzz_targets/circle_wire_in.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "owner_state_crdt_cbor"
+path = "fuzz_targets/owner_state_crdt_cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_add_wire_canonical"
+path = "fuzz_targets/join_add_wire_canonical.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mls_commit_welcome_0x0010"
+path = "fuzz_targets/mls_commit_welcome_0x0010.rs"
 test = false
 doc = false
 bench = false

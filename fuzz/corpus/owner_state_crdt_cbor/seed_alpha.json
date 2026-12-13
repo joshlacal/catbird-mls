@@ -1,0 +1,1 @@
+{"circleId": "3kcircle-crdt-fuzz", "spaceUri": "at://did:plc:alice0000000000000000000/space/blue.catbird.circles.circle/3kcircle-crdt-fuzz", "currentKeyVersion": 2, "joinedAtVersionByDid": {"did:plc:bob000000000000000000000": 1}, "pendingOps": {"__acl__:did:plc:carol0000000000000000000": "aclRemovePending"}, "updatedAt": "2026-11-15T10:00:00.000Z"}

@@ -28,6 +28,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::chat_v2::transcript::SignedMutationKind;
@@ -2013,10 +2014,13 @@ fn has_persisted_verified_receipt(
                 && i64::try_from(receipt.seq).ok() == Some(seq)
                 && attestation.sender_did == sender_did
                 && attestation.sender_device_id == device_id
-                && labyrinth_protocol::receipt::compute_archive_commitment(
-                    &nonce,
-                    frame.as_bytes(),
-                ) == commitment
+                && bool::from(
+                    labyrinth_protocol::receipt::compute_archive_commitment(
+                        &nonce,
+                        frame.as_bytes(),
+                    )
+                    .ct_eq(&commitment),
+                )
                 && attestation
                     .verify(conversation_id, message_id, &commitment)
                     .is_ok(),
