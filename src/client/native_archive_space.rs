@@ -18,7 +18,7 @@ mod native_archive_space_auth {
         },
         star::{read_star_repo_authenticated, validate_canonical_dagcbor_record, ParsedStarRepo},
         sync_engine::WriterSyncState,
-        tokens::{verify_space_token, SpaceKeyResolver, SpaceTokenKind, SpaceVerifyingKey},
+        tokens::{SpaceKeyResolver, SpaceVerifyingKey},
         SpaceUri,
     };
     use http::{HeaderMap, HeaderName, HeaderValue};
@@ -61,6 +61,7 @@ mod native_archive_space_auth {
         personal: bool,
         kem_key: Option<String>,
         credential: std::sync::Arc<Credential>,
+        owner_cfg: Option<super::OwnerSpaceAuthConfig>,
     }
 
     struct AuthorityKeys<'a> {
@@ -264,23 +265,29 @@ mod native_archive_space_auth {
                     && request.nsid == "com.atproto.space.listSpaces"
                     && request.body.is_none())
             {
-                if request.method == "POST"
-                    && request.nsid == "com.atproto.space.createSpace"
-                    && request.body.as_deref().is_some_and(|raw| {
-                        serde_json::from_slice::<serde_json::Value>(raw)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("spaceType")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(|st| st == "blue.catbird.labyrinth.mailbox")
-                            })
-                            .unwrap_or(false)
-                    })
-                    && matches!(self.account_has_atproto_kem(), Ok(false))
-                {
-                    return Err("native_space_writer_missing_atproto_kem".into());
-                }
+                let mut target_endpoint = self.config.pds_endpoint.clone();
                 if request.method == "POST" {
+                    if let Some(raw) = request.body.as_deref() {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) {
+                            if request.nsid == "com.atproto.space.createSpace"
+                                && v.get("spaceType").and_then(serde_json::Value::as_str)
+                                    == Some("blue.catbird.labyrinth.mailbox")
+                                && matches!(self.account_has_atproto_kem(), Ok(false))
+                            {
+                                return Err("native_space_writer_missing_atproto_kem".into());
+                            }
+                            if let Some(sp_str) = v.get("space").and_then(serde_json::Value::as_str)
+                            {
+                                if let Ok(parsed_sp) = SpaceUri::parse(sp_str) {
+                                    if let Some(cfg) =
+                                        self.auth_cache.get_owner_space(&parsed_sp.raw)
+                                    {
+                                        target_endpoint = cfg.host_endpoint;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Any write can change the mailbox: the next listing takes a fresh snapshot.
                     self.mailbox_snapshots
                         .lock()
@@ -293,7 +300,7 @@ mod native_archive_space_auth {
                 }
                 return self
                     .execute(
-                        &self.config.pds_endpoint,
+                        &target_endpoint,
                         request.method,
                         request.path,
                         headers,
@@ -349,9 +356,25 @@ mod native_archive_space_auth {
             } else if space.space_type != "blue.catbird.labyrinth.conversation" {
                 return Err("native_space_unsupported_space_type".into());
             }
-            let authority = self.space_document(&space.authority)?;
+            let owner_cfg = self.auth_cache.get_owner_space(&space.raw);
+            let authority = if let Some(ref cfg) = owner_cfg {
+                if space.authority != cfg.writer_did {
+                    return Err("native_space_owner_authority_mismatch".into());
+                }
+                let mut services = BTreeMap::new();
+                services.insert("#atproto_spaces".to_owned(), cfg.host_endpoint.clone());
+                services.insert("#atproto_space_host".to_owned(), cfg.host_endpoint.clone());
+                std::sync::Arc::new(DidDocument {
+                    id: cfg.host_did.clone(),
+                    atproto_key: cfg.host_atproto_key.clone(),
+                    atproto_kem_did_key: cfg.host_kem_did_key.clone(),
+                    services,
+                })
+            } else {
+                self.space_document(&space.authority)?
+            };
             let authority_kem = authority.atproto_kem_did_key.clone();
-            let kem_key = if writer == authority.id {
+            let kem_key = if owner_cfg.is_some() || writer == authority.id {
                 authority_kem.clone()
             } else {
                 self.space_document(&writer)?.atproto_kem_did_key.clone()
@@ -374,12 +397,16 @@ mod native_archive_space_auth {
                 return Err("native_space_writer_missing_atproto_kem".into());
             }
             // Only the Space authority can deny membership: the account PDS for its personal
-            // mailbox, over the account's own session; for a conversation Space, its signed denial
-            // of this credential request (`verify_space_denial`), which a home DS relays byte for
-            // byte whether or not it is that authority. An unsigned refusal, of the credential or
-            // of a read after it was granted, proves no removal.
-            let (cred_res, from_cache) =
-                self.space_credential(&space, personal, std::sync::Arc::clone(&authority), false)?;
+            // mailbox, over the account's own session; for an owner-authority conversation Space,
+            // direct capability-proof exchange at `#atproto_spaces`; for a legacy sequencer Space,
+            // its signed denial relayed by the home DS.
+            let (cred_res, from_cache) = self.space_credential(
+                &space,
+                personal,
+                std::sync::Arc::clone(&authority),
+                owner_cfg.as_ref(),
+                false,
+            )?;
             let credential = match cred_res {
                 Ok(cred) => cred,
                 Err(denied) => return Ok(into_response(denied)),
@@ -395,6 +422,7 @@ mod native_archive_space_auth {
                 kem_key.clone(),
                 authority_kem.clone(),
                 credential,
+                owner_cfg.clone(),
             );
             if from_cache {
                 let stale_cached_auth = match &first_attempt {
@@ -406,8 +434,13 @@ mod native_archive_space_auth {
                 };
                 if stale_cached_auth {
                     self.evict_cached_space_credential(&space, personal);
-                    let (fresh_res, _) =
-                        self.space_credential(&space, personal, authority, true)?;
+                    let (fresh_res, _) = self.space_credential(
+                        &space,
+                        personal,
+                        authority,
+                        owner_cfg.as_ref(),
+                        true,
+                    )?;
                     let fresh_cred = match fresh_res {
                         Ok(cred) => cred,
                         Err(denied) => return Ok(into_response(denied)),
@@ -423,6 +456,7 @@ mod native_archive_space_auth {
                         kem_key,
                         authority_kem,
                         fresh_cred,
+                        owner_cfg,
                     )?;
                     return bounded(retry).map(into_response);
                 }
@@ -443,15 +477,19 @@ mod native_archive_space_auth {
             kem_key: Option<String>,
             authority_kem: Option<String>,
             credential: std::sync::Arc<Credential>,
+            owner_cfg: Option<super::OwnerSpaceAuthConfig>,
         ) -> Result<PlatformHttpResponse, String> {
+            let is_owner_shard = owner_cfg.is_some();
             let mut context = ReadContext {
                 space: space.clone(),
                 writer: writer.to_owned(),
                 personal,
                 kem_key,
                 credential,
+                owner_cfg,
             };
-            if context.space.space_type == "blue.catbird.labyrinth.conversation"
+            if !is_owner_shard
+                && context.space.space_type == "blue.catbird.labyrinth.conversation"
                 && matches!(nsid, GET_RECORD | LIST_RECORDS)
             {
                 // Conversation records are listed only from a verified writer inventory. A listing
@@ -858,6 +896,7 @@ mod native_archive_space_auth {
             space: &SpaceUri,
             personal: bool,
             authority: std::sync::Arc<DidDocument>,
+            owner_cfg: Option<&super::OwnerSpaceAuthConfig>,
             bypass_cache: bool,
         ) -> Result<
             (
@@ -902,7 +941,7 @@ mod native_archive_space_auth {
                     None => {}
                 }
             }
-            let result = self.space_credential_uncached(space, personal, authority);
+            let result = self.space_credential_uncached(space, personal, authority, owner_cfg);
             let mut failures = self
                 .credential_failures
                 .lock()
@@ -989,63 +1028,103 @@ mod native_archive_space_auth {
             space: &SpaceUri,
             personal: bool,
             authority: std::sync::Arc<DidDocument>,
+            owner_cfg: Option<&super::OwnerSpaceAuthConfig>,
         ) -> Result<Result<Credential, PlatformHttpResponse>, String> {
             let key = self.space_key()?;
             let kid = encode_p256_did_key(&key.public_key());
-            let delegation_path = format!(
-                "/xrpc/com.atproto.space.getDelegationToken?space={}",
-                encode(&space.raw)
-            );
-            let delegation_response = bounded_credential(self.execute(
-                &self.config.pds_endpoint,
-                "GET".into(),
-                delegation_path,
-                vec![],
-                None,
-            )?)?;
-            require_success(&delegation_response, "getDelegationToken")?;
-            let delegation: TokenOutput = decode(&delegation_response.body, "delegation token")?;
-            if delegation.token.is_empty()
-                || delegation.token.len() > atproto_spaces::tokens::MAX_COMPACT_JWT_BYTES
-            {
-                return Err("native_space_invalid_delegation_token".into());
-            }
-            let (base, nsid, body) = if personal {
-                (
-                    &self.config.pds_endpoint,
-                    "com.atproto.space.authorizeSpaceSync",
-                    serde_json::json!({
-                        "space": space.raw,
-                        "credentialKey": kid,
-                        "delegationToken": delegation.token,
-                    }),
+            let now = self.hooks.now_secs();
+            let response = if let Some(cfg) = owner_cfg {
+                let (sk_seed, _) =
+                    atproto_spaces::capability::derive_space_read_capability_keypair(
+                        &cfg.gen_secret,
+                        &cfg.conversation_id,
+                        cfg.generation,
+                    );
+                let sk_seed = Zeroizing::new(sk_seed);
+                let cap_claims = atproto_spaces::capability::SpaceReadCapClaims {
+                    iss: self.config.account_did.clone(),
+                    aud: cfg.host_did.clone(),
+                    sub: space.raw.clone(),
+                    jti: self.hooks.uuid_v4().to_string(),
+                    iat: now as i64,
+                    exp: (now + atproto_spaces::capability::SPACE_READ_CAP_MAX_LIFETIME_SECS as u64)
+                        as i64,
+                };
+                let cap_jwt = atproto_spaces::capability::mint_space_read_cap_jwt(
+                    &sk_seed,
+                    &cap_claims,
                 )
-            } else {
-                (
-                    &self.config.home_ds_endpoint,
-                    "blue.catbird.chat.relaySpaceCredential",
-                    serde_json::json!({
-                        "actorDeviceId": self.config.device_id,
-                        "authorityDid": space.authority,
-                        "space": space.raw,
-                        "delegationToken": delegation.token,
-                        "cnfKey": kid,
-                    }),
-                )
-            };
-            let body = serde_json::to_vec(&body)
+                .map_err(|e| format!("native_space_capability_jwt: {e}"))?;
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "space": space.raw,
+                    "credentialKey": kid,
+                    "capabilityProof": cap_jwt,
+                }))
                 .map_err(|e| format!("native_space_encode_credential_exchange: {e}"))?;
-            // No Authorization header here: the existing transport callback supplies
-            // PDS OAuth or endpoint-specific home-DS service auth, never a foreign DS.
-            let response = bounded_credential(self.execute(
-                base,
-                "POST".into(),
-                format!("/xrpc/{nsid}"),
-                vec![],
-                Some(body),
-            )?)?;
+                bounded_credential(self.execute(
+                    &cfg.host_endpoint,
+                    "POST".into(),
+                    "/xrpc/com.atproto.space.authorizeSpaceSync".into(),
+                    vec![],
+                    Some(body),
+                )?)?
+            } else {
+                let delegation_path = format!(
+                    "/xrpc/com.atproto.space.getDelegationToken?space={}",
+                    encode(&space.raw)
+                );
+                let delegation_response = bounded_credential(self.execute(
+                    &self.config.pds_endpoint,
+                    "GET".into(),
+                    delegation_path,
+                    vec![],
+                    None,
+                )?)?;
+                require_success(&delegation_response, "getDelegationToken")?;
+                let delegation: TokenOutput =
+                    decode(&delegation_response.body, "delegation token")?;
+                if delegation.token.is_empty()
+                    || delegation.token.len() > atproto_spaces::tokens::MAX_COMPACT_JWT_BYTES
+                {
+                    return Err("native_space_invalid_delegation_token".into());
+                }
+                let (base, nsid, body) = if personal {
+                    (
+                        &self.config.pds_endpoint,
+                        "com.atproto.space.authorizeSpaceSync",
+                        serde_json::json!({
+                            "space": space.raw,
+                            "credentialKey": kid,
+                            "delegationToken": delegation.token,
+                        }),
+                    )
+                } else {
+                    (
+                        &self.config.home_ds_endpoint,
+                        "blue.catbird.chat.relaySpaceCredential",
+                        serde_json::json!({
+                            "actorDeviceId": self.config.device_id,
+                            "authorityDid": space.authority,
+                            "space": space.raw,
+                            "delegationToken": delegation.token,
+                            "cnfKey": kid,
+                        }),
+                    )
+                };
+                let body = serde_json::to_vec(&body)
+                    .map_err(|e| format!("native_space_encode_credential_exchange: {e}"))?;
+                // No Authorization header here: the existing transport callback supplies
+                // PDS OAuth or endpoint-specific home-DS service auth, never a foreign DS.
+                bounded_credential(self.execute(
+                    base,
+                    "POST".into(),
+                    format!("/xrpc/{nsid}"),
+                    vec![],
+                    Some(body),
+                )?)?
+            };
             if response.status == 403 {
-                if !personal {
+                if !personal && owner_cfg.is_none() {
                     self.verify_space_denial(space, &kid, &authority, &response.body)
                         .map_err(|error| {
                             format!("{}: {error}", super::NATIVE_UNAUTHENTICATED_DENIAL)
@@ -1070,20 +1149,22 @@ mod native_archive_space_auth {
             require_success(&response, "authorizeSpaceSync")?;
             let output: CredentialOutput = decode(&response.body, "Space credential")?;
             let jwt = Zeroizing::new(output.credential);
-            let now = self.hooks.now_secs();
+            let expected_issuer = owner_cfg
+                .map(|c| c.host_did.as_str())
+                .unwrap_or(space.authority.as_str());
             let resolver = AuthorityKeys {
                 gateway: self,
                 document: authority,
             };
-            let claims = block_on_sync(verify_space_token(
-                SpaceTokenKind::Credential,
+            let claims = block_on_sync(atproto_spaces::tokens::verify_delegated_space_credential(
                 &jwt,
+                expected_issuer,
                 &resolver,
                 now,
             ))
             .map_err(|e| format!("native_space_invalid_credential: {e}"))?;
             let claims_space = SpaceUri::parse(&claims.sub).ok().map(|s| s.raw);
-            if claims.iss != space.authority
+            if claims.iss != expected_issuer
                 || claims_space.as_deref() != Some(space.raw.as_str())
                 || claims.cnf_kid.as_deref() != Some(kid.as_str())
             {
@@ -1276,8 +1357,20 @@ mod native_archive_space_auth {
             };
             let space =
                 SpaceUri::parse_hedged(space_str).map_err(|e| format!("native_space_uri: {e}"))?;
-            let authority = self.space_document(&space.authority)?;
-            match self.space_credential(&space, false, authority, true)? {
+            let owner_cfg = self.auth_cache.get_owner_space(&space.raw);
+            let authority = if let Some(ref cfg) = owner_cfg {
+                let mut services = BTreeMap::new();
+                services.insert("#atproto_spaces".to_owned(), cfg.host_endpoint.clone());
+                std::sync::Arc::new(DidDocument {
+                    id: cfg.host_did.clone(),
+                    atproto_key: cfg.host_atproto_key.clone(),
+                    atproto_kem_did_key: cfg.host_kem_did_key.clone(),
+                    services,
+                })
+            } else {
+                self.space_document(&space.authority)?
+            };
+            match self.space_credential(&space, false, authority, owner_cfg.as_ref(), true)? {
                 (Err(_), _) => Ok(true),
                 (Ok(_), _) => Ok(false),
             }
@@ -1292,10 +1385,15 @@ mod native_archive_space_auth {
             mac_profile: Option<MacProfile>,
         ) -> Result<(PlatformHttpResponse, Option<NegotiatedMacSecret>), String> {
             self.space_credential_live(context)?;
+            let audience = context
+                .owner_cfg
+                .as_ref()
+                .map(|c| c.host_did.as_str())
+                .unwrap_or(context.writer.as_str());
             let signed = sign_credential_request_minimal(
                 &context.credential.key,
                 &context.credential.jwt,
-                &context.writer,
+                audience,
             )
             .map_err(|e| format!("native_space_request_pop: {e}"))?;
             let negotiated = if let Some(profile) = mac_profile {
@@ -1316,7 +1414,12 @@ mod native_archive_space_auth {
             } else {
                 None
             };
-            let response = if context.personal {
+            let response = if context.personal || context.owner_cfg.is_some() {
+                let endpoint = context
+                    .owner_cfg
+                    .as_ref()
+                    .map(|c| c.host_endpoint.as_str())
+                    .unwrap_or(self.config.pds_endpoint.as_str());
                 headers.extend([
                     ("authorization".into(), signed.authorization),
                     (
@@ -1329,13 +1432,7 @@ mod native_archive_space_auth {
                 if let Some((accept, _, _)) = &negotiated {
                     headers.push((ACCEPT_SIGNATURE_HEADER.into(), accept.clone()));
                 }
-                self.execute(
-                    &self.config.pds_endpoint,
-                    "GET".into(),
-                    path.into(),
-                    headers,
-                    None,
-                )?
+                self.execute(endpoint, "GET".into(), path.into(), headers, None)?
             } else {
                 let query = path.split_once('?').map(|(_, query)| query);
                 let body = serde_json::to_vec(&serde_json::json!({
@@ -2044,7 +2141,9 @@ mod native_archive_space_auth {
             params: &BTreeMap<String, String>,
             response: &mut PlatformHttpResponse,
         ) -> Result<(), String> {
-            if context.space.space_type == "blue.catbird.labyrinth.conversation" {
+            if context.owner_cfg.is_none()
+                && context.space.space_type == "blue.catbird.labyrinth.conversation"
+            {
                 return self.release_verified_inventory_records(context, params, response);
             }
             // Parse only coordinates first. Values are skipped by serde until every
@@ -2490,8 +2589,17 @@ mod native_archive_space_auth {
     ) -> Result<(), String> {
         let (key_share, secret) = negotiated;
         let commit_space = SpaceUri::parse(&commit.space).ok().map(|s| s.raw);
+        let expected_repo = if let Some(ref cfg) = context.owner_cfg {
+            if commit.repo == cfg.host_did || commit.repo == context.writer {
+                commit.repo.as_str()
+            } else {
+                context.writer.as_str()
+            }
+        } else {
+            context.writer.as_str()
+        };
         if commit_space.as_deref() != Some(context.space.raw.as_str())
-            || commit.repo != context.writer
+            || commit.repo != expected_repo
             || commit.ver != 1
         {
             return Err("native_space_commit_binding_mismatch".into());
@@ -2507,7 +2615,7 @@ mod native_archive_space_auth {
             key_share,
             &headers,
             &commit.space,
-            &context.writer,
+            expected_repo,
             &commit.rev,
             &data,
         )
@@ -2811,7 +2919,7 @@ mod native_archive_space_auth {
                 parse_accept_signature, sign_commit_mac, sign_record_mac, SpaceMacResponseHeaders,
             },
             star::{write_star_repo, StarRecordEntry},
-            tokens::{mint_space_token, SpaceSigningKey, SpaceTokenClaims},
+            tokens::{mint_space_token, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind},
         };
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         use serde_json::{json, Value};

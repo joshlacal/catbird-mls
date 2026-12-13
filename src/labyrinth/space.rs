@@ -370,6 +370,9 @@ pub struct ThreadPlacement {
     /// receipt. A Space denial is removal proof only for this exact group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// Pinned I13 receipt sequencer DID (independent of `space.space_did` for owner-authority shards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequencer_did: Option<String>,
 }
 
 impl ThreadPlacement {
@@ -737,6 +740,7 @@ impl ResolvingSpaceThreadStore {
         thread_id: &str,
         space: &labyrinth::store::space::SpaceRef,
         generation: u64,
+        sequencer_did: Option<&str>,
     ) {
         let key = thread_placement_key(&self.did);
         let Ok(current) = self.placements.load(&key) else {
@@ -747,10 +751,16 @@ impl ResolvingSpaceThreadStore {
             .and_then(|b| serde_json::from_slice(b).ok())
             .unwrap_or_default();
         let uri = space.to_string();
-        if map
+        let existing_seq = map
             .get(thread_id)
-            .is_some_and(|p| p.space.as_deref() == Some(uri.as_str()) && p.generation == generation)
-        {
+            .and_then(|p| p.sequencer_did.as_deref())
+            .map(str::to_owned);
+        let effective_seq = sequencer_did.map(str::to_owned).or(existing_seq);
+        if map.get(thread_id).is_some_and(|p| {
+            p.space.as_deref() == Some(uri.as_str())
+                && p.generation == generation
+                && p.sequencer_did == effective_seq
+        }) {
             return;
         }
         map.insert(
@@ -759,6 +769,7 @@ impl ResolvingSpaceThreadStore {
                 space: Some(uri),
                 generation,
                 group_id: None,
+                sequencer_did: effective_seq,
             },
         );
         if let Ok(encoded) = serde_json::to_vec(&map) {
@@ -780,7 +791,7 @@ impl ResolvingSpaceThreadStore {
         let pins = self.load_pins()?;
         if let Some(pin) = pins.get(thread_id) {
             pin.validate()?;
-            if let Some(ref uri) = pin.space {
+            if let Some(uri) = &pin.space {
                 let parsed = labyrinth::store::space::SpaceRef::parse(uri)?;
                 self.set_thread_space(thread_id, parsed);
                 return Ok(());
@@ -799,29 +810,25 @@ impl ResolvingSpaceThreadStore {
             let generation = parsed["state"]["coordinates"]["generation"]
                 .as_u64()
                 .unwrap_or(0);
+            let raw_ds = parsed["state"]["sequencerDid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.split('#').next().unwrap_or(s).trim_end_matches('/'));
             let space_ref = if let Some(explicit_uri) = parsed["state"]["conversationSpace"]
                 .as_str()
                 .filter(|s| !s.is_empty())
             {
                 labyrinth::store::space::SpaceRef::parse(explicit_uri)?
             } else {
-                let raw_ds = parsed["state"]["sequencerDid"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or(labyrinth::Error::Malformed(
-                        "conversation sequencerDid is missing",
-                    ))?;
-                let authority = raw_ds
-                    .split('#')
-                    .next()
-                    .unwrap_or(raw_ds)
-                    .trim_end_matches('/');
+                let authority = raw_ds.ok_or(labyrinth::Error::Malformed(
+                    "conversation sequencerDid is missing",
+                ))?;
                 labyrinth::store::space::SpaceRef::conversation(
                     authority,
                     &format!("{thread_id}-{generation}"),
                 )
             };
-            self.save_pin(thread_id, &space_ref, generation);
+            self.save_pin(thread_id, &space_ref, generation, raw_ds);
             self.set_thread_space(thread_id, space_ref);
         }
         Ok(())

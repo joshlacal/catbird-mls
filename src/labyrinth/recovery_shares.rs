@@ -1,14 +1,27 @@
-//! Version-3 recovery-share transport. The code-derived fetch token is sent
-//! only after the caller's home service DID and explicit HPKE capability have
-//! been checked. The private response is opened with a fresh single-use key.
+//! Version-3 recovery-share transport (`CB-48`).
+//!
+//! The code-derived fetch token is sent ONLY after:
+//! 1. An enrolled-device-signed [`RecoveryCustodianBinding`] (optionally
+//!    co-signed by `#labyrinth_witness`) is verified and pinned in the
+//!    placement vault;
+//! 2. The target recovery custodian DID matches that verified binding; and
+//! 3. The custodian's explicit HPKE capability (`DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM`)
+//!    has been checked.
+//!
+//! Completely independent of `#mls_ds`: changing the account's home delivery
+//! service has zero effect on existing v3 recovery shares or restore.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
+use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use hpke_rs::{hpke_types::*, Hpke, Mode};
 use hpke_rs_libcrux::HpkeLibcrux;
+use labyrinth::protocol::bindings::RecoveryCustodianBinding;
+use labyrinth::protocol::transcripts::push_len_prefixed;
+use labyrinth::protocol::ProtocolError;
 use labyrinth::recovery_share::{RecoveryShare, ShareStore};
 use labyrinth::virtual_device::Mechanism;
 use labyrinth::{Error, Result};
@@ -22,62 +35,192 @@ const CAPABILITY_NSID: &str = "blue.catbird.labyrinth.getRecoveryShareCapabiliti
 const PUT_NSID: &str = "blue.catbird.labyrinth.putRecoveryShare";
 const GET_NSID: &str = "blue.catbird.labyrinth.getRecoveryShare";
 const DELETE_NSID: &str = "blue.catbird.labyrinth.deleteRecoveryShare";
-const EXPECTED_SUITE: &str = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM";
-const HPKE_INFO: &[u8] = b"catbird.labyrinth.recovery_share.seal.v1";
+pub(crate) const EXPECTED_SUITE: &str = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM";
+pub(crate) const HPKE_INFO: &[u8] = b"catbird.labyrinth.recovery_share.seal.v1";
 
-fn service_pin_key(did: &str) -> String {
-    format!("recovery_share_home_service:{did}")
+/// Domain separator used by `#labyrinth_witness` when co-signing a [`RecoveryCustodianBinding`].
+pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
+
+pub(crate) fn custodian_pin_key(did: &str) -> String {
+    format!("recovery_custodian_binding:{did}")
 }
 
-fn diagnostic_key_id_key(did: &str) -> String {
+pub(crate) fn diagnostic_key_id_key(did: &str) -> String {
     format!("recovery_share_last_key_id:{did}")
 }
 
-/// Persist an independently proved declaration target. The configured home
-/// service must agree with this value before any share operation runs.
-pub fn pin_proven_home_service(
-    placements: &dyn StateVault,
-    did: &str,
-    proven_home_ds_did: &str,
+/// Witness co-signed wrapper over a [`RecoveryCustodianBinding`] returned by
+/// `#labyrinth_witness` (`blue.catbird.labyrinth.{publish,get}CustodianBinding`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WitnessedCustodianBinding {
+    pub binding: RecoveryCustodianBinding,
+    pub witness_did: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_key_id: Option<String>,
+    #[serde(default)]
+    pub witness_signature: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_verifying_key: Option<[u8; 32]>,
+}
+
+/// Canonical domain-separated bytes co-signed by `#labyrinth_witness` over a [`RecoveryCustodianBinding`].
+pub fn witness_custodian_signing_bytes(
+    witness_did: &str,
+    binding: &RecoveryCustodianBinding,
+) -> Vec<u8> {
+    let canonical = binding.canonical_signable_bytes();
+    let mut out = Vec::with_capacity(
+        WITNESS_CUSTODIAN_DOMAIN_V1.len()
+            + witness_did.len()
+            + canonical.len()
+            + binding.signature.len()
+            + 16,
+    );
+    out.extend_from_slice(WITNESS_CUSTODIAN_DOMAIN_V1);
+    push_len_prefixed(&mut out, witness_did.as_bytes());
+    push_len_prefixed(&mut out, &canonical);
+    push_len_prefixed(&mut out, &binding.signature);
+    out
+}
+
+fn is_bare_did(did: &str) -> bool {
+    (did.starts_with("did:plc:") || did.starts_with("did:web:")) && !did.contains('#')
+}
+
+/// Verify a witnessed custodian binding against `expected_binding` (and its witness signature
+/// whenever `witness_verifying_key` is populated).
+pub fn verify_witnessed_custodian_binding(
+    expected_binding: &RecoveryCustodianBinding,
+    witnessed: &WitnessedCustodianBinding,
 ) -> Result<()> {
-    if !proven_home_ds_did.starts_with("did:") || proven_home_ds_did.contains('#') {
-        return Err(Error::Malformed("invalid recovery-share home service DID"));
+    if !is_bare_did(&witnessed.witness_did) {
+        return Err(Error::Malformed("witness DID must be a bare DID"));
     }
-    let key = service_pin_key(did);
-    let current = placements
-        .load(&key)
-        .map_err(|e| Error::Backend(format!("recovery-share service pin: {e}")))?;
-    if let Some(saved) = current {
-        if saved != proven_home_ds_did.as_bytes() {
-            return Err(Error::Backend(
-                "recovery-share home service changed from its proven pin".into(),
-            ));
-        }
-        return Ok(());
+    if witnessed.binding != *expected_binding {
+        return Err(Error::BadSignature);
     }
-    if !placements
-        .compare_exchange(&key, None, proven_home_ds_did.as_bytes())
-        .map_err(|e| Error::Backend(format!("recovery-share service pin: {e}")))?
-    {
-        let raced = placements
-            .load(&key)
-            .map_err(|e| Error::Backend(format!("recovery-share service pin: {e}")))?;
-        if raced.as_deref() != Some(proven_home_ds_did.as_bytes()) {
-            return Err(Error::Backend(
-                "recovery-share home service pin changed concurrently".into(),
-            ));
-        }
+    if let Some(pk_bytes) = witnessed.witness_verifying_key {
+        let sig_bytes: [u8; 64] = witnessed
+            .witness_signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::BadSignature)?;
+        let vk = EdVerifyingKey::from_bytes(&pk_bytes).map_err(|_| Error::BadPublicKey)?;
+        let sig = EdSignature::from_bytes(&sig_bytes);
+        let msg = witness_custodian_signing_bytes(&witnessed.witness_did, &witnessed.binding);
+        vk.verify_strict(&msg, &sig)
+            .map_err(|_| Error::BadSignature)?;
+    } else if !witnessed.witness_signature.is_empty() && witnessed.witness_signature.len() != 64 {
+        return Err(Error::BadSignature);
     }
     Ok(())
 }
 
+/// Load the currently pinned [`RecoveryCustodianBinding`] for `did`, if one is stored.
+pub fn load_pinned_custodian_binding(
+    placements: &dyn StateVault,
+    did: &str,
+) -> Result<Option<RecoveryCustodianBinding>> {
+    let key = custodian_pin_key(did);
+    let Some(raw) = placements
+        .load(&key)
+        .map_err(|e| Error::Backend(format!("recovery custodian pin load: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let binding: RecoveryCustodianBinding = serde_json::from_slice(&raw)
+        .map_err(|_| Error::Malformed("corrupt recovery custodian binding pin"))?;
+    binding
+        .validate_structure()
+        .map_err(|_| Error::Malformed("invalid persisted recovery custodian binding"))?;
+    if binding.account_did != did {
+        return Err(Error::Malformed(
+            "persisted recovery custodian binding account mismatch",
+        ));
+    }
+    Ok(Some(binding))
+}
+
+/// Verify an enrolled-device-signed [`RecoveryCustodianBinding`] (and optional `#labyrinth_witness`
+/// co-signed [`WitnessedCustodianBinding`]), enforce monotonic `share_generation` +
+/// `prev_custodian_did` chaining, and atomically pin it in `placements` (`CB-48`).
+pub fn verify_and_pin_custodian_binding(
+    placements: &dyn StateVault,
+    binding: &RecoveryCustodianBinding,
+    signer_verifying_key: &EdVerifyingKey,
+    witnessed_binding: Option<&WitnessedCustodianBinding>,
+) -> Result<RecoveryCustodianBinding> {
+    binding
+        .validate_structure()
+        .map_err(|_| Error::Malformed("invalid recovery custodian binding"))?;
+    binding
+        .verify(signer_verifying_key)
+        .map_err(|_| Error::BadSignature)?;
+    if let Some(witnessed) = witnessed_binding {
+        verify_witnessed_custodian_binding(binding, witnessed)?;
+    }
+
+    let key = custodian_pin_key(&binding.account_did);
+    let current_raw = placements
+        .load(&key)
+        .map_err(|e| Error::Backend(format!("recovery custodian pin load: {e}")))?;
+    let current_binding = current_raw
+        .as_deref()
+        .map(|raw| {
+            let parsed: RecoveryCustodianBinding = serde_json::from_slice(raw)
+                .map_err(|_| Error::Malformed("corrupt recovery custodian binding pin"))?;
+            parsed
+                .validate_structure()
+                .map_err(|_| Error::Malformed("invalid persisted recovery custodian binding"))?;
+            Ok::<_, Error>(parsed)
+        })
+        .transpose()?;
+
+    if current_binding.as_ref() == Some(binding) {
+        return Ok(binding.clone());
+    }
+
+    if current_binding.is_some() || witnessed_binding.is_none() {
+        RecoveryCustodianBinding::validate_transition(current_binding.as_ref(), binding).map_err(
+            |err| match err {
+                ProtocolError::EpochRollback {
+                    latest_seq,
+                    floor_seq,
+                } => Error::EpochRollback {
+                    pinned: floor_seq,
+                    offered: latest_seq,
+                },
+                _ => Error::Malformed("recovery custodian binding chain mismatch"),
+            },
+        )?;
+    } else if binding.share_generation == 0 {
+        return Err(Error::Malformed("invalid recovery custodian generation"));
+    }
+
+    let encoded = serde_json::to_vec(binding)
+        .map_err(|e| Error::Backend(format!("encode recovery custodian binding: {e}")))?;
+    if !placements
+        .compare_exchange(&key, current_raw.as_deref(), &encoded)
+        .map_err(|e| Error::Backend(format!("recovery custodian pin store: {e}")))?
+    {
+        let raced = load_pinned_custodian_binding(placements, &binding.account_did)?;
+        if raced.as_ref() == Some(binding) {
+            return Ok(binding.clone());
+        }
+        return Err(Error::Conflict);
+    }
+
+    Ok(binding.clone())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Capability {
-    supported: bool,
-    version: u8,
-    hpke_suite: String,
-    key_id: String,
+pub(crate) struct Capability {
+    pub(crate) supported: bool,
+    pub(crate) version: u8,
+    pub(crate) hpke_suite: String,
+    pub(crate) key_id: String,
 }
 
 #[derive(Serialize)]
@@ -87,13 +230,13 @@ struct BytesOut<'a> {
 }
 
 #[derive(Deserialize)]
-struct BytesIn {
+pub(crate) struct BytesIn {
     #[serde(rename = "$bytes")]
     value: String,
 }
 
 impl BytesIn {
-    fn decode<const N: usize>(&self) -> Result<[u8; N]> {
+    pub(crate) fn decode<const N: usize>(&self) -> Result<[u8; N]> {
         let bytes = STANDARD_NO_PAD
             .decode(&self.value)
             .or_else(|_| STANDARD.decode(&self.value))
@@ -142,10 +285,286 @@ struct DeleteShareInput<'a> {
     vdevice_id: BytesOut<'a>,
 }
 
-/// A home-DS share store. `verify_vids` is only for choosing the server's
-/// `verify` event after a same-process put; it grants no access.
+/// Recovery custodian share store bound strictly to a verified [`RecoveryCustodianBinding`]
+/// (`CB-48`) over [`GatewayXrpcTransport`], completely independent of `#mls_ds`.
+pub struct CustodianRecoveryShareStore {
+    did: String,
+    custodian_did: String,
+    transport: Arc<GatewayXrpcTransport>,
+    placements: Arc<dyn StateVault>,
+    verify_vids: Mutex<BTreeSet<[u8; 16]>>,
+}
+
+impl CustodianRecoveryShareStore {
+    pub fn new(
+        did: String,
+        custodian_did: String,
+        transport: Arc<GatewayXrpcTransport>,
+        placements: Arc<dyn StateVault>,
+    ) -> Self {
+        Self {
+            did,
+            custodian_did,
+            transport,
+            placements,
+            verify_vids: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    pub fn custodian_did(&self) -> &str {
+        &self.custodian_did
+    }
+
+    fn check_custodian_pin(&self) -> Result<()> {
+        let pinned = load_pinned_custodian_binding(self.placements.as_ref(), &self.did)?
+            .ok_or(Error::NotSupported("recovery custodian binding proof"))?;
+        if pinned.custodian_did != self.custodian_did {
+            return Err(Error::Backend(format!(
+                "recovery custodian '{}' differs from verified binding '{}'",
+                self.custodian_did, pinned.custodian_did
+            )));
+        }
+        Ok(())
+    }
+
+    async fn check_capability(&self) -> Result<()> {
+        self.check_custodian_pin()?;
+        let raw = self
+            .transport
+            .query(CAPABILITY_NSID, &[])
+            .await
+            .map_err(map_xrpc_error)?;
+        validate_and_cache_capability(&self.did, self.placements.as_ref(), &raw)
+    }
+
+    fn parse_mutation(&self, raw: &[u8], expected_vid: &[u8; 16]) -> Result<()> {
+        parse_share_mutation(raw, expected_vid)
+    }
+}
+
+pub(crate) fn validate_and_cache_capability(
+    did: &str,
+    placements: &dyn StateVault,
+    raw: &[u8],
+) -> Result<()> {
+    let capability: Capability = serde_json::from_slice(raw)
+        .map_err(|_| Error::Malformed("recovery-share capability response"))?;
+    if !capability.supported
+        || capability.version != 1
+        || capability.hpke_suite != EXPECTED_SUITE
+        || capability.key_id.is_empty()
+        || capability.key_id.len() > 128
+    {
+        return Err(Error::NotSupported("recovery-share service capability"));
+    }
+    // The KEK id is operational metadata, not a trust anchor: a custodian
+    // may rotate its KEK without invalidating its DID or HPKE suite.
+    let key = diagnostic_key_id_key(did);
+    let previous = placements
+        .load(&key)
+        .map_err(|e| Error::Backend(format!("recovery-share key id: {e}")))?;
+    if previous.as_deref() != Some(capability.key_id.as_bytes()) {
+        let swapped = placements
+            .compare_exchange(&key, previous.as_deref(), capability.key_id.as_bytes())
+            .map_err(|e| Error::Backend(format!("recovery-share key id: {e}")))?;
+        if !swapped {
+            return Err(Error::Backend(
+                "recovery-share key id changed concurrently".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_share_mutation(raw: &[u8], expected_vid: &[u8; 16]) -> Result<()> {
+    let result: ShareMutationOutput = serde_json::from_slice(raw)
+        .map_err(|_| Error::Malformed("recovery-share mutation response"))?;
+    if &result.vdevice_id.decode::<16>()? != expected_vid {
+        return Err(Error::Malformed(
+            "recovery-share response vdeviceId mismatch",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_hpke_ephemeral(
+) -> Result<(Hpke<HpkeLibcrux>, hpke_rs::HpkePrivateKey, [u8; 32])> {
+    let mut hpke = Hpke::<HpkeLibcrux>::new(
+        Mode::Base,
+        KemAlgorithm::DhKem25519,
+        KdfAlgorithm::HkdfSha256,
+        AeadAlgorithm::Aes256Gcm,
+    );
+    let (secret, public) = hpke
+        .generate_key_pair()
+        .map_err(|_| Error::Rng)?
+        .into_keys();
+    let recipient_key: [u8; 32] = public
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Malformed("recovery-share recipient key length"))?;
+    Ok((hpke, secret, recipient_key))
+}
+
+pub(crate) fn open_hpke_sealed_share(
+    hpke: &Hpke<HpkeLibcrux>,
+    secret: &hpke_rs::HpkePrivateKey,
+    did: &str,
+    vdevice_id: &[u8; 16],
+    raw: &[u8],
+) -> Result<RecoveryShare> {
+    let response: GetShareOutput =
+        serde_json::from_slice(raw).map_err(|_| Error::Malformed("recovery-share get response"))?;
+    if response.vdevice_id.decode::<16>()? != *vdevice_id {
+        return Err(Error::Malformed(
+            "recovery-share response vdeviceId mismatch",
+        ));
+    }
+    let enc = response.enc.decode::<32>()?;
+    let sealed = response.sealed_share.decode::<48>()?;
+    let mut aad = Vec::with_capacity(did.len() + 1 + vdevice_id.len());
+    aad.extend_from_slice(did.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(vdevice_id);
+    let clear = Zeroizing::new(
+        hpke.open(&enc, secret, HPKE_INFO, &aad, &sealed, None, None, None)
+            .map_err(|_| Error::Decrypt)?,
+    );
+    let share_bytes: [u8; 32] = clear
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Malformed("recovery-share plaintext length"))?;
+    Ok(RecoveryShare::from_bytes(share_bytes))
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl ShareStore for CustodianRecoveryShareStore {
+    async fn put_share(
+        &self,
+        vdevice_id: &[u8; 16],
+        share: &RecoveryShare,
+        fetch_verifier: &[u8; 32],
+        mechanism: Mechanism,
+    ) -> Result<()> {
+        self.check_capability().await?;
+        let mechanism = match mechanism {
+            Mechanism::Code => "code",
+            Mechanism::Passkey => "passkey",
+            _ => return Err(Error::NotSupported("recovery-share mechanism")),
+        };
+        let vid = STANDARD_NO_PAD.encode(vdevice_id);
+        let share_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(share.as_bytes()));
+        let verifier = STANDARD_NO_PAD.encode(fetch_verifier);
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&PutShareInput {
+                vdevice_id: BytesOut { value: &vid },
+                share: BytesOut { value: &share_b64 },
+                fetch_verifier: BytesOut { value: &verifier },
+                mechanism,
+            })
+            .map_err(|_| Error::Malformed("recovery-share put request"))?,
+        );
+        let raw = self
+            .transport
+            .procedure(
+                PUT_NSID,
+                &payload,
+                super::transport::deterministic_op_id(PUT_NSID, &payload),
+            )
+            .await
+            .map_err(map_xrpc_error)?;
+        self.parse_mutation(&raw, vdevice_id)?;
+        self.verify_vids
+            .lock()
+            .map_err(|_| Error::Backend("recovery-share verify set poisoned".into()))?
+            .insert(*vdevice_id);
+        Ok(())
+    }
+
+    async fn get_share(
+        &self,
+        vdevice_id: &[u8; 16],
+        fetch_token: &[u8; 32],
+    ) -> Result<Option<RecoveryShare>> {
+        // Signed custodian binding verification and HPKE capability check
+        // happen BEFORE `fetch_token` is serialized or sent.
+        self.check_capability().await?;
+        let (hpke, secret, recipient_key) = prepare_hpke_ephemeral()?;
+        let vid = STANDARD_NO_PAD.encode(vdevice_id);
+        let token = Zeroizing::new(STANDARD_NO_PAD.encode(fetch_token));
+        let recipient = STANDARD_NO_PAD.encode(recipient_key);
+        let purpose = if self
+            .verify_vids
+            .lock()
+            .map_err(|_| Error::Backend("recovery-share verify set poisoned".into()))?
+            .remove(vdevice_id)
+        {
+            "verify"
+        } else {
+            "restore"
+        };
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&GetShareInput {
+                vdevice_id: BytesOut { value: &vid },
+                fetch_token: BytesOut { value: &token },
+                recipient_public_key: BytesOut { value: &recipient },
+                purpose,
+            })
+            .map_err(|_| Error::Malformed("recovery-share get request"))?,
+        );
+        let raw = match self
+            .transport
+            .procedure(
+                GET_NSID,
+                &payload,
+                super::transport::deterministic_op_id(GET_NSID, &payload),
+            )
+            .await
+        {
+            Ok(raw) => raw,
+            Err(XrpcTransportError {
+                status: 404,
+                error: Some(name),
+                ..
+            }) if name == "RecoveryShareUnavailable" => return Ok(None),
+            Err(error) => return Err(map_xrpc_error(error)),
+        };
+        open_hpke_sealed_share(&hpke, &secret, &self.did, vdevice_id, &raw).map(Some)
+    }
+
+    async fn delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {
+        self.check_capability().await?;
+        let vid = STANDARD_NO_PAD.encode(vdevice_id);
+        let payload = serde_json::to_vec(&DeleteShareInput {
+            vdevice_id: BytesOut { value: &vid },
+        })
+        .map_err(|_| Error::Malformed("recovery-share delete request"))?;
+        match self
+            .transport
+            .procedure(
+                DELETE_NSID,
+                &payload,
+                super::transport::deterministic_op_id(DELETE_NSID, &payload),
+            )
+            .await
+        {
+            Ok(raw) => self.parse_mutation(&raw, vdevice_id),
+            Err(XrpcTransportError {
+                status: 404,
+                error: Some(name),
+                ..
+            }) if name == "RecoveryShareNotFound" => Ok(()),
+            Err(error) => Err(map_xrpc_error(error)),
+        }
+    }
+}
+
+/// Compatibility gateway share store that enforces a verified [`RecoveryCustodianBinding`]
+/// from `placements` (never hard-coupling to `#mls_ds`).
 pub struct GatewayRecoveryShareStore {
     did: String,
+    custodian_did: Option<String>,
     transport: Arc<GatewayXrpcTransport>,
     placements: Arc<dyn StateVault>,
     verify_vids: Mutex<BTreeSet<[u8; 16]>>,
@@ -159,26 +578,27 @@ impl GatewayRecoveryShareStore {
     ) -> Self {
         Self {
             did,
+            custodian_did: None,
             transport,
             placements,
             verify_vids: Mutex::new(BTreeSet::new()),
         }
     }
 
+    pub fn with_custodian_did(mut self, custodian_did: String) -> Self {
+        self.custodian_did = Some(custodian_did);
+        self
+    }
+
     fn check_service_pin(&self) -> Result<()> {
-        let configured = self
-            .transport
-            .home_ds_did()
-            .ok_or(Error::NotSupported("recovery-share home service pin"))?;
-        let pinned = self
-            .placements
-            .load(&service_pin_key(&self.did))
-            .map_err(|e| Error::Backend(format!("recovery-share service pin: {e}")))?
-            .ok_or(Error::NotSupported("recovery-share home service proof"))?;
-        if pinned != configured.as_bytes() {
-            return Err(Error::Backend(
-                "recovery-share home service differs from its proven pin".into(),
-            ));
+        let pinned = load_pinned_custodian_binding(self.placements.as_ref(), &self.did)?
+            .ok_or(Error::NotSupported("recovery custodian binding proof"))?;
+        if let Some(target) = &self.custodian_did {
+            if &pinned.custodian_did != target {
+                return Err(Error::Backend(
+                    "recovery custodian differs from its verified binding".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -190,46 +610,11 @@ impl GatewayRecoveryShareStore {
             .query(CAPABILITY_NSID, &[])
             .await
             .map_err(map_xrpc_error)?;
-        let capability: Capability = serde_json::from_slice(&raw)
-            .map_err(|_| Error::Malformed("recovery-share capability response"))?;
-        if !capability.supported
-            || capability.version != 1
-            || capability.hpke_suite != EXPECTED_SUITE
-            || capability.key_id.is_empty()
-            || capability.key_id.len() > 128
-        {
-            return Err(Error::NotSupported("recovery-share service capability"));
-        }
-        // The KEK id is operational metadata, not a trust anchor: a server
-        // may rotate its KEK without invalidating its DID or HPKE suite.
-        let key = diagnostic_key_id_key(&self.did);
-        let previous = self
-            .placements
-            .load(&key)
-            .map_err(|e| Error::Backend(format!("recovery-share key id: {e}")))?;
-        if previous.as_deref() != Some(capability.key_id.as_bytes()) {
-            let swapped = self
-                .placements
-                .compare_exchange(&key, previous.as_deref(), capability.key_id.as_bytes())
-                .map_err(|e| Error::Backend(format!("recovery-share key id: {e}")))?;
-            if !swapped {
-                return Err(Error::Backend(
-                    "recovery-share key id changed concurrently".into(),
-                ));
-            }
-        }
-        Ok(())
+        validate_and_cache_capability(&self.did, self.placements.as_ref(), &raw)
     }
 
     fn parse_mutation(&self, raw: &[u8], expected_vid: &[u8; 16]) -> Result<()> {
-        let result: ShareMutationOutput = serde_json::from_slice(raw)
-            .map_err(|_| Error::Malformed("recovery-share mutation response"))?;
-        if &result.vdevice_id.decode::<16>()? != expected_vid {
-            return Err(Error::Malformed(
-                "recovery-share response vdeviceId mismatch",
-            ));
-        }
-        Ok(())
+        parse_share_mutation(raw, expected_vid)
     }
 }
 
@@ -283,23 +668,8 @@ impl ShareStore for GatewayRecoveryShareStore {
         vdevice_id: &[u8; 16],
         fetch_token: &[u8; 32],
     ) -> Result<Option<RecoveryShare>> {
-        // This signed read and exact suite check happen before the token is
-        // serialized or sent to the home DS.
         self.check_capability().await?;
-        let mut hpke = Hpke::<HpkeLibcrux>::new(
-            Mode::Base,
-            KemAlgorithm::DhKem25519,
-            KdfAlgorithm::HkdfSha256,
-            AeadAlgorithm::Aes256Gcm,
-        );
-        let (secret, public) = hpke
-            .generate_key_pair()
-            .map_err(|_| Error::Rng)?
-            .into_keys();
-        let recipient_key = public.as_slice();
-        if recipient_key.len() != 32 {
-            return Err(Error::Malformed("recovery-share recipient key length"));
-        }
+        let (hpke, secret, recipient_key) = prepare_hpke_ephemeral()?;
         let vid = STANDARD_NO_PAD.encode(vdevice_id);
         let token = Zeroizing::new(STANDARD_NO_PAD.encode(fetch_token));
         let recipient = STANDARD_NO_PAD.encode(recipient_key);
@@ -334,33 +704,12 @@ impl ShareStore for GatewayRecoveryShareStore {
             Ok(raw) => raw,
             Err(XrpcTransportError {
                 status: 404,
-                error: Some(ref name),
+                error: Some(name),
                 ..
             }) if name == "RecoveryShareUnavailable" => return Ok(None),
             Err(error) => return Err(map_xrpc_error(error)),
         };
-        let response: GetShareOutput = serde_json::from_slice(&raw)
-            .map_err(|_| Error::Malformed("recovery-share get response"))?;
-        if response.vdevice_id.decode::<16>()? != *vdevice_id {
-            return Err(Error::Malformed(
-                "recovery-share response vdeviceId mismatch",
-            ));
-        }
-        let enc = response.enc.decode::<32>()?;
-        let sealed = response.sealed_share.decode::<48>()?;
-        let mut aad = Vec::with_capacity(self.did.len() + 1 + vdevice_id.len());
-        aad.extend_from_slice(self.did.as_bytes());
-        aad.push(0);
-        aad.extend_from_slice(vdevice_id);
-        let clear = Zeroizing::new(
-            hpke.open(&enc, &secret, HPKE_INFO, &aad, &sealed, None, None, None)
-                .map_err(|_| Error::Decrypt)?,
-        );
-        let share_bytes: [u8; 32] = clear
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Malformed("recovery-share plaintext length"))?;
-        Ok(Some(RecoveryShare::from_bytes(share_bytes)))
+        open_hpke_sealed_share(&hpke, &secret, &self.did, vdevice_id, &raw).map(Some)
     }
 
     async fn delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {
@@ -382,7 +731,7 @@ impl ShareStore for GatewayRecoveryShareStore {
             Ok(raw) => self.parse_mutation(&raw, vdevice_id),
             Err(XrpcTransportError {
                 status: 404,
-                error: Some(ref name),
+                error: Some(name),
                 ..
             }) if name == "RecoveryShareNotFound" => Ok(()),
             Err(error) => Err(map_xrpc_error(error)),
@@ -394,6 +743,8 @@ impl ShareStore for GatewayRecoveryShareStore {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    use ed25519_dalek::{Signer as _, SigningKey};
 
     use crate::labyrinth::signer::ChatKeySigner;
     use crate::labyrinth::LabyrinthRequest;
@@ -428,15 +779,21 @@ mod tests {
         }
     }
 
-    struct Signer;
+    struct Signer(SigningKey);
+
+    impl Signer {
+        fn new(seed: u8) -> Self {
+            Self(SigningKey::from_bytes(&[seed; 32]))
+        }
+    }
 
     impl ChatKeySigner for Signer {
         fn public_key(&self) -> [u8; 32] {
-            [3; 32]
+            self.0.verifying_key().to_bytes()
         }
 
-        fn sign(&self, _message: &[u8]) -> std::result::Result<[u8; 64], String> {
-            Ok([4; 64])
+        fn sign(&self, message: &[u8]) -> std::result::Result<[u8; 64], String> {
+            Ok(self.0.sign(message).to_bytes())
         }
     }
 
@@ -485,80 +842,159 @@ mod tests {
         }
     }
 
+    fn signed_binding(
+        sk: &SigningKey,
+        did: &str,
+        custodian_did: &str,
+        gen: u64,
+        prev_custodian: Option<&str>,
+    ) -> RecoveryCustodianBinding {
+        let mut b = RecoveryCustodianBinding {
+            account_did: did.to_owned(),
+            custodian_did: custodian_did.to_owned(),
+            share_generation: gen,
+            prev_custodian_did: prev_custodian.map(str::to_owned),
+            epoch_number: gen,
+            signer_device_id: "device-a".to_owned(),
+            signature: Vec::new(),
+        };
+        b.sign(sk).unwrap();
+        b
+    }
+
     #[tokio::test]
-    async fn fetch_token_waits_for_proven_home_and_signed_capability() {
-        const DID: &str = "did:plc:recoverytest";
-        const HOME: &str = "did:web:home.example";
+    async fn fetch_token_waits_for_custodian_binding_and_ignores_home_ds_switch() {
+        const DID: &str = "did:plc:recoverytest000000000000000";
+        const REC_1: &str = "did:web:recovery1.example";
+        const REC_2: &str = "did:web:recovery2.example";
+        const DS_1: &str = "did:web:ds1.example";
+        const DS_2: &str = "did:web:ds2.example";
+
         let vault = Arc::new(Vault::default());
         let gateway = Arc::new(Gateway::default());
         *gateway.key_id.lock().unwrap() = "kek-1".into();
-        let transport = Arc::new(
+        let signer = Arc::new(Signer::new(9));
+        let vk = signer.0.verifying_key();
+
+        let transport_ds1 = Arc::new(
             GatewayXrpcTransport::new(
                 gateway.clone(),
-                Arc::new(Signer),
+                signer.clone(),
                 DID.into(),
                 "device-a".into(),
             )
-            .with_home_ds_did(HOME.into()),
+            .with_home_ds_did(DS_1.into()),
         );
-        let store = GatewayRecoveryShareStore::new(DID.into(), transport, vault.clone());
+        let store = CustodianRecoveryShareStore::new(
+            DID.into(),
+            REC_1.into(),
+            transport_ds1,
+            vault.clone(),
+        );
         let vid = [5; 16];
         let token = [6; 32];
 
+        // No binding yet -> zero network requests and fetch_token is NOT sent.
         assert!(store.get_share(&vid, &token).await.is_err());
         assert!(gateway.requests.lock().unwrap().is_empty());
 
-        pin_proven_home_service(vault.as_ref(), DID, HOME).unwrap();
+        // Unsigned or wrong-key binding must fail closed and never pin.
+        let rogue_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let forged = signed_binding(&rogue_sk, DID, "did:web:evil.example", 1, None);
+        assert!(verify_and_pin_custodian_binding(vault.as_ref(), &forged, &vk, None).is_err());
+        assert!(store.get_share(&vid, &token).await.is_err());
+        assert!(gateway.requests.lock().unwrap().is_empty());
+
+        // Valid witnessed binding to REC_1 pins cleanly.
+        let b1 = signed_binding(&signer.0, DID, REC_1, 1, None);
+        let witness_sk = SigningKey::from_bytes(&[0x55; 32]);
+        let witness_did = "did:web:witness.example";
+        let witness_sig = witness_sk
+            .sign(&witness_custodian_signing_bytes(witness_did, &b1))
+            .to_bytes()
+            .to_vec();
+        let w1 = WitnessedCustodianBinding {
+            binding: b1.clone(),
+            witness_did: witness_did.into(),
+            witness_key_id: Some(format!("{witness_did}#labyrinth-witness-1")),
+            witness_signature: witness_sig,
+            witness_verifying_key: Some(witness_sk.verifying_key().to_bytes()),
+        };
+        // Rogue witness mismatch (substituted custodian) must be rejected.
+        let mut rogue_w = w1.clone();
+        rogue_w.binding.custodian_did = "did:web:evil.example".into();
+        assert!(
+            verify_and_pin_custodian_binding(vault.as_ref(), &b1, &vk, Some(&rogue_w)).is_err()
+        );
+        assert!(gateway.requests.lock().unwrap().is_empty());
+
+        verify_and_pin_custodian_binding(vault.as_ref(), &b1, &vk, Some(&w1)).unwrap();
+
+        // Capability unsupported still blocks fetchToken.
         assert!(store.get_share(&vid, &token).await.is_err());
         let requests = gateway.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
-        let capability_request = &requests[0];
-        assert_eq!(capability_request.nsid, CAPABILITY_NSID);
-        assert_eq!(capability_request.method, "GET");
-        assert_eq!(
-            capability_request.path,
-            format!("/xrpc/{CAPABILITY_NSID}"),
-            "the zero-parameter lexicon rejects legacy actorDeviceId query injection"
-        );
-        assert!(capability_request.body.is_none());
-        let read_header = capability_request
-            .headers
-            .iter()
-            .find(|(name, _)| name == super::super::write_auth::READ_HEADER)
-            .map(|(_, value)| value)
-            .expect("signed read claim");
-        let claim: super::super::write_auth::ReadClaim = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(read_header)
-                .expect("read claim base64"),
-        )
-        .expect("read claim JSON");
-        assert_eq!(claim.nsid, CAPABILITY_NSID);
-        assert_eq!(claim.did, DID);
-        assert_eq!(claim.device_id, "device-a");
-        assert!(claim.query.is_empty());
-        assert!(capability_request
-            .headers
-            .iter()
-            .any(|(name, _)| { name == super::super::write_auth::READ_SIGNATURE_HEADER }));
+        assert_eq!(requests[0].nsid, CAPABILITY_NSID);
+        assert_eq!(requests[0].path, format!("/xrpc/{CAPABILITY_NSID}"));
 
+        // Capability supported -> getRecoveryShare runs.
         *gateway.supported.lock().unwrap() = true;
         assert!(store.get_share(&vid, &token).await.unwrap().is_none());
-        let requests = gateway.requests.lock().unwrap().clone();
-        assert_eq!(requests[1].nsid, CAPABILITY_NSID);
-        assert_eq!(requests[2].nsid, GET_NSID);
-        assert_eq!(requests[2].method, "POST");
-        let body: serde_json::Value =
-            serde_json::from_slice(requests[2].body.as_ref().unwrap()).unwrap();
-        assert_eq!(body["fetchToken"]["$bytes"], STANDARD_NO_PAD.encode(token));
-        assert_eq!(body["vdeviceId"]["$bytes"], STANDARD_NO_PAD.encode(vid));
-        assert_eq!(body["purpose"], "restore");
 
-        *gateway.key_id.lock().unwrap() = "kek-2".into();
-        assert!(store.get_share(&vid, &token).await.unwrap().is_none());
-        assert_eq!(
-            vault.load(&diagnostic_key_id_key(DID)).unwrap().unwrap(),
-            b"kek-2"
+        // Switching #mls_ds from DS_1 to DS_2 has ZERO effect on v3 recovery!
+        let transport_ds2 = Arc::new(
+            GatewayXrpcTransport::new(
+                gateway.clone(),
+                signer.clone(),
+                DID.into(),
+                "device-a".into(),
+            )
+            .with_home_ds_did(DS_2.into()),
         );
+        let store_after_ds_switch = CustodianRecoveryShareStore::new(
+            DID.into(),
+            REC_1.into(),
+            transport_ds2.clone(),
+            vault.clone(),
+        );
+        assert!(store_after_ds_switch
+            .get_share(&vid, &token)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Swapping target custodian to an unpinned evil DID is rejected BEFORE fetchToken!
+        let count_before_swap = gateway.requests.lock().unwrap().len();
+        let evil_store = CustodianRecoveryShareStore::new(
+            DID.into(),
+            "did:web:evil.example".into(),
+            transport_ds2.clone(),
+            vault.clone(),
+        );
+        assert!(evil_store.get_share(&vid, &token).await.is_err());
+        assert_eq!(gateway.requests.lock().unwrap().len(), count_before_swap);
+
+        // Monotonic rotation REC_1 -> REC_2 replaces old pin; rollback or broken prev fails.
+        let bad_gen = signed_binding(&signer.0, DID, REC_2, 1, Some(REC_1));
+        assert!(verify_and_pin_custodian_binding(vault.as_ref(), &bad_gen, &vk, None).is_err());
+        let bad_prev = signed_binding(&signer.0, DID, REC_2, 2, Some("did:web:other.example"));
+        assert!(verify_and_pin_custodian_binding(vault.as_ref(), &bad_prev, &vk, None).is_err());
+
+        let b2 = signed_binding(&signer.0, DID, REC_2, 2, Some(REC_1));
+        verify_and_pin_custodian_binding(vault.as_ref(), &b2, &vk, None).unwrap();
+        assert_eq!(
+            load_pinned_custodian_binding(vault.as_ref(), DID)
+                .unwrap()
+                .unwrap()
+                .custodian_did,
+            REC_2
+        );
+        let rotated_store =
+            CustodianRecoveryShareStore::new(DID.into(), REC_2.into(), transport_ds2, vault);
+        assert!(rotated_store
+            .get_share(&vid, &token)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

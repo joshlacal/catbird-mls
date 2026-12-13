@@ -1,0 +1,3523 @@
+//! Decoupled Labyrinth 1.1 primitives (`CB-44` – `CB-48`).
+//!
+//! Completely severs `mls-ds` from Labyrinth history, epoch directory
+//! witnessing, and v3 recovery-share custody:
+//! - [`ShardedCapabilityThreadStore`]: owner-authority conversation shards
+//!   (`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{convId}-{gen}`)
+//!   with domain-separated Ed25519 capability grants (`catbird-space-read-cap+jwt`)
+//!   and resilient partial-shard reads.
+//! - [`WitnessDirectoryClient`]: `#labyrinth_witness` HTTP client implementing
+//!   [`MailboxDirectory`] + [`KeyPublisher`] for `CompositeDirectory` (with
+//!   offline own-chain fallback).
+//! - [`HttpRecoveryShareStore`] + [`rotate_recovery_custodian`]: `#labyrinth_recovery`
+//!   HTTP client implementing [`ShareStore`] with verified
+//!   [`RecoveryCustodianBinding`] enforcement and RFC 9180 HPKE unsealing.
+//! - [`SpacesdOwnerSpaceRpc`] + [`PdsPublicRepoClient`]: direct HTTP clients for
+//!   personal mailbox Spaces on `atproto-spacesd` and public `mailboxKeys` on PDS.
+//! - Offline `I13` receipt & multi-DS migration persistence helpers storing
+//!   [`SequencerReceiptKeyBinding`] & [`MemberDeviceKeyBinding`] inside
+//!   personal mailbox metadata (`blue.catbird.labyrinth.threadMeta`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, RwLock};
+
+use atproto_spaces::capability::{
+    derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
+    SPACE_READ_CAP_MAX_LIFETIME_SECS,
+};
+use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver};
+use atproto_spaces::http_signature::sign_credential_request_minimal;
+use atproto_spaces::kem::{encapsulate_p256, encode_p256_did_key, P256SecretKey};
+use atproto_spaces::mac::{
+    format_accept_signature, verify_commit_mac, verify_record_mac, MacProfile,
+    ACCEPT_SIGNATURE_HEADER, SIGNATURE_HEADER, SIGNATURE_INPUT_HEADER,
+};
+use atproto_spaces::tokens::{
+    verify_delegated_space_credential, SpaceSigningKey, SpaceTokenClaims, SpaceVerifyingKey,
+    DELEGATION_JWT_TYP,
+};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use ed25519_dalek::{
+    Signature as EdSignature, Signer as _, SigningKey as EdSigningKey,
+    VerifyingKey as EdVerifyingKey,
+};
+use http::{HeaderMap, HeaderName, HeaderValue};
+use labyrinth::client::{Labyrinth, ShardReadStatus, ThreadBindings, ThreadHistory};
+use labyrinth::device::DeviceSecrets;
+use labyrinth::epoch::{add_device_mac, EpochSecret};
+use labyrinth::mailbox::EpochPublic;
+use labyrinth::protocol::bindings::{
+    MemberDeviceKeyBinding, RecoveryCustodianBinding, SequencerReceiptKeyBinding,
+};
+use labyrinth::protocol::transcripts::push_len_prefixed;
+use labyrinth::protocol::{EpochPublicHeader, ProtocolError};
+use labyrinth::records::{
+    datetime_from_ms, ms_from_datetime, nsid, AuthorRedaction, Batch, Device, EpochMember,
+    EpochPublicDef, MailboxKeysRecord, MekDistribution, VirtualDevice,
+};
+use labyrinth::recovery_code::{CodeVersion, RecoveryCode, ENTROPY_LEN};
+use labyrinth::recovery_share::{RecoveryShare, ShareStore};
+use labyrinth::store::pds::PublicRepoBackend;
+use labyrinth::store::space::{
+    endpoint, map_space_error, SpaceError, SpaceRef, SpaceRpc, WriterRevFloors,
+    MAX_SPACE_SMALL_RESPONSE_BYTES,
+};
+use labyrinth::store::{
+    push_quarantine, AuthorQuarantine, ChatDeviceKey, KeyPublisher, MailboxDirectory, MailboxStore,
+    MaybeSend, MaybeSync, MemberDeviceKey, QuarantineReason, SequencerReceiptKey, Stored,
+    ThreadListing, ThreadStore, TimeRange,
+};
+use labyrinth::virtual_device::OtcPayload;
+use labyrinth::virtual_device::{seal_virtual_device_with_share, Mechanism};
+use labyrinth::{Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Digest as _;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::recovery_shares::{
+    load_pinned_custodian_binding, open_hpke_sealed_share, prepare_hpke_ephemeral,
+    validate_and_cache_capability, verify_and_pin_custodian_binding, WitnessedCustodianBinding,
+};
+use super::state::StateVault;
+use crate::orchestrator::canonical_transport::encode_query;
+
+pub const THREAD_META_COLLECTION: &str = "blue.catbird.labyrinth.threadMeta";
+pub const CUSTODIAN_META_COLLECTION: &str = "blue.catbird.labyrinth.custodianMeta";
+pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
+const SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS: u64 = 30;
+const REGISTER_CAPABILITY_NSID: &str = "com.atproto.space.registerCapability";
+const REVOKE_CAPABILITY_NSID: &str = "com.atproto.space.revokeCapability";
+const PUT_RECORD_NSID: &str = "com.atproto.space.putRecord";
+const DELETE_RECORD_NSID: &str = "com.atproto.space.deleteRecord";
+const AUTHORIZE_SPACE_SYNC_NSID: &str = "com.atproto.space.authorizeSpaceSync";
+const GET_RECOVERY_CAP_NSID: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
+const PUT_RECOVERY_SHARE_NSID: &str = "blue.catbird.labyrinth.putRecoveryShare";
+const GET_RECOVERY_SHARE_NSID: &str = "blue.catbird.labyrinth.getRecoveryShare";
+const DELETE_RECOVERY_SHARE_NSID: &str = "blue.catbird.labyrinth.deleteRecoveryShare";
+const LIST_RECOVERY_SHARES_NSID: &str = "blue.catbird.labyrinth.listRecoveryShares";
+const PUBLISH_EPOCH_HEAD_NSID: &str = "blue.catbird.labyrinth.publishEpochHead";
+const GET_EPOCH_HEAD_NSID: &str = "blue.catbird.labyrinth.getEpochHead";
+const PURGE_MAILBOX_NSID: &str = "blue.catbird.labyrinth.purgeMailbox";
+const PUBLISH_CUSTODIAN_NSID: &str = "blue.catbird.labyrinth.publishCustodianBinding";
+const GET_CUSTODIAN_NSID: &str = "blue.catbird.labyrinth.getCustodianBinding";
+
+fn now_unix_secs() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_ms() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Transport abstraction (WASM-safe + reqwest on native)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait HttpTransport: MaybeSend + MaybeSync {
+    async fn send(&self, req: HttpRequest) -> std::result::Result<HttpResponse, String>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct ReqwestHttpTransport {
+    client: reqwest::Client,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for ReqwestHttpTransport {
+    fn default() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("reqwest client"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl HttpTransport for ReqwestHttpTransport {
+    async fn send(&self, req: HttpRequest) -> std::result::Result<HttpResponse, String> {
+        let method = reqwest::Method::from_bytes(req.method.as_bytes())
+            .map_err(|e| format!("invalid HTTP method: {e}"))?;
+        let mut builder = self.client.request(method, &req.url);
+        let mut has_content_type = false;
+        for (name, value) in &req.headers {
+            if name.eq_ignore_ascii_case("content-type") {
+                has_content_type = true;
+            }
+            builder = builder.header(name, value);
+        }
+        if let Some(body) = req.body {
+            if !has_content_type {
+                builder = builder.header("content-type", "application/json");
+            }
+            builder = builder.body(body);
+        }
+        let resp = builder.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
+            })
+            .collect();
+        let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner auth JWT signer (`atproto-spacesd` owner endpoints)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub enum OwnerJwtSigner {
+    Ed25519(EdSigningKey),
+    Space(SpaceSigningKey),
+}
+
+impl OwnerJwtSigner {
+    pub fn mint_bearer_jwt(
+        &self,
+        iss: &str,
+        aud: &str,
+        lxm: &str,
+        now_secs: u64,
+    ) -> Result<String> {
+        let jti = Uuid::new_v4().to_string();
+        match self {
+            Self::Ed25519(sk) => {
+                let hdr = json!({
+                    "alg": "EdDSA",
+                    "typ": "at+jwt",
+                });
+                let claims = json!({
+                    "iss": iss,
+                    "aud": aud,
+                    "lxm": lxm,
+                    "iat": now_secs,
+                    "exp": now_secs.saturating_add(60),
+                    "jti": jti,
+                });
+                let hdr_b64 = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&hdr)
+                        .map_err(|e| Error::Backend(format!("jwt header: {e}")))?,
+                );
+                let claims_b64 = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&claims)
+                        .map_err(|e| Error::Backend(format!("jwt claims: {e}")))?,
+                );
+                let signing_input = format!("{hdr_b64}.{claims_b64}");
+                let sig = sk.sign(signing_input.as_bytes()).to_bytes();
+                Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
+            }
+            Self::Space(sk) => {
+                let hdr = json!({
+                    "alg": sk.alg(),
+                    "typ": "at+jwt",
+                    "kid": sk.kid(),
+                });
+                let claims = json!({
+                    "iss": iss,
+                    "aud": aud,
+                    "lxm": lxm,
+                    "iat": now_secs,
+                    "exp": now_secs.saturating_add(60),
+                    "jti": jti,
+                });
+                let hdr_b64 = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&hdr)
+                        .map_err(|e| Error::Backend(format!("jwt header: {e}")))?,
+                );
+                let claims_b64 = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&claims)
+                        .map_err(|e| Error::Backend(format!("jwt claims: {e}")))?,
+                );
+                let signing_input = format!("{hdr_b64}.{claims_b64}");
+                let sig_bytes = match sk {
+                    SpaceSigningKey::P256 { signing_key, .. } => {
+                        use p256::ecdsa::signature::Signer as _;
+                        let sig: p256::ecdsa::Signature =
+                            signing_key.sign(signing_input.as_bytes());
+                        sig.normalize_s().unwrap_or(sig).to_bytes().to_vec()
+                    }
+                    SpaceSigningKey::K256 { .. } => {
+                        return Err(Error::NotSupported("ES256K owner JWT signing"));
+                    }
+                };
+                Ok(format!(
+                    "{signing_input}.{}",
+                    URL_SAFE_NO_PAD.encode(sig_bytes)
+                ))
+            }
+        }
+    }
+
+    pub fn mint_delegation_jwt(
+        &self,
+        iss: &str,
+        space_uri: &str,
+        aud: &str,
+        now_secs: u64,
+    ) -> Result<String> {
+        let jti = Uuid::new_v4().to_string();
+        match self {
+            Self::Space(sk) => atproto_spaces::tokens::mint_space_token(
+                atproto_spaces::tokens::SpaceTokenKind::Delegation,
+                sk,
+                &SpaceTokenClaims {
+                    iss: iss.to_owned(),
+                    sub: space_uri.to_owned(),
+                    aud: Some(aud.to_owned()),
+                    iat: now_secs,
+                    exp: now_secs.saturating_add(60),
+                    jti,
+                    cnf_kid: None,
+                },
+            )
+            .map_err(|e| Error::Backend(format!("mint delegation token: {e}"))),
+            Self::Ed25519(sk) => {
+                let hdr = json!({
+                    "alg": "EdDSA",
+                    "typ": DELEGATION_JWT_TYP,
+                });
+                let claims = json!({
+                    "iss": iss,
+                    "sub": space_uri,
+                    "aud": aud,
+                    "lxm": AUTHORIZE_SPACE_SYNC_NSID,
+                    "iat": now_secs,
+                    "exp": now_secs.saturating_add(60),
+                    "jti": jti,
+                });
+                let hdr_b64 = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&hdr)
+                        .map_err(|e| Error::Backend(format!("jwt header: {e}")))?,
+                );
+                let claims_b64 = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&claims)
+                        .map_err(|e| Error::Backend(format!("jwt claims: {e}")))?,
+                );
+                let signing_input = format!("{hdr_b64}.{claims_b64}");
+                let sig = sk.sign(signing_input.as_bytes()).to_bytes();
+                Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host discovery helpers (`/.well-known/did.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct SpaceHostInfo {
+    pub service_did: String,
+    pub endpoint: String,
+    pub atproto_key: Option<SpaceVerifyingKey>,
+    pub atproto_kem_did_key: Option<String>,
+}
+
+impl SpaceHostInfo {
+    pub fn from_did_document(doc: &DidDocument, fallback_endpoint: &str) -> Self {
+        let endpoint = doc
+            .service_endpoint("#atproto_spaces")
+            .or_else(|| doc.service_endpoint("#atproto_space_host"))
+            .or_else(|| doc.service_endpoint("#atproto_pds"))
+            .unwrap_or(fallback_endpoint)
+            .trim_end_matches('/')
+            .to_owned();
+        Self {
+            service_did: doc.id.clone(),
+            endpoint,
+            atproto_key: doc.atproto_key.clone(),
+            atproto_kem_did_key: doc.atproto_kem_did_key.clone(),
+        }
+    }
+
+    pub fn to_did_document(&self) -> DidDocument {
+        let mut services = BTreeMap::new();
+        services.insert("#atproto_spaces".to_owned(), self.endpoint.clone());
+        services.insert("#atproto_space_host".to_owned(), self.endpoint.clone());
+        DidDocument {
+            id: self.service_did.clone(),
+            atproto_key: self.atproto_key.clone(),
+            atproto_kem_did_key: self.atproto_kem_did_key.clone(),
+            services,
+        }
+    }
+}
+
+/// Fetch and parse a `SpaceHostInfo` directly from `{base_url}/.well-known/did.json`.
+pub async fn fetch_space_host_info(
+    http: &dyn HttpTransport,
+    base_url: &str,
+    expected_did: Option<&str>,
+) -> Result<SpaceHostInfo> {
+    let base = base_url.trim_end_matches('/');
+    let resp = http
+        .send(HttpRequest {
+            method: "GET".into(),
+            url: format!("{base}/.well-known/did.json"),
+            headers: Vec::new(),
+            body: None,
+        })
+        .await
+        .map_err(Error::Backend)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(Error::Backend(format!(
+            "fetch space DID document HTTP {}",
+            resp.status
+        )));
+    }
+    let raw_val: Value =
+        serde_json::from_slice(&resp.body).map_err(|_| Error::Malformed("DID document JSON"))?;
+    let id = raw_val["id"]
+        .as_str()
+        .ok_or(Error::Malformed("DID document missing id"))?;
+    if let Some(expected) = expected_did {
+        if id != expected {
+            return Err(Error::Malformed("DID document id mismatch"));
+        }
+    }
+    let doc = DidDocument::parse_json(id, &resp.body)
+        .map_err(|e| Error::Backend(format!("parse DID document: {e}")))?;
+    Ok(SpaceHostInfo::from_did_document(&doc, base))
+}
+
+/// Parse an Ed25519 multikey (`[0xed, 0x01] || 32-byte key`) from a DID document's
+/// `verificationMethod` matching `expected_fragment` (e.g. `#labyrinth-witness-1`).
+pub fn parse_did_doc_ed25519_key(
+    doc_bytes: &[u8],
+    expected_did: Option<&str>,
+    fragment: Option<&str>,
+) -> Result<[u8; 32]> {
+    let doc: Value =
+        serde_json::from_slice(doc_bytes).map_err(|_| Error::Malformed("DID document JSON"))?;
+    let doc_id = doc["id"]
+        .as_str()
+        .ok_or(Error::Malformed("DID document missing id"))?;
+    if let Some(expected) = expected_did {
+        if doc_id != expected {
+            return Err(Error::Malformed("DID document id mismatch"));
+        }
+    }
+    let methods = doc["verificationMethod"]
+        .as_array()
+        .ok_or(Error::Malformed("DID document missing verificationMethod"))?;
+    for vm in methods {
+        let Some(id) = vm["id"].as_str() else {
+            continue;
+        };
+        if let Some(frag) = fragment {
+            let full = format!("{doc_id}{frag}");
+            if id != frag && id != full {
+                continue;
+            }
+        }
+        let Some(mb) = vm["publicKeyMultibase"].as_str() else {
+            continue;
+        };
+        let Ok((_, raw)) = multibase::decode(mb) else {
+            continue;
+        };
+        if raw.len() == 34 && raw[..2] == [0xed, 0x01] {
+            let arr: [u8; 32] = raw[2..]
+                .try_into()
+                .map_err(|_| Error::Malformed("Ed25519 multikey length"))?;
+            EdVerifyingKey::from_bytes(&arr).map_err(|_| Error::BadPublicKey)?;
+            return Ok(arr);
+        }
+    }
+    Err(Error::NotFound("Ed25519 verification method"))
+}
+
+// ---------------------------------------------------------------------------
+// Shared Space HTTP helpers (credential cache + PoP + Export MAC)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct CachedDelegatedCredential {
+    jwt: Zeroizing<String>,
+    key: P256SecretKey,
+    expires_at: u64,
+    host_service_did: String,
+    host_endpoint: String,
+    host_kem_did_key: Option<String>,
+}
+
+fn parse_error_response(status: u16, body: &[u8]) -> SpaceError {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    let error = parsed
+        .as_ref()
+        .and_then(|v| v["error"].as_str())
+        .map(str::to_owned);
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v["message"].as_str())
+        .map(str::to_owned);
+    SpaceError {
+        status,
+        error,
+        message,
+    }
+}
+
+fn build_mac_header_map(headers: &[(String, String)], expected_header: &str) -> Result<HeaderMap> {
+    let mut map = HeaderMap::new();
+    for name in [expected_header, SIGNATURE_INPUT_HEADER, SIGNATURE_HEADER] {
+        let mut iter = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        let (_, val) = iter.next().ok_or(Error::BadSignature)?;
+        if iter.next().is_some() {
+            return Err(Error::BadSignature);
+        }
+        let hdr_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::BadSignature)?;
+        let hdr_val = HeaderValue::from_str(val).map_err(|_| Error::BadSignature)?;
+        map.insert(hdr_name, hdr_val);
+    }
+    Ok(map)
+}
+
+fn verify_credential_sync(
+    cred_jwt: &str,
+    host: &SpaceHostInfo,
+    now_secs: u64,
+) -> Result<SpaceTokenClaims> {
+    use std::future::Future;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    fn clone_noop(p: *const ()) -> RawWaker {
+        RawWaker::new(p, &VTABLE)
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_noop, noop, noop, noop);
+    let resolver = StaticDidResolver::new();
+    resolver.insert(host.to_did_document());
+    let mut fut = std::pin::pin!(verify_delegated_space_credential(
+        cred_jwt,
+        &host.service_did,
+        &resolver,
+        now_secs,
+    ));
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(res) => res.map_err(|_| Error::BadSignature),
+        Poll::Pending => Err(Error::Backend("StaticDidResolver yielded Pending".into())),
+    }
+}
+
+async fn exchange_capability_credential(
+    http: &dyn HttpTransport,
+    reader_did: &str,
+    space_uri: &str,
+    conversation_id: &str,
+    generation: u64,
+    gen_secret: &[u8],
+    host: &SpaceHostInfo,
+    now_secs: u64,
+) -> Result<CachedDelegatedCredential> {
+    let (sk_seed, _) =
+        derive_space_read_capability_keypair(gen_secret, conversation_id, generation);
+    let sk_seed = Zeroizing::new(sk_seed);
+    let cred_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let cred_kid = encode_p256_did_key(&cred_key.public_key());
+    let claims = SpaceReadCapClaims {
+        iss: reader_did.to_owned(),
+        aud: host.service_did.clone(),
+        sub: space_uri.to_owned(),
+        jti: Uuid::new_v4().to_string(),
+        iat: now_secs as i64,
+        exp: (now_secs + SPACE_READ_CAP_MAX_LIFETIME_SECS as u64) as i64,
+    };
+    let cap_jwt = mint_space_read_cap_jwt(&sk_seed, &claims)
+        .map_err(|e| Error::Backend(format!("mint space capability JWT: {e}")))?;
+    let payload = serde_json::to_vec(&json!({
+        "space": space_uri,
+        "credentialKey": cred_kid,
+        "capabilityProof": cap_jwt,
+    }))
+    .map_err(|e| Error::Backend(format!("encode authorizeSpaceSync: {e}")))?;
+
+    let resp = http
+        .send(HttpRequest {
+            method: "POST".into(),
+            url: format!(
+                "{}/xrpc/{AUTHORIZE_SPACE_SYNC_NSID}",
+                host.endpoint.trim_end_matches('/')
+            ),
+            headers: Vec::new(),
+            body: Some(payload),
+        })
+        .await
+        .map_err(Error::Backend)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(map_space_error(parse_error_response(
+            resp.status,
+            &resp.body,
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&resp.body)
+        .map_err(|_| Error::Malformed("authorizeSpaceSync JSON"))?;
+    let cred_jwt = Zeroizing::new(
+        parsed["credential"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Malformed("authorizeSpaceSync missing credential"))?
+            .to_owned(),
+    );
+
+    let verified = verify_credential_sync(&cred_jwt, host, now_secs)?;
+    if verified.sub != space_uri
+        || verified.cnf_kid.as_deref() != Some(cred_kid.as_str())
+        || verified.exp <= now_secs
+    {
+        return Err(Error::BadSignature);
+    }
+
+    Ok(CachedDelegatedCredential {
+        jwt: cred_jwt,
+        key: cred_key,
+        expires_at: verified.exp,
+        host_service_did: host.service_did.clone(),
+        host_endpoint: host.endpoint.clone(),
+        host_kem_did_key: host.atproto_kem_did_key.clone(),
+    })
+}
+
+async fn exchange_owner_credential(
+    http: &dyn HttpTransport,
+    owner_did: &str,
+    owner_signer: &OwnerJwtSigner,
+    space_uri: &str,
+    host: &SpaceHostInfo,
+    now_secs: u64,
+) -> Result<CachedDelegatedCredential> {
+    let cred_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let cred_kid = encode_p256_did_key(&cred_key.public_key());
+    let delegation_jwt =
+        owner_signer.mint_delegation_jwt(owner_did, space_uri, &host.service_did, now_secs)?;
+    let payload = serde_json::to_vec(&json!({
+        "space": space_uri,
+        "credentialKey": cred_kid,
+        "delegationToken": delegation_jwt,
+    }))
+    .map_err(|e| Error::Backend(format!("encode authorizeSpaceSync: {e}")))?;
+
+    let resp = http
+        .send(HttpRequest {
+            method: "POST".into(),
+            url: format!(
+                "{}/xrpc/{AUTHORIZE_SPACE_SYNC_NSID}",
+                host.endpoint.trim_end_matches('/')
+            ),
+            headers: vec![("x-space-owner-did".into(), owner_did.to_owned())],
+            body: Some(payload),
+        })
+        .await
+        .map_err(Error::Backend)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(map_space_error(parse_error_response(
+            resp.status,
+            &resp.body,
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&resp.body)
+        .map_err(|_| Error::Malformed("authorizeSpaceSync JSON"))?;
+    let cred_jwt = Zeroizing::new(
+        parsed["credential"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Malformed("authorizeSpaceSync missing credential"))?
+            .to_owned(),
+    );
+
+    let verified = verify_credential_sync(&cred_jwt, host, now_secs)?;
+    if verified.sub != space_uri
+        || verified.cnf_kid.as_deref() != Some(cred_kid.as_str())
+        || verified.exp <= now_secs
+    {
+        return Err(Error::BadSignature);
+    }
+
+    Ok(CachedDelegatedCredential {
+        jwt: cred_jwt,
+        key: cred_key,
+        expires_at: verified.exp,
+        host_service_did: host.service_did.clone(),
+        host_endpoint: host.endpoint.clone(),
+        host_kem_did_key: host.atproto_kem_did_key.clone(),
+    })
+}
+
+async fn authenticated_space_get(
+    http: &dyn HttpTransport,
+    cred: &CachedDelegatedCredential,
+    nsid: &str,
+    params: &[(&str, String)],
+    extra_headers: &[(String, String)],
+    mac_profile: Option<MacProfile>,
+) -> std::result::Result<(Vec<(String, String)>, Vec<u8>), SpaceError> {
+    let signed = sign_credential_request_minimal(&cred.key, &cred.jwt, &cred.host_service_did)
+        .map_err(|e| SpaceError::named(401, "InvalidSpaceSignature", e.to_string()))?;
+
+    let mut headers = extra_headers.to_vec();
+    headers.push(("authorization".into(), signed.authorization));
+    headers.push((
+        "atproto-space-audience".into(),
+        signed.atproto_space_audience,
+    ));
+    headers.push(("signature-input".into(), signed.signature_input));
+    headers.push(("signature".into(), signed.signature));
+
+    let negotiated = if let Some(profile) = mac_profile {
+        if let Some(ref kem) = cred.host_kem_did_key {
+            let enc = encapsulate_p256(kem)
+                .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
+            let accept = format_accept_signature(profile, &enc.key_share_did_key)
+                .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
+            headers.push((ACCEPT_SIGNATURE_HEADER.into(), accept));
+            Some((
+                profile,
+                enc.key_share_did_key,
+                Zeroizing::new(enc.shared_secret),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let query: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", encode_query(k), encode_query(v)))
+        .collect();
+    let url = if query.is_empty() {
+        format!("{}/xrpc/{nsid}", cred.host_endpoint.trim_end_matches('/'))
+    } else {
+        format!(
+            "{}/xrpc/{nsid}?{}",
+            cred.host_endpoint.trim_end_matches('/'),
+            query.join("&")
+        )
+    };
+
+    let resp = http
+        .send(HttpRequest {
+            method: "GET".into(),
+            url,
+            headers,
+            body: None,
+        })
+        .await
+        .map_err(|msg| SpaceError {
+            status: 0,
+            error: None,
+            message: Some(msg),
+        })?;
+    if !(200..300).contains(&resp.status) {
+        return Err(parse_error_response(resp.status, &resp.body));
+    }
+
+    if let Some((profile, key_share, shared_secret)) = negotiated {
+        let header_map = build_mac_header_map(&resp.headers, profile.response_header())
+            .map_err(|_| SpaceError::named(400, "InvalidSpaceMac", "missing response MAC"))?;
+        let parsed: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| SpaceError::named(502, "InvalidResponse", e.to_string()))?;
+        match profile {
+            MacProfile::Record => {
+                let uri = parsed["uri"]
+                    .as_str()
+                    .ok_or_else(|| SpaceError::named(400, "InvalidSpaceMac", "missing uri"))?;
+                let cid = parsed["cid"]
+                    .as_str()
+                    .ok_or_else(|| SpaceError::named(400, "InvalidSpaceMac", "missing cid"))?;
+                verify_record_mac(&shared_secret, &key_share, &header_map, uri, cid)
+                    .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
+            }
+            MacProfile::Commit => {
+                if let Some(commit) = parsed.get("commit").filter(|c| !c.is_null()) {
+                    let space = commit["space"].as_str().ok_or_else(|| {
+                        SpaceError::named(400, "InvalidSpaceMac", "missing commit.space")
+                    })?;
+                    let repo = commit["repo"].as_str().ok_or_else(|| {
+                        SpaceError::named(400, "InvalidSpaceMac", "missing commit.repo")
+                    })?;
+                    let rev = commit["rev"].as_str().ok_or_else(|| {
+                        SpaceError::named(400, "InvalidSpaceMac", "missing commit.rev")
+                    })?;
+                    let data_b64 = commit["data"]["$bytes"].as_str().ok_or_else(|| {
+                        SpaceError::named(400, "InvalidSpaceMac", "missing commit.data")
+                    })?;
+                    let data_vec = STANDARD_NO_PAD
+                        .decode(data_b64)
+                        .or_else(|_| STANDARD.decode(data_b64))
+                        .map_err(|_| {
+                            SpaceError::named(400, "InvalidSpaceMac", "invalid commit.data base64")
+                        })?;
+                    let data_32: [u8; 32] = data_vec.try_into().map_err(|_| {
+                        SpaceError::named(400, "InvalidSpaceMac", "commit.data not 32 bytes")
+                    })?;
+                    verify_commit_mac(
+                        &shared_secret,
+                        &key_share,
+                        &header_map,
+                        space,
+                        repo,
+                        rev,
+                        &data_32,
+                    )
+                    .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
+                }
+            }
+        }
+    }
+
+    Ok((resp.headers, resp.body))
+}
+
+async fn authenticated_owner_post(
+    http: &dyn HttpTransport,
+    owner_did: &str,
+    owner_signer: &OwnerJwtSigner,
+    host: &SpaceHostInfo,
+    nsid: &str,
+    body: Vec<u8>,
+    now_secs: u64,
+) -> std::result::Result<Vec<u8>, SpaceError> {
+    let jwt = owner_signer
+        .mint_bearer_jwt(owner_did, &host.service_did, nsid, now_secs)
+        .map_err(|e| SpaceError::named(500, "SigningError", e.to_string()))?;
+    let resp = http
+        .send(HttpRequest {
+            method: "POST".into(),
+            url: format!("{}/xrpc/{nsid}", host.endpoint.trim_end_matches('/')),
+            headers: vec![
+                ("authorization".into(), format!("Bearer {jwt}")),
+                ("x-space-owner-did".into(), owner_did.to_owned()),
+            ],
+            body: Some(body),
+        })
+        .await
+        .map_err(|msg| SpaceError {
+            status: 0,
+            error: None,
+            message: Some(msg),
+        })?;
+    if !(200..300).contains(&resp.status) {
+        return Err(parse_error_response(resp.status, &resp.body));
+    }
+    Ok(resp.body)
+}
+
+// ---------------------------------------------------------------------------
+// SpacesdOwnerSpaceRpc (`SpaceRpc` for personal mailbox on `atproto-spacesd`)
+// ---------------------------------------------------------------------------
+
+/// Direct [`SpaceRpc`] adapter talking to an owner's `atproto-spacesd` sidecar
+/// (`#atproto_spaces`), translating `applyWrites` to `putRecord`/`deleteRecord`
+/// and authenticating reads with owner-delegated credentials + RFC 9421 PoP +
+/// HPKE `0xFFFF` Export MAC. Zero `mls-ds` involvement (`CB-46`).
+pub struct SpacesdOwnerSpaceRpc {
+    owner_did: String,
+    owner_signer: OwnerJwtSigner,
+    host: SpaceHostInfo,
+    http: Arc<dyn HttpTransport>,
+    cred_cache: Mutex<BTreeMap<String, CachedDelegatedCredential>>,
+    tid_counter: std::sync::atomic::AtomicU64,
+}
+
+impl SpacesdOwnerSpaceRpc {
+    pub fn with_transport(
+        owner_did: impl Into<String>,
+        owner_signer: OwnerJwtSigner,
+        host: SpaceHostInfo,
+        http: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self {
+            owner_did: owner_did.into(),
+            owner_signer,
+            host,
+            http,
+            cred_cache: Mutex::new(BTreeMap::new()),
+            tid_counter: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(
+        owner_did: impl Into<String>,
+        owner_signer: OwnerJwtSigner,
+        host: SpaceHostInfo,
+    ) -> Self {
+        Self::with_transport(
+            owner_did,
+            owner_signer,
+            host,
+            Arc::new(ReqwestHttpTransport::default()),
+        )
+    }
+
+    pub fn host(&self) -> &SpaceHostInfo {
+        &self.host
+    }
+
+    fn next_tid(&self) -> String {
+        const S32: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+        let c = self
+            .tid_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let us = now_unix_ms().saturating_mul(1_000).wrapping_add(c);
+        let v = ((us & ((1u64 << 53) - 1)) << 10) | (c & 0x3ff);
+        (0..13)
+            .rev()
+            .map(|i| S32[((v >> (5 * i)) & 31) as usize] as char)
+            .collect()
+    }
+
+    async fn credential_for(
+        &self,
+        space_uri: &str,
+        force_refresh: bool,
+    ) -> std::result::Result<CachedDelegatedCredential, SpaceError> {
+        let now = now_unix_secs();
+        if !force_refresh {
+            let guard = self.cred_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = guard.get(space_uri) {
+                if c.expires_at
+                    .saturating_sub(SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS)
+                    > now
+                {
+                    return Ok(c.clone());
+                }
+            }
+        }
+        let cred = exchange_owner_credential(
+            self.http.as_ref(),
+            &self.owner_did,
+            &self.owner_signer,
+            space_uri,
+            &self.host,
+            now,
+        )
+        .await
+        .map_err(|e| match e {
+            Error::Forbidden => SpaceError::named(403, "AccountNotAuthorized", "forbidden"),
+            Error::NotFound(_) => SpaceError::named(404, "SpaceNotFound", "space not found"),
+            other => SpaceError {
+                status: 0,
+                error: None,
+                message: Some(other.to_string()),
+            },
+        })?;
+        self.cred_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(space_uri.to_owned(), cred.clone());
+        Ok(cred)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl SpaceRpc for SpacesdOwnerSpaceRpc {
+    fn authenticates_responses(&self) -> bool {
+        true
+    }
+
+    async fn host_kem_did_key(
+        &self,
+        _space: &str,
+    ) -> core::result::Result<Option<String>, SpaceError> {
+        // `atproto-spacesd` does not expose `com.atproto.space.getRepo` STAR snapshots;
+        // `SpacesdOwnerSpaceRpc` still verifies `Atproto-Space-Record` HPKE Export MACs
+        // internally on every `getRecord` via `self.host.atproto_kem_did_key`.
+        Ok(None)
+    }
+
+    async fn query(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+    ) -> core::result::Result<Vec<u8>, SpaceError> {
+        self.query_with_headers(nsid, params, &[])
+            .await
+            .map(|(_, body)| body)
+    }
+
+    async fn query_with_headers(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+        headers: &[(String, String)],
+    ) -> core::result::Result<(Vec<(String, String)>, Vec<u8>), SpaceError> {
+        if nsid == endpoint::LIST_SPACES {
+            return Ok((
+                Vec::new(),
+                serde_json::to_vec(&json!({
+                    "spaces": [{ "space": SpaceRef::mailbox(&self.owner_did).to_string() }]
+                }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+            ));
+        }
+        let space = params
+            .iter()
+            .find(|(k, _)| *k == "space")
+            .map(|(_, v)| v.as_str())
+            .ok_or_else(|| SpaceError::named(400, "InvalidRequest", "missing space param"))?;
+        let caller_negotiates_mac = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(ACCEPT_SIGNATURE_HEADER));
+        let profile = if caller_negotiates_mac {
+            None
+        } else {
+            match nsid {
+                endpoint::GET_RECORD => Some(MacProfile::Record),
+                endpoint::LIST_WRITERS => Some(MacProfile::Commit),
+                _ => None,
+            }
+        };
+        let cred = self.credential_for(space, false).await?;
+        match authenticated_space_get(self.http.as_ref(), &cred, nsid, params, headers, profile)
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err) if err.status == 401 => {
+                let fresh = self.credential_for(space, true).await?;
+                authenticated_space_get(self.http.as_ref(), &fresh, nsid, params, headers, profile)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn procedure(
+        &self,
+        nsid: &str,
+        payload: &[u8],
+    ) -> core::result::Result<Vec<u8>, SpaceError> {
+        let now = now_unix_secs();
+        if nsid == endpoint::CREATE_SPACE {
+            let space_uri = SpaceRef::mailbox(&self.owner_did).to_string();
+            return Ok(serde_json::to_vec(&json!({ "space": space_uri })).unwrap());
+        }
+        if nsid == endpoint::APPLY_WRITES {
+            let input: Value = serde_json::from_slice(payload)
+                .map_err(|e| SpaceError::named(400, "InvalidRequest", e.to_string()))?;
+            let space = input["space"]
+                .as_str()
+                .ok_or_else(|| SpaceError::named(400, "InvalidRequest", "missing space"))?;
+            let repo = input["repo"].as_str().unwrap_or(&self.owner_did);
+            let writes = input["writes"]
+                .as_array()
+                .ok_or_else(|| SpaceError::named(400, "InvalidRequest", "missing writes"))?;
+            let mut results = Vec::with_capacity(writes.len());
+            for w in writes {
+                let wtype = w["$type"].as_str().unwrap_or_default();
+                let collection = w["collection"].as_str().ok_or_else(|| {
+                    SpaceError::named(400, "InvalidRequest", "missing collection")
+                })?;
+                match wtype {
+                    "com.atproto.space.applyWrites#create"
+                    | "com.atproto.space.applyWrites#update" => {
+                        let rkey = w["rkey"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| self.next_tid());
+                        let record = &w["value"];
+                        let put_body = serde_json::to_vec(&json!({
+                            "space": space,
+                            "repo": repo,
+                            "collection": collection,
+                            "rkey": rkey,
+                            "record": record,
+                        }))
+                        .map_err(|e| SpaceError::named(400, "InvalidRequest", e.to_string()))?;
+                        let out_raw = authenticated_owner_post(
+                            self.http.as_ref(),
+                            &self.owner_did,
+                            &self.owner_signer,
+                            &self.host,
+                            PUT_RECORD_NSID,
+                            put_body,
+                            now,
+                        )
+                        .await?;
+                        let out_val: Value = serde_json::from_slice(&out_raw).map_err(|e| {
+                            SpaceError::named(502, "InvalidResponse", e.to_string())
+                        })?;
+                        results.push(json!({
+                            "uri": out_val["uri"],
+                            "cid": out_val["cid"],
+                        }));
+                    }
+                    "com.atproto.space.applyWrites#delete" => {
+                        let rkey = w["rkey"].as_str().ok_or_else(|| {
+                            SpaceError::named(400, "InvalidRequest", "missing rkey")
+                        })?;
+                        let del_body = serde_json::to_vec(&json!({
+                            "space": space,
+                            "repo": repo,
+                            "collection": collection,
+                            "rkey": rkey,
+                        }))
+                        .map_err(|e| SpaceError::named(400, "InvalidRequest", e.to_string()))?;
+                        let _ = authenticated_owner_post(
+                            self.http.as_ref(),
+                            &self.owner_did,
+                            &self.owner_signer,
+                            &self.host,
+                            DELETE_RECORD_NSID,
+                            del_body,
+                            now,
+                        )
+                        .await?;
+                        results.push(json!({}));
+                    }
+                    _ => {
+                        return Err(SpaceError::named(
+                            400,
+                            "InvalidRequest",
+                            format!("unsupported applyWrites op: {wtype}"),
+                        ));
+                    }
+                }
+            }
+            return serde_json::to_vec(&json!({ "results": results }))
+                .map_err(|e| SpaceError::named(500, "EncodeError", e.to_string()));
+        }
+        authenticated_owner_post(
+            self.http.as_ref(),
+            &self.owner_did,
+            &self.owner_signer,
+            &self.host,
+            nsid,
+            payload.to_vec(),
+            now,
+        )
+        .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive 1: `ShardedCapabilityThreadStore` (`CB-45`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ThreadShardEntry {
+    generation: u64,
+    gen_secret: Zeroizing<Vec<u8>>,
+    writer_dids: BTreeSet<String>,
+}
+
+/// Owner-authority sharded [`ThreadStore`] (`CB-45`):
+///
+/// - Each writer stores outbound batches, MEKs, redactions, and attachment
+///   manifests in `at:space/{writer_did}/blue.catbird.labyrinth.conversation/{conversation_id}-{generation}`
+///   on its own `#atproto_spaces` sidecar / PDS (`atproto-spacesd`).
+/// - Capability registration uploads ONLY `pk_space_read` (derived from `gen_secret`) —
+///   ZERO member DID lists ever reach any Space ACL.
+/// - Restoring/reading members derive `sk_space_read`, mint a 60s audience-bound
+///   `catbird-space-read-cap+jwt`, exchange it directly at `{writer_did}`'s
+///   `#atproto_spaces` endpoint (`authorizeSpaceSync` with `capabilityProof`), verify the
+///   delegated `atproto-space-credential+jwt` via `verify_delegated_space_credential`,
+///   and read shards with **ZERO** calls to `mls-ds`.
+/// - If any writer's `#atproto_spaces` host is unreachable/offline, records
+///   [`ShardReadStatus`] and quarantines only that shard instead of aborting
+///   the conversation restore.
+pub struct ShardedCapabilityThreadStore {
+    self_did: String,
+    owner_signer: OwnerJwtSigner,
+    http: Arc<dyn HttpTransport>,
+    writer_hosts: RwLock<BTreeMap<String, SpaceHostInfo>>,
+    threads: RwLock<BTreeMap<String, ThreadShardEntry>>,
+    registered_caps: Mutex<BTreeSet<(String, u64)>>,
+    cred_cache: Mutex<BTreeMap<(String, String), CachedDelegatedCredential>>,
+    last_statuses: Mutex<BTreeMap<String, Vec<ShardReadStatus>>>,
+    floors: WriterRevFloors,
+    device_tag: [u8; 4],
+    tid_counter: std::sync::atomic::AtomicU64,
+}
+
+impl ShardedCapabilityThreadStore {
+    pub fn with_transport(
+        self_did: impl Into<String>,
+        owner_signer: OwnerJwtSigner,
+        own_host: SpaceHostInfo,
+        http: Arc<dyn HttpTransport>,
+    ) -> Self {
+        let self_did = self_did.into();
+        let digest = sha2::Sha256::digest(self_did.as_bytes());
+        let mut device_tag = [0u8; 4];
+        device_tag.copy_from_slice(&digest[..4]);
+        let mut hosts = BTreeMap::new();
+        hosts.insert(self_did.clone(), own_host);
+        Self {
+            self_did,
+            owner_signer,
+            http,
+            writer_hosts: RwLock::new(hosts),
+            threads: RwLock::new(BTreeMap::new()),
+            registered_caps: Mutex::new(BTreeSet::new()),
+            cred_cache: Mutex::new(BTreeMap::new()),
+            last_statuses: Mutex::new(BTreeMap::new()),
+            floors: WriterRevFloors::new(),
+            device_tag,
+            tid_counter: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(
+        self_did: impl Into<String>,
+        owner_signer: OwnerJwtSigner,
+        own_host: SpaceHostInfo,
+    ) -> Self {
+        Self::with_transport(
+            self_did,
+            owner_signer,
+            own_host,
+            Arc::new(ReqwestHttpTransport::default()),
+        )
+    }
+
+    pub fn with_device_pubkey(mut self, pubkey: &[u8]) -> Self {
+        let digest = sha2::Sha256::digest(pubkey);
+        self.device_tag.copy_from_slice(&digest[..4]);
+        self
+    }
+
+    pub fn register_writer_host(&self, writer_did: impl Into<String>, host: SpaceHostInfo) {
+        self.writer_hosts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(writer_did.into(), host);
+    }
+
+    pub fn register_thread_shard(
+        &self,
+        thread_id: impl Into<String>,
+        generation: u64,
+        gen_secret: &[u8],
+        writer_dids: impl IntoIterator<Item = String>,
+    ) {
+        let thread_id = thread_id.into();
+        let mut writers: BTreeSet<String> = writer_dids.into_iter().collect();
+        writers.insert(self.self_did.clone());
+        let mut guard = self.threads.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            thread_id,
+            ThreadShardEntry {
+                generation,
+                gen_secret: Zeroizing::new(gen_secret.to_vec()),
+                writer_dids: writers,
+            },
+        );
+    }
+
+    pub fn add_thread_writer(&self, thread_id: &str, writer_did: impl Into<String>) {
+        if let Some(entry) = self
+            .threads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(thread_id)
+        {
+            entry.writer_dids.insert(writer_did.into());
+        }
+    }
+
+    pub fn last_shard_statuses(&self, thread_id: &str) -> Vec<ShardReadStatus> {
+        self.last_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn shard_space_uri(writer_did: &str, thread_id: &str, generation: u64) -> String {
+        SpaceRef::conversation(writer_did, &format!("{thread_id}-{generation}")).to_string()
+    }
+
+    fn thread_entry(&self, thread_id: &str) -> Result<ThreadShardEntry> {
+        self.threads
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            .cloned()
+            .ok_or(Error::NotFound("thread space"))
+    }
+
+    fn writer_host(&self, writer_did: &str) -> Result<SpaceHostInfo> {
+        self.writer_hosts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(writer_did)
+            .cloned()
+            .ok_or_else(|| Error::Backend(format!("missing #atproto_spaces host for {writer_did}")))
+    }
+
+    fn next_tid(&self) -> String {
+        const S32: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+        let c = self
+            .tid_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let us = now_unix_ms().saturating_mul(1_000).wrapping_add(c);
+        let v = ((us & ((1u64 << 53) - 1)) << 10) | (c & 0x3ff);
+        (0..13)
+            .rev()
+            .map(|i| S32[((v >> (5 * i)) & 31) as usize] as char)
+            .collect()
+    }
+
+    /// Register `pk_space_read` on this writer's own `atproto-spacesd` (zero member DIDs!).
+    pub async fn register_own_read_capability(&self, thread_id: &str) -> Result<()> {
+        let entry = self.thread_entry(thread_id)?;
+        let cap_key = (thread_id.to_owned(), entry.generation);
+        if self
+            .registered_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&cap_key)
+        {
+            return Ok(());
+        }
+        let own_host = self.writer_host(&self.self_did)?;
+        let space_uri = Self::shard_space_uri(&self.self_did, thread_id, entry.generation);
+        let (_, pk_bytes) =
+            derive_space_read_capability_keypair(&entry.gen_secret, thread_id, entry.generation);
+        let payload = serde_json::to_vec(&json!({
+            "space": space_uri,
+            "capPubkeyHex": hex::encode(pk_bytes),
+        }))
+        .map_err(|e| Error::Backend(format!("encode registerCapability: {e}")))?;
+
+        authenticated_owner_post(
+            self.http.as_ref(),
+            &self.self_did,
+            &self.owner_signer,
+            &own_host,
+            REGISTER_CAPABILITY_NSID,
+            payload,
+            now_unix_secs(),
+        )
+        .await
+        .map_err(map_space_error)?;
+
+        self.registered_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cap_key);
+        Ok(())
+    }
+
+    async fn read_credential_for(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        force_refresh: bool,
+    ) -> Result<CachedDelegatedCredential> {
+        let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
+        let cache_key = (writer_did.to_owned(), space_uri.clone());
+        let now = now_unix_secs();
+        if !force_refresh {
+            let guard = self.cred_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = guard.get(&cache_key) {
+                if c.expires_at
+                    .saturating_sub(SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS)
+                    > now
+                {
+                    return Ok(c.clone());
+                }
+            }
+        }
+        let host = self.writer_host(writer_did)?;
+        let cred = exchange_capability_credential(
+            self.http.as_ref(),
+            &self.self_did,
+            &space_uri,
+            thread_id,
+            entry.generation,
+            &entry.gen_secret,
+            &host,
+            now,
+        )
+        .await?;
+        self.cred_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, cred.clone());
+        Ok(cred)
+    }
+
+    async fn shard_get(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        nsid: &str,
+        params: &[(&str, String)],
+        profile: Option<MacProfile>,
+    ) -> Result<Vec<u8>> {
+        let cred = self
+            .read_credential_for(writer_did, thread_id, entry, false)
+            .await?;
+        match authenticated_space_get(self.http.as_ref(), &cred, nsid, params, &[], profile).await {
+            Ok((_, body)) => Ok(body),
+            Err(err) if err.status == 401 => {
+                let fresh = self
+                    .read_credential_for(writer_did, thread_id, entry, true)
+                    .await?;
+                authenticated_space_get(self.http.as_ref(), &fresh, nsid, params, &[], profile)
+                    .await
+                    .map(|(_, body)| body)
+                    .map_err(map_space_error)
+            }
+            Err(err) => Err(map_space_error(err)),
+        }
+    }
+
+    async fn put_own_record(
+        &self,
+        thread_id: &str,
+        collection: &str,
+        rkey: &str,
+        value: &impl Serialize,
+    ) -> Result<String> {
+        self.register_own_read_capability(thread_id).await?;
+        let entry = self.thread_entry(thread_id)?;
+        let own_host = self.writer_host(&self.self_did)?;
+        let space_uri = Self::shard_space_uri(&self.self_did, thread_id, entry.generation);
+        let record_val =
+            serde_json::to_value(value).map_err(|e| Error::Backend(format!("encode: {e}")))?;
+        let payload = serde_json::to_vec(&json!({
+            "space": space_uri,
+            "repo": self.self_did,
+            "collection": collection,
+            "rkey": rkey,
+            "record": record_val,
+        }))
+        .map_err(|e| Error::Backend(format!("encode putRecord: {e}")))?;
+        let out_raw = authenticated_owner_post(
+            self.http.as_ref(),
+            &self.self_did,
+            &self.owner_signer,
+            &own_host,
+            PUT_RECORD_NSID,
+            payload,
+            now_unix_secs(),
+        )
+        .await
+        .map_err(map_space_error)?;
+        let out_val: Value =
+            serde_json::from_slice(&out_raw).map_err(|_| Error::Malformed("putRecord JSON"))?;
+        if let Some(rev) = out_val["rev"].as_str() {
+            self.floors.observe(&space_uri, &self.self_did, rev)?;
+        }
+        Ok(rkey.to_owned())
+    }
+
+    async fn list_shard_records<T: serde::de::DeserializeOwned>(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        collection: &str,
+    ) -> Result<Vec<(String, T)>> {
+        let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for _ in 0..256 {
+            let mut params = vec![
+                ("space", space_uri.clone()),
+                ("repo", writer_did.to_owned()),
+                ("collection", collection.to_owned()),
+                ("limit", "100".to_owned()),
+            ];
+            if let Some(ref c) = cursor {
+                params.push(("cursor", c.clone()));
+            }
+            let body = self
+                .shard_get(
+                    writer_did,
+                    thread_id,
+                    entry,
+                    endpoint::LIST_RECORDS,
+                    &params,
+                    None,
+                )
+                .await?;
+            let page: Value =
+                serde_json::from_slice(&body).map_err(|_| Error::Malformed("listRecords JSON"))?;
+            let records = page["records"]
+                .as_array()
+                .ok_or(Error::Malformed("listRecords missing records"))?;
+            for rec in records {
+                let rkey = rec["rkey"]
+                    .as_str()
+                    .ok_or(Error::Malformed("listRecords missing rkey"))?;
+                // Verify each listed record via MAC-authenticated `getRecord`.
+                let get_body = self
+                    .shard_get(
+                        writer_did,
+                        thread_id,
+                        entry,
+                        endpoint::GET_RECORD,
+                        &[
+                            ("space", space_uri.clone()),
+                            ("repo", writer_did.to_owned()),
+                            ("collection", collection.to_owned()),
+                            ("rkey", rkey.to_owned()),
+                        ],
+                        Some(MacProfile::Record),
+                    )
+                    .await?;
+                let get_val: Value = serde_json::from_slice(&get_body)
+                    .map_err(|_| Error::Malformed("getRecord JSON"))?;
+                let parsed: T = serde_json::from_value(get_val["value"].clone())
+                    .map_err(|_| Error::Malformed("space record"))?;
+                out.push((rkey.to_owned(), parsed));
+            }
+            match page["cursor"].as_str().filter(|s| !s.is_empty()) {
+                Some(next) if seen.insert(next.to_owned()) => cursor = Some(next.to_owned()),
+                Some(_) => return Err(Error::Backend("cursor cycle".into())),
+                None => return Ok(out),
+            }
+        }
+        Err(Error::Backend("shard listing too long".into()))
+    }
+
+    async fn observe_shard_head_rev(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+    ) -> Result<()> {
+        let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        let mut max_rev: Option<String> = None;
+        for _ in 0..256 {
+            let mut params = vec![
+                ("space", space_uri.clone()),
+                ("repo", writer_did.to_owned()),
+                ("excludeValues", "true".to_owned()),
+                ("limit", "100".to_owned()),
+            ];
+            if let Some(ref c) = cursor {
+                params.push(("cursor", c.clone()));
+            }
+            let body = self
+                .shard_get(
+                    writer_did,
+                    thread_id,
+                    entry,
+                    endpoint::LIST_RECORDS,
+                    &params,
+                    None,
+                )
+                .await?;
+            let page: Value =
+                serde_json::from_slice(&body).map_err(|_| Error::Malformed("listRecords JSON"))?;
+            let records = page["records"]
+                .as_array()
+                .ok_or(Error::Malformed("listRecords missing records"))?;
+            for rec in records {
+                if let Some(rev) = rec["rev"].as_str() {
+                    if max_rev.as_deref().is_none_or(|cur| rev > cur) {
+                        max_rev = Some(rev.to_owned());
+                    }
+                }
+            }
+            match page["cursor"].as_str().filter(|s| !s.is_empty()) {
+                Some(next) if seen.insert(next.to_owned()) => cursor = Some(next.to_owned()),
+                Some(_) => return Err(Error::Backend("cursor cycle".into())),
+                None => break,
+            }
+        }
+        if let Some(head_rev) = max_rev {
+            self.floors.observe(&space_uri, writer_did, &head_rev)?;
+        }
+        Ok(())
+    }
+
+    async fn read_shard_batches(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        range: TimeRange,
+    ) -> Result<Vec<Stored<Batch>>> {
+        self.observe_shard_head_rev(writer_did, thread_id, entry)
+            .await?;
+        let mut batches: Vec<Stored<Batch>> = self
+            .list_shard_records::<Batch>(writer_did, thread_id, entry, nsid::BATCH)
+            .await?
+            .into_iter()
+            .map(|(rkey, value)| Stored {
+                author: writer_did.to_owned(),
+                rkey,
+                value,
+                order: None,
+            })
+            .collect();
+        let redactions: Vec<(String, AuthorRedaction)> = self
+            .list_shard_records::<AuthorRedaction>(
+                writer_did,
+                thread_id,
+                entry,
+                nsid::AUTHOR_REDACTION,
+            )
+            .await?;
+        for (rkey, record) in redactions {
+            if record.thread_id != thread_id || record.rkey() != rkey {
+                return Err(Error::Malformed("authorRedaction coordinates or rkey"));
+            }
+            let redaction = record.to_redaction()?;
+            redaction.verify(writer_did, thread_id, &record.message_id)?;
+            for batch in &mut batches {
+                for item in batch
+                    .value
+                    .items
+                    .iter_mut()
+                    .filter(|item| item.message_id == record.message_id)
+                {
+                    item.redaction = Some(record.redaction.clone());
+                }
+            }
+        }
+        Ok(batches
+            .into_iter()
+            .filter(|batch| {
+                batch.value.thread_id == thread_id
+                    && batch
+                        .value
+                        .items
+                        .iter()
+                        .any(|item| range.contains(item.timestamp))
+            })
+            .collect())
+    }
+
+    async fn probe_writer_mek(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        rkey: &str,
+    ) -> Result<Option<Stored<MekDistribution>>> {
+        let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
+        let res = self
+            .shard_get(
+                writer_did,
+                thread_id,
+                entry,
+                endpoint::GET_RECORD,
+                &[
+                    ("space", space_uri),
+                    ("repo", writer_did.to_owned()),
+                    ("collection", nsid::MEK.to_owned()),
+                    ("rkey", rkey.to_owned()),
+                ],
+                Some(MacProfile::Record),
+            )
+            .await;
+        match res {
+            Ok(body) => {
+                let parsed: Value = serde_json::from_slice(&body)
+                    .map_err(|_| Error::Malformed("getRecord MEK JSON"))?;
+                let value: MekDistribution = serde_json::from_value(parsed["value"].clone())
+                    .map_err(|_| Error::Malformed("space record"))?;
+                Ok(Some(Stored {
+                    author: writer_did.to_owned(),
+                    rkey: rkey.to_owned(),
+                    value,
+                    order: None,
+                }))
+            }
+            Err(Error::NotFound("record" | "repo" | "space")) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_shard_reachability_failure(err: &Error) -> bool {
+        matches!(err, Error::Backend(_) | Error::NotFound("space"))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl ThreadStore for ShardedCapabilityThreadStore {
+    fn author(&self) -> &str {
+        &self.self_did
+    }
+
+    async fn create_mek(&self, mek: &MekDistribution) -> Result<()> {
+        self.put_own_record(&mek.thread_id, nsid::MEK, &mek.rkey(), mek)
+            .await?;
+        Ok(())
+    }
+
+    async fn find_meks(
+        &self,
+        thread_id: &str,
+        mek_id: &[u8; 12],
+    ) -> Result<Vec<Stored<MekDistribution>>> {
+        self.find_meks_with_hint(thread_id, mek_id, None).await
+    }
+
+    fn supports_author_mek_fast_path(&self) -> bool {
+        true
+    }
+
+    async fn find_mek_from_author(
+        &self,
+        thread_id: &str,
+        author_did: &str,
+        mek_id: &[u8; 12],
+    ) -> Result<Option<Stored<MekDistribution>>> {
+        let entry = self.thread_entry(thread_id)?;
+        let rkey = hex::encode(mek_id);
+        match self
+            .probe_writer_mek(author_did, thread_id, &entry, &rkey)
+            .await
+        {
+            Ok(opt) => Ok(opt),
+            Err(err) if Self::is_shard_reachability_failure(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn find_meks_excluding_author(
+        &self,
+        thread_id: &str,
+        excluded_author: &str,
+        mek_id: &[u8; 12],
+    ) -> Result<Vec<Stored<MekDistribution>>> {
+        let entry = self.thread_entry(thread_id)?;
+        let rkey = hex::encode(mek_id);
+        let mut out = Vec::new();
+        for writer_did in &entry.writer_dids {
+            if writer_did == excluded_author {
+                continue;
+            }
+            match self
+                .probe_writer_mek(writer_did, thread_id, &entry, &rkey)
+                .await
+            {
+                Ok(Some(hit)) => out.push(hit),
+                Ok(None) => {}
+                Err(err) if Self::is_shard_reachability_failure(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn find_meks_with_hint(
+        &self,
+        thread_id: &str,
+        mek_id: &[u8; 12],
+        preferred_author: Option<&str>,
+    ) -> Result<Vec<Stored<MekDistribution>>> {
+        let entry = self.thread_entry(thread_id)?;
+        let rkey = hex::encode(mek_id);
+        let mut out = Vec::new();
+        if let Some(pref) = preferred_author {
+            match self.probe_writer_mek(pref, thread_id, &entry, &rkey).await {
+                Ok(Some(hit)) => out.push(hit),
+                Ok(None) => {}
+                Err(err) if Self::is_shard_reachability_failure(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        for writer_did in &entry.writer_dids {
+            if preferred_author == Some(writer_did.as_str()) {
+                continue;
+            }
+            match self
+                .probe_writer_mek(writer_did, thread_id, &entry, &rkey)
+                .await
+            {
+                Ok(Some(hit)) => out.push(hit),
+                Ok(None) => {}
+                Err(err) if Self::is_shard_reachability_failure(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn append_batch(&self, batch: &Batch) -> Result<String> {
+        let dev8 = hex::encode(self.device_tag);
+        let first_seq = batch
+            .items
+            .first()
+            .and_then(|i| {
+                i.seq
+                    .or_else(|| i.sequencer_receipt.as_ref().map(|r| r.seq))
+            })
+            .unwrap_or(0);
+        let rkey = format!("{first_seq:016x}-{dev8}-{}", self.next_tid());
+        self.put_own_record(&batch.thread_id, nsid::BATCH, &rkey, batch)
+            .await
+    }
+
+    async fn list_batches(
+        &self,
+        thread_id: &str,
+        sender: Option<&str>,
+        range: TimeRange,
+    ) -> Result<Vec<Stored<Batch>>> {
+        let (batches, _) = self
+            .list_batches_quarantined(thread_id, sender, range)
+            .await?;
+        Ok(batches)
+    }
+
+    async fn list_batches_quarantined(
+        &self,
+        thread_id: &str,
+        sender: Option<&str>,
+        range: TimeRange,
+    ) -> Result<(Vec<Stored<Batch>>, Vec<AuthorQuarantine>)> {
+        let entry = self.thread_entry(thread_id)?;
+        let mut out = Vec::new();
+        let mut quarantined = Vec::new();
+        let mut statuses = Vec::new();
+        for writer_did in &entry.writer_dids {
+            if sender.is_some_and(|s| s != writer_did.as_str()) {
+                continue;
+            }
+            match self
+                .read_shard_batches(writer_did, thread_id, &entry, range)
+                .await
+            {
+                Ok(batches) => {
+                    statuses.push(ShardReadStatus {
+                        writer_did: writer_did.clone(),
+                        ok: true,
+                        error: None,
+                    });
+                    out.extend(batches);
+                }
+                Err(err) if Self::is_shard_reachability_failure(&err) => {
+                    let msg = err.to_string();
+                    statuses.push(ShardReadStatus {
+                        writer_did: writer_did.clone(),
+                        ok: false,
+                        error: Some(msg.clone()),
+                    });
+                    push_quarantine(
+                        &mut quarantined,
+                        writer_did.clone(),
+                        QuarantineReason::WithheldRepository,
+                        msg,
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.last_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(thread_id.to_owned(), statuses);
+        Ok((out, quarantined))
+    }
+
+    async fn list_threads(&self) -> Result<Vec<String>> {
+        let mut keys: Vec<String> = self
+            .threads
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    async fn list_threads_report(&self) -> Result<ThreadListing> {
+        Ok(ThreadListing {
+            threads: self.list_threads().await?,
+            incomplete: Vec::new(),
+        })
+    }
+
+    async fn redact_item(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+        redaction: &labyrinth::deletion::Redaction,
+    ) -> Result<usize> {
+        redaction.verify(&self.self_did, thread_id, message_id)?;
+        let entry = self.thread_entry(thread_id)?;
+        let batches = self
+            .list_shard_records::<Batch>(&self.self_did, thread_id, &entry, nsid::BATCH)
+            .await
+            .unwrap_or_default();
+        let count = batches
+            .iter()
+            .flat_map(|(_, b)| &b.items)
+            .filter(|i| i.message_id == message_id)
+            .count();
+        let mut stamped = redaction.clone();
+        if stamped.redacted_at.is_none() {
+            stamped.redacted_at = Some(datetime_from_ms(now_unix_ms()));
+        }
+        let record = AuthorRedaction::new(
+            thread_id,
+            message_id,
+            &stamped,
+            stamped
+                .redacted_at
+                .clone()
+                .ok_or(Error::Malformed("redaction timestamp"))?,
+        );
+        self.put_own_record(thread_id, nsid::AUTHOR_REDACTION, &record.rkey(), &record)
+            .await?;
+        Ok(count)
+    }
+
+    async fn clear_records(&self, thread_id: &str) -> Result<()> {
+        let entry = self.thread_entry(thread_id)?;
+        let own_host = self.writer_host(&self.self_did)?;
+        let space_uri = Self::shard_space_uri(&self.self_did, thread_id, entry.generation);
+        for collection in [nsid::MEK, nsid::BATCH, nsid::ATTACHMENT_MANIFEST] {
+            let records = self
+                .list_shard_records::<Value>(&self.self_did, thread_id, &entry, collection)
+                .await
+                .unwrap_or_default();
+            for (rkey, _) in records {
+                let body = serde_json::to_vec(&json!({
+                    "space": space_uri,
+                    "repo": self.self_did,
+                    "collection": collection,
+                    "rkey": rkey,
+                }))
+                .map_err(|e| Error::Backend(format!("encode deleteRecord: {e}")))?;
+                authenticated_owner_post(
+                    self.http.as_ref(),
+                    &self.self_did,
+                    &self.owner_signer,
+                    &own_host,
+                    DELETE_RECORD_NSID,
+                    body,
+                    now_unix_secs(),
+                )
+                .await
+                .map_err(map_space_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_writer_rev_floors(&self, floors: &BTreeMap<(String, String), String>) {
+        self.floors.seed(floors);
+    }
+
+    fn replace_writer_rev_floors(&self, floors: &BTreeMap<(String, String), String>) {
+        self.floors.replace(floors);
+    }
+
+    fn export_writer_rev_floors(&self) -> BTreeMap<(String, String), String> {
+        self.floors.snapshot()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive 2: `WitnessDirectoryClient` (`CB-47`)
+// ---------------------------------------------------------------------------
+
+/// Canonical domain-separated bytes co-signed by `#labyrinth_witness` for an `EpochPublicHeader`.
+pub fn witness_epoch_signing_bytes(
+    witness_did: &str,
+    account_did: &str,
+    header: &EpochPublicHeader,
+) -> Vec<u8> {
+    let canonical = header.canonical_bytes();
+    let mut out = Vec::with_capacity(
+        WITNESS_EPOCH_DOMAIN_V1.len()
+            + witness_did.len()
+            + account_did.len()
+            + canonical.len()
+            + 16,
+    );
+    out.extend_from_slice(WITNESS_EPOCH_DOMAIN_V1);
+    push_len_prefixed(&mut out, witness_did.as_bytes());
+    push_len_prefixed(&mut out, account_did.as_bytes());
+    push_len_prefixed(&mut out, &canonical);
+    out
+}
+
+/// Independent `#labyrinth_witness` HTTP client implementing [`MailboxDirectory`]
+/// and [`KeyPublisher`] (`CB-47`). Talks ONLY to `labyrinth-witness`, never `mls-ds`.
+pub struct WitnessDirectoryClient {
+    owner_did: String,
+    witness_did: String,
+    endpoint: String,
+    witness_verifying_key: Option<[u8; 32]>,
+    http: Arc<dyn HttpTransport>,
+    /// Optional non-witness resolver for chat device / member device keys (e.g.
+    /// local/PDS device-key directory). Never required for offline own-chain restore.
+    device_directory: Option<Arc<dyn MailboxDirectory>>,
+}
+
+impl WitnessDirectoryClient {
+    pub fn with_transport(
+        owner_did: impl Into<String>,
+        witness_did: impl Into<String>,
+        endpoint: impl Into<String>,
+        witness_verifying_key: Option<[u8; 32]>,
+        http: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self {
+            owner_did: owner_did.into(),
+            witness_did: witness_did.into(),
+            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
+            witness_verifying_key,
+            http,
+            device_directory: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(
+        owner_did: impl Into<String>,
+        witness_did: impl Into<String>,
+        endpoint: impl Into<String>,
+        witness_verifying_key: Option<[u8; 32]>,
+    ) -> Self {
+        Self::with_transport(
+            owner_did,
+            witness_did,
+            endpoint,
+            witness_verifying_key,
+            Arc::new(ReqwestHttpTransport::default()),
+        )
+    }
+
+    pub fn with_device_directory(mut self, dir: Arc<dyn MailboxDirectory>) -> Self {
+        self.device_directory = Some(dir);
+        self
+    }
+
+    pub fn witness_did(&self) -> &str {
+        &self.witness_did
+    }
+
+    fn verify_epoch_witness_sig(
+        &self,
+        account_did: &str,
+        header: &EpochPublicHeader,
+        raw_sig: Option<&Value>,
+    ) -> Result<()> {
+        let Some(vk_bytes) = self.witness_verifying_key else {
+            return Ok(());
+        };
+        let b64 = raw_sig
+            .and_then(|v| v["$bytes"].as_str().or_else(|| v.as_str()))
+            .ok_or(Error::BadSignature)?;
+        let sig_bytes = STANDARD_NO_PAD
+            .decode(b64.trim())
+            .or_else(|_| STANDARD.decode(b64.trim()))
+            .map_err(|_| Error::BadSignature)?;
+        let arr: [u8; 64] = sig_bytes.try_into().map_err(|_| Error::BadSignature)?;
+        let vk = EdVerifyingKey::from_bytes(&vk_bytes).map_err(|_| Error::BadPublicKey)?;
+        let sig = EdSignature::from_bytes(&arr);
+        let msg = witness_epoch_signing_bytes(&self.witness_did, account_did, header);
+        vk.verify_strict(&msg, &sig)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    fn map_witness_http_error(status: u16, body: &[u8]) -> Error {
+        let parsed: Option<Value> = serde_json::from_slice(body).ok();
+        let code = parsed.as_ref().and_then(|v| v["error"].as_str());
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| v["message"].as_str())
+            .unwrap_or("");
+        match code {
+            Some("EpochNotFound" | "CustodianBindingNotFound") => Error::NotFound("epoch"),
+            Some("EpochHeadConflict" | "EpochRollback" | "InvalidEpochChain") => Error::Conflict,
+            Some("InvalidSignature") => Error::BadSignature,
+            _ => Error::Backend(format!(
+                "witness HTTP {status}: {}: {msg}",
+                code.unwrap_or("unknown")
+            )),
+        }
+    }
+
+    async fn fetch_epoch_head_raw(&self, did: &str, seq: Option<u64>) -> Result<Option<Value>> {
+        let mut url = format!(
+            "{}/xrpc/{GET_EPOCH_HEAD_NSID}?did={}",
+            self.endpoint,
+            encode_query(did)
+        );
+        if let Some(n) = seq {
+            url.push_str(&format!("&epochNumber={n}"));
+        }
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "GET".into(),
+                url,
+                headers: Vec::new(),
+                body: None,
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_witness_http_error(resp.status, &resp.body));
+        }
+        let val: Value = serde_json::from_slice(&resp.body)
+            .map_err(|_| Error::Malformed("getEpochHead JSON"))?;
+        Ok(Some(val))
+    }
+
+    /// Publish and witness a device-signed [`RecoveryCustodianBinding`] (`CB-48`).
+    pub async fn publish_custodian_binding(
+        &self,
+        binding: &RecoveryCustodianBinding,
+    ) -> Result<WitnessedCustodianBinding> {
+        let payload = serde_json::to_vec(&json!({ "binding": binding }))
+            .map_err(|e| Error::Backend(format!("encode publishCustodianBinding: {e}")))?;
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "POST".into(),
+                url: format!("{}/xrpc/{PUBLISH_CUSTODIAN_NSID}", self.endpoint),
+                headers: vec![("x-catbird-did".into(), binding.account_did.clone())],
+                body: Some(payload),
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_witness_http_error(resp.status, &resp.body));
+        }
+        Self::parse_witnessed_custodian_response(
+            &resp.body,
+            &self.witness_did,
+            self.witness_verifying_key,
+        )
+    }
+
+    /// Fetch the latest witnessed [`RecoveryCustodianBinding`] for `did` from `#labyrinth_witness`.
+    pub async fn get_custodian_binding(
+        &self,
+        did: &str,
+    ) -> Result<Option<WitnessedCustodianBinding>> {
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "GET".into(),
+                url: format!(
+                    "{}/xrpc/{GET_CUSTODIAN_NSID}?did={}",
+                    self.endpoint,
+                    encode_query(did)
+                ),
+                headers: Vec::new(),
+                body: None,
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_witness_http_error(resp.status, &resp.body));
+        }
+        Self::parse_witnessed_custodian_response(
+            &resp.body,
+            &self.witness_did,
+            self.witness_verifying_key,
+        )
+        .map(Some)
+    }
+
+    fn parse_witnessed_custodian_response(
+        body: &[u8],
+        expected_witness_did: &str,
+        witness_vk: Option<[u8; 32]>,
+    ) -> Result<WitnessedCustodianBinding> {
+        let val: Value = serde_json::from_slice(body)
+            .map_err(|_| Error::Malformed("custodian binding response JSON"))?;
+        let binding: RecoveryCustodianBinding = serde_json::from_value(val["binding"].clone())
+            .map_err(|_| Error::Malformed("custodian binding field"))?;
+        let witness_did = val["witnessDid"]
+            .as_str()
+            .unwrap_or(expected_witness_did)
+            .to_owned();
+        if witness_did != expected_witness_did {
+            return Err(Error::BadSignature);
+        }
+        let witness_key_id = val["witnessKeyId"].as_str().map(str::to_owned);
+        let sig_b64 = val["witnessSignature"]["$bytes"]
+            .as_str()
+            .or_else(|| val["witnessSignature"].as_str())
+            .unwrap_or("");
+        let witness_signature = if sig_b64.is_empty() {
+            Vec::new()
+        } else {
+            STANDARD_NO_PAD
+                .decode(sig_b64.trim())
+                .or_else(|_| STANDARD.decode(sig_b64.trim()))
+                .map_err(|_| Error::BadSignature)?
+        };
+        let witnessed = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did,
+            witness_key_id,
+            witness_signature,
+            witness_verifying_key: witness_vk,
+        };
+        super::recovery_shares::verify_witnessed_custodian_binding(&binding, &witnessed)?;
+        Ok(witnessed)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailboxDirectory for WitnessDirectoryClient {
+    async fn latest(&self, did: &str) -> Result<Option<EpochPublic>> {
+        let Some(val) = self.fetch_epoch_head_raw(did, None).await? else {
+            return Ok(None);
+        };
+        let epoch_def: EpochPublicDef = serde_json::from_value(val["epoch"].clone())
+            .map_err(|_| Error::Malformed("getEpochHead epoch"))?;
+        let public = epoch_def.to_public()?;
+        self.verify_epoch_witness_sig(
+            did,
+            &public.to_protocol_header(),
+            val.get("witnessSignature"),
+        )?;
+        Ok(Some(public))
+    }
+
+    async fn epoch(&self, did: &str, seq: u64) -> Result<Option<EpochPublic>> {
+        let Some(val) = self.fetch_epoch_head_raw(did, Some(seq)).await? else {
+            return Ok(None);
+        };
+        let epoch_def: EpochPublicDef = serde_json::from_value(val["epoch"].clone())
+            .map_err(|_| Error::Malformed("getEpochHead epoch"))?;
+        let public = epoch_def.to_public()?;
+        if public.seq != seq {
+            return Err(Error::Malformed("witness returned wrong epochNumber"));
+        }
+        self.verify_epoch_witness_sig(
+            did,
+            &public.to_protocol_header(),
+            val.get("witnessSignature"),
+        )?;
+        Ok(Some(public))
+    }
+
+    async fn epoch_chain(&self, did: &str) -> Result<Option<(Vec<EpochPublicHeader>, u64)>> {
+        let Some(val) = self.fetch_epoch_head_raw(did, None).await? else {
+            return Ok(None);
+        };
+        let floor_seq = val["floorSeq"].as_u64().unwrap_or(0);
+        let epoch_def: EpochPublicDef = serde_json::from_value(val["epoch"].clone())
+            .map_err(|_| Error::Malformed("getEpochHead epoch"))?;
+        let latest = epoch_def.to_public()?;
+        self.verify_epoch_witness_sig(
+            did,
+            &latest.to_protocol_header(),
+            val.get("witnessSignature"),
+        )?;
+        let chain_defs: Vec<EpochPublicDef> = match val["chain"].as_array() {
+            Some(arr) if !arr.is_empty() => serde_json::from_value(Value::Array(arr.clone()))
+                .map_err(|_| Error::Malformed("getEpochHead chain"))?,
+            _ => vec![epoch_def],
+        };
+        let headers = chain_defs
+            .iter()
+            .map(|d| Ok(d.to_public()?.to_protocol_header()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some((headers, floor_seq)))
+    }
+
+    async fn device_transport_keys(&self, did: &str) -> Result<Vec<ChatDeviceKey>> {
+        if let Some(ref dir) = self.device_directory {
+            return dir.device_transport_keys(did).await;
+        }
+        // Derive active/observed attestation keys from witnessed epoch chain when no
+        // external device-key directory is wired, so offline restore still verifies own chain.
+        if let Some((headers, _)) = self.epoch_chain(did).await? {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for h in headers {
+                if seen.insert(h.attestation_pubkey) {
+                    out.push(ChatDeviceKey {
+                        key: h.attestation_pubkey,
+                        removed_at: None,
+                        device_id: None,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
+    }
+
+    async fn member_device_keys(
+        &self,
+        thread_id: &str,
+        did: &str,
+    ) -> Result<Option<Vec<MemberDeviceKey>>> {
+        if let Some(ref dir) = self.device_directory {
+            return dir.member_device_keys(thread_id, did).await;
+        }
+        Ok(None)
+    }
+
+    async fn sequencer_receipt_key(&self, thread_id: &str) -> Result<Option<SequencerReceiptKey>> {
+        if let Some(ref dir) = self.device_directory {
+            return dir.sequencer_receipt_key(thread_id).await;
+        }
+        Ok(None)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl KeyPublisher for WitnessDirectoryClient {
+    async fn publish(&self, record: &MailboxKeysRecord) -> Result<()> {
+        let epoch_def = record.current.clone();
+        let public = epoch_def.to_public()?;
+        let payload = serde_json::to_vec(&json!({
+            "did": self.owner_did,
+            "epoch": epoch_def,
+        }))
+        .map_err(|e| Error::Backend(format!("encode publishEpochHead: {e}")))?;
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "POST".into(),
+                url: format!("{}/xrpc/{PUBLISH_EPOCH_HEAD_NSID}", self.endpoint),
+                headers: vec![("x-catbird-did".into(), self.owner_did.clone())],
+                body: Some(payload),
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_witness_http_error(resp.status, &resp.body));
+        }
+        let out: Value = serde_json::from_slice(&resp.body)
+            .map_err(|_| Error::Malformed("publishEpochHead JSON"))?;
+        self.verify_epoch_witness_sig(
+            &self.owner_did,
+            &public.to_protocol_header(),
+            out.get("witnessSignature"),
+        )?;
+        Ok(())
+    }
+
+    async fn retract(&self) -> Result<()> {
+        let payload = serde_json::to_vec(&json!({ "did": self.owner_did }))
+            .map_err(|e| Error::Backend(format!("encode purgeMailbox: {e}")))?;
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "POST".into(),
+                url: format!("{}/xrpc/{PURGE_MAILBOX_NSID}", self.endpoint),
+                headers: vec![("x-catbird-did".into(), self.owner_did.clone())],
+                body: Some(payload),
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_witness_http_error(resp.status, &resp.body));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDS PublicRepoBackend HTTP client (`com.atproto.repo.*` for `mailboxKeys`)
+// ---------------------------------------------------------------------------
+
+/// Direct HTTP [`PublicRepoBackend`] for `blue.catbird.labyrinth.mailboxKeys`
+/// against a PDS (`com.atproto.repo.{putRecord,createRecord,getRecord,listRecords,deleteRecord}`).
+pub struct PdsPublicRepoClient {
+    endpoints_by_did: RwLock<BTreeMap<String, String>>,
+    http: Arc<dyn HttpTransport>,
+}
+
+impl PdsPublicRepoClient {
+    pub fn with_transport(
+        did: impl Into<String>,
+        pds_endpoint: impl Into<String>,
+        http: Arc<dyn HttpTransport>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        map.insert(
+            did.into(),
+            pds_endpoint.into().trim_end_matches('/').to_owned(),
+        );
+        Self {
+            endpoints_by_did: RwLock::new(map),
+            http,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(did: impl Into<String>, pds_endpoint: impl Into<String>) -> Self {
+        Self::with_transport(did, pds_endpoint, Arc::new(ReqwestHttpTransport::default()))
+    }
+
+    pub fn register_pds(&self, did: impl Into<String>, endpoint: impl Into<String>) {
+        self.endpoints_by_did
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(did.into(), endpoint.into().trim_end_matches('/').to_owned());
+    }
+
+    fn endpoint_for(&self, did: &str) -> Result<String> {
+        self.endpoints_by_did
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(did)
+            .cloned()
+            .ok_or_else(|| Error::Backend(format!("no PDS endpoint registered for {did}")))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl PublicRepoBackend for PdsPublicRepoClient {
+    async fn put_mailbox_keys(
+        &self,
+        did: &str,
+        rkey: &str,
+        record: &[u8],
+        swap_cid: Option<&str>,
+    ) -> Result<String> {
+        let base = self.endpoint_for(did)?;
+        let val: Value =
+            serde_json::from_slice(record).map_err(|_| Error::Malformed("mailboxKeys JSON"))?;
+        let mut body = json!({
+            "repo": did,
+            "collection": nsid::MAILBOX_KEYS,
+            "rkey": rkey,
+            "record": val,
+        });
+        let method = if rkey == labyrinth::store::pds::SELF_RKEY {
+            if let Some(cid) = swap_cid {
+                body["swapRecord"] = json!(cid);
+            }
+            "com.atproto.repo.putRecord"
+        } else {
+            if swap_cid.is_some() {
+                return Err(Error::Malformed(
+                    "mailboxKeys epoch snapshots are create-only",
+                ));
+            }
+            "com.atproto.repo.createRecord"
+        };
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "POST".into(),
+                url: format!("{base}/xrpc/{method}"),
+                headers: Vec::new(),
+                body: Some(
+                    serde_json::to_vec(&body)
+                        .map_err(|e| Error::Backend(format!("encode put_mailbox_keys: {e}")))?,
+                ),
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            let err = parse_error_response(resp.status, &resp.body);
+            return Err(match err.error.as_deref() {
+                Some("InvalidSwap" | "RecordAlreadyExists") => Error::Conflict,
+                _ if resp.status == 409 => Error::Conflict,
+                _ => Error::Backend(format!("PDS {method} HTTP {}", resp.status)),
+            });
+        }
+        let out: Value =
+            serde_json::from_slice(&resp.body).map_err(|_| Error::Malformed("PDS put JSON"))?;
+        out["cid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or(Error::Malformed("PDS put missing cid"))
+    }
+
+    async fn get_mailbox_keys(&self, did: &str, rkey: &str) -> Result<Option<(Vec<u8>, String)>> {
+        let base = self.endpoint_for(did)?;
+        let url = format!(
+            "{base}/xrpc/com.atproto.repo.getRecord?repo={}&collection={}&rkey={}",
+            encode_query(did),
+            encode_query(nsid::MAILBOX_KEYS),
+            encode_query(rkey),
+        );
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "GET".into(),
+                url,
+                headers: Vec::new(),
+                body: None,
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(Error::Backend(format!(
+                "PDS getRecord HTTP {}",
+                resp.status
+            )));
+        }
+        let parsed: Value =
+            serde_json::from_slice(&resp.body).map_err(|_| Error::Malformed("PDS get JSON"))?;
+        let cid = parsed["cid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Malformed("PDS getRecord missing cid"))?
+            .to_owned();
+        let bytes = serde_json::to_vec(&parsed["value"])
+            .map_err(|e| Error::Backend(format!("encode mailboxKeys value: {e}")))?;
+        Ok(Some((bytes, cid)))
+    }
+
+    async fn delete_all_mailbox_keys(&self, did: &str) -> Result<()> {
+        let base = self.endpoint_for(did)?;
+        let url = format!(
+            "{base}/xrpc/com.atproto.repo.listRecords?repo={}&collection={}&limit=100",
+            encode_query(did),
+            encode_query(nsid::MAILBOX_KEYS),
+        );
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "GET".into(),
+                url,
+                headers: Vec::new(),
+                body: None,
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            return Ok(());
+        }
+        let parsed: Value =
+            serde_json::from_slice(&resp.body).map_err(|_| Error::Malformed("listRecords JSON"))?;
+        if let Some(records) = parsed["records"].as_array() {
+            for rec in records {
+                let rkey = rec["uri"]
+                    .as_str()
+                    .and_then(|u| u.rsplit('/').next())
+                    .or_else(|| rec["rkey"].as_str());
+                let Some(rkey) = rkey else { continue };
+                let del_body = serde_json::to_vec(&json!({
+                    "repo": did,
+                    "collection": nsid::MAILBOX_KEYS,
+                    "rkey": rkey,
+                }))
+                .map_err(|e| Error::Backend(format!("encode deleteRecord: {e}")))?;
+                let _ = self
+                    .http
+                    .send(HttpRequest {
+                        method: "POST".into(),
+                        url: format!("{base}/xrpc/com.atproto.repo.deleteRecord"),
+                        headers: Vec::new(),
+                        body: Some(del_body),
+                    })
+                    .await;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive 3: `HttpRecoveryShareStore` + `rotate_recovery_custodian` (`CB-48`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedRecoveryShare {
+    pub vdevice_id: Vec<u8>,
+    pub mechanism: String,
+    pub created_at: String,
+    pub fetch_count: u64,
+    #[serde(default)]
+    pub last_fetched_at: Option<String>,
+}
+
+/// Independent `#labyrinth_recovery` HTTP client implementing [`ShareStore`] (`CB-48`).
+///
+/// Enforces a verified [`RecoveryCustodianBinding`] (signed by the account's enrolled
+/// device key and optionally witnessed by `#labyrinth_witness`) and explicit HPKE capability
+/// checks BEFORE ever transmitting `fetchToken`, with RFC 9180 HPKE unsealing.
+pub struct HttpRecoveryShareStore {
+    did: String,
+    custodian_did: String,
+    endpoint: String,
+    placements: Arc<dyn StateVault>,
+    http: Arc<dyn HttpTransport>,
+    verify_vids: Mutex<BTreeSet<[u8; 16]>>,
+}
+
+impl HttpRecoveryShareStore {
+    pub fn with_transport(
+        did: impl Into<String>,
+        custodian_did: impl Into<String>,
+        endpoint: impl Into<String>,
+        placements: Arc<dyn StateVault>,
+        http: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self {
+            did: did.into(),
+            custodian_did: custodian_did.into(),
+            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
+            placements,
+            http,
+            verify_vids: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(
+        did: impl Into<String>,
+        custodian_did: impl Into<String>,
+        endpoint: impl Into<String>,
+        placements: Arc<dyn StateVault>,
+    ) -> Self {
+        Self::with_transport(
+            did,
+            custodian_did,
+            endpoint,
+            placements,
+            Arc::new(ReqwestHttpTransport::default()),
+        )
+    }
+
+    pub fn custodian_did(&self) -> &str {
+        &self.custodian_did
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn check_custodian_pin(&self) -> Result<()> {
+        let pinned = load_pinned_custodian_binding(self.placements.as_ref(), &self.did)?
+            .ok_or(Error::NotSupported("recovery custodian binding proof"))?;
+        if pinned.custodian_did != self.custodian_did {
+            return Err(Error::Backend(format!(
+                "recovery custodian '{}' differs from verified binding '{}'",
+                self.custodian_did, pinned.custodian_did
+            )));
+        }
+        Ok(())
+    }
+
+    async fn check_capability(&self) -> Result<()> {
+        self.check_custodian_pin()?;
+        self.fetch_and_validate_capability().await
+    }
+
+    async fn fetch_and_validate_capability(&self) -> Result<()> {
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "GET".into(),
+                url: format!("{}/xrpc/{GET_RECOVERY_CAP_NSID}", self.endpoint),
+                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                body: None,
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_recovery_http_error(resp.status, &resp.body));
+        }
+        validate_and_cache_capability(&self.did, self.placements.as_ref(), &resp.body)
+    }
+
+    fn map_recovery_http_error(status: u16, body: &[u8]) -> Error {
+        let parsed: Option<Value> = serde_json::from_slice(body).ok();
+        let code = parsed.as_ref().and_then(|v| v["error"].as_str());
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| v["message"].as_str())
+            .unwrap_or("");
+        match code {
+            Some("RecoveryShareUnavailable") => Error::NotFound("recoveryShare"),
+            Some("RecoveryShareConflict") => Error::Conflict,
+            Some("RateLimited") => Error::Backend(format!("recovery rate limited: {msg}")),
+            _ => Error::Backend(format!(
+                "recovery HTTP {status}: {}: {msg}",
+                code.unwrap_or("unknown")
+            )),
+        }
+    }
+
+    /// List shares stored on this custodian for `self.did`.
+    pub async fn list_shares(&self) -> Result<Vec<ListedRecoveryShare>> {
+        self.check_custodian_pin()?;
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "GET".into(),
+                url: format!(
+                    "{}/xrpc/{LIST_RECOVERY_SHARES_NSID}?did={}",
+                    self.endpoint,
+                    encode_query(&self.did)
+                ),
+                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                body: None,
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_recovery_http_error(resp.status, &resp.body));
+        }
+        let val: Value = serde_json::from_slice(&resp.body)
+            .map_err(|_| Error::Malformed("listRecoveryShares JSON"))?;
+        let arr = val["shares"]
+            .as_array()
+            .ok_or(Error::Malformed("listRecoveryShares missing shares"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let vid_b64 = item["vdeviceId"]["$bytes"]
+                .as_str()
+                .ok_or(Error::Malformed("vdeviceId $bytes"))?;
+            let vdevice_id = STANDARD_NO_PAD
+                .decode(vid_b64.trim())
+                .or_else(|_| STANDARD.decode(vid_b64.trim()))
+                .map_err(|_| Error::Malformed("vdeviceId base64"))?;
+            out.push(ListedRecoveryShare {
+                vdevice_id,
+                mechanism: item["mechanism"].as_str().unwrap_or("").to_owned(),
+                created_at: item["createdAt"].as_str().unwrap_or("").to_owned(),
+                fetch_count: item["fetchCount"].as_u64().unwrap_or(0),
+                last_fetched_at: item["lastFetchedAt"].as_str().map(str::to_owned),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Tombstone a share on `self` after custodian rotation has already pinned the
+    /// successor (`pinned.prev_custodian_did == Some(self.custodian_did)`).
+    pub async fn tombstone_retired_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {
+        let pinned = load_pinned_custodian_binding(self.placements.as_ref(), &self.did)?
+            .ok_or(Error::NotSupported("recovery custodian binding proof"))?;
+        let authorized = pinned.custodian_did == self.custodian_did
+            || pinned.prev_custodian_did.as_deref() == Some(self.custodian_did.as_str());
+        if !authorized {
+            return Err(Error::Backend(
+                "refusing to tombstone share on non-pinned custodian".into(),
+            ));
+        }
+        self.fetch_and_validate_capability().await?;
+        self.send_delete_share(vdevice_id).await
+    }
+
+    async fn send_delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {
+        let payload = serde_json::to_vec(&json!({
+            "did": self.did,
+            "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vdevice_id) },
+        }))
+        .map_err(|_| Error::Malformed("recovery-share delete request"))?;
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "POST".into(),
+                url: format!("{}/xrpc/{DELETE_RECOVERY_SHARE_NSID}", self.endpoint),
+                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                body: Some(payload),
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if resp.status == 404 {
+            let parsed: Option<Value> = serde_json::from_slice(&resp.body).ok();
+            if parsed.as_ref().and_then(|v| v["error"].as_str()) == Some("RecoveryShareNotFound") {
+                return Ok(());
+            }
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_recovery_http_error(resp.status, &resp.body));
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl ShareStore for HttpRecoveryShareStore {
+    async fn put_share(
+        &self,
+        vdevice_id: &[u8; 16],
+        share: &RecoveryShare,
+        fetch_verifier: &[u8; 32],
+        mechanism: Mechanism,
+    ) -> Result<()> {
+        self.check_capability().await?;
+        let mech = match mechanism {
+            Mechanism::Code => "code",
+            Mechanism::Passkey => "passkey",
+            _ => return Err(Error::NotSupported("recovery-share mechanism")),
+        };
+        let share_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(share.as_bytes()));
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "did": self.did,
+                "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vdevice_id) },
+                "share": { "$bytes": &*share_b64 },
+                "fetchVerifier": { "$bytes": STANDARD_NO_PAD.encode(fetch_verifier) },
+                "mechanism": mech,
+            }))
+            .map_err(|_| Error::Malformed("recovery-share put request"))?,
+        );
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "POST".into(),
+                url: format!("{}/xrpc/{PUT_RECOVERY_SHARE_NSID}", self.endpoint),
+                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                body: Some(payload.to_vec()),
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_recovery_http_error(resp.status, &resp.body));
+        }
+        self.verify_vids
+            .lock()
+            .map_err(|_| Error::Backend("verify_vids poisoned".into()))?
+            .insert(*vdevice_id);
+        Ok(())
+    }
+
+    async fn get_share(
+        &self,
+        vdevice_id: &[u8; 16],
+        fetch_token: &[u8; 32],
+    ) -> Result<Option<RecoveryShare>> {
+        // Verify RecoveryCustodianBinding pin & HPKE capability BEFORE transmitting fetchToken.
+        self.check_capability().await?;
+        let (hpke, secret, recipient_key) = prepare_hpke_ephemeral()?;
+        let token_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(fetch_token));
+        let purpose = if self
+            .verify_vids
+            .lock()
+            .map_err(|_| Error::Backend("verify_vids poisoned".into()))?
+            .remove(vdevice_id)
+        {
+            "verify"
+        } else {
+            "restore"
+        };
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "did": self.did,
+                "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vdevice_id) },
+                "fetchToken": { "$bytes": &*token_b64 },
+                "recipientPublicKey": { "$bytes": STANDARD_NO_PAD.encode(recipient_key) },
+                "purpose": purpose,
+            }))
+            .map_err(|_| Error::Malformed("recovery-share get request"))?,
+        );
+        let resp = self
+            .http
+            .send(HttpRequest {
+                method: "POST".into(),
+                url: format!("{}/xrpc/{GET_RECOVERY_SHARE_NSID}", self.endpoint),
+                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                body: Some(payload.to_vec()),
+            })
+            .await
+            .map_err(Error::Backend)?;
+        if resp.status == 404 {
+            let parsed: Option<Value> = serde_json::from_slice(&resp.body).ok();
+            if parsed.as_ref().and_then(|v| v["error"].as_str()) == Some("RecoveryShareUnavailable")
+            {
+                return Ok(None);
+            }
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_recovery_http_error(resp.status, &resp.body));
+        }
+        open_hpke_sealed_share(&hpke, &secret, &self.did, vdevice_id, &resp.body).map(Some)
+    }
+
+    async fn delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {
+        self.check_capability().await?;
+        self.send_delete_share(vdevice_id).await
+    }
+}
+
+/// Result of minting a v3 recovery code & sealing its `VirtualDevice` bundle.
+#[derive(Clone)]
+pub struct CreatedV3Recovery {
+    pub code: RecoveryCode,
+    pub vdevice_id: [u8; 16],
+    pub share: RecoveryShare,
+    pub fetch_verifier: [u8; 32],
+}
+
+async fn extract_latest_epoch_secret(lab: &mut Labyrinth) -> Result<EpochSecret> {
+    let mut responder = lab.otc_offer()?;
+    let (initiator, hello) = Labyrinth::otc_start(lab.did(), responder.code().as_str())?;
+    let reply = lab.otc_respond(&mut responder, &hello).await?;
+    let session_key = initiator.finish(&reply.message)?;
+    let payload = OtcPayload::open(&session_key, &reply.sealed_payload)?;
+    Ok(payload.epoch)
+}
+
+pub fn generate_v3_recovery_code() -> Result<RecoveryCode> {
+    let mut raw = Zeroizing::new([0u8; ENTROPY_LEN]);
+    labyrinth::encoding::random(raw.as_mut())?;
+    let mut entropy = Zeroizing::new([0u8; ENTROPY_LEN]);
+    for (dst, src) in entropy.iter_mut().zip(raw.iter()) {
+        *dst = src & 0x1f;
+    }
+    Ok(RecoveryCode::from_entropy_symbols_v3(&entropy))
+}
+
+/// Create a fresh version-3 recovery code, upload its server share to `share_store`
+/// (bound by `RecoveryCustodianBinding`), and persist the sealed `VirtualDevice` +
+/// `EpochMember` into `mailbox` (`CB-48`).
+pub async fn create_v3_recovery_code(
+    lab: &mut Labyrinth,
+    mailbox: &dyn MailboxStore,
+    share_store: &dyn ShareStore,
+    now_ms: u64,
+) -> Result<CreatedV3Recovery> {
+    let current = extract_latest_epoch_secret(lab).await?;
+    let code = generate_v3_recovery_code()?;
+    debug_assert_eq!(code.version(), CodeVersion::V3);
+    let share = RecoveryShare::generate()?;
+    let derived = code.derive_v3(lab.did())?;
+    let fetch_verifier = derived.fetch_verifier(lab.did());
+
+    share_store
+        .put_share(
+            &derived.vdevice_id,
+            &share,
+            &fetch_verifier,
+            Mechanism::Code,
+        )
+        .await?;
+
+    let vdev_secrets = DeviceSecrets::generate_virtual()?;
+    let created_at = datetime_from_ms(now_ms);
+    let record = seal_virtual_device_with_share(
+        lab.did(),
+        &code,
+        Some(&share),
+        &vdev_secrets,
+        &current,
+        Mechanism::Code,
+        Some(created_at.as_str()),
+    )?;
+    let member = add_device_mac(&current, &record.public)?;
+    mailbox
+        .create_recovery_bundle(
+            &Device::from_public(&record.public, created_at.clone()),
+            &VirtualDevice::from_bundle(&record, None, created_at.clone()),
+            &EpochMember::from_record(&member, created_at),
+        )
+        .await?;
+
+    Ok(CreatedV3Recovery {
+        code,
+        vdevice_id: derived.vdevice_id,
+        share,
+        fetch_verifier,
+    })
+}
+
+/// Output of [`rotate_recovery_custodian`].
+#[derive(Clone)]
+pub struct CustodianRotationOutcome {
+    pub binding: RecoveryCustodianBinding,
+    pub witnessed: WitnessedCustodianBinding,
+    pub new_recovery: CreatedV3Recovery,
+}
+
+/// Authenticated recovery custodian rotation (`recovery_1 -> recovery_2`, `CB-48`):
+/// 1. Signs a new [`RecoveryCustodianBinding`] (`share_generation = prev + 1`,
+///    `prev_custodian_did = Some(old_custodian)`).
+/// 2. Witnesses it on `#labyrinth_witness`.
+/// 3. Verifies and pins it in `placements` via [`verify_and_pin_custodian_binding`].
+/// 4. Uploads a fresh v3 recovery share to `recovery_2` (`new_store`) & seals its
+///    `VirtualDevice` bundle into `mailbox`.
+/// 5. Permanently tombstones the old share (`old_vdevice_id`) on `recovery_1` (`old_store`).
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_recovery_custodian(
+    lab: &mut Labyrinth,
+    mailbox: &dyn MailboxStore,
+    old_store: &HttpRecoveryShareStore,
+    new_store: &HttpRecoveryShareStore,
+    witness: &WitnessDirectoryClient,
+    placements: &dyn StateVault,
+    device_signing_key: &EdSigningKey,
+    signer_device_id: impl Into<String>,
+    old_vdevice_id: &[u8; 16],
+    now_ms: u64,
+) -> Result<CustodianRotationOutcome> {
+    let did = lab.did().to_owned();
+    let prev = load_pinned_custodian_binding(placements, &did)?
+        .ok_or(Error::NotSupported("existing recovery custodian binding"))?;
+    if prev.custodian_did != old_store.custodian_did() {
+        return Err(Error::Conflict);
+    }
+    let next_gen = prev
+        .share_generation
+        .checked_add(1)
+        .ok_or(Error::Malformed("custodian share_generation overflow"))?;
+    let mut next_binding = RecoveryCustodianBinding {
+        account_did: did,
+        custodian_did: new_store.custodian_did().to_owned(),
+        share_generation: next_gen,
+        prev_custodian_did: Some(prev.custodian_did),
+        epoch_number: lab.latest_epoch().max(prev.epoch_number),
+        signer_device_id: signer_device_id.into(),
+        signature: Vec::new(),
+    };
+    next_binding
+        .sign(device_signing_key)
+        .map_err(|_| Error::BadSignature)?;
+
+    let witnessed = witness.publish_custodian_binding(&next_binding).await?;
+    let verified = verify_and_pin_custodian_binding(
+        placements,
+        &next_binding,
+        &device_signing_key.verifying_key(),
+        Some(&witnessed),
+    )?;
+    let new_recovery = create_v3_recovery_code(lab, mailbox, new_store, now_ms).await?;
+    old_store.tombstone_retired_share(old_vdevice_id).await?;
+
+    Ok(CustodianRotationOutcome {
+        binding: verified,
+        witnessed,
+        new_recovery,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Primitive 4: Offline `I13` receipt & multi-DS migration helpers (`CB-44`)
+// ---------------------------------------------------------------------------
+
+/// Encrypted snapshot persisted in `at:space/{self_did}/blue.catbird.labyrinth.mailbox/self`
+/// under collection `blue.catbird.labyrinth.threadMeta`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMetadataSnapshot {
+    pub bindings: ThreadBindings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen_secret: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writer_dids: Vec<String>,
+}
+
+fn safe_meta_rkey(thread_id: &str) -> String {
+    if !thread_id.is_empty()
+        && thread_id.len() <= 128
+        && thread_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        thread_id.to_owned()
+    } else {
+        hex::encode(sha2::Sha256::digest(thread_id.as_bytes()))
+    }
+}
+
+fn thread_meta_aead_key(sig_secret: &[u8; 32], did: &str, epoch_seq: u64) -> Zeroizing<[u8; 32]> {
+    let mut info = Vec::with_capacity(64 + did.len() + 8);
+    info.extend_from_slice(b"catbird.labyrinth.thread_meta.v1\0");
+    info.extend_from_slice(did.as_bytes());
+    info.push(0);
+    info.extend_from_slice(&epoch_seq.to_be_bytes());
+    Zeroizing::new(labyrinth::encoding::kdf32(
+        sig_secret,
+        Some(&labyrinth::encoding::minos_salt()),
+        &info,
+    ))
+}
+
+fn thread_meta_aad(did: &str, collection: &str, rkey: &str, epoch_seq: u64) -> Vec<u8> {
+    const PREFIX: &[u8] = b"catbird.labyrinth.thread_meta_aad.v1\0";
+    let mut aad =
+        Vec::with_capacity(PREFIX.len() + 12 + did.len() + collection.len() + rkey.len() + 8);
+    aad.extend_from_slice(PREFIX);
+    for part in [did.as_bytes(), collection.as_bytes(), rkey.as_bytes()] {
+        let len = u32::try_from(part.len()).expect("identifier fits in u32");
+        aad.extend_from_slice(&len.to_be_bytes());
+        aad.extend_from_slice(part);
+    }
+    aad.extend_from_slice(&epoch_seq.to_be_bytes());
+    aad
+}
+
+/// Encrypt and persist `ThreadBindings` (plus optional shard metadata) into the account's
+/// personal mailbox Space (`at:space/{self_did}/blue.catbird.labyrinth.mailbox/self`) so a
+/// wiped device can restore offline `I13` & `[CB-27]` verification keys before `load_thread`
+/// with zero calls to `mls-ds` (`CB-44`).
+pub async fn persist_thread_metadata_to_mailbox(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+    snapshot: &ThreadMetadataSnapshot,
+    now_ms: u64,
+) -> Result<()> {
+    let did = lab.did().to_owned();
+    let thread_id = &snapshot.bindings.thread_id;
+    if thread_id.is_empty() {
+        return Err(Error::Malformed("thread_id must be non-empty"));
+    }
+    let epoch_seq = lab.latest_epoch();
+    let keys = lab.mailbox_keys_for(epoch_seq).await?;
+    let secret_bytes = Zeroizing::new(keys.sig_secret.to_bytes());
+    let aead_key = thread_meta_aead_key(&secret_bytes, &did, epoch_seq);
+    let rkey = safe_meta_rkey(thread_id);
+    let aad = thread_meta_aad(&did, THREAD_META_COLLECTION, &rkey, epoch_seq);
+
+    let plain = Zeroizing::new(
+        serde_json::to_vec(snapshot)
+            .map_err(|e| Error::Backend(format!("encode threadMeta: {e}")))?,
+    );
+    let padded = Zeroizing::new(labyrinth::padding::pad(&plain));
+    let ciphertext = labyrinth::aead::seal(&aead_key, &aad, &padded)?;
+    let space_uri = SpaceRef::mailbox(&did).to_string();
+    let envelope = json!({
+        "$type": THREAD_META_COLLECTION,
+        "threadId": thread_id,
+        "epoch": epoch_seq,
+        "ciphertext": { "$bytes": STANDARD_NO_PAD.encode(&ciphertext) },
+        "updatedAt": datetime_from_ms(now_ms),
+    });
+    let payload = serde_json::to_vec(&json!({
+        "space": space_uri,
+        "repo": did,
+        "validate": false,
+        "writes": [{
+            "$type": "com.atproto.space.applyWrites#update",
+            "collection": THREAD_META_COLLECTION,
+            "rkey": rkey,
+            "value": envelope,
+        }],
+    }))
+    .map_err(|e| Error::Backend(format!("encode applyWrites threadMeta: {e}")))?;
+
+    space
+        .procedure_bounded(
+            endpoint::APPLY_WRITES,
+            &payload,
+            MAX_SPACE_SMALL_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(map_space_error)?;
+    Ok(())
+}
+
+/// Convenience helper encrypting `lab.export_thread_bindings(thread_id)` into the personal mailbox Space.
+pub async fn persist_thread_bindings_to_mailbox(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+    thread_id: &str,
+    now_ms: u64,
+) -> Result<()> {
+    let bindings = lab.export_thread_bindings(thread_id);
+    persist_thread_metadata_to_mailbox(
+        lab,
+        space,
+        &ThreadMetadataSnapshot {
+            bindings,
+            generation: None,
+            gen_secret: None,
+            writer_dids: Vec::new(),
+        },
+        now_ms,
+    )
+    .await
+}
+
+async fn decrypt_thread_meta_value(
+    lab: &mut Labyrinth,
+    rkey: &str,
+    value: &Value,
+) -> Result<ThreadMetadataSnapshot> {
+    let did = lab.did().to_owned();
+    let epoch_seq = value["epoch"]
+        .as_u64()
+        .ok_or(Error::Malformed("threadMeta missing epoch"))?;
+    let ct_b64 = value["ciphertext"]["$bytes"]
+        .as_str()
+        .or_else(|| value["ciphertext"].as_str())
+        .ok_or(Error::Malformed("threadMeta missing ciphertext"))?;
+    let ct = STANDARD_NO_PAD
+        .decode(ct_b64.trim())
+        .or_else(|_| STANDARD.decode(ct_b64.trim()))
+        .map_err(|_| Error::Malformed("threadMeta ciphertext base64"))?;
+    let keys = lab.mailbox_keys_for(epoch_seq).await?;
+    let secret_bytes = Zeroizing::new(keys.sig_secret.to_bytes());
+    let aead_key = thread_meta_aead_key(&secret_bytes, &did, epoch_seq);
+    let aad = thread_meta_aad(&did, THREAD_META_COLLECTION, rkey, epoch_seq);
+    let padded = Zeroizing::new(labyrinth::aead::decrypt_suite(
+        labyrinth::aead::Suite::DndkGcm,
+        &aead_key,
+        &aad,
+        &ct,
+    )?);
+    let plain = Zeroizing::new(labyrinth::padding::unpad(&padded)?);
+    let snapshot: ThreadMetadataSnapshot =
+        serde_json::from_slice(&plain).map_err(|_| Error::Malformed("threadMeta JSON"))?;
+    if safe_meta_rkey(&snapshot.bindings.thread_id) != rkey {
+        return Err(Error::Malformed("threadMeta rkey mismatch"));
+    }
+    Ok(snapshot)
+}
+
+/// Restore encrypted [`ThreadMetadataSnapshot`] for `thread_id` from personal mailbox
+/// and import its `SequencerReceiptKeyBinding` + `MemberDeviceKeyBinding` entries into `lab`.
+pub async fn restore_thread_metadata_from_mailbox(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+    thread_id: &str,
+) -> Result<Option<ThreadMetadataSnapshot>> {
+    let did = lab.did().to_owned();
+    let rkey = safe_meta_rkey(thread_id);
+    let space_uri = SpaceRef::mailbox(&did).to_string();
+    let res = space
+        .query_bounded(
+            endpoint::GET_RECORD,
+            &[
+                ("space", space_uri),
+                ("repo", did),
+                ("collection", THREAD_META_COLLECTION.to_owned()),
+                ("rkey", rkey.clone()),
+            ],
+            MAX_SPACE_SMALL_RESPONSE_BYTES,
+        )
+        .await;
+    let body = match res {
+        Ok(b) => b,
+        Err(err) if err.status == 404 => return Ok(None),
+        Err(err) => return Err(map_space_error(err)),
+    };
+    let parsed: Value =
+        serde_json::from_slice(&body).map_err(|_| Error::Malformed("getRecord threadMeta"))?;
+    let snapshot = decrypt_thread_meta_value(lab, &rkey, &parsed["value"]).await?;
+    lab.import_thread_bindings(snapshot.bindings.clone())?;
+    Ok(Some(snapshot))
+}
+
+/// Restore `ThreadBindings` for `thread_id` from personal mailbox into `lab`.
+pub async fn restore_thread_bindings_from_mailbox(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+    thread_id: &str,
+) -> Result<Option<ThreadBindings>> {
+    Ok(restore_thread_metadata_from_mailbox(lab, space, thread_id)
+        .await?
+        .map(|s| s.bindings))
+}
+
+/// Restore ALL encrypted `blue.catbird.labyrinth.threadMeta` entries from personal mailbox into `lab`.
+pub async fn restore_all_thread_bindings_from_mailbox(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+) -> Result<Vec<ThreadMetadataSnapshot>> {
+    let did = lab.did().to_owned();
+    let space_uri = SpaceRef::mailbox(&did).to_string();
+    let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        let mut params = vec![
+            ("space", space_uri.clone()),
+            ("repo", did.clone()),
+            ("collection", THREAD_META_COLLECTION.to_owned()),
+            ("limit", "100".to_owned()),
+        ];
+        if let Some(ref c) = cursor {
+            params.push(("cursor", c.clone()));
+        }
+        let body = match space
+            .query_bounded(
+                endpoint::LIST_RECORDS,
+                &params,
+                MAX_SPACE_SMALL_RESPONSE_BYTES,
+            )
+            .await
+        {
+            Ok(b) => b,
+            Err(err) if err.status == 404 => break,
+            Err(err) => return Err(map_space_error(err)),
+        };
+        let page: Value = serde_json::from_slice(&body)
+            .map_err(|_| Error::Malformed("listRecords threadMeta"))?;
+        if let Some(records) = page["records"].as_array() {
+            for rec in records {
+                let Some(rkey) = rec["rkey"].as_str() else {
+                    continue;
+                };
+                if let Some(val) = rec.get("value").filter(|v| v.is_object()) {
+                    let snapshot = decrypt_thread_meta_value(lab, rkey, val).await?;
+                    lab.import_thread_bindings(snapshot.bindings.clone())?;
+                    out.push(snapshot);
+                }
+            }
+        }
+        match page["cursor"].as_str().filter(|s| !s.is_empty()) {
+            Some(next) if seen.insert(next.to_owned()) => cursor = Some(next.to_owned()),
+            Some(_) => return Err(Error::Backend("threadMeta cursor cycle".into())),
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Persist the account's active [`RecoveryCustodianBinding`] in personal mailbox metadata.
+pub async fn persist_custodian_binding_to_mailbox(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+    binding: &RecoveryCustodianBinding,
+    now_ms: u64,
+) -> Result<()> {
+    let did = lab.did().to_owned();
+    if binding.account_did != did {
+        return Err(Error::Malformed("custodian binding account mismatch"));
+    }
+    let epoch_seq = lab.latest_epoch();
+    let keys = lab.mailbox_keys_for(epoch_seq).await?;
+    let secret_bytes = Zeroizing::new(keys.sig_secret.to_bytes());
+    let aead_key = thread_meta_aead_key(&secret_bytes, &did, epoch_seq);
+    let rkey = "self";
+    let aad = thread_meta_aad(&did, CUSTODIAN_META_COLLECTION, rkey, epoch_seq);
+    let plain = Zeroizing::new(
+        serde_json::to_vec(binding)
+            .map_err(|e| Error::Backend(format!("encode custodianMeta: {e}")))?,
+    );
+    let padded = Zeroizing::new(labyrinth::padding::pad(&plain));
+    let ciphertext = labyrinth::aead::seal(&aead_key, &aad, &padded)?;
+    let space_uri = SpaceRef::mailbox(&did).to_string();
+    let payload = serde_json::to_vec(&json!({
+        "space": space_uri,
+        "repo": did,
+        "validate": false,
+        "writes": [{
+            "$type": "com.atproto.space.applyWrites#update",
+            "collection": CUSTODIAN_META_COLLECTION,
+            "rkey": rkey,
+            "value": {
+                "$type": CUSTODIAN_META_COLLECTION,
+                "epoch": epoch_seq,
+                "ciphertext": { "$bytes": STANDARD_NO_PAD.encode(&ciphertext) },
+                "updatedAt": datetime_from_ms(now_ms),
+            },
+        }],
+    }))
+    .map_err(|e| Error::Backend(format!("encode applyWrites custodianMeta: {e}")))?;
+    space
+        .procedure_bounded(
+            endpoint::APPLY_WRITES,
+            &payload,
+            MAX_SPACE_SMALL_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(map_space_error)?;
+    Ok(())
+}
+
+/// Restore the account's [`RecoveryCustodianBinding`] from personal mailbox metadata.
+pub async fn restore_custodian_binding_from_mailbox(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+) -> Result<Option<RecoveryCustodianBinding>> {
+    let did = lab.did().to_owned();
+    let space_uri = SpaceRef::mailbox(&did).to_string();
+    let body = match space
+        .query_bounded(
+            endpoint::GET_RECORD,
+            &[
+                ("space", space_uri),
+                ("repo", did.clone()),
+                ("collection", CUSTODIAN_META_COLLECTION.to_owned()),
+                ("rkey", "self".to_owned()),
+            ],
+            MAX_SPACE_SMALL_RESPONSE_BYTES,
+        )
+        .await
+    {
+        Ok(b) => b,
+        Err(err) if err.status == 404 => return Ok(None),
+        Err(err) => return Err(map_space_error(err)),
+    };
+    let parsed: Value =
+        serde_json::from_slice(&body).map_err(|_| Error::Malformed("getRecord custodianMeta"))?;
+    let val = &parsed["value"];
+    let epoch_seq = val["epoch"]
+        .as_u64()
+        .ok_or(Error::Malformed("custodianMeta missing epoch"))?;
+    let ct_b64 = val["ciphertext"]["$bytes"]
+        .as_str()
+        .or_else(|| val["ciphertext"].as_str())
+        .ok_or(Error::Malformed("custodianMeta missing ciphertext"))?;
+    let ct = STANDARD_NO_PAD
+        .decode(ct_b64.trim())
+        .or_else(|_| STANDARD.decode(ct_b64.trim()))
+        .map_err(|_| Error::Malformed("custodianMeta ciphertext base64"))?;
+    let keys = lab.mailbox_keys_for(epoch_seq).await?;
+    let secret_bytes = Zeroizing::new(keys.sig_secret.to_bytes());
+    let aead_key = thread_meta_aead_key(&secret_bytes, &did, epoch_seq);
+    let aad = thread_meta_aad(&did, CUSTODIAN_META_COLLECTION, "self", epoch_seq);
+    let padded = Zeroizing::new(labyrinth::aead::decrypt_suite(
+        labyrinth::aead::Suite::DndkGcm,
+        &aead_key,
+        &aad,
+        &ct,
+    )?);
+    let plain = Zeroizing::new(labyrinth::padding::unpad(&padded)?);
+    let binding: RecoveryCustodianBinding =
+        serde_json::from_slice(&plain).map_err(|_| Error::Malformed("custodianMeta JSON"))?;
+    Ok(Some(binding))
+}
+
+/// Record a `SequencerReceiptKeyBinding` + optional `MemberDeviceKeyBinding`s into `lab`
+/// and immediately persist the updated encrypted snapshot into the personal mailbox Space.
+pub async fn record_and_persist_sequencer_binding(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+    thread_id: &str,
+    receipt_binding: SequencerReceiptKeyBinding,
+    member_bindings: &[MemberDeviceKeyBinding],
+    shard_meta: Option<(u64, &[u8], Vec<String>)>,
+    now_ms: u64,
+) -> Result<()> {
+    lab.register_sequencer_receipt_key_binding(thread_id, receipt_binding)?;
+    for mb in member_bindings {
+        lab.register_member_device_binding(thread_id, mb.clone())?;
+    }
+    let bindings = lab.export_thread_bindings(thread_id);
+    let snapshot = match shard_meta {
+        Some((gen, secret, writers)) => ThreadMetadataSnapshot {
+            bindings,
+            generation: Some(gen),
+            gen_secret: Some(secret.to_vec()),
+            writer_dids: writers,
+        },
+        None => ThreadMetadataSnapshot {
+            bindings,
+            generation: None,
+            gen_secret: None,
+            writer_dids: Vec::new(),
+        },
+    };
+    persist_thread_metadata_to_mailbox(lab, space, &snapshot, now_ms).await
+}
+
+/// Execute a live multi-DS migration at `split_epoch` (`ds_1 -> ds_2`, `CB-44`):
+/// closes `ds_1`'s binding at `max_epoch = Some(split_epoch - 1)`, appends `ds_2`'s
+/// binding at `min_epoch = split_epoch`, and persists the updated encrypted
+/// `ThreadBindings` into the personal mailbox Space.
+pub async fn migrate_conversation_sequencer(
+    lab: &mut Labyrinth,
+    space: &dyn SpaceRpc,
+    thread_id: &str,
+    new_binding: SequencerReceiptKeyBinding,
+    split_epoch: u64,
+    shard_meta: Option<(u64, &[u8], Vec<String>)>,
+    now_ms: u64,
+) -> Result<()> {
+    lab.record_sequencer_migration(thread_id, new_binding, split_epoch)?;
+    let bindings = lab.export_thread_bindings(thread_id);
+    let snapshot = match shard_meta {
+        Some((gen, secret, writers)) => ThreadMetadataSnapshot {
+            bindings,
+            generation: Some(gen),
+            gen_secret: Some(secret.to_vec()),
+            writer_dids: writers,
+        },
+        None => ThreadMetadataSnapshot {
+            bindings,
+            generation: None,
+            gen_secret: None,
+            writer_dids: Vec::new(),
+        },
+    };
+    persist_thread_metadata_to_mailbox(lab, space, &snapshot, now_ms).await
+}
+
+/// Load a sharded conversation thread cleanly, populating any missing shard
+/// status entries from [`ShardedCapabilityThreadStore`] and reporting exact
+/// `missing_receipt_seqs`.
+pub async fn load_resilient_sharded_history(
+    lab: &mut Labyrinth,
+    shards: &ShardedCapabilityThreadStore,
+    thread_id: &str,
+    range: TimeRange,
+) -> Result<ThreadHistory> {
+    let mut history = lab.load_thread(thread_id, range).await?;
+    let observed = shards.last_shard_statuses(thread_id);
+    for status in observed {
+        if !history
+            .shard_statuses
+            .iter()
+            .any(|s| s.writer_did == status.writer_did)
+        {
+            history.shard_statuses.push(status);
+        }
+    }
+    history
+        .shard_statuses
+        .sort_by(|a, b| a.writer_did.cmp(&b.writer_did));
+    Ok(history)
+}
+
+/// Unused-import guard check helper for `ms_from_datetime` / `ProtocolError` compatibility.
+#[allow(dead_code)]
+fn _protocol_compat_marker() -> Option<ProtocolError> {
+    let _ = ms_from_datetime("2026-12-13T00:00:00Z");
+    None
+}

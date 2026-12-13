@@ -7,6 +7,7 @@
 //! `mls-ds` stores zero mailboxes, sender batches, MEKs, attachment manifests,
 //! or ORF state (`G6`, `I14`, `2A`).
 
+pub mod decoupled;
 pub mod flush;
 pub mod hooks;
 pub mod hooks_status;
@@ -36,6 +37,11 @@ pub use crate::orchestrator::error::OrchestratorError;
 pub use flush::FlushReport;
 pub use hooks_status::ArchiveStatusReport;
 pub use queue::{ArchiveQueueStore, ArchiveWorker, MlsArchiveQueue, PendingArchive, QueueConfig};
+pub use recovery_shares::{
+    load_pinned_custodian_binding, verify_and_pin_custodian_binding,
+    verify_witnessed_custodian_binding, CustodianRecoveryShareStore, GatewayRecoveryShareStore,
+    WitnessedCustodianBinding,
+};
 pub use session::{
     ArchiveBatch, EpochSyncMark, HistoryPage, ImportReport, LabyrinthSession, OtcReplyPoll,
     PeerEpochTrust, RotationExclusion, SessionDeps, SessionRotationReport,

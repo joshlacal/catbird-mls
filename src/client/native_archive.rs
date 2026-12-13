@@ -144,6 +144,22 @@ struct VerifiedArchiveInventory {
     writers: std::collections::BTreeMap<String, Vec<VerifiedArchiveRecord>>,
 }
 
+/// Configuration for an owner-authority conversation Space shard (`CB-45`) hosted on an
+/// independent `#atproto_spaces` sidecar (`atproto-spacesd`), decoupled from `mls-ds`.
+#[cfg(feature = "labyrinth")]
+#[derive(Clone)]
+pub struct OwnerSpaceAuthConfig {
+    pub writer_did: String,
+    pub conversation_id: String,
+    pub generation: u64,
+    pub gen_secret: Zeroizing<Vec<u8>>,
+    pub space_uri: String,
+    pub host_did: String,
+    pub host_endpoint: String,
+    pub host_atproto_key: Option<atproto_spaces::tokens::SpaceVerifyingKey>,
+    pub host_kem_did_key: Option<String>,
+}
+
 #[cfg(feature = "labyrinth")]
 #[derive(Default)]
 pub(crate) struct NativeSpaceAuthCache {
@@ -153,10 +169,25 @@ pub(crate) struct NativeSpaceAuthCache {
     pub(super) space_documents: Mutex<
         std::collections::BTreeMap<String, (u64, Arc<atproto_spaces::did_resolver::DidDocument>)>,
     >,
+    pub(super) owner_space_configs:
+        Mutex<std::collections::BTreeMap<String, OwnerSpaceAuthConfig>>,
 }
 
 #[cfg(feature = "labyrinth")]
 impl NativeSpaceAuthCache {
+    pub(crate) fn register_owner_space(&self, config: OwnerSpaceAuthConfig) {
+        if let Ok(mut guard) = self.owner_space_configs.lock() {
+            guard.insert(config.space_uri.clone(), config);
+        }
+    }
+
+    pub(crate) fn get_owner_space(&self, space_raw: &str) -> Option<OwnerSpaceAuthConfig> {
+        self.owner_space_configs
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(space_raw).cloned())
+    }
+
     pub(crate) fn clear(&self) {
         if let Ok(mut g) = self.credential_failures.lock() {
             g.clear();
@@ -1652,27 +1683,194 @@ struct NativeRotationResult {
 
 #[cfg(feature = "labyrinth")]
 impl CatbirdMlsClient {
-    fn ensure_recovery_share_home_service_pin(&self) -> Result<(), MLSError> {
-        let proven = self.resolve_peer_home_ds_did(&self.normalized_did)?;
-        let proven = proven.ok_or_else(|| {
-            MLSError::InvalidState("account home delivery-service declaration is unproven".into())
-        })?;
-        if proven != self.config.home_ds_did {
-            return Err(MLSError::InvalidState(
-                "account home delivery service differs from the configured service".into(),
-            ));
-        }
+    /// Register an owner-authority conversation Space shard configuration (`CB-45`)
+    /// so reads/writes target the writer's `#atproto_spaces` host directly with
+    /// capability grants and never route through `mls-ds`.
+    pub fn register_owner_authority_space_config(&self, config: OwnerSpaceAuthConfig) {
+        self.space_auth_cache.register_owner_space(config);
+    }
+
+    /// Pin a verified device-signed [`labyrinth::protocol::bindings::RecoveryCustodianBinding`]
+    /// (optionally co-signed by `#labyrinth_witness`) in the local placements vault.
+    pub fn pin_recovery_custodian_binding(
+        &self,
+        binding: &labyrinth::protocol::bindings::RecoveryCustodianBinding,
+        signer_verifying_key: &ed25519_dalek::VerifyingKey,
+        witnessed: Option<&crate::labyrinth::recovery_shares::WitnessedCustodianBinding>,
+    ) -> Result<labyrinth::protocol::bindings::RecoveryCustodianBinding, MLSError> {
         let placements = NativeArchiveVault {
             db: self.db.clone(),
             namespace: "native.placements",
             hooks: self.hooks.clone(),
         };
-        crate::labyrinth::recovery_shares::pin_proven_home_service(
+        crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
             &placements,
-            &self.normalized_did,
-            &proven,
+            binding,
+            signer_verifying_key,
+            witnessed,
         )
         .map_err(|error| native_archive_error(crate::labyrinth::map_error(error)))
+    }
+
+    /// Persist offline `ThreadBindings` (`SequencerReceiptKeyBinding` + `MemberDeviceKeyBinding`)
+    /// for `conversation_id` so cold restore verifies `I13` receipts even when `mls-ds` is dead.
+    pub fn persist_offline_thread_bindings(
+        &self,
+        bindings: &labyrinth::client::ThreadBindings,
+    ) -> Result<(), MLSError> {
+        let key = format!("native.thread_bindings:{}", bindings.thread_id);
+        let bytes = serde_json::to_vec(bindings)
+            .map_err(|e| MLSError::Internal(format!("encode thread bindings: {e}")))?;
+        self.db
+            .write_tx(|tx| tx.put_labyrinth_state(&key, &bytes, self.hooks.now_ms()))
+    }
+
+    pub fn load_offline_thread_bindings(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<labyrinth::client::ThreadBindings>, MLSError> {
+        let key = format!("native.thread_bindings:{conversation_id}");
+        let raw = self.db.read_tx(|tx| tx.get_labyrinth_state(&key))?;
+        raw.map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|e| MLSError::Cryptography(format!("invalid offline thread bindings: {e}")))
+        })
+        .transpose()
+    }
+
+    fn ensure_recovery_share_home_service_pin(&self) -> Result<(), MLSError> {
+        let placements = NativeArchiveVault {
+            db: self.db.clone(),
+            namespace: "native.placements",
+            hooks: self.hooks.clone(),
+        };
+        // Once a verified RecoveryCustodianBinding is pinned, changing `#mls_ds` has ZERO
+        // effect on existing v3 recovery shares or restore (`CB-48`).
+        if let Some(_pinned) = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+            &placements,
+            &self.normalized_did,
+        )
+        .map_err(|error| native_archive_error(crate::labyrinth::map_error(error)))?
+        {
+            return Ok(());
+        }
+
+        // First check whether the account's verified DID document declares `#labyrinth_recovery`
+        // (and optional `#labyrinth_witness`). If so, verify/pin the witnessed custodian binding
+        // directly from `#labyrinth_witness` without touching `#mls_ds`.
+        let now_ms = self.hooks.now_ms();
+        let doc_bytes = crate::client::did_resolution::fresh_cached_did_document(
+            &self.db,
+            &self.normalized_did,
+            now_ms,
+        )?;
+        let mut recovery_custodian_did: Option<String> = None;
+        let mut witness_endpoint: Option<String> = None;
+        if let Some(ref raw_doc) = doc_bytes {
+            if let Ok(doc_val) = serde_json::from_slice::<serde_json::Value>(raw_doc) {
+                if let Some(services) = doc_val["service"].as_array() {
+                    for svc in services {
+                        let id = svc["id"].as_str().unwrap_or_default();
+                        let stype = svc["type"].as_str().unwrap_or_default();
+                        if id.ends_with("#labyrinth_recovery") || stype == "LabyrinthRecoveryCustodian"
+                        {
+                            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                                if let Ok(url) = reqwest::Url::parse(ep) {
+                                    if let Some(host) = url.host_str() {
+                                        recovery_custodian_did = Some(match url.port() {
+                                            Some(p) => format!("did:web:{host}%3A{p}"),
+                                            None => format!("did:web:{host}"),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
+                            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                                witness_endpoint = Some(ep.trim_end_matches('/').to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        let pub_bytes: [u8; 32] = signer
+            .public()
+            .try_into()
+            .map_err(|_| MLSError::Cryptography("archive chat key is not Ed25519".into()))?;
+        let signer_vk = ed25519_dalek::VerifyingKey::from_bytes(&pub_bytes)
+            .map_err(|_| MLSError::Cryptography("invalid Ed25519 verifying key".into()))?;
+        let archive_signer = NativeArchiveSigner(signer);
+        let device_id = self
+            .canonical_uuid_v4_device_id()
+            .unwrap_or_else(|| self.config.device_id.clone());
+
+        if let Some(ep) = witness_endpoint {
+            let witness_client = crate::labyrinth::decoupled::WitnessDirectoryClient::new(
+                self.normalized_did.clone(),
+                "did:web:labyrinth-witness",
+                ep,
+                None,
+            );
+            if let Ok(Some(witnessed)) =
+                self.native_archive_run(witness_client.get_custodian_binding(&self.normalized_did))
+            {
+                crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
+                    &placements,
+                    &witnessed.binding,
+                    &signer_vk,
+                    Some(&witnessed),
+                )
+                .map_err(|error| native_archive_error(crate::labyrinth::map_error(error)))?;
+                return Ok(());
+            }
+        }
+
+        // Fall back to explicit `#labyrinth_recovery` endpoint DID or legacy peer home-DS DID.
+        let custodian_did = match recovery_custodian_did {
+            Some(did) => did,
+            None => {
+                let proven = self.resolve_peer_home_ds_did(&self.normalized_did)?;
+                let proven = proven.ok_or_else(|| {
+                    MLSError::InvalidState(
+                        "account recovery custodian or home delivery-service declaration is unproven"
+                            .into(),
+                    )
+                })?;
+                if proven != self.config.home_ds_did {
+                    return Err(MLSError::InvalidState(
+                        "account home delivery service differs from the configured service".into(),
+                    ));
+                }
+                proven
+            }
+        };
+
+        let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+            account_did: self.normalized_did.clone(),
+            custodian_did,
+            share_generation: 1,
+            prev_custodian_did: None,
+            epoch_number: self.labyrinth_status().map(|s| s.epoch_seq).unwrap_or(1),
+            signer_device_id: device_id,
+            signature: Vec::new(),
+        };
+        let sig_bytes = crate::labyrinth::ChatKeySigner::sign(
+            &archive_signer,
+            &binding.canonical_signable_bytes(),
+        )
+        .map_err(MLSError::Cryptography)?;
+        binding.signature = sig_bytes.to_vec();
+        crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
+            &placements,
+            &binding,
+            &signer_vk,
+            None,
+        )
+        .map_err(|error| native_archive_error(crate::labyrinth::map_error(error)))?;
+        Ok(())
     }
 
     fn native_archive_run<F: Future + Send>(&self, future: F) -> F::Output
@@ -3041,7 +3239,12 @@ impl CatbirdMlsClient {
                 &format!("{conversation_id}-{generation}"),
             ),
         };
-        if space_ref.space_did != sequencer_did {
+        let is_owner_authority = self
+            .space_auth_cache
+            .get_owner_space(&space_ref.to_string())
+            .is_some()
+            || explicit_space.is_some();
+        if !is_owner_authority && space_ref.space_did != sequencer_did {
             return Err(MLSError::Cryptography(
                 "conversation Space authority differs from pinned sequencer".into(),
             ));
@@ -3075,14 +3278,18 @@ impl CatbirdMlsClient {
             let Ok(existing_ref) = labyrinth::store::space::SpaceRef::parse(existing_space) else {
                 return Ok(false);
             };
-            if existing_ref.space_did != sequencer_did {
+            let existing_seq = existing
+                .sequencer_did
+                .as_deref()
+                .unwrap_or(existing_ref.space_did.as_str());
+            if existing_seq != sequencer_did && !is_owner_authority {
                 return Ok(false);
             }
             if existing.generation > generation {
                 return Ok(true);
             }
             Ok(existing.generation == generation
-                && existing_space == space
+                && (existing_space == space || existing.sequencer_did.as_deref() == Some(sequencer_did))
                 && existing.group_id.as_deref() == Some(group_id.as_str()))
         })?;
         if already_pinned {
@@ -3108,7 +3315,16 @@ impl CatbirdMlsClient {
                     .ok_or_else(|| MLSError::Cryptography("archive Space pin is empty".into()))?;
                 let existing_ref = labyrinth::store::space::SpaceRef::parse(existing_space)
                     .map_err(|e| MLSError::Cryptography(e.to_string()))?;
-                if existing_ref.space_did != sequencer_did {
+                let existing_is_owner = self
+                    .space_auth_cache
+                    .get_owner_space(existing_space)
+                    .is_some()
+                    || existing.sequencer_did.as_deref().is_some_and(|s| s != existing_ref.space_did);
+                let existing_seq = existing
+                    .sequencer_did
+                    .as_deref()
+                    .unwrap_or(existing_ref.space_did.as_str());
+                if existing_seq != sequencer_did && !existing_is_owner {
                     return Err(MLSError::Cryptography(
                         "archive receipt cannot replace the pinned sequencer".into(),
                     ));
@@ -3117,14 +3333,18 @@ impl CatbirdMlsClient {
                     return Ok(());
                 }
                 if existing.generation == generation {
-                    if existing_space != space {
+                    if existing_space != space && !(existing_is_owner && explicit_space.is_none()) {
                         return Err(MLSError::Cryptography(
                             "archive receipt conflicts with the pinned Space".into(),
                         ));
                     }
                     // A pin made before groups were pinned gains its group here.
                     match existing.group_id.as_deref() {
-                        Some(pinned) if pinned == group_id => return Ok(()),
+                        Some(pinned) if pinned == group_id => {
+                            if existing.sequencer_did.is_some() {
+                                return Ok(());
+                            }
+                        }
                         Some(_) => {
                             return Err(MLSError::Cryptography(
                                 "archive receipt conflicts with the pinned MLS group".into(),
@@ -3134,12 +3354,26 @@ impl CatbirdMlsClient {
                     }
                 }
             }
+            let effective_space = placements
+                .get(conversation_id)
+                .and_then(|e| {
+                    let existing_space = e.space.as_deref()?;
+                    let is_existing_owner = self
+                        .space_auth_cache
+                        .get_owner_space(existing_space)
+                        .is_some()
+                        || e.sequencer_did.is_some();
+                    (explicit_space.is_none() && is_existing_owner)
+                        .then(|| existing_space.to_owned())
+                })
+                .unwrap_or(space);
             placements.insert(
                 conversation_id.to_owned(),
                 crate::labyrinth::space::ThreadPlacement {
-                    space: Some(space),
+                    space: Some(effective_space),
                     generation,
                     group_id: Some(group_id),
+                    sequencer_did: Some(sequencer_did.to_owned()),
                 },
             );
             tx.put_labyrinth_state(
@@ -4888,6 +5122,16 @@ impl CatbirdMlsClient {
                     {
                         (false, Some(false))
                     }
+                    Err(error)
+                        if error.status == 0
+                            && self
+                                .load_offline_thread_bindings(conversation_id)
+                                .ok()
+                                .flatten()
+                                .is_some() =>
+                    {
+                        (false, None)
+                    }
                     Err(error) => {
                         return Err(native_archive_error(crate::labyrinth::map_error(
                             crate::labyrinth::transport::map_xrpc_error(error),
@@ -4896,6 +5140,11 @@ impl CatbirdMlsClient {
                 },
             };
             let mut session = deps.open().await.map_err(native_archive_error)?.ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))?;
+            if let Some(bindings) = self.load_offline_thread_bindings(conversation_id)? {
+                session
+                    .import_thread_bindings(bindings)
+                    .map_err(native_archive_error)?;
+            }
             if owner_only {
                 // The owner mailbox carries this account's delete-for-me tombstones. They
                 // must reach `apply_history_erasures` here too, or a message another device
@@ -4922,6 +5171,12 @@ impl CatbirdMlsClient {
                 self.space_auth_cache.clear();
             }
             let history = session.load_history(conversation_id, labyrinth::store::TimeRange::ALL).await.map_err(native_archive_error)?;
+            let exported_bindings = session.export_thread_bindings(conversation_id);
+            if !exported_bindings.receipt_key_bindings.is_empty()
+                || !exported_bindings.member_device_bindings.is_empty()
+            {
+                let _ = self.persist_offline_thread_bindings(&exported_bindings);
+            }
             if denial_lead.is_some() && history.space_readable {
                 return Err(MLSError::InvalidState(
                     "ArchiveRemovalUnverified".into(),
