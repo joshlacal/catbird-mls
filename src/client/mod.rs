@@ -6,6 +6,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod archive_policy;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod caches;
 pub mod chat_wire;
 pub mod config;
 #[cfg(not(target_arch = "wasm32"))]
@@ -769,7 +772,9 @@ fn all_local_conversation_ids(
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod native_client {
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+
+    use crate::sync_primitives::{AtomicU64, StdMutex as Mutex};
 
     use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
     use base64::Engine as _;
@@ -818,7 +823,7 @@ pub(crate) mod native_client {
 
     const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
     /// How long a PDS that answered the `getSpace` probe as Spaces-capable stays cached.
-    const SPACES_PROBE_POSITIVE_TTL_MS: i64 = 5 * 60 * 1000;
+    const SPACES_PROBE_POSITIVE_TTL_MS: i64 = super::caches::SPACES_PROBE_POSITIVE_TTL_MS;
     const ACK_ENTRIES_SIGNATURE_DOMAIN: &[u8] = b"CATBIRD-CHAT-ACK-ENTRIES\0";
     const PUSH_GATEWAY_SIGNATURE_DOMAIN: &[u8] = b"CATBIRD-CHAT-PUSH-GATEWAY\0";
 
@@ -958,15 +963,17 @@ pub(crate) mod native_client {
         /// The enabled Labyrinth session reused across archive operations (`B1`); evicted on an
         /// external `I7` commit, a vault change, a transport-key change, or any failed operation.
         #[cfg(feature = "labyrinth")]
-        cached_native_session: Arc<Mutex<Option<CachedNativeSession>>>,
-        /// When this handle's Labyrinth session last caught up with the mailbox (`B2`).
-        #[cfg(feature = "labyrinth")]
-        native_epoch_sync_mark: crate::labyrinth::EpochSyncMark,
+        cached_native_session: Arc<
+            super::caches::NativeSessionCache<
+                crate::labyrinth::LabyrinthSession,
+                Arc<NativeArchiveGateway>,
+            >,
+        >,
         /// Last positive `I15` PDS Spaces probe `(pds_endpoint, probed_at_ms)`, kept 5 min. Only
         /// the unauthenticated `getSpace` capability answer is cached, and only when the PDS
         /// supports Spaces, so a PDS that gains Spaces is seen on the next check; granted
         /// scopes are evaluated on every call. Per handle, so per account.
-        spaces_probe_cache: Mutex<Option<(String, i64)>>,
+        spaces_probe_cache: super::caches::SpacesProbeCache,
         /// Cached deserialized `enrolled_signer_json -> Arc<SignatureKeyPair>`.
         cached_enrolled_signer: Arc<Mutex<Option<(String, Arc<SignatureKeyPair>)>>>,
         /// Short-TTL (`60s`) in-memory cache of verified `I4` PDS device keys `(fetched_at_ms, keys)`.
@@ -984,7 +991,7 @@ pub(crate) mod native_client {
         pub(super) kp_replenish_lock: Mutex<()>,
         // Monotonic counter incremented on every successful `replenish_key_packages` upload so
         // reactive `KeyPackageUnavailable` recovery detects concurrent uploads without clock races.
-        pub(super) kp_replenish_epoch: std::sync::atomic::AtomicU64,
+        pub(super) kp_replenish_epoch: AtomicU64,
         outbox_flush_lock: Mutex<()>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
@@ -1108,8 +1115,7 @@ pub(crate) mod native_client {
             let cached_group_rosters = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let cached_enrolled_signer = Arc::new(Mutex::new(None));
             #[cfg(feature = "labyrinth")]
-            let cached_native_session: Arc<Mutex<Option<CachedNativeSession>>> =
-                Arc::new(Mutex::new(None));
+            let cached_native_session = Arc::new(super::caches::NativeSessionCache::new());
             let cached_pds_device_keys = Arc::new(Mutex::new(std::collections::HashMap::new()));
             #[cfg(feature = "labyrinth")]
             let space_auth_cache = Arc::new(NativeSpaceAuthCache::default());
@@ -1137,9 +1143,7 @@ pub(crate) mod native_client {
                         *guard = None;
                     }
                     #[cfg(feature = "labyrinth")]
-                    if let Ok(mut guard) = native_session_ref.lock() {
-                        *guard = None;
-                    }
+                    native_session_ref.evict_from_db_hook();
                     if let Ok(mut guard) = pds_keys_ref.lock() {
                         guard.clear();
                     }
@@ -1200,15 +1204,13 @@ pub(crate) mod native_client {
                 cached_enrolled_signer,
                 #[cfg(feature = "labyrinth")]
                 cached_native_session,
-                #[cfg(feature = "labyrinth")]
-                native_epoch_sync_mark: Arc::new(Mutex::new(None)),
                 cached_pds_device_keys,
-                spaces_probe_cache: Mutex::new(None),
+                spaces_probe_cache: super::caches::SpacesProbeCache::new(),
                 inventory_read_lock: Mutex::new(()),
                 latest_inventory_session: Mutex::new(None),
                 deferred_entries_lock: Mutex::new(()),
                 kp_replenish_lock: Mutex::new(()),
-                kp_replenish_epoch: std::sync::atomic::AtomicU64::new(0),
+                kp_replenish_epoch: AtomicU64::new(0),
                 outbox_flush_lock: Mutex::new(()),
                 pending_otc_offer_digits: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
@@ -1461,32 +1463,18 @@ pub(crate) mod native_client {
         /// never cached, and neither is a "no Spaces" answer.
         fn pds_supports_spaces_cached(&self) -> Result<bool, MLSError> {
             let endpoint = super::spaces_gate::validated_pds_endpoint(&self.config.pds_endpoint)?;
-            let now_ms = self.hooks.now_ms();
-            if let Ok(guard) = self.spaces_probe_cache.lock() {
-                if let Some((cached_endpoint, probed_at_ms)) = guard.as_ref() {
-                    if cached_endpoint == endpoint
-                        && now_ms
-                            .checked_sub(*probed_at_ms)
-                            .is_some_and(|age| (0..SPACES_PROBE_POSITIVE_TTL_MS).contains(&age))
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-            let supported =
-                super::spaces_gate::probe_pds_supports_spaces(endpoint, self.transport.as_ref())?;
-            if let Ok(mut guard) = self.spaces_probe_cache.lock() {
-                *guard = supported.then(|| (endpoint.to_owned(), now_ms));
-            }
-            Ok(supported)
+            self.spaces_probe_cache.get_or_probe(
+                endpoint,
+                SPACES_PROBE_POSITIVE_TTL_MS,
+                || self.hooks.now_ms(),
+                |ep| super::spaces_gate::probe_pds_supports_spaces(ep, self.transport.as_ref()),
+            )
         }
 
         #[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
         /// Forget the cached PDS Spaces probe so the next eligibility check asks the PDS again.
         pub(crate) fn clear_spaces_probe_cache(&self) {
-            if let Ok(mut guard) = self.spaces_probe_cache.lock() {
-                *guard = None;
-            }
+            self.spaces_probe_cache.clear();
         }
 
         /// Enroll this device (`I15` Spaces gate + `I16` `X-Wing` KeyPackages + `D4` Labyrinth default-on + live `mls-ds` & PDS publication).

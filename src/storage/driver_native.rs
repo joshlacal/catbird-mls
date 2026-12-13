@@ -13,8 +13,9 @@
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync_primitives::{AtomicBool, AtomicU64, Ordering, StdMutex as Mutex, TryLockError};
 use std::time::Duration;
 
 use hkdf::Hkdf;
@@ -859,8 +860,8 @@ impl MlsAccountDb {
                 .conn
                 .as_ref()
                 .is_some_and(|conn| !conn.is_autocommit()),
-            Err(std::sync::TryLockError::WouldBlock) => self.conn_in_tx.load(Ordering::SeqCst),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned
+            Err(TryLockError::WouldBlock) => self.conn_in_tx.load(Ordering::SeqCst),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned
                 .into_inner()
                 .conn
                 .as_ref()

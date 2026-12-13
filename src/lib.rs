@@ -63,6 +63,8 @@ pub mod routing;
 pub mod sim_hooks;
 pub mod storage;
 pub mod sync;
+#[doc(hidden)]
+pub mod sync_primitives;
 mod types;
 // Voice depends on audiopus which has no wasm32 sysroot.
 #[cfg(not(target_arch = "wasm32"))]
