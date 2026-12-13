@@ -1218,6 +1218,20 @@ impl MlsAccountDb {
             Ok(())
         })
     }
+
+    /// Simulation-only helper to switch `PRAGMA synchronous` outside any active transaction
+    /// (used by `torn_write_sqlcipher_durability` to compare `FULL` vs. `NORMAL` for `ctl #57`).
+    #[cfg(feature = "sim")]
+    pub fn set_synchronous_for_test(&self, mode: &str) -> Result<(), MLSError> {
+        assert!(
+            matches!(mode, "OFF" | "NORMAL" | "FULL" | "EXTRA"),
+            "invalid SQLite synchronous mode: {mode}"
+        );
+        self.with_raw_conn(|conn| {
+            conn.execute_batch(&format!("PRAGMA synchronous = {mode};"))
+                .map_err(|e| map_rusqlite_err("set_synchronous_for_test", &e))
+        })
+    }
 }
 
 /// `KvBackend` over a borrowed `rusqlite::Connection` (inside an active transaction or raw call).

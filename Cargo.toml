@@ -41,6 +41,10 @@ name = "push_processor_memory_and_gap"
 required-features = ["sim"]
 
 [[test]]
+name = "torn_write_sqlcipher_durability"
+required-features = ["sim"]
+
+[[test]]
 name = "adversarial_m1_tests"
 required-features = ["legacy-orchestrator"]
 
