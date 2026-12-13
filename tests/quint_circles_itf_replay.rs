@@ -330,7 +330,7 @@ fn replay_circles_crypto_itf() {
     let trace_path = std::env::var("LABYRINTH_CIRCLES_ITF").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../specs/mls/traces/labyrinth_circles.itf.json"
+            "/tests/fixtures/labyrinth_circles.itf.json"
         )
         .to_owned()
     });
