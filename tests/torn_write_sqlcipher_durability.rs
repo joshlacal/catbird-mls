@@ -13,6 +13,7 @@
 //!    `I7` `PRAGMA data_version` cache eviction, `I9` `prepare_for_background()` passive WAL
 //!    checkpoint, and zero leaked SQLite FDs (`0xdead10cc` safety).
 //! 4. 100 seeded non-barrier write-reordering & half-torn WAL sub-sector power cuts.
+#![cfg(all(feature = "sim", unix, not(target_arch = "wasm32")))]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

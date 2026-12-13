@@ -61,19 +61,22 @@ impl SpacesProbeCache {
     where
         F: FnOnce(&str) -> Result<bool, E>,
     {
-        let gen_before = self.clear_gen.load(Ordering::Acquire);
         let now_before = now_ms();
-        if let Ok(guard) = self.slot.lock() {
-            if let Some((cached_endpoint, probed_at_ms)) = guard.as_ref() {
-                if cached_endpoint == endpoint
-                    && now_before
-                        .checked_sub(*probed_at_ms)
-                        .is_some_and(|age| (0..ttl_ms).contains(&age))
-                {
-                    return Ok(true);
+        let gen_before = {
+            let guard = self.slot.lock();
+            if let Ok(guard) = guard {
+                if let Some((cached_endpoint, probed_at_ms)) = guard.as_ref() {
+                    if cached_endpoint == endpoint
+                        && now_before
+                            .checked_sub(*probed_at_ms)
+                            .is_some_and(|age| (0..ttl_ms).contains(&age))
+                    {
+                        return Ok(true);
+                    }
                 }
             }
-        }
+            self.clear_gen.load(Ordering::Acquire)
+        };
         let supported = probe(endpoint)?;
         if let Ok(mut guard) = self.slot.lock() {
             if self.clear_gen.load(Ordering::Acquire) == gen_before {
@@ -113,10 +116,22 @@ pub struct ParkedNativeSession<S, G> {
 /// archive epochs with the mailbox (`B2`).
 pub type SharedEpochSyncMark = Arc<Mutex<Option<Instant>>>;
 
-/// Per-handle cache of the active native Labyrinth session plus its epoch-sync mark.
-pub struct NativeSessionCache<S, G> {
-    slot: Mutex<Option<ParkedNativeSession<S, G>>>,
+struct NativeSessionInner<S, G> {
+    parked: Option<ParkedNativeSession<S, G>>,
     epoch_sync_mark: SharedEpochSyncMark,
+}
+
+/// Per-handle cache of the active native Labyrinth session plus its epoch-sync mark.
+///
+/// The parked slot, eviction generation, and active `SharedEpochSyncMark` `Arc` are
+/// synchronized together under one mutex so `take_for_checkout` always pairs its
+/// `checkout_gen` with the exact `SharedEpochSyncMark` of that generation, and `evict`
+/// atomically bumps `evict_gen`, clears the old mark, and swaps in a fresh detached
+/// `Arc`. Any in-flight pre-eviction session that finishes `sync_epochs_healing_squats`
+/// after `evict()` writes only to its detached pre-eviction `Arc` and can never mark
+/// the post-eviction generation fresh.
+pub struct NativeSessionCache<S, G> {
+    inner: Mutex<NativeSessionInner<S, G>>,
     evict_gen: AtomicU64,
 }
 
@@ -129,23 +144,31 @@ impl<S, G> Default for NativeSessionCache<S, G> {
 impl<S, G> NativeSessionCache<S, G> {
     pub fn new() -> Self {
         Self {
-            slot: Mutex::new(None),
-            epoch_sync_mark: Arc::new(Mutex::new(None)),
+            inner: Mutex::new(NativeSessionInner {
+                parked: None,
+                epoch_sync_mark: Arc::new(Mutex::new(None)),
+            }),
             evict_gen: AtomicU64::new(0),
         }
     }
 
     pub fn epoch_sync_mark(&self) -> SharedEpochSyncMark {
-        Arc::clone(&self.epoch_sync_mark)
+        self.inner
+            .lock()
+            .map(|g| Arc::clone(&g.epoch_sync_mark))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner().epoch_sync_mark))
     }
 
-    /// Check out any currently parked session alongside the current eviction generation.
+    /// Check out any currently parked session atomically alongside the current eviction
+    /// generation and that generation's `SharedEpochSyncMark`.
     pub fn take_for_checkout(
         &self,
-    ) -> Result<(Option<ParkedNativeSession<S, G>>, u64), CacheLockPoisoned> {
-        let mut slot = self.slot.lock().map_err(|_| CacheLockPoisoned)?;
+    ) -> Result<(Option<ParkedNativeSession<S, G>>, u64, SharedEpochSyncMark), CacheLockPoisoned>
+    {
+        let mut inner = self.inner.lock().map_err(|_| CacheLockPoisoned)?;
         let gen_at_checkout = self.evict_gen.load(Ordering::Acquire);
-        Ok((slot.take(), gen_at_checkout))
+        let mark = Arc::clone(&inner.epoch_sync_mark);
+        Ok((inner.parked.take(), gen_at_checkout, mark))
     }
 
     /// Park a session for reuse after a successful operation.
@@ -164,24 +187,29 @@ impl<S, G> NativeSessionCache<S, G> {
         if !succeeded || handle_closed {
             return false;
         }
-        if let Ok(mut slot) = self.slot.lock() {
+        if let Ok(mut inner) = self.inner.lock() {
             if self.evict_gen.load(Ordering::Acquire) != checkout_gen {
                 return false;
             }
-            *slot = Some(entry);
+            inner.parked = Some(entry);
             return true;
         }
         false
     }
 
     /// Explicit eviction (account data deleted, backup restarted, or restored).
+    ///
+    /// Atomically bumps `evict_gen`, drops any parked session, and clears+detaches
+    /// the current `epoch_sync_mark` `Arc` so concurrent pre-eviction sessions
+    /// cannot write a stale freshness timestamp into the post-eviction generation.
     pub fn evict(&self) {
-        if let Ok(mut slot) = self.slot.lock() {
+        if let Ok(mut inner) = self.inner.lock() {
             self.evict_gen.fetch_add(1, Ordering::AcqRel);
-            *slot = None;
-        }
-        if let Ok(mut mark) = self.epoch_sync_mark.lock() {
-            *mark = None;
+            inner.parked = None;
+            if let Ok(mut old_val) = inner.epoch_sync_mark.lock() {
+                *old_val = None;
+            }
+            inner.epoch_sync_mark = Arc::new(Mutex::new(None));
         }
     }
 
@@ -192,11 +220,11 @@ impl<S, G> NativeSessionCache<S, G> {
     }
 
     pub fn has_parked_session(&self) -> bool {
-        self.slot.lock().ok().is_some_and(|g| g.is_some())
+        self.inner.lock().ok().is_some_and(|g| g.parked.is_some())
     }
 
     pub fn has_epoch_sync_mark(&self) -> bool {
-        self.epoch_sync_mark
+        self.epoch_sync_mark()
             .lock()
             .ok()
             .is_some_and(|g| g.is_some())
@@ -235,7 +263,7 @@ mod tests {
     #[test]
     fn native_session_cache_rejects_stale_park_after_evict_and_clears_sync_mark() {
         let cache = NativeSessionCache::<u64, ()>::new();
-        let (_, g0) = cache.take_for_checkout().unwrap();
+        let (_, g0, _) = cache.take_for_checkout().unwrap();
         assert!(cache.park(
             ParkedNativeSession {
                 session: 1,
@@ -249,11 +277,16 @@ mod tests {
         ));
         *cache.epoch_sync_mark().lock().unwrap() = Some(Instant::now());
 
-        let (entry, g1) = cache.take_for_checkout().unwrap();
+        let (entry, g1, in_flight_mark) = cache.take_for_checkout().unwrap();
         let entry = entry.expect("parked session");
 
         // DB eviction hook (`I7` / `prepare_for_background`) fires while session is checked out.
         cache.evict_from_db_hook();
+        assert!(!cache.has_epoch_sync_mark());
+
+        // Even if the in-flight pre-eviction session writes its detached mark after `evict()`,
+        // the post-eviction generation's `epoch_sync_mark` MUST remain cleared.
+        *in_flight_mark.lock().unwrap() = Some(Instant::now());
         assert!(!cache.has_epoch_sync_mark());
 
         // Returning the pre-eviction session must be rejected even if handle is still open.
@@ -261,7 +294,7 @@ mod tests {
         assert!(!cache.has_parked_session());
 
         // Returning any session when handle is closed must also be rejected.
-        let (_, g2) = cache.take_for_checkout().unwrap();
+        let (_, g2, _) = cache.take_for_checkout().unwrap();
         assert!(!cache.park(
             ParkedNativeSession {
                 session: 2,

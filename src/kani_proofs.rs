@@ -31,7 +31,7 @@
 //! | `kani_circle_bucket_size_and_cap` | `catbird_mls::circles::keys::{bucket_size, BUCKETS}` |
 //! | `kani_circle_rejection_sampling_unbiased` | `catbird_mls::circles::keys::{rejection_sampling_zone, rejection_sample_step}` (symbolic `bound in 1..=512`) |
 //! | `kani_circle_key_aad_injective` | `catbird_mls::circles::keys::circle_key_aad_from_encoded` (production framing kernel invoked by `circle_key_aad`) |
-//! | `kani_openmls_kv_codec_v2_roundtrip_and_isolation` | `catbird_mls::storage::openmls_kv::{KV_CODEC_BINARY_V2, split_kv_codec2_payload, try_pack_cbor_bytes, unpack_cbor_bytes_to_ints}` (production codec kernels invoked by `pack_byte_arrays`/`unpack_byte_arrays`/`decode_kv_value`) |
+//! | `kani_openmls_kv_codec_v2_roundtrip_and_isolation` | `catbird_mls::storage::openmls_kv::{KV_CODEC_BINARY_V2, split_kv_codec2_payload, try_pack_cbor_bytes, unpack_cbor_bytes_iter}` (production codec kernels invoked by `pack_byte_arrays`/`unpack_byte_arrays`/`decode_kv_value`) |
 //! | `kani_openmls_kv_overlay_scope_isolation` | `catbird_mls::storage::openmls_kv::{KvWriteOverlay, KvWriteBatch}` (`kv_put`, `kv_delete`, `kv_get`, `kv_count_all`, `apply`) |
 //! | `kani_welcome_epoch_admission_parity` | `catbird_mls::client::chat_wire::{RecoveryKind, RecoveryCoordinate, recovery_coordinate_admissible}` vs. frozen `mls-ds` `head_coordinate_matches` spec predicate (cross-checked mechanically in `kani_proofs::tests`) |
 
@@ -62,7 +62,7 @@ use crate::storage::derive_sqlcipher_96hex_key_spec;
 use crate::storage::openmls_kv::KV_CODEC_BINARY_V2;
 #[cfg(kani)]
 use crate::storage::openmls_kv::{
-    split_kv_codec2_payload, try_pack_cbor_bytes, unpack_cbor_bytes_to_ints, KvBackend,
+    split_kv_codec2_payload, try_pack_cbor_bytes, unpack_cbor_bytes_iter, KvBackend,
     KvWriteOverlay, OpenMlsKvError, PACKED_BYTE_ARRAY_TAG, SCOPE_PSK, SCOPE_TREE,
 };
 use labyrinth_protocol::limits::ARCHIVE_COMMITMENT_LEN;
@@ -1944,6 +1944,8 @@ mod proofs {
                 && trio_b[1] < 0x80
                 && trio_b[2] < 0x80,
         );
+        // Caller-enforced ATProto rkey invariant (documented on `circle_key_aad`): `circle_id`
+        // contains no `';'` delimiter, whereas trailing `space_uri` may contain `';'` and `'='`.
         kani::assume(trio_a[0] != b';' && trio_b[0] != b';');
         kani::assume(regime_a != 1 || trio_a[1] != b';');
         kani::assume(regime_b != 1 || trio_b[1] != b';');
@@ -2101,7 +2103,7 @@ mod proofs {
             assert!(split.is_none());
         }
 
-        // 2. Real `try_pack_cbor_bytes` -> `unpack_cbor_bytes_to_ints` bijection (the exact
+        // 2. Real `try_pack_cbor_bytes` -> `unpack_cbor_bytes_iter` bijection (the exact
         //    packing/unpacking kernels invoked by `pack_byte_arrays` and `unpack_byte_arrays`
         //    under `PACKED_BYTE_ARRAY_TAG == 6`, avoiding CBMC explosion on external
         //    `ciborium::Value` drop_glue; full `decode_kv_value` / `ciborium` wire parsing is
@@ -2132,13 +2134,14 @@ mod proofs {
             Some(bytes) => {
                 assert!(expected_all_u8);
                 assert!(bytes.len() == arr_len);
-                let unpacked = unpack_cbor_bytes_to_ints(&bytes);
+                let mut unpacked = unpack_cbor_bytes_iter(&bytes);
                 assert!(unpacked.len() == arr_len);
                 let mut j = 0usize;
                 while j < arr_len {
-                    assert!(unpacked[j] == vals[j]);
+                    assert!(unpacked.next() == Some(vals[j]));
                     j += 1;
                 }
+                assert!(unpacked.next().is_none());
             }
             None => {
                 assert!(!expected_all_u8);
@@ -2163,7 +2166,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     fn kani_openmls_kv_overlay_scope_isolation() {
-        // Real `KvWriteOverlay::{kv_get, kv_put, kv_delete}` + `overlay_entry_count_delta`
+        // Real `KvWriteOverlay::{kv_get, kv_put, kv_delete, kv_count_all}` + `KvWriteBatch::apply`
         // isolation, tombstoning, and scope/version non-collision across `SCOPE_TREE` ("Tree")
         // and `SCOPE_PSK` ("Psk").
         let base_ver: u16 = kani::any();

@@ -208,6 +208,11 @@ static TORN_VFS_NODE: LazyLock<SyncVfsNode> = LazyLock::new(|| unsafe {
     );
     let unix_vfs = ffi::sqlite3_vfs_find(UNIX_VFS_CSTR.as_ptr());
     assert!(!unix_vfs.is_null(), "SQLite built-in unix VFS not found");
+    assert!(
+        (*unix_vfs).iVersion >= 2,
+        "SQLite unix VFS must support iVersion >= 2 (got {})",
+        (*unix_vfs).iVersion
+    );
     let sz_os_file = std::mem::size_of::<TornFileHeader>() as c_int + (*unix_vfs).szOsFile;
     SyncVfsNode(UnsafeCell::new(ffi::sqlite3_vfs {
         iVersion: 2,
@@ -427,6 +432,8 @@ unsafe extern "C" fn torn_x_write(
     let amt = i_amt.max(0) as usize;
     let offset = i_ofst.max(0) as usize;
 
+    // Hold `fam` across the delegating `unix` syscall so concurrent Host+NSE handles cannot
+    // observe writes landing after `power_cut` or sneaking into an in-flight `apply_sync()`.
     if !hdr.family_ptr.is_null() {
         let mut fam = (*hdr.family_ptr).lock().unwrap_or_else(|e| e.into_inner());
         if fam.power_cut {
@@ -479,17 +486,17 @@ unsafe extern "C" fn torn_x_write(
                 }
             }
         }
+        let rc = ((*(*inner).pMethods).xWrite.expect("unix xWrite"))(inner, z_buf, i_amt, i_ofst);
+        if rc == ffi::SQLITE_OK && amt > 0 {
+            let slice = std::slice::from_raw_parts(z_buf.cast::<u8>(), amt);
+            if let Some(slot) = fam.slot_mut(hdr.kind) {
+                slot.apply_write(offset, slice);
+            }
+        }
+        return rc;
     }
 
-    let rc = ((*(*inner).pMethods).xWrite.expect("unix xWrite"))(inner, z_buf, i_amt, i_ofst);
-    if rc == ffi::SQLITE_OK && !hdr.family_ptr.is_null() && amt > 0 {
-        let slice = std::slice::from_raw_parts(z_buf.cast::<u8>(), amt);
-        let mut fam = (*hdr.family_ptr).lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = fam.slot_mut(hdr.kind) {
-            slot.apply_write(offset, slice);
-        }
-    }
-    rc
+    ((*(*inner).pMethods).xWrite.expect("unix xWrite"))(inner, z_buf, i_amt, i_ofst)
 }
 
 unsafe extern "C" fn torn_x_truncate(
@@ -497,48 +504,49 @@ unsafe extern "C" fn torn_x_truncate(
     size: ffi::sqlite3_int64,
 ) -> c_int {
     let hdr = &*p_file.cast::<TornFileHeader>();
+    let inner = inner_file(p_file);
     if !hdr.family_ptr.is_null() {
         let mut fam = (*hdr.family_ptr).lock().unwrap_or_else(|e| e.into_inner());
         if fam.power_cut {
             fam.rejected_post_crash_ops += 1;
             return ffi::SQLITE_IOERR;
         }
-    }
-    let inner = inner_file(p_file);
-    let rc = ((*(*inner).pMethods).xTruncate.expect("unix xTruncate"))(inner, size);
-    if rc == ffi::SQLITE_OK && !hdr.family_ptr.is_null() {
-        let mut fam = (*hdr.family_ptr).lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = fam.slot_mut(hdr.kind) {
-            slot.apply_truncate(size.max(0) as usize);
+        let rc = ((*(*inner).pMethods).xTruncate.expect("unix xTruncate"))(inner, size);
+        if rc == ffi::SQLITE_OK {
+            if let Some(slot) = fam.slot_mut(hdr.kind) {
+                slot.apply_truncate(size.max(0) as usize);
+            }
         }
+        return rc;
     }
-    rc
+    ((*(*inner).pMethods).xTruncate.expect("unix xTruncate"))(inner, size)
 }
 
 unsafe extern "C" fn torn_x_sync(p_file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     let hdr = &*p_file.cast::<TornFileHeader>();
+    let inner = inner_file(p_file);
     if !hdr.family_ptr.is_null() {
         let mut fam = (*hdr.family_ptr).lock().unwrap_or_else(|e| e.into_inner());
         if fam.power_cut {
             fam.rejected_post_crash_ops += 1;
             return ffi::SQLITE_IOERR;
         }
-    }
-    let inner = inner_file(p_file);
-    let rc = ((*(*inner).pMethods).xSync.expect("unix xSync"))(inner, flags);
-    if rc == ffi::SQLITE_OK && !hdr.family_ptr.is_null() {
-        let mut fam = (*hdr.family_ptr).lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = fam.slot_mut(hdr.kind) {
-            slot.apply_sync(flags);
+        let rc = ((*(*inner).pMethods).xSync.expect("unix xSync"))(inner, flags);
+        if rc == ffi::SQLITE_OK {
+            if let Some(slot) = fam.slot_mut(hdr.kind) {
+                slot.apply_sync(flags);
+            }
+            // Once `main_db` or `wal` reaches a durable `xSync` barrier after a prior rollback
+            // journal deletion (e.g., initial switch to WAL mode), that journal deletion is durable.
+            if matches!(hdr.kind, FileKind::MainDb | FileKind::Wal) && fam.journal.cache.is_empty()
+            {
+                fam.journal.durable.clear();
+                fam.journal.unsynced_shrink = false;
+            }
         }
-        // Once `main_db` or `wal` reaches a durable `xSync` barrier after a prior rollback
-        // journal deletion (e.g., initial switch to WAL mode), that journal deletion is durable.
-        if matches!(hdr.kind, FileKind::MainDb | FileKind::Wal) && fam.journal.cache.is_empty() {
-            fam.journal.durable.clear();
-            fam.journal.unsynced_shrink = false;
-        }
+        return rc;
     }
-    rc
+    ((*(*inner).pMethods).xSync.expect("unix xSync"))(inner, flags)
 }
 
 unsafe extern "C" fn torn_x_file_size(
@@ -654,17 +662,14 @@ unsafe extern "C" fn torn_x_delete(
     } else {
         None
     };
-    if let Some((family, _)) = &tracked {
+    if let Some((family, kind)) = tracked {
         let mut fam = family.lock().unwrap_or_else(|e| e.into_inner());
         if fam.power_cut {
             fam.rejected_post_crash_ops += 1;
             return ffi::SQLITE_IOERR;
         }
-    }
-    let rc = ((*unix_vfs).xDelete.expect("unix xDelete"))(unix_vfs, z_name, sync_dir);
-    if rc == ffi::SQLITE_OK {
-        if let Some((family, kind)) = tracked {
-            let mut fam = family.lock().unwrap_or_else(|e| e.into_inner());
+        let rc = ((*unix_vfs).xDelete.expect("unix xDelete"))(unix_vfs, z_name, sync_dir);
+        if rc == ffi::SQLITE_OK {
             // A clean post-checkpoint `-wal` unlink (when `main_db` is already synced) retires
             // the old WAL generation so a later WAL restart doesn't resurrect pre-checkpoint frames.
             let effective_sync =
@@ -673,8 +678,9 @@ unsafe extern "C" fn torn_x_delete(
                 slot.apply_delete(effective_sync);
             }
         }
+        return rc;
     }
-    rc
+    ((*unix_vfs).xDelete.expect("unix xDelete"))(unix_vfs, z_name, sync_dir)
 }
 
 unsafe extern "C" fn torn_x_access(

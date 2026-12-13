@@ -148,21 +148,32 @@ pub fn decode_kv_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
     }
 }
 
-/// Pure packing kernel called directly by [`pack_byte_arrays`]: packs a non-empty sequence of
-/// optional CBOR integer values into raw bytes iff every element is an integer in `0..=255`.
-pub(crate) fn try_pack_cbor_bytes(ints: &[Option<i128>]) -> Option<Vec<u8>> {
-    if ints.is_empty() {
-        return None;
+/// Streaming pure packing kernel called directly by [`pack_byte_arrays`] and [`try_pack_cbor_bytes`]:
+/// short-circuits on the first non-byte element before allocating any output buffer.
+fn try_pack_cbor_bytes_iter(
+    len_hint: usize,
+    mut items: impl Iterator<Item = Option<i128>>,
+) -> Option<Vec<u8>> {
+    let first = items.next()?.and_then(cbor_int_to_packed_byte)?;
+    let mut out = Vec::with_capacity(len_hint);
+    out.push(first);
+    for opt in items {
+        out.push(opt.and_then(cbor_int_to_packed_byte)?);
     }
-    ints.iter()
-        .map(|opt| opt.and_then(cbor_int_to_packed_byte))
-        .collect()
+    Some(out)
 }
 
-/// Pure unpacking kernel called directly by [`unpack_byte_arrays`]: restores packed `Tag(6)`
-/// bytes back into their exact CBOR integer sequence.
-pub(crate) fn unpack_cbor_bytes_to_ints(bytes: &[u8]) -> Vec<i128> {
-    bytes.iter().map(|&b| i128::from(b)).collect()
+/// Pure packing kernel called directly by Kani proofs (delegating to [`try_pack_cbor_bytes_iter`]):
+/// packs a non-empty sequence of optional CBOR integer values into raw bytes iff every element is
+/// an integer in `0..=255`.
+pub(crate) fn try_pack_cbor_bytes(ints: &[Option<i128>]) -> Option<Vec<u8>> {
+    try_pack_cbor_bytes_iter(ints.len(), ints.iter().copied())
+}
+
+/// Pure zero-allocation unpacking iterator called directly by [`unpack_byte_arrays`]: restores
+/// packed `Tag(6)` bytes back into their exact CBOR integer sequence.
+pub(crate) fn unpack_cbor_bytes_iter(bytes: &[u8]) -> impl ExactSizeIterator<Item = i128> + '_ {
+    bytes.iter().map(|&b| i128::from(b))
 }
 
 fn cbor_int_of(item: &ciborium::Value) -> Option<i128> {
@@ -175,8 +186,9 @@ fn cbor_int_of(item: &ciborium::Value) -> Option<i128> {
 pub(crate) fn pack_byte_arrays(value: &mut ciborium::Value) {
     match value {
         ciborium::Value::Array(items) => {
-            let candidates: Vec<Option<i128>> = items.iter().map(cbor_int_of).collect();
-            if let Some(bytes) = try_pack_cbor_bytes(&candidates) {
+            if let Some(bytes) =
+                try_pack_cbor_bytes_iter(items.len(), items.iter().map(cbor_int_of))
+            {
                 *value = ciborium::Value::Tag(
                     PACKED_BYTE_ARRAY_TAG,
                     Box::new(ciborium::Value::Bytes(bytes)),
@@ -200,8 +212,7 @@ pub(crate) fn unpack_byte_arrays(value: &mut ciborium::Value) {
             if matches!(**inner, ciborium::Value::Bytes(_)) =>
         {
             if let ciborium::Value::Bytes(bytes) = &**inner {
-                let items = unpack_cbor_bytes_to_ints(bytes)
-                    .into_iter()
+                let items = unpack_cbor_bytes_iter(bytes)
                     .map(|n| ciborium::Value::Integer((n as u8).into()))
                     .collect();
                 *value = ciborium::Value::Array(items);

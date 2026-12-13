@@ -6245,7 +6245,7 @@ impl CatbirdMlsClient {
         )>,
         MLSError,
     > {
-        let (cached, checkout_gen) = self
+        let (cached, checkout_gen, epoch_sync_mark) = self
             .cached_native_session
             .take_for_checkout()
             .map_err(|_| MLSError::lock_poisoned("native session cache"))?;
@@ -6268,7 +6268,7 @@ impl CatbirdMlsClient {
             }
         }
         let (mut deps, gateway) = self.native_archive_deps_with_gateway()?;
-        deps.epoch_sync_mark = Some(self.cached_native_session.epoch_sync_mark());
+        deps.epoch_sync_mark = Some(epoch_sync_mark);
         if !create {
             return Ok(deps
                 .open()

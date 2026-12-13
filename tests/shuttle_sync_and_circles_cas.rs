@@ -21,6 +21,9 @@
 #![cfg(all(feature = "shuttle", not(target_arch = "wasm32")))]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{
+    AtomicU64 as StdAtomicU64, AtomicUsize as StdAtomicUsize, Ordering as StdOrdering,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,9 +36,16 @@ use catbird_mls::client::{
     PlatformHttpResponse, PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
 use catbird_mls::sim_hooks::{SimClientHooks, TxAutocommitProbe};
-use catbird_mls::storage::{MlsAccountDb, OpenMode};
-use catbird_mls::MLSError;
+use catbird_mls::storage::{
+    ConversationRow, MlsAccountDb, OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
+};
+use catbird_mls::{MLSError, CLEAN_CHAT_CIPHERSUITE};
 use labyrinth::client::{CircleOwnerState, ACL_REMOVE_PENDING, ACL_REMOVE_PENDING_ROTATED};
+use openmls::prelude::{
+    BasicCredential, CredentialWithKey, GroupId, Lifetime, MlsGroup, MlsGroupCreateConfig,
+};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_traits::OpenMlsProvider;
 use shuttle::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use shuttle::sync::Mutex as ShuttleMutex;
 use shuttle::thread;
@@ -239,7 +249,7 @@ fn shuttle_native_session_cache_eviction_and_background_close_race() {
         let evicted = Arc::new(AtomicBool::new(false));
 
         // Seed session_id=1 and mark epoch sync fresh.
-        let (_, init_gen) = cache.take_for_checkout().expect("init checkout");
+        let (_, init_gen, _) = cache.take_for_checkout().expect("init checkout");
         assert!(cache.park(
             ParkedNativeSession {
                 session: 1,
@@ -253,14 +263,20 @@ fn shuttle_native_session_cache_eviction_and_background_close_race() {
         ));
         *cache.epoch_sync_mark().lock().unwrap() = Some(Instant::now());
 
-        // Thread 1 checks out session_id=1, runs an archive op (yields), then tries to park it.
+        // Thread 1 checks out session_id=1 atomically with its generation's `epoch_sync_mark`,
+        // yields mid-operation, writes `Some(Instant::now())` (modeling `mark_epoch_sync`
+        // completing inside `sync_epochs_healing_squats` concurrently with eviction), and
+        // attempts to park the session back.
         let t1 = {
             let cache = Arc::clone(&cache);
             let handle_closed = Arc::clone(&handle_closed);
             thread::spawn(move || {
-                let (taken, checkout_gen) = cache.take_for_checkout().expect("t1 checkout");
+                let (taken, checkout_gen, in_flight_mark) =
+                    cache.take_for_checkout().expect("t1 checkout");
                 thread::yield_now();
                 if let Some(entry) = taken {
+                    *in_flight_mark.lock().unwrap() = Some(Instant::now());
+                    thread::yield_now();
                     // Simulate completing Spaces RPC, then parking back into the cache.
                     let parked = cache.park(
                         entry,
@@ -307,7 +323,7 @@ fn shuttle_native_session_cache_eviction_and_background_close_race() {
             !cache.has_epoch_sync_mark(),
             "stale epoch_sync_mark survived I7/background DB eviction hook"
         );
-        let (post, _) = cache.take_for_checkout().expect("post checkout");
+        let (post, _, _) = cache.take_for_checkout().expect("post checkout");
         assert!(
             post.is_none(),
             "evicted session_id=1 must never be handed out to a later operation"
@@ -324,7 +340,7 @@ fn shuttle_native_session_cache_explicit_evict_rejects_in_flight_park() {
     shuttle::check_random(
         || {
             let cache = Arc::new(NativeSessionCache::<u64, ()>::new());
-            let (_, init_gen) = cache.take_for_checkout().unwrap();
+            let (_, init_gen, _) = cache.take_for_checkout().unwrap();
             assert!(cache.park(
                 ParkedNativeSession {
                     session: 42,
@@ -340,7 +356,7 @@ fn shuttle_native_session_cache_explicit_evict_rejects_in_flight_park() {
             let t_worker = {
                 let cache = Arc::clone(&cache);
                 thread::spawn(move || {
-                    let (taken, g) = cache.take_for_checkout().unwrap();
+                    let (taken, g, _) = cache.take_for_checkout().unwrap();
                     thread::yield_now();
                     if let Some(entry) = taken {
                         let _ = cache.park(entry, g, true, false);
@@ -645,11 +661,11 @@ fn shuttle_three_device_circle_owner_state_cas_merge_convergence() {
 #[test]
 fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sched_idx = Arc::new(AtomicU64::new(0));
+    let sched_idx = Arc::new(StdAtomicU64::new(0));
 
     shuttle::check_random(
         move || {
-            let run_id = sched_idx.fetch_add(1, Ordering::SeqCst);
+            let run_id = sched_idx.fetch_add(1, StdOrdering::SeqCst);
             let db_path = dir.path().join(format!("shuttle-db-{run_id}.db"));
             let db_key = [0x5Au8; 32];
             let db = Arc::new(
@@ -661,10 +677,9 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
                     .execute_batch("PRAGMA busy_timeout = 0;")
                     .map_err(|e| MLSError::Internal(e.to_string()))
             });
-            let probe: TxAutocommitProbe = db.autocommit_probe();
+            let probe: TxAutocommitProbe = db.current_thread_autocommit_probe();
             let session_cache = Arc::new(NativeSessionCache::<u64, ()>::new());
             let eviction_count = Arc::new(AtomicUsize::new(0));
-            let active_writers_on_db = Arc::new(AtomicUsize::new(0));
 
             {
                 let cache_ref = Arc::clone(&session_cache);
@@ -678,7 +693,7 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
             // Seed conversation + initial parked session + fresh epoch sync mark.
             let convo_id = "11111111-1111-4111-8111-111111111111";
             let counter_key = send_counter_key(convo_id);
-            let (_, init_gen) = session_cache.take_for_checkout().unwrap();
+            let (_, init_gen, _) = session_cache.take_for_checkout().unwrap();
             assert!(session_cache.park(
                 ParkedNativeSession {
                     session: 7,
@@ -695,17 +710,16 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
             let allocated_counters = Arc::new(ShuttleMutex::new(Vec::<u64>::new()));
 
             // Thread 1 & Thread 2: concurrent Host send paths allocating `sendCounter`,
-            // staging `pending_ops`, releasing `write_tx`, verifying `TxAutocommitProbe` (`O1`/`I6`)
-            // outside tx while yielding for HTTP, and confirming `confirmed_send_counter`.
+            // staging `pending_ops`, releasing `write_tx`, verifying thread-scoped
+            // `TxAutocommitProbe` (`O1`/`I6`) outside tx while yielding for HTTP, and confirming
+            // `confirmed_send_counter`.
             let spawn_sender = |msg_tag: &'static str| {
                 let db = Arc::clone(&db);
                 let probe = probe.clone();
                 let allocated = Arc::clone(&allocated_counters);
-                let active_writers = Arc::clone(&active_writers_on_db);
                 let counter_key = counter_key.clone();
                 thread::spawn(move || {
                     // Phase A: reserve sendCounter inside `write_tx`.
-                    active_writers.fetch_add(1, Ordering::SeqCst);
                     let reserved = db.write_tx(|tx| {
                         let stored = tx.get_account_meta(&counter_key)?;
                         let next_val = next_send_counter(stored.as_deref())?;
@@ -724,7 +738,6 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
                         )?;
                         Ok(next_val)
                     });
-                    active_writers.fetch_sub(1, Ordering::SeqCst);
 
                     let Ok(counter) = reserved else {
                         // Cleanly suspended by concurrent `prepare_for_background` (`I9`).
@@ -733,16 +746,13 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
                     allocated.lock().unwrap().push(counter);
 
                     // Phase B: simulated HTTP dispatch STRICTLY outside `write_tx` (`O1`/`I6`).
-                    if active_writers.load(Ordering::SeqCst) == 0 {
-                        assert!(
-                            !probe.is_in_transaction(),
-                            "O1/I6 violation: SQLite transaction active during HTTP dispatch"
-                        );
-                    }
+                    assert!(
+                        !probe.is_in_transaction(),
+                        "O1/I6 violation: calling thread holds SQLite transaction during HTTP dispatch"
+                    );
                     thread::yield_now();
 
                     // Phase C: confirm `sendCounter` and clear `pending_ops`.
-                    active_writers.fetch_add(1, Ordering::SeqCst);
                     let _ = db.write_tx(|tx| {
                         let stored = tx.get_account_meta(&counter_key)?;
                         let confirmed = confirmed_send_counter(stored.as_deref(), counter)?;
@@ -754,7 +764,6 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
                         let _ = tx.delete_pending_op("application_send", msg_tag)?;
                         Ok(())
                     });
-                    active_writers.fetch_sub(1, Ordering::SeqCst);
                 })
             };
 
@@ -765,12 +774,9 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
             let t_bg = {
                 let db = Arc::clone(&db);
                 let cache = Arc::clone(&session_cache);
-                let active_writers = Arc::clone(&active_writers_on_db);
                 thread::spawn(move || {
                     thread::yield_now();
-                    active_writers.fetch_add(1, Ordering::SeqCst);
                     let bg_res = db.prepare_for_background();
-                    active_writers.fetch_sub(1, Ordering::SeqCst);
                     if bg_res.is_ok() {
                         assert!(
                             !db.is_open(),
@@ -795,7 +801,6 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
             let t_nse = {
                 let db_path = db_path.clone();
                 let db = Arc::clone(&db);
-                let active_writers = Arc::clone(&active_writers_on_db);
                 thread::spawn(move || {
                     thread::yield_now();
                     if let Ok(nse_db) =
@@ -820,9 +825,7 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
                         drop(nse_db);
                     }
                     thread::yield_now();
-                    active_writers.fetch_add(1, Ordering::SeqCst);
                     let _ = db.write_tx(|tx| tx.get_account_meta("nse_last_push").map(drop));
-                    active_writers.fetch_sub(1, Ordering::SeqCst);
                 })
             };
 
@@ -930,18 +933,20 @@ impl PlatformKeyStore for MemoryKeyStore {
 
 struct ShuttleClientTransport {
     http_calls: AtomicUsize,
+    send_http_calls: AtomicUsize,
+    sync_http_calls: AtomicUsize,
     probe: ShuttleMutex<Option<TxAutocommitProbe>>,
-    active_non_http_tx: Arc<AtomicUsize>,
     next_seq: AtomicU64,
 }
 
 impl ShuttleClientTransport {
-    fn new(active_non_http_tx: Arc<AtomicUsize>) -> Self {
+    fn new() -> Self {
         Self {
             http_calls: AtomicUsize::new(0),
+            send_http_calls: AtomicUsize::new(0),
+            sync_http_calls: AtomicUsize::new(0),
             probe: ShuttleMutex::new(None),
-            active_non_http_tx,
-            next_seq: AtomicU64::new(1),
+            next_seq: AtomicU64::new(2),
         }
     }
 
@@ -964,25 +969,47 @@ impl ShuttleClientTransport {
 impl PlatformTransport for ShuttleClientTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         self.http_calls.fetch_add(1, Ordering::SeqCst);
-        if self.active_non_http_tx.load(Ordering::SeqCst) == 0 {
-            if let Some(ref probe) = *self.probe.lock().unwrap() {
-                assert!(
-                    !probe.is_in_transaction(),
-                    "O1/I6 violation: SQLite transaction open during execute_http({} {})",
-                    request.method,
-                    request.url
-                );
-            }
+        // Thread-scoped `O1`/`I6` check: the HTTP-calling thread itself must NEVER hold an open
+        // SQLite transaction during network I/O, even while sibling threads run transactions.
+        if let Some(ref probe) = *self.probe.lock().unwrap() {
+            assert!(
+                !probe.is_in_transaction(),
+                "O1/I6 violation: calling thread holds SQLite transaction during execute_http({} {})",
+                request.method,
+                request.url
+            );
         }
-        // Yield inside every HTTP round-trip so concurrent `sync`, `handle_darwin_push_wakeup`,
-        // and `prepare_for_background` actively interleave mid-HTTP.
+        // Yield inside every HTTP round-trip so concurrent `send_message`, `sync`,
+        // `handle_darwin_push_wakeup`, and `prepare_for_background` actively interleave mid-HTTP.
         thread::yield_now();
 
         let url = &request.url;
         if url.contains("/xrpc/com.atproto.space.getSpace") {
             return Ok(Self::json_ok(serde_json::json!({ "space": {} })));
         }
+        if url.contains("/xrpc/blue.catbird.chat.enrollDevice") {
+            let req_json: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                    .unwrap_or_default();
+            let sbody = req_json.pointer("/signedRequest/body").unwrap_or(&req_json);
+            let pk = &sbody["signaturePublicKey"];
+            let wrapped_pk = if pk.is_string() {
+                serde_json::json!({ "$bytes": pk })
+            } else {
+                pk.clone()
+            };
+            return Ok(Self::json_ok(serde_json::json!({
+                "device": {
+                    "deviceId": sbody["deviceId"],
+                    "keyId": sbody["keyId"],
+                    "signaturePublicKey": wrapped_pk,
+                    "status": "active",
+                    "authGeneration": 1
+                }
+            })));
+        }
         if url.contains("/xrpc/blue.catbird.chat.getConversations") {
+            self.sync_http_calls.fetch_add(1, Ordering::SeqCst);
             return Ok(Self::json_ok(serde_json::json!({
                 "conversations": [],
                 "pendingDirectRequests": [],
@@ -1003,6 +1030,7 @@ impl PlatformTransport for ShuttleClientTransport {
             return Ok(Self::json_ok(serde_json::json!({ "entries": [] })));
         }
         if url.contains("/xrpc/blue.catbird.chat.sendMessage") {
+            self.send_http_calls.fetch_add(1, Ordering::SeqCst);
             let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
             return Ok(Self::json_ok(serde_json::json!({
                 "seq": seq,
@@ -1031,10 +1059,76 @@ impl PlatformTransport for ShuttleClientTransport {
     }
 }
 
+fn seed_local_active_group(client: &CatbirdMlsClient, convo_id: &str) {
+    let hooks = client.sim_hooks();
+    let now_ms = hooks.now_ms();
+    let now_secs = hooks.now_secs();
+    let group_id_bytes = hooks.random_array::<32>().to_vec();
+    client
+        .db()
+        .write_tx(|tx| {
+            let signer_json = tx
+                .get_account_meta("enrolled_signer_json")?
+                .expect("enrolled signer seeded by enroll_device");
+            let signer: SignatureKeyPair = serde_json::from_str(&signer_json)
+                .map_err(|e| MLSError::Internal(format!("deserialize signer: {e}")))?;
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = hooks.openmls_provider(storage);
+            signer
+                .store(provider.storage())
+                .map_err(|e| MLSError::Internal(format!("store signer: {e:?}")))?;
+            let scoped_id = format!(
+                "{}#11111111-1111-4111-8111-111111111111",
+                client.account_did()
+            );
+            let cred = CredentialWithKey {
+                credential: BasicCredential::new(scoped_id.into_bytes()).into(),
+                signature_key: signer.public().into(),
+            };
+            let create_cfg = MlsGroupCreateConfig::builder()
+                .ciphersuite(CLEAN_CHAT_CIPHERSUITE)
+                .lifetime(Lifetime::init(
+                    now_secs.saturating_sub(60),
+                    now_secs + 29 * 86_400,
+                ))
+                .use_ratchet_tree_extension(true)
+                .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                .max_past_epochs(5)
+                .build();
+            let _group = MlsGroup::new_with_group_id(
+                &provider,
+                &signer,
+                &create_cfg,
+                GroupId::from_slice(&group_id_bytes),
+                cred,
+            )
+            .map_err(|e| MLSError::Cryptography(format!("seed group: {e:?}")))?;
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: convo_id.to_owned(),
+                group_id: group_id_bytes,
+                generation: 0,
+                epoch: 0,
+                last_seq: 1,
+                sequencer_did: "did:web:ds.example".to_owned(),
+                space_uri: Some(format!("at:space/did:web:ds.example/{convo_id}-g0")),
+                title: Some("Shuttle".to_owned()),
+                unread_count: 0,
+                updated_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .expect("seed local active MLS group");
+}
+
 #[test]
 fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sched_idx = Arc::new(AtomicU64::new(0));
+    let sched_idx = Arc::new(StdAtomicU64::new(0));
+    let total_send_http = Arc::new(StdAtomicUsize::new(0));
+    let total_sync_http = Arc::new(StdAtomicUsize::new(0));
+
+    let total_send_http_ref = Arc::clone(&total_send_http);
+    let total_sync_http_ref = Arc::clone(&total_sync_http);
 
     // Debug-mode ML-KEM-768 key generation needs more stack than Shuttle's small default coroutine stack.
     let mut cfg = shuttle::Config::new();
@@ -1042,13 +1136,12 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
     let scheduler = shuttle::scheduler::RandomScheduler::new(40);
     let runner = shuttle::Runner::new(scheduler, cfg);
     runner.run(move || {
-        let run_id = sched_idx.fetch_add(1, Ordering::SeqCst);
+        let run_id = sched_idx.fetch_add(1, StdOrdering::SeqCst);
         let root = dir.path().join(format!("client-run-{run_id}"));
         std::fs::create_dir_all(&root).unwrap();
 
-        let active_non_http_tx = Arc::new(AtomicUsize::new(0));
         let keystore = Arc::new(MemoryKeyStore::new());
-        let transport = Arc::new(ShuttleClientTransport::new(Arc::clone(&active_non_http_tx)));
+        let transport = Arc::new(ShuttleClientTransport::new());
 
         let config = CatbirdMlsClientConfig {
             account_did: "did:plc:aliceaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -1067,20 +1160,37 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
             hooks,
         )
         .expect("open CatbirdMlsClient");
-        transport.set_probe(client.autocommit_probe());
+        transport.set_probe(client.db().current_thread_autocommit_probe());
 
         let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
-        let _ = client.enroll_device(&scopes);
+        client
+            .enroll_device(&scopes)
+            .expect("enroll_device must succeed");
+        let enroll_http = transport.http_calls.load(Ordering::SeqCst);
         assert!(
-            transport.http_calls.load(Ordering::SeqCst) >= 1,
+            enroll_http >= 1,
             "enroll_device must exercise HTTP + TxAutocommitProbe"
         );
 
-        // Concurrently interleave `sync()`, `handle_darwin_push_wakeup()` (`I7`/`I11`),
-        // `check_spaces_eligibility` (`#79` cache), and `prepare_for_background`/`resume_from_background` (`I9`).
+        let convo_id = "22222222-2222-4222-8222-222222222222";
+        seed_local_active_group(&client, convo_id);
+
+        // Concurrently interleave REAL `send_message`, `sync`, `handle_darwin_push_wakeup`
+        // (`I7`/`I11`), `check_spaces_eligibility` (`#79` cache), and
+        // `prepare_for_background`/`resume_from_background` (`I9`).
+        let t_send = {
+            let c = Arc::clone(&client);
+            thread::spawn(move || {
+                let _ = c.send_message(
+                    convo_id,
+                    "33333333-3333-4333-8333-333333333333",
+                    "hello from shuttle",
+                );
+            })
+        };
         let t_sync = {
             let c = Arc::clone(&client);
             thread::spawn(move || {
@@ -1102,12 +1212,9 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
         };
         let t_bg = {
             let c = Arc::clone(&client);
-            let active_non_http_tx = Arc::clone(&active_non_http_tx);
             thread::spawn(move || {
                 thread::yield_now();
-                active_non_http_tx.fetch_add(1, Ordering::SeqCst);
                 let bg = c.prepare_for_background();
-                active_non_http_tx.fetch_sub(1, Ordering::SeqCst);
                 if bg.is_ok() {
                     assert!(c.is_handle_closed());
                     thread::yield_now();
@@ -1116,6 +1223,7 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
             })
         };
 
+        t_send.join().expect("send thread panicked");
         t_sync.join().expect("sync thread panicked");
         t_wake.join().expect("wake thread panicked");
         t_elig.join().expect("elig thread panicked");
@@ -1128,8 +1236,25 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
             !client.is_in_transaction(),
             "O1/I6: CatbirdMlsClient left SQLite transaction open after concurrent ops"
         );
+        total_send_http_ref.fetch_add(
+            transport.send_http_calls.load(Ordering::SeqCst),
+            StdOrdering::SeqCst,
+        );
+        total_sync_http_ref.fetch_add(
+            transport.sync_http_calls.load(Ordering::SeqCst),
+            StdOrdering::SeqCst,
+        );
 
         drop(client);
         let _ = std::fs::remove_dir_all(&root);
     });
+
+    assert!(
+        total_send_http.load(StdOrdering::SeqCst) > 0,
+        "send_message never dispatched /xrpc/blue.catbird.chat.sendMessage across Shuttle schedules"
+    );
+    assert!(
+        total_sync_http.load(StdOrdering::SeqCst) > 0,
+        "sync/handle_darwin_push_wakeup never dispatched /xrpc/blue.catbird.chat.getConversations across Shuttle schedules"
+    );
 }

@@ -11,6 +11,12 @@ mod imp {
     pub use std::sync::{
         Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock, TryLockError,
     };
+    pub use std::thread::ThreadId;
+
+    #[inline]
+    pub fn current_thread_id() -> ThreadId {
+        std::thread::current().id()
+    }
 
     #[inline]
     pub fn yield_now() {}
@@ -20,7 +26,13 @@ mod imp {
 mod imp {
     pub use shuttle::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     pub use shuttle::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock};
+    pub use shuttle::thread::ThreadId;
     pub use std::sync::TryLockError;
+
+    #[inline]
+    pub fn current_thread_id() -> ThreadId {
+        shuttle::thread::current().id()
+    }
 
     #[inline]
     pub fn yield_now() {

@@ -152,6 +152,10 @@ pub(crate) fn circle_key_aad_from_encoded(
 
 /// The Hawk AAD binding one wrap to its Circle, key version, recipient epoch,
 /// sender epoch, and Space (spec §4.2).
+///
+/// Injectivity relies on ATProto rkey syntax guaranteeing `circle_id` contains no `';'`
+/// delimiter (so `;key_version=<decimal>;recipient_epoch=<64-hex>;sender_epoch=<64-hex>;space=`
+/// uniquely parses all 5 fields even if the trailing `space_uri` contains `';'` or `'='`).
 pub fn circle_key_aad(
     circle_id: &str,
     key_version: u64,
