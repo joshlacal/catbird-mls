@@ -119,6 +119,45 @@ pub fn circle_key_generate() -> [u8; 32] {
     key
 }
 
+#[inline]
+const fn hex_lower_nibble(n: u8) -> u8 {
+    if n < 10 {
+        b'0' + n
+    } else {
+        b'a' + (n - 10)
+    }
+}
+
+#[inline]
+fn encode_hex_32(bytes: &[u8; 32]) -> [u8; 64] {
+    let mut hex = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        let b = bytes[i];
+        hex[i * 2] = hex_lower_nibble(b >> 4);
+        hex[i * 2 + 1] = hex_lower_nibble(b & 0x0f);
+        i += 1;
+    }
+    hex
+}
+
+#[inline]
+fn format_u64_decimal_bytes(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if v == 0 {
+        buf[19] = b'0';
+        return &buf[19..20];
+    }
+    let mut pos = 20usize;
+    let mut digits = 0usize;
+    while digits < 20 && v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        digits += 1;
+    }
+    &buf[pos..20]
+}
+
 /// The Hawk AAD binding one wrap to its Circle, key version, recipient epoch,
 /// sender epoch, and Space (spec §4.2).
 pub fn circle_key_aad(
@@ -128,29 +167,87 @@ pub fn circle_key_aad(
     sender_head: &[u8; 32],
     space_uri: &str,
 ) -> Vec<u8> {
-    format!(
-        "catbird.circle.key.v1:circle_id={circle_id};key_version={key_version};recipient_epoch={};sender_epoch={};space={space_uri}",
-        hex::encode(recipient_head),
-        hex::encode(sender_head),
-    )
-    .into_bytes()
+    const P0: &[u8] = b"catbird.circle.key.v1:circle_id=";
+    const P1: &[u8] = b";key_version=";
+    const P2: &[u8] = b";recipient_epoch=";
+    const P3: &[u8] = b";sender_epoch=";
+    const P4: &[u8] = b";space=";
+
+    let mut ver_buf = [0u8; 20];
+    let ver_bytes = format_u64_decimal_bytes(key_version, &mut ver_buf);
+    let cid_bytes = circle_id.as_bytes();
+    let space_bytes = space_uri.as_bytes();
+    let total_len = P0.len()
+        + cid_bytes.len()
+        + P1.len()
+        + ver_bytes.len()
+        + P2.len()
+        + 64
+        + P3.len()
+        + 64
+        + P4.len()
+        + space_bytes.len();
+
+    let mut out = vec![0u8; total_len];
+    let mut pos = 0;
+    out[pos..pos + P0.len()].copy_from_slice(P0);
+    pos += P0.len();
+    out[pos..pos + cid_bytes.len()].copy_from_slice(cid_bytes);
+    pos += cid_bytes.len();
+    out[pos..pos + P1.len()].copy_from_slice(P1);
+    pos += P1.len();
+    out[pos..pos + ver_bytes.len()].copy_from_slice(ver_bytes);
+    pos += ver_bytes.len();
+    out[pos..pos + P2.len()].copy_from_slice(P2);
+    pos += P2.len();
+    let hex_r = encode_hex_32(recipient_head);
+    out[pos..pos + 64].copy_from_slice(&hex_r);
+    pos += 64;
+    out[pos..pos + P3.len()].copy_from_slice(P3);
+    pos += P3.len();
+    let hex_s = encode_hex_32(sender_head);
+    out[pos..pos + 64].copy_from_slice(&hex_s);
+    pos += 64;
+    out[pos..pos + P4.len()].copy_from_slice(P4);
+    pos += P4.len();
+    out[pos..pos + space_bytes.len()].copy_from_slice(space_bytes);
+    out
 }
 
 fn crypto(e: ::labyrinth::Error) -> CircleError {
     CircleError::Crypto(e.to_string())
 }
 
+/// Largest positive multiple of `bound` (`bound >= 1`) representable in `u64`.
+///
+/// Because `0..zone` contains `zone = q * bound` equiprobable draws (`q >= 1`), every residue
+/// in `0..bound` appears with identical multiplicity `q = zone / bound` (zero modulo bias).
+#[inline]
+pub(crate) const fn rejection_sampling_zone(bound: u64) -> u64 {
+    debug_assert!(bound >= 1);
+    u64::MAX - (u64::MAX % bound)
+}
+
+/// Single draw step of unbiased rejection sampling in `0..bound` (`bound >= 1`).
+#[inline]
+pub(crate) const fn rejection_sample_step(bound: u64, draw: u64) -> Option<usize> {
+    let zone = rejection_sampling_zone(bound);
+    if draw < zone {
+        Some((draw % bound) as usize)
+    } else {
+        None
+    }
+}
+
 /// Uniform index in `0..bound` (`bound >= 1`) by rejection sampling.
 fn random_index(bound: usize) -> Result<usize, CircleError> {
     let bound = bound as u64;
-    // Largest multiple of `bound` that fits; values at or above it are rejected.
-    let zone = u64::MAX - (u64::MAX % bound);
     loop {
         let mut b = [0u8; 8];
         random(&mut b).map_err(crypto)?;
         let v = u64::from_le_bytes(b);
-        if v < zone {
-            return Ok((v % bound) as usize);
+        if let Some(idx) = rejection_sample_step(bound, v) {
+            return Ok(idx);
         }
     }
 }

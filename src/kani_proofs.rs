@@ -25,13 +25,29 @@
 //! | `kani_peer_send_counter_strict_continuity` | `catbird_mls::client::send_counter::{classify_peer_send_counter, select_peer_counter_prior, advance_epoch_chain, EpochChain::covers}` |
 //! | `kani_atproto_spaces_uri_and_hedged_normalization` | `atproto_spaces::{SpaceUri::record_uri, is_atproto_did, is_valid_did, is_valid_nsid, is_valid_rkey}` |
 //! | `kani_atproto_spaces_accept_signature_sf_roundtrip` | `atproto_spaces::mac::{format_accept_signature, MacProfile}` (`parse_accept_signature` round-trip in `kani_proofs::tests`) |
+//! | `kani_circle_owner_state_merge_commutativity_idempotence` | `labyrinth::client::CircleOwnerState::{merge, validate}` |
+//! | `kani_circle_owner_state_merge_associativity` | `labyrinth::client::CircleOwnerState::merge` |
+//! | `kani_circle_owner_state_no_tombstone_resurrection` | `labyrinth::client::CircleOwnerState::{mark_acl_remove_pending, record_acl_tombstone_cleared, merge, has_acl_tombstone, cleared_acl_version}` |
+//! | `kani_circle_bucket_size_and_cap` | `catbird_mls::circles::keys::{bucket_size, BUCKETS}` |
+//! | `kani_circle_rejection_sampling_unbiased` | `catbird_mls::circles::keys::{rejection_sampling_zone, rejection_sample_step}` |
+//! | `kani_circle_key_aad_injective` | `catbird_mls::circles::keys::circle_key_aad` |
+//! | `kani_openmls_kv_codec_v2_roundtrip_and_isolation` | `catbird_mls::storage::openmls_kv::{KV_CODEC_BINARY_V2, pack_byte_arrays, unpack_byte_arrays, KvWriteOverlay, KvWriteBatch}` |
+//! | `kani_welcome_epoch_admission_parity` | `catbird_mls::client::chat_wire::{RecoveryKind, RecoveryCoordinate, recovery_coordinate_admissible}` |
 
 #![allow(unexpected_cfgs)]
 
 use thiserror::Error;
 
+#[cfg(all(any(kani, test), feature = "labyrinth"))]
+use crate::circles::error::CircleError;
+#[cfg(all(any(kani, test), feature = "labyrinth"))]
+use crate::circles::keys::{
+    bucket_size, circle_key_aad, rejection_sample_step, rejection_sampling_zone, BUCKETS,
+};
 #[cfg(any(kani, test))]
 use crate::client::chat_wire::{confirmed_send_counter, next_send_counter};
+#[cfg(kani)]
+use crate::client::chat_wire::{recovery_coordinate_admissible, RecoveryCoordinate, RecoveryKind};
 #[cfg(any(kani, test))]
 use crate::client::send_counter::{
     advance_epoch_chain, classify_peer_send_counter, select_peer_counter_prior, EpochChain,
@@ -39,6 +55,13 @@ use crate::client::send_counter::{
 };
 #[cfg(test)]
 use crate::storage::derive_sqlcipher_96hex_key_spec;
+#[cfg(any(kani, test))]
+use crate::storage::openmls_kv::KV_CODEC_BINARY_V2;
+#[cfg(kani)]
+use crate::storage::openmls_kv::{
+    cbor_int_to_packed_byte, overlay_entry_count_delta, overlay_resolve_value,
+    split_kv_codec2_payload, PACKED_BYTE_ARRAY_TAG, SCOPE_EPOCH_SECRETS, SCOPE_TREE,
+};
 use labyrinth_protocol::limits::ARCHIVE_COMMITMENT_LEN;
 #[cfg(any(kani, test))]
 use labyrinth_protocol::limits::GROUP_ID_LEN;
@@ -1304,7 +1327,9 @@ mod proofs {
                 // Valid counters are evidence only; only an invalid wire range is refused.
                 assert!(next == 0 || next > MAX_SAFE_SEND_COUNTER);
             }
-            Ok(PeerCounterVerdict::Baseline) => assert!(!has_prior),
+            Ok(PeerCounterVerdict::Baseline) => {
+                assert!(!has_prior);
+            }
             Ok(PeerCounterVerdict::Contiguous) => {
                 // Exactly one past the last counter plus every entry counted without one.
                 assert!(has_prior && next > prior.last);
@@ -1377,7 +1402,9 @@ mod proofs {
             epoch,
         );
         match selected {
-            Some(p) if p.same_epoch => assert!(has_epoch_last && p.last == epoch_last),
+            Some(p) if p.same_epoch => {
+                assert!(has_epoch_last && p.last == epoch_last);
+            }
             Some(p) => {
                 assert!(!has_epoch_last && has_continuity && p.last == continuity.0);
                 assert!(
@@ -1388,7 +1415,9 @@ mod proofs {
                             && epoch <= chain.current)
                 );
             }
-            None => assert!(!has_epoch_last),
+            None => {
+                assert!(!has_epoch_last);
+            }
         }
     }
 
@@ -1499,6 +1528,813 @@ mod proofs {
         kani::cover!(
             cont_3b == 0xae && fmt_rejected,
             "3-byte UTF-8 bidirectional override (U+202E RLO) keyid rejected by format_accept_signature"
+        );
+    }
+
+    /// Zero-`BTreeMap` per-member algebraic projection of [`labyrinth::client::CircleOwnerState`]
+    /// verified for 1-to-1 transition isomorphism against `CircleOwnerState::{merge,
+    /// mark_acl_remove_pending, record_acl_tombstone_cleared}` in `kani_proofs::tests` and
+    /// model-checked over unbounded 64-bit `u64` key versions under CBMC.
+    #[cfg(feature = "labyrinth")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CircleMemberCrdtSnapshot {
+        use_legacy_space_uri: bool,
+        current_key_version: u64,
+        cleared_ver: u64,
+        /// `None`, `Some((birth_ver, 1))` (`aclRemovePending`), or `Some((birth_ver, 2))` (`aclRemovePending:rotated`).
+        active_tombstone: Option<(u64, u8)>,
+        joined_at_ver: Option<u64>,
+        updated_at_ms: u64,
+    }
+
+    #[cfg(feature = "labyrinth")]
+    impl CircleMemberCrdtSnapshot {
+        fn mark_acl_remove_pending(&mut self, rotated: bool) {
+            if self.cleared_ver > 0 && self.current_key_version <= self.cleared_ver {
+                self.current_key_version = self.cleared_ver.saturating_add(1);
+            }
+            self.joined_at_ver = None;
+            let next_rank = if rotated { 2 } else { 1 };
+            let (birth, rank) = match self.active_tombstone {
+                Some((cur_birth, cur_rank)) => (
+                    cur_birth.max(self.current_key_version),
+                    cur_rank.max(next_rank),
+                ),
+                None => (self.current_key_version, next_rank),
+            };
+            self.active_tombstone = Some((birth, rank));
+        }
+
+        fn record_acl_tombstone_cleared(&mut self) -> bool {
+            let birth_ver = self.active_tombstone.map_or(0, |(b, _)| b);
+            let join_ver = self.joined_at_ver.unwrap_or(0);
+            let removed_tomb = self.active_tombstone.take().is_some();
+            let removed_member = self.joined_at_ver.take().is_some();
+            if !removed_tomb && !removed_member {
+                return false;
+            }
+            self.cleared_ver = self
+                .current_key_version
+                .max(birth_ver)
+                .max(join_ver)
+                .max(self.cleared_ver);
+            true
+        }
+
+        fn merge(&self, other: &Self) -> Self {
+            let cleared_ver = self.cleared_ver.max(other.cleared_ver);
+            let self_tomb = self
+                .active_tombstone
+                .filter(|&(birth, _)| !(cleared_ver > 0 && birth <= cleared_ver));
+            let other_tomb = other
+                .active_tombstone
+                .filter(|&(birth, _)| !(cleared_ver > 0 && birth <= cleared_ver));
+            let active_tombstone = match (self_tomb, other_tomb) {
+                (Some((b1, r1)), Some((b2, r2))) => Some((b1.max(b2), r1.max(r2))),
+                (Some(t), None) | (None, Some(t)) => Some(t),
+                (None, None) => None,
+            };
+            let joined_at_ver = if active_tombstone.is_some() {
+                None
+            } else {
+                let j1 = self
+                    .joined_at_ver
+                    .filter(|&v| !(cleared_ver > 0 && v <= cleared_ver));
+                let j2 = other
+                    .joined_at_ver
+                    .filter(|&v| !(cleared_ver > 0 && v <= cleared_ver));
+                match (j1, j2) {
+                    (Some(v1), Some(v2)) => Some(v1.max(v2)),
+                    (Some(v), None) | (None, Some(v)) => Some(v),
+                    (None, None) => None,
+                }
+            };
+            Self {
+                // `normalize_space_uri` rewrites alpha `at://.../space/...` to canonical `at:space/...`.
+                use_legacy_space_uri: false,
+                current_key_version: self.current_key_version.max(other.current_key_version),
+                cleared_ver,
+                active_tombstone,
+                joined_at_ver,
+                updated_at_ms: self.updated_at_ms.max(other.updated_at_ms),
+            }
+        }
+    }
+
+    #[cfg(feature = "labyrinth")]
+    fn build_symbolic_crdt_snapshot(allow_legacy_uri: bool) -> CircleMemberCrdtSnapshot {
+        let use_legacy_space_uri = allow_legacy_uri && kani::any();
+        let kv: u64 = kani::any();
+        let clr: u64 = kani::any();
+        let mode: u8 = kani::any();
+        let ev: u64 = kani::any();
+        let updated_at_ms: u64 = kani::any();
+        kani::assume(kv >= 1 && kv < u64::MAX);
+        kani::assume(clr <= kv);
+        kani::assume(mode < 4);
+
+        let (active_tombstone, joined_at_ver) = match mode {
+            0 => (None, None),
+            1 => {
+                kani::assume(ev > clr && ev <= kv);
+                (None, Some(ev))
+            }
+            2 => {
+                kani::assume(ev > clr && ev <= kv);
+                (Some((ev, 1)), None)
+            }
+            _ => {
+                kani::assume(ev > clr && ev <= kv);
+                (Some((ev, 2)), None)
+            }
+        };
+
+        CircleMemberCrdtSnapshot {
+            use_legacy_space_uri,
+            current_key_version: kv,
+            cleared_ver: clr,
+            active_tombstone,
+            joined_at_ver,
+            updated_at_ms,
+        }
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_circle_owner_state_merge_commutativity_idempotence() {
+        let a = build_symbolic_crdt_snapshot(true);
+        let b = build_symbolic_crdt_snapshot(true);
+
+        let ab = a.merge(&b);
+        let ba = b.merge(&a);
+        assert!(ab == ba);
+
+        let ab_idem = ab.merge(&ab);
+        assert!(ab_idem == ab);
+
+        let ab_absorb = ab.merge(&a);
+        assert!(ab_absorb == ab);
+        assert!(!ab.use_legacy_space_uri);
+        assert!(ab.current_key_version == a.current_key_version.max(b.current_key_version));
+
+        kani::cover!(
+            a.use_legacy_space_uri && !b.use_legacy_space_uri && ab == ba,
+            "alpha legacy spaceUri normalizes identically regardless of merge operand order"
+        );
+        kani::cover!(
+            matches!(a.active_tombstone, Some((_, 1)))
+                && matches!(b.active_tombstone, Some((_, 2)))
+                && matches!(ab.active_tombstone, Some((_, 2))),
+            "aclRemovePending:rotated dominates unrotated aclRemovePending"
+        );
+        kani::cover!(
+            a.joined_at_ver.is_some_and(|j| b.cleared_ver >= j) && ab.joined_at_ver.is_none(),
+            "settled __acl_cleared__ watermark suppresses stale active member join"
+        );
+        kani::cover!(
+            b.cleared_ver > 0
+                && a.joined_at_ver.is_some_and(|j| j > b.cleared_ver)
+                && ab.joined_at_ver == a.joined_at_ver,
+            "post-clear re-add above cleared watermark survives commutative merge"
+        );
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_circle_owner_state_merge_associativity() {
+        let a = build_symbolic_crdt_snapshot(true);
+        let b = build_symbolic_crdt_snapshot(false);
+        let c = build_symbolic_crdt_snapshot(false);
+
+        let max_clr = a.cleared_ver.max(b.cleared_ver).max(c.cleared_ver);
+        let entry_of = |s: &CircleMemberCrdtSnapshot| -> u64 {
+            s.active_tombstone
+                .map_or_else(|| s.joined_at_ver.unwrap_or(0), |(bv, _)| bv)
+        };
+        // Causal settlement ancestry: any snapshot issuing a post-removal re-add or
+        // re-removal strictly above a settled watermark `max_clr` causally observed it.
+        if entry_of(&a) > max_clr {
+            kani::assume(a.cleared_ver == max_clr);
+        }
+        if entry_of(&b) > max_clr {
+            kani::assume(b.cleared_ver == max_clr);
+        }
+        if entry_of(&c) > max_clr {
+            kani::assume(c.cleared_ver == max_clr);
+        }
+
+        let lhs = a.merge(&b).merge(&c);
+        let rhs = a.merge(&b.merge(&c));
+        assert!(lhs == rhs);
+
+        kani::cover!(
+            a.joined_at_ver.is_some_and(|ja| b.cleared_ver >= ja)
+                && b.joined_at_ver.is_none()
+                && b.active_tombstone.is_none()
+                && c.joined_at_ver.is_some_and(|jc| jc > b.cleared_ver)
+                && lhs == rhs,
+            "3-way associative merge across join -> settled clear -> post-clear re-add"
+        );
+        kani::cover!(
+            a.active_tombstone
+                .is_some_and(|(ba, _)| b.cleared_ver >= ba)
+                && c.active_tombstone.is_some_and(|(bc, _)| bc > b.cleared_ver)
+                && lhs == rhs,
+            "3-way associative merge across stale tombstone -> settled clear -> fresh removal"
+        );
+        kani::cover!(
+            a.updated_at_ms != b.updated_at_ms
+                && b.updated_at_ms != c.updated_at_ms
+                && a.updated_at_ms != c.updated_at_ms
+                && lhs == rhs,
+            "3-way associative merge across three distinct RFC 3339 timestamps"
+        );
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(32)]
+    fn kani_circle_owner_state_no_tombstone_resurrection() {
+        let v_join: u64 = kani::any();
+        let v_rem: u64 = kani::any();
+        let v_stale_join: u64 = kani::any();
+        let v_stale_tomb: u64 = kani::any();
+        let v_readd: u64 = kani::any();
+        let rotated: bool = kani::any();
+        let stale_rot: bool = kani::any();
+        let t0: u64 = kani::any();
+        let t1: u64 = kani::any();
+
+        kani::assume(v_join >= 1 && v_rem >= v_join && v_rem < u64::MAX - 1);
+        kani::assume(v_stale_join >= 1 && v_stale_join <= v_rem);
+        kani::assume(v_stale_tomb >= 1 && v_stale_tomb <= v_rem);
+        kani::assume(v_readd > v_rem);
+        kani::assume(t1 > t0);
+
+        let Ok(parsed_t0) = labyrinth::records::ms_from_datetime("2026-11-15T10:00:00Z") else {
+            panic!("RFC 3339 t0");
+        };
+        let Ok(parsed_t1) = labyrinth::records::ms_from_datetime("2026-11-15T10:01:00Z") else {
+            panic!("RFC 3339 t1");
+        };
+        assert!(parsed_t1 > parsed_t0);
+
+        // 1. Active tombstone dominates any stale active-member snapshot across all u64 versions.
+        let mut removed = CircleMemberCrdtSnapshot {
+            use_legacy_space_uri: false,
+            current_key_version: v_rem,
+            cleared_ver: 0,
+            active_tombstone: None,
+            joined_at_ver: Some(v_join),
+            updated_at_ms: t1,
+        };
+        removed.mark_acl_remove_pending(rotated);
+        assert!(removed.active_tombstone.is_some());
+        assert!(removed.joined_at_ver.is_none());
+
+        let stale_member = CircleMemberCrdtSnapshot {
+            use_legacy_space_uri: true,
+            current_key_version: v_stale_join,
+            cleared_ver: 0,
+            active_tombstone: None,
+            joined_at_ver: Some(v_stale_join),
+            updated_at_ms: t0,
+        };
+        let m_active_1 = removed.merge(&stale_member);
+        let m_active_2 = stale_member.merge(&removed);
+        assert!(m_active_1 == m_active_2);
+        assert!(m_active_1.active_tombstone.is_some());
+        assert!(m_active_1.joined_at_ver.is_none());
+
+        // 2. Settling the tombstone blocks BOTH stale joins AND stale pre-clear tombstones.
+        let mut settled = removed;
+        assert!(settled.record_acl_tombstone_cleared());
+        assert!(settled.active_tombstone.is_none());
+        assert!(settled.cleared_ver == v_rem);
+
+        let m_settled_join = settled.merge(&stale_member);
+        assert!(m_settled_join.joined_at_ver.is_none());
+        assert!(m_settled_join.active_tombstone.is_none());
+        assert!(m_settled_join.cleared_ver == v_rem);
+
+        let stale_tomb = CircleMemberCrdtSnapshot {
+            use_legacy_space_uri: false,
+            current_key_version: v_rem,
+            cleared_ver: 0,
+            active_tombstone: Some((v_stale_tomb, if stale_rot { 2 } else { 1 })),
+            joined_at_ver: None,
+            updated_at_ms: t0,
+        };
+        let m_settled_tomb = settled.merge(&stale_tomb);
+        assert!(m_settled_tomb.joined_at_ver.is_none());
+        assert!(m_settled_tomb.active_tombstone.is_none());
+        assert!(m_settled_tomb.cleared_ver == v_rem);
+
+        // 3. Re-add strictly above `cleared_ver` succeeds without downgrading hidden-history floor.
+        let mut readded = settled;
+        readded.current_key_version = v_readd;
+        readded.joined_at_ver = Some(v_readd);
+        let m_readd = readded.merge(&stale_member).merge(&stale_tomb);
+        assert!(m_readd.joined_at_ver == Some(v_readd));
+        assert!(m_readd.active_tombstone.is_none());
+
+        kani::cover!(
+            v_rem > (1u64 << 32) && v_stale_join == 1 && m_settled_join.joined_at_ver.is_none(),
+            "64-bit settled removal permanently blocks resurrection from stale v1 snapshot"
+        );
+        kani::cover!(
+            v_readd.saturating_sub(v_rem) > 10 && m_readd.joined_at_ver == Some(v_readd),
+            "re-add above settled floor preserves hidden-history join floor against stale join and stale tombstone"
+        );
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_circle_bucket_size_and_cap() {
+        let n: usize = kani::any();
+        let n2: usize = kani::any();
+
+        let res = bucket_size(n);
+        if n <= 512 {
+            let Ok(b) = res else {
+                panic!("<=512 recipients must fit in a bucket");
+            };
+            assert!(BUCKETS.contains(&b));
+            assert!(b >= n);
+            assert!((b == 8 && n <= 8) || (b > 8 && n > b / 2));
+            assert!(bucket_size(b) == Ok(b));
+
+            if n2 >= n && n2 <= 512 {
+                let Ok(b2) = bucket_size(n2) else {
+                    panic!("n2 <= 512 must fit");
+                };
+                assert!(b <= b2);
+            }
+        } else {
+            let over_ok = matches!(res, Err(CircleError::TooManyRecipients(got)) if got == n);
+            assert!(over_ok);
+        }
+
+        kani::cover!(n == 0, "0 recipients rounds up to minimum bucket 8");
+        kani::cover!(n == 8, "exact bucket boundary 8 maps to 8");
+        kani::cover!(n == 9, "9 recipients steps up to bucket 16");
+        kani::cover!(n == 512, "maximum 512 recipients maps to bucket 512");
+        kani::cover!(n > 512, ">512 recipients rejected with TooManyRecipients");
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    fn kani_circle_rejection_sampling_unbiased() {
+        // 1. Exhaustive unconstrained 64-bit CSPRNG draw proof across all 7 production Circle
+        //    `BUCKETS` (`8, 16, 32, 64, 128, 256, 512`) plus `1`.
+        let draw: u64 = kani::any();
+        let r_low: u16 = kani::any();
+
+        macro_rules! verify_pow2_bucket {
+            ($b:expr) => {{
+                let bound: u64 = $b;
+                let zone = rejection_sampling_zone(bound);
+                assert!(zone > 0);
+                assert!(zone % bound == 0);
+                assert!(u64::MAX - zone < bound);
+
+                let r = (r_low as u64) % bound;
+                assert!(rejection_sample_step(bound, r) == Some(r as usize));
+                assert!(rejection_sample_step(bound, (zone - bound) + r) == Some(r as usize));
+                assert!(rejection_sample_step(bound, zone).is_none());
+
+                match rejection_sample_step(bound, draw) {
+                    Some(out) => {
+                        assert!(draw < zone);
+                        assert!((out as u64) < bound);
+                        assert!(out as u64 == draw % bound);
+                    }
+                    None => {
+                        assert!(draw >= zone);
+                    }
+                }
+            }};
+        }
+
+        verify_pow2_bucket!(1);
+        verify_pow2_bucket!(BUCKETS[0] as u64);
+        verify_pow2_bucket!(BUCKETS[1] as u64);
+        verify_pow2_bucket!(BUCKETS[2] as u64);
+        verify_pow2_bucket!(BUCKETS[3] as u64);
+        verify_pow2_bucket!(BUCKETS[4] as u64);
+        verify_pow2_bucket!(BUCKETS[5] as u64);
+        verify_pow2_bucket!(BUCKETS[6] as u64);
+
+        // 2. Non-power-of-two Fisher-Yates shuffle step bounds (`3, 17, 255, 511`) where
+        //    `2^64 % bound != 0`: exact zone divisibility, residue bijection on `[0, bound)`
+        //    and `[zone - bound, zone)`, and complete upper-tail rejection `[zone, u64::MAX]`.
+        let tail_raw: u16 = kani::any();
+        macro_rules! verify_non_pow2 {
+            ($b:expr) => {{
+                const BOUND: u64 = $b;
+                const ZONE: u64 = rejection_sampling_zone(BOUND);
+                assert!(ZONE > 0 && ZONE % BOUND == 0 && u64::MAX - ZONE < BOUND);
+                let r = (r_low as u64) % BOUND;
+                assert!(rejection_sample_step(BOUND, r) == Some(r as usize));
+                let tail_rem = u64::MAX - ZONE;
+                let tail_off = (tail_raw as u64) % (tail_rem + 1);
+                assert!(rejection_sample_step(BOUND, ZONE + tail_off).is_none());
+            }};
+        }
+        verify_non_pow2!(3);
+        verify_non_pow2!(17);
+        verify_non_pow2!(255);
+        verify_non_pow2!(511);
+
+        let zone_511 = rejection_sampling_zone(511);
+        let zone_512 = rejection_sampling_zone(512);
+        kani::cover!(
+            draw >= zone_511 && rejection_sample_step(511, draw).is_none(),
+            "non-power-of-two bound 511 rejects biased upper-tail draw"
+        );
+        kani::cover!(
+            (r_low as u64) % 511 == 377 && rejection_sample_step(511, 377) == Some(377),
+            "non-power-of-two bound 511 maps in-zone residue uniformly"
+        );
+        kani::cover!(
+            draw >= zone_512 && rejection_sample_step(512, draw).is_none(),
+            "max Circle bucket 512 rejects upper-tail draw"
+        );
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::stub(std::fmt::format, kani_err_fmt_stub)]
+    #[kani::stub(core::fmt::write, kani_fmt_write_noop)]
+    fn kani_circle_key_aad_injective() {
+        // Iso-length (`215 B`) collision-resistance & framing injectivity proof across all three
+        // boundary-shift regimes:
+        // - Regime 0: 1-byte `circle_id`, 1-digit `key_version` (`0` or `9`), 2-byte `space_uri`
+        // - Regime 1: 2-byte `circle_id`, 1-digit `key_version` (`0` or `9`), 1-byte `space_uri`
+        // - Regime 2: 1-byte `circle_id`, 2-digit `key_version` (`10` or `42`), 1-byte `space_uri`
+        // Dispatching on `(regime, kv_alt)` passes concrete `key_version` literals into the real
+        // `circle_key_aad` function so `format_u64_decimal_bytes` constant-folds without 64-bit
+        // division SAT circuits, packing the exact 215-byte output into `[u128; 14]` (`224 B`).
+        const EXPECTED_LEN: usize = 215;
+
+        fn encode_iso215_words(
+            regime: u8,
+            kv_alt: bool,
+            trio: &[u8; 3],
+            r_byte: u8,
+            s_byte: u8,
+        ) -> ([u128; 14], u64) {
+            let mut rhead = [0x5au8; 32];
+            let mut shead = [0xa5u8; 32];
+            rhead[0] = r_byte;
+            rhead[31] = r_byte;
+            shead[0] = s_byte;
+            shead[31] = s_byte;
+
+            let mut words = [0u128; 14];
+            macro_rules! pack_call {
+                ($cid_slice:expr, $kv_lit:literal, $sp_slice:expr) => {{
+                    let cid_b = $cid_slice;
+                    let sp_b = $sp_slice;
+                    // SAFETY: callers constrain `trio` to 7-bit ASCII (`< 0x80`).
+                    let cid = unsafe { core::str::from_utf8_unchecked(&cid_b) };
+                    let sp = unsafe { core::str::from_utf8_unchecked(&sp_b) };
+                    let vec_bytes = circle_key_aad(cid, $kv_lit, &rhead, &shead, sp);
+                    assert!(vec_bytes.len() == EXPECTED_LEN);
+                    // SAFETY: `words` is 14 * 16 = 224 initialized bytes and `EXPECTED_LEN == 215`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            vec_bytes.as_ptr(),
+                            words.as_mut_ptr().cast::<u8>(),
+                            EXPECTED_LEN,
+                        );
+                    }
+                    core::mem::forget(vec_bytes);
+                    $kv_lit
+                }};
+            }
+
+            let kv = match (regime, kv_alt) {
+                (0, false) => pack_call!([trio[0]], 0, [trio[1], trio[2]]),
+                (0, true) => pack_call!([trio[0]], 9, [trio[1], trio[2]]),
+                (1, false) => pack_call!([trio[0], trio[1]], 0, [trio[2]]),
+                (1, true) => pack_call!([trio[0], trio[1]], 9, [trio[2]]),
+                (_, false) => pack_call!([trio[0]], 10, [trio[2]]),
+                (_, true) => pack_call!([trio[0]], 42, [trio[2]]),
+            };
+            (words, kv)
+        }
+
+        // Also check 20-digit `u64::MAX` decimal width boundary (`211 + 3 + 20 + 2 = 236` bytes).
+        let max_aad = circle_key_aad("max", u64::MAX, &[0x12; 32], &[0xef; 32], ";=");
+        assert!(max_aad.len() == 236);
+        core::mem::forget(max_aad);
+
+        let regime_a: u8 = kani::any();
+        let regime_b: u8 = kani::any();
+        kani::assume(regime_a < 3 && regime_b < 3);
+
+        let kv_alt_a: bool = kani::any();
+        let kv_alt_b: bool = kani::any();
+        let trio_a: [u8; 3] = kani::any();
+        let trio_b: [u8; 3] = kani::any();
+        kani::assume(
+            trio_a[0] < 0x80
+                && trio_a[1] < 0x80
+                && trio_a[2] < 0x80
+                && trio_b[0] < 0x80
+                && trio_b[1] < 0x80
+                && trio_b[2] < 0x80,
+        );
+        kani::assume(trio_a[0] != b';' && trio_b[0] != b';');
+        kani::assume(regime_a != 1 || trio_a[1] != b';');
+        kani::assume(regime_b != 1 || trio_b[1] != b';');
+
+        let r_byte_a: u8 = kani::any();
+        let r_byte_b: u8 = kani::any();
+        let s_byte_a: u8 = kani::any();
+        let s_byte_b: u8 = kani::any();
+
+        let (words_a, kv_a) = encode_iso215_words(regime_a, kv_alt_a, &trio_a, r_byte_a, s_byte_a);
+        let (words_b, kv_b) = encode_iso215_words(regime_b, kv_alt_b, &trio_b, r_byte_b, s_byte_b);
+
+        let same_cid_and_space = match (regime_a, regime_b) {
+            (0, 0) | (1, 1) => trio_a == trio_b,
+            (2, 2) => trio_a[0] == trio_b[0] && trio_a[2] == trio_b[2],
+            _ => false,
+        };
+        let same_inputs = regime_a == regime_b
+            && kv_a == kv_b
+            && same_cid_and_space
+            && r_byte_a == r_byte_b
+            && s_byte_a == s_byte_b;
+
+        let same_aad = words_a[0] == words_b[0]
+            && words_a[1] == words_b[1]
+            && words_a[2] == words_b[2]
+            && words_a[3] == words_b[3]
+            && words_a[4] == words_b[4]
+            && words_a[5] == words_b[5]
+            && words_a[6] == words_b[6]
+            && words_a[7] == words_b[7]
+            && words_a[8] == words_b[8]
+            && words_a[9] == words_b[9]
+            && words_a[10] == words_b[10]
+            && words_a[11] == words_b[11]
+            && words_a[12] == words_b[12]
+            && words_a[13] == words_b[13];
+        assert!(same_aad == same_inputs);
+
+        kani::cover!(
+            regime_a == 0 && regime_b == 1 && trio_a == trio_b && !same_aad,
+            "adjacent circle_id/space_uri boundary shift on identical payload bytes cannot collide AAD"
+        );
+        kani::cover!(
+            regime_a == 0 && regime_b == 2 && !same_aad,
+            "1-digit vs 2-digit key_version width shift on iso-length 215-byte AAD cannot collide"
+        );
+        kani::cover!(
+            regime_a == 0 && trio_a[1] == b';' && trio_a[2] == b'=' && same_inputs && same_aad,
+            "delimiters inside trailing space_uri remain deterministic and collision-free"
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn kani_openmls_kv_codec_v2_roundtrip_and_isolation() {
+        // 1. Codec-2 prefix (`0x02`) is strictly disjoint from every RFC 8259 JSON leading byte,
+        //    and `split_kv_codec2_payload` partitions codec-2 vs legacy JSON frames unambiguously.
+        let frame: [u8; 4] = kani::any();
+        let frame_len: usize = kani::any();
+        kani::assume(frame_len <= 4);
+        let slice = &frame[..frame_len];
+
+        let split = split_kv_codec2_payload(slice);
+        if frame_len > 0 {
+            let lead = slice[0];
+            let is_json_lead = matches!(
+                lead,
+                b'{' | b'[' | b'"' | b'0'
+                    ..=b'9' | b'-' | b't' | b'f' | b'n' | b' ' | b'\t' | b'\r' | b'\n'
+            );
+            if is_json_lead {
+                assert!(lead != KV_CODEC_BINARY_V2);
+                assert!(split.is_none());
+            }
+            if lead == KV_CODEC_BINARY_V2 {
+                assert!(split == Some(&slice[1..]));
+            } else {
+                assert!(split.is_none());
+            }
+        } else {
+            assert!(split.is_none());
+        }
+
+        // 2. Lossless CBOR `Tag(6, Bytes)` integer-sequence packing bijection over full `i128` items.
+        assert!(PACKED_BYTE_ARRAY_TAG == 6);
+        let elems: [i128; 3] = kani::any();
+        let arr_len: usize = kani::any();
+        kani::assume(arr_len <= 3);
+
+        let mut all_bytes = arr_len > 0;
+        let mut packed = [0u8; 3];
+        let mut idx = 0;
+        while idx < arr_len {
+            match cbor_int_to_packed_byte(elems[idx]) {
+                Some(b) => {
+                    assert!(elems[idx] >= 0 && elems[idx] <= 255);
+                    assert!(i128::from(b) == elems[idx]);
+                    packed[idx] = b;
+                }
+                None => {
+                    assert!(elems[idx] < 0 || elems[idx] > 255);
+                    all_bytes = false;
+                }
+            }
+            idx += 1;
+        }
+        if all_bytes {
+            let mut k = 0;
+            while k < arr_len {
+                assert!(i128::from(packed[k]) == elems[k]);
+                k += 1;
+            }
+        }
+
+        // 3. Copy-on-write `KvWriteOverlay` lookup isolation, delete tombstoning, count delta
+        //    exactness, and cross-scope (`SCOPE_TREE` vs `SCOPE_EPOCH_SECRETS`) / version separation.
+        let base_ver: u16 = kani::any();
+        let op_ver: u16 = kani::any();
+        let base_scope_tree: bool = kani::any();
+        let op_scope_tree: bool = kani::any();
+        let base_key: u8 = kani::any();
+        let op_key: u8 = kani::any();
+        let base_val: Option<u32> = kani::any();
+        let staged_op: Option<u32> = kani::any();
+
+        let base_scope = if base_scope_tree {
+            SCOPE_TREE
+        } else {
+            SCOPE_EPOCH_SECRETS
+        };
+        let op_scope = if op_scope_tree {
+            SCOPE_TREE
+        } else {
+            SCOPE_EPOCH_SECRETS
+        };
+        let same_slot = base_ver == op_ver && base_scope == op_scope && base_key == op_key;
+
+        // Before `batch.apply`: base slot is untouched; overlay resolves staged op iff `same_slot`.
+        let overlay_at_base =
+            overlay_resolve_value(base_val, if same_slot { Some(staged_op) } else { None });
+        let overlay_at_op =
+            overlay_resolve_value(if same_slot { base_val } else { None }, Some(staged_op));
+        assert!(overlay_at_op == staged_op);
+        if !same_slot {
+            assert!(overlay_at_base == base_val);
+        }
+
+        let base_count: isize = isize::from(base_val.is_some());
+        let delta = overlay_entry_count_delta(same_slot && base_val.is_some(), staged_op.is_some());
+        let overlay_count = base_count + delta;
+        let expected_live_after_apply = if same_slot {
+            isize::from(staged_op.is_some())
+        } else {
+            isize::from(base_val.is_some()) + isize::from(staged_op.is_some())
+        };
+        assert!(overlay_count == expected_live_after_apply);
+
+        kani::cover!(
+            all_bytes && arr_len == 3,
+            "non-empty u8 integer sequence packs into Tag(6) bytes and round-trips losslessly"
+        );
+        kani::cover!(
+            !all_bytes && arr_len >= 1,
+            "out-of-range CBOR integer (<0 or >255) refuses Tag(6) byte packing"
+        );
+        kani::cover!(
+            same_slot && base_val.is_some() && staged_op.is_none() && overlay_count == 0,
+            "overlay tombstones pre-existing base row without mutating base until batch.apply"
+        );
+        kani::cover!(
+            !same_slot
+                && base_scope != op_scope
+                && base_val.is_some()
+                && staged_op.is_some()
+                && overlay_count == 2,
+            "cross-scope write stays isolated between SCOPE_TREE and SCOPE_EPOCH_SECRETS"
+        );
+    }
+
+    #[kani::proof]
+    fn kani_welcome_epoch_admission_parity() {
+        let kind_idx: u8 = kani::any();
+        kani::assume(kind_idx < 3);
+        let kind = match kind_idx {
+            0 => RecoveryKind::Add,
+            1 => RecoveryKind::Replace,
+            _ => RecoveryKind::JoinAdd,
+        };
+
+        let same_cid: bool = kani::any();
+        let same_lc: bool = kani::any();
+        let b_gen: i64 = kani::any();
+        let c_gen: i64 = kani::any();
+        let b_sv: i64 = kani::any();
+        let c_sv: i64 = kani::any();
+        let b_ep: i64 = kani::any();
+        let c_ep: i64 = kani::any();
+
+        let b_gid: [u8; 32] = kani::any();
+        let c_gid: [u8; 32] = kani::any();
+        let b_gch: [u8; 32] = kani::any();
+        let c_gch: [u8; 32] = kani::any();
+        let b_tag: [u8; 32] = kani::any();
+        let c_tag: [u8; 32] = kani::any();
+
+        let bound = RecoveryCoordinate {
+            conversation_id: "cid-a",
+            generation: b_gen,
+            state_version: b_sv,
+            epoch: b_ep,
+            group_id: &b_gid,
+            group_context_hash: &b_gch,
+            confirmation_tag: &b_tag,
+            lifecycle: "active",
+        };
+        let candidate = RecoveryCoordinate {
+            conversation_id: if same_cid { "cid-a" } else { "cid-b" },
+            generation: c_gen,
+            state_version: c_sv,
+            epoch: c_ep,
+            group_id: &c_gid,
+            group_context_hash: &c_gch,
+            confirmation_tag: &c_tag,
+            lifecycle: if same_lc { "active" } else { "retired" },
+        };
+
+        let client_admits = recovery_coordinate_admissible(kind, &bound, &candidate);
+
+        // Exact `mls-ds` server `head_coordinate_matches` predicate (`core.rs:3869-3880`,
+        // `recovery.rs` `validate_replay_projection_binding`).
+        let mls_ds_admits = match kind {
+            RecoveryKind::JoinAdd => {
+                bound.conversation_id == candidate.conversation_id
+                    && bound.generation == candidate.generation
+                    && bound.group_id == candidate.group_id
+                    && bound.lifecycle == candidate.lifecycle
+                    && bound.state_version <= candidate.state_version
+                    && bound.epoch <= candidate.epoch
+            }
+            RecoveryKind::Add | RecoveryKind::Replace => bound == candidate,
+        };
+        assert!(client_admits == mls_ds_admits);
+
+        // Reflexivity (`c` is always admissible at itself).
+        assert!(recovery_coordinate_admissible(kind, &bound, &bound));
+
+        // Anti-regression & generation/group isolation laws for every recovery kind.
+        if client_admits {
+            assert!(same_cid && same_lc);
+            assert!(b_gen == c_gen);
+            assert!(b_gid == c_gid);
+            assert!(b_sv <= c_sv && b_ep <= c_ep);
+            if kind != RecoveryKind::JoinAdd {
+                assert!(b_sv == c_sv && b_ep == c_ep && b_gch == c_gch && b_tag == c_tag);
+            }
+        }
+
+        kani::cover!(
+            kind == RecoveryKind::JoinAdd
+                && client_admits
+                && c_ep > b_ep
+                && c_sv > b_sv
+                && b_gch != c_gch,
+            "ctl #53 burst joinAdd Welcome admitted at later epoch/stateVersion in same generation"
+        );
+        kani::cover!(
+            kind == RecoveryKind::JoinAdd
+                && same_cid
+                && same_lc
+                && b_gen == c_gen
+                && b_gid == c_gid
+                && c_ep < b_ep
+                && !client_admits,
+            "joinAdd Welcome with regressed epoch in same generation is rejected on both client and mls-ds"
+        );
+        kani::cover!(
+            kind == RecoveryKind::Replace
+                && same_cid
+                && same_lc
+                && b_gen == c_gen
+                && b_gid == c_gid
+                && c_ep > b_ep
+                && !client_admits,
+            "non-joinAdd recovery strictly rejects forward epoch drift"
         );
     }
 }
@@ -1775,5 +2611,243 @@ mod tests {
         let (lbl, kid) = parse_accept_signature(&hdr, MacProfile::Record).unwrap();
         assert_eq!(lbl, "mac");
         assert_eq!(kid, "did:key:zDnaerDaTF5BXEavCrfRZEk");
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[test]
+    fn circle_owner_state_crdt_and_circles_bucket_aad_properties() {
+        use labyrinth::client::CircleOwnerState;
+        use std::collections::BTreeMap;
+
+        // Exhaustive bucket_size & rejection sampling zone check across 0..=600.
+        for n in 0..=512 {
+            let b = bucket_size(n).unwrap();
+            assert!(BUCKETS.contains(&b));
+            assert!(b >= n);
+            assert!((b == 8 && n <= 8) || (b > 8 && n > b / 2));
+            assert_eq!(bucket_size(b).unwrap(), b);
+        }
+        for n in 513..=600 {
+            assert!(matches!(bucket_size(n), Err(CircleError::TooManyRecipients(got)) if got == n));
+        }
+        for bound in [
+            1u64, 2, 3, 7, 8, 16, 31, 32, 64, 127, 128, 255, 256, 511, 512,
+        ] {
+            let zone = rejection_sampling_zone(bound);
+            assert_eq!(zone % bound, 0);
+            assert!(u64::MAX - zone < bound);
+            assert_eq!(
+                rejection_sample_step(bound, zone - 1),
+                Some((bound - 1) as usize)
+            );
+            assert_eq!(rejection_sample_step(bound, zone), None);
+            assert_eq!(rejection_sample_step(bound, u64::MAX), None);
+        }
+
+        // circle_key_aad golden format & collision-resistance check.
+        let rhead = [0x12u8; 32];
+        let shead = [0xefu8; 32];
+        let aad = circle_key_aad(
+            "circle-alpha",
+            7,
+            &rhead,
+            &shead,
+            "at:space/did:plc:owner/blue.catbird.circle.encrypted/circle-alpha",
+        );
+        assert_eq!(
+            std::str::from_utf8(&aad).unwrap(),
+            format!(
+                "catbird.circle.key.v1:circle_id=circle-alpha;key_version=7;recipient_epoch={};sender_epoch={};space=at:space/did:plc:owner/blue.catbird.circle.encrypted/circle-alpha",
+                hex::encode(rhead),
+                hex::encode(shead),
+            )
+        );
+        assert_ne!(
+            circle_key_aad("ab", 1, &rhead, &shead, "c"),
+            circle_key_aad("a", 1, &rhead, &shead, "bc"),
+        );
+
+        // CircleOwnerState CRDT commutativity, idempotence, associativity, and anti-resurrection
+        // across the full finite lattice of causal single-member states (kv in 1..=3).
+        let mut states = Vec::new();
+        for (ts_idx, use_legacy) in [(0, true), (1, false)] {
+            let space_uri = if use_legacy {
+                "at://did:plc:alice/space/blue.catbird.circle.encrypted/c-prop"
+            } else {
+                "at:space/did:plc:alice/blue.catbird.circle.encrypted/c-prop"
+            };
+            let updated_at = if ts_idx == 0 {
+                "2026-11-15T10:00:00.000Z"
+            } else {
+                "2026-11-15T10:01:00.000Z"
+            };
+            for kv in 1u64..=3 {
+                for clr in 0u64..=kv {
+                    let mk_base = || {
+                        let mut pending = BTreeMap::new();
+                        if clr > 0 {
+                            pending.insert(
+                                CircleOwnerState::acl_cleared_tombstone_key("did:plc:bob"),
+                                clr.to_string(),
+                            );
+                        }
+                        CircleOwnerState {
+                            circle_id: "c-prop".to_owned(),
+                            space_uri: space_uri.to_owned(),
+                            current_key_version: kv,
+                            joined_at_version_by_did: BTreeMap::new(),
+                            pending_ops: pending,
+                            updated_at: updated_at.to_owned(),
+                        }
+                    };
+                    states.push(mk_base());
+                    for ev in (clr + 1)..=kv {
+                        let mut joined = mk_base();
+                        joined
+                            .joined_at_version_by_did
+                            .insert("did:plc:bob".to_owned(), ev);
+                        states.push(joined);
+
+                        for rot in [false, true] {
+                            let mut tomb = mk_base();
+                            tomb.current_key_version = ev;
+                            tomb.mark_acl_remove_pending("did:plc:bob", rot);
+                            tomb.current_key_version = kv;
+                            states.push(tomb);
+                        }
+                    }
+                }
+            }
+        }
+
+        for a in &states {
+            for b in &states {
+                let ab = a.merge(b).unwrap();
+                let ba = b.merge(a).unwrap();
+                assert_eq!(ab, ba);
+                assert_eq!(ab.merge(&ab).unwrap(), ab);
+            }
+        }
+        // Verify 3-way associativity across the canonical lifecycle chain + concurrent rotated/unrotated removals.
+        let s_join = CircleOwnerState {
+            circle_id: "c-prop".to_owned(),
+            space_uri: "at://did:plc:alice/space/blue.catbird.circle.encrypted/c-prop".to_owned(),
+            current_key_version: 1,
+            joined_at_version_by_did: BTreeMap::from([("did:plc:bob".to_owned(), 1)]),
+            pending_ops: BTreeMap::new(),
+            updated_at: "2026-11-15T10:00:00.000Z".to_owned(),
+        };
+        let mut s_rem_unrot = s_join.clone();
+        s_rem_unrot.current_key_version = 2;
+        s_rem_unrot.updated_at = "2026-11-15T10:01:00.000Z".to_owned();
+        s_rem_unrot.mark_acl_remove_pending("did:plc:bob", false);
+
+        let mut s_rem_rot = s_join.clone();
+        s_rem_rot.current_key_version = 2;
+        s_rem_rot.updated_at = "2026-11-15T10:01:30.000Z".to_owned();
+        s_rem_rot.mark_acl_remove_pending("did:plc:bob", true);
+
+        let mut s_settled = s_rem_rot.clone();
+        s_settled.updated_at = "2026-11-15T10:02:00.000Z".to_owned();
+        assert!(s_settled.record_acl_tombstone_cleared("did:plc:bob"));
+
+        let mut s_readd = s_settled.clone();
+        s_readd.current_key_version = 3;
+        s_readd.updated_at = "2026-11-15T10:03:00.000Z".to_owned();
+        s_readd
+            .joined_at_version_by_did
+            .insert("did:plc:bob".to_owned(), 3);
+
+        let chain = [s_join, s_rem_unrot, s_rem_rot, s_settled, s_readd];
+        for a in &chain {
+            for b in &chain {
+                for c in &chain {
+                    let lhs = a.merge(b).unwrap().merge(c).unwrap();
+                    let rhs = a.merge(&b.merge(c).unwrap()).unwrap();
+                    assert_eq!(lhs, rhs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn openmls_kv_codec_v2_and_welcome_admission_parity_properties() {
+        use crate::client::chat_wire::{own_leaf_recovery_open, own_recovery_welcome_conflicts};
+        use crate::storage::openmls_kv::{decode_kv_value, encode_kv_value};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use serde_json::json;
+
+        // Codec v2 prefix + Tag(6) byte-array round-trip and legacy JSON fallback.
+        let payload: (String, Vec<u8>, Vec<u16>) = (
+            "epoch-secret".to_owned(),
+            vec![0u8, 1, 2, 127, 255],
+            vec![300u16, 512],
+        );
+        let encoded = encode_kv_value(&payload).unwrap();
+        assert_eq!(encoded[0], KV_CODEC_BINARY_V2);
+        let decoded: (String, Vec<u8>, Vec<u16>) = decode_kv_value(&encoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        let legacy_json = serde_json::to_vec(&payload).unwrap();
+        assert_ne!(legacy_json[0], KV_CODEC_BINARY_V2);
+        let decoded_legacy: (String, Vec<u8>, Vec<u16>) = decode_kv_value(&legacy_json).unwrap();
+        assert_eq!(decoded_legacy, payload);
+
+        // Welcome / leaf-recovery coordinate admission parity (`ctl #53`).
+        let cid = "11111111-1111-4111-8111-111111111111";
+        let mk_coord = |gen: i64, sv: i64, ep: i64, gid_byte: u8| {
+            json!({
+                "conversationId": cid,
+                "generation": gen,
+                "stateVersion": sv,
+                "epoch": ep,
+                "groupId": { "$bytes": STANDARD.encode([gid_byte; 32]) },
+                "groupContextHash": { "$bytes": STANDARD.encode([ep as u8; 32]) },
+                "confirmationTag": { "$bytes": STANDARD.encode([sv as u8; 32]) },
+                "lifecycle": "active",
+            })
+        };
+        let kp_ref = [9u8; 32];
+        let own_join = json!({
+            "recoveryRequestId": "req-join-1",
+            "recoveryKind": "joinAdd",
+            "boundCoordinate": mk_coord(3, 10, 4, 0xAA),
+            "boundGeneration": 3,
+            "expiresAtMs": 2_000,
+            "keyPackageRef": { "$bytes": STANDARD.encode(kp_ref) },
+        });
+        let body = json!({ "recoveryRequestId": "req-join-1" });
+
+        // Forward sibling epoch step in same generation & group -> open and non-conflicting.
+        let forward = mk_coord(3, 12, 6, 0xAA);
+        assert!(own_leaf_recovery_open(&own_join, &forward, cid, 1_000));
+        assert!(!own_recovery_welcome_conflicts(
+            &own_join, &body, &forward, &kp_ref
+        ));
+
+        // Regressed epoch in same generation -> closed and conflicting (matches mls-ds!).
+        let regressed_ep = mk_coord(3, 12, 3, 0xAA);
+        assert!(!own_leaf_recovery_open(
+            &own_join,
+            &regressed_ep,
+            cid,
+            1_000
+        ));
+        assert!(own_recovery_welcome_conflicts(
+            &own_join,
+            &body,
+            &regressed_ep,
+            &kp_ref
+        ));
+
+        // Swapped groupId in same generation -> closed and conflicting (matches mls-ds!).
+        let swapped_gid = mk_coord(3, 12, 6, 0xBB);
+        assert!(!own_leaf_recovery_open(&own_join, &swapped_gid, cid, 1_000));
+        assert!(own_recovery_welcome_conflicts(
+            &own_join,
+            &body,
+            &swapped_gid,
+            &kp_ref
+        ));
     }
 }

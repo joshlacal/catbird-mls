@@ -91,7 +91,7 @@ pub const KV_CODEC_BINARY_V2: u8 = 0x02;
 
 /// CBOR tag marking a byte string that encodes a serde integer sequence (one-byte header `0xC6`;
 /// unassigned in the IANA registry and never produced by serde itself).
-const PACKED_BYTE_ARRAY_TAG: u64 = 6;
+pub(crate) const PACKED_BYTE_ARRAY_TAG: u64 = 6;
 
 /// Encode an entity value for `openmls_kv` with the current codec (2: prefix + CBOR).
 ///
@@ -113,29 +113,49 @@ pub fn encode_kv_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Split a codec-2 (`0x02`-prefixed) `openmls_kv` frame into its CBOR payload, or return
+/// `None` when `bytes` is empty or encoded in legacy codec-1 JSON.
+#[inline]
+pub(crate) const fn split_kv_codec2_payload(bytes: &[u8]) -> Option<&[u8]> {
+    match bytes.split_first() {
+        Some((&KV_CODEC_BINARY_V2, body)) => Some(body),
+        _ => None,
+    }
+}
+
+/// Classify whether a CBOR integer fits losslessly inside a packed `Tag(6, Bytes)` byte slice.
+#[inline]
+pub(crate) const fn cbor_int_to_packed_byte(val: i128) -> Option<u8> {
+    if val >= 0 && val <= 255 {
+        Some(val as u8)
+    } else {
+        None
+    }
+}
+
 /// Decode an `openmls_kv` entity value in either codec: codec 2 (prefix + CBOR) or legacy JSON.
 /// Legacy rows are rewritten in codec 2 the next time OpenMLS writes them (lazy migration).
 pub fn decode_kv_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, OpenMlsKvError> {
-    match bytes.split_first() {
-        Some((&KV_CODEC_BINARY_V2, body)) => {
+    match split_kv_codec2_payload(bytes) {
+        Some(body) => {
             let mut tree: ciborium::Value = ciborium::from_reader(body)
                 .map_err(|e| OpenMlsKvError::Serialization(format!("cbor decode: {e}")))?;
             unpack_byte_arrays(&mut tree);
             tree.deserialized()
                 .map_err(|e| OpenMlsKvError::Serialization(format!("cbor decode: {e}")))
         }
-        _ => Ok(serde_json::from_slice(bytes)?),
+        None => Ok(serde_json::from_slice(bytes)?),
     }
 }
 
 fn byte_of(item: &ciborium::Value) -> Option<u8> {
     match item {
-        ciborium::Value::Integer(i) => u8::try_from(i128::from(*i)).ok(),
+        ciborium::Value::Integer(i) => cbor_int_to_packed_byte(i128::from(*i)),
         _ => None,
     }
 }
 
-fn pack_byte_arrays(value: &mut ciborium::Value) {
+pub(crate) fn pack_byte_arrays(value: &mut ciborium::Value) {
     match value {
         ciborium::Value::Array(items) => {
             if !items.is_empty() && items.iter().all(|item| byte_of(item).is_some()) {
@@ -157,7 +177,7 @@ fn pack_byte_arrays(value: &mut ciborium::Value) {
     }
 }
 
-fn unpack_byte_arrays(value: &mut ciborium::Value) {
+pub(crate) fn unpack_byte_arrays(value: &mut ciborium::Value) {
     match value {
         ciborium::Value::Tag(PACKED_BYTE_ARRAY_TAG, inner)
             if matches!(**inner, ciborium::Value::Bytes(_)) =>
@@ -516,13 +536,38 @@ impl<B: KvBackend> KvBackend for KvWriteOverlay<B> {
         let mut delta: isize = 0;
         for ((v, s, k), val_opt) in &self.batch.borrow().entries {
             let existed = self.base.kv_get(*v, s, k)?.is_some();
-            if !existed && val_opt.is_some() {
-                delta += 1;
-            } else if existed && val_opt.is_none() {
-                delta -= 1;
-            }
+            delta += overlay_entry_count_delta(existed, val_opt.is_some());
         }
         Ok((base_count + delta).max(0) as usize)
+    }
+}
+
+/// Pure copy-on-write lookup resolution for [`KvWriteOverlay::kv_get`]:
+/// staged `Some(Some(v))` returns `Some(v)`, staged `Some(None)` tombstones `base` to `None`,
+/// and `None` (unstaged) reads through to `base`.
+#[inline]
+pub(crate) const fn overlay_resolve_value<V: Copy>(
+    base: Option<V>,
+    staged: Option<Option<V>>,
+) -> Option<V> {
+    match staged {
+        Some(entry) => entry,
+        None => base,
+    }
+}
+
+/// Pure signed count delta contributed by one staged [`KvWriteBatch`] entry against `base`.
+#[inline]
+pub(crate) const fn overlay_entry_count_delta(
+    existed_in_base: bool,
+    staged_is_some: bool,
+) -> isize {
+    if !existed_in_base && staged_is_some {
+        1
+    } else if existed_in_base && !staged_is_some {
+        -1
+    } else {
+        0
     }
 }
 
