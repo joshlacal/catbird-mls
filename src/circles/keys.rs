@@ -7,9 +7,9 @@
 //! member learns neither the roster nor its size beyond the bucket. Members
 //! find their entry by trial decryption.
 
-use ::labyrinth::encoding::random;
-use ::labyrinth::hpke::hawk::{hawk_decrypt, hawk_enc_keygen, hawk_encrypt};
-use ::labyrinth::mailbox::{EpochPublic, MailboxKeys};
+use labyrinth::encoding::random;
+use labyrinth::hpke::hawk::{hawk_decrypt, hawk_enc_keygen, hawk_encrypt};
+use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use zeroize::Zeroizing;
 
 use super::error::CircleError;
@@ -119,43 +119,35 @@ pub fn circle_key_generate() -> [u8; 32] {
     key
 }
 
-#[inline]
-const fn hex_lower_nibble(n: u8) -> u8 {
-    if n < 10 {
-        b'0' + n
-    } else {
-        b'a' + (n - 10)
-    }
-}
-
-#[inline]
-fn encode_hex_32(bytes: &[u8; 32]) -> [u8; 64] {
-    let mut hex = [0u8; 64];
-    let mut i = 0;
-    while i < 32 {
-        let b = bytes[i];
-        hex[i * 2] = hex_lower_nibble(b >> 4);
-        hex[i * 2 + 1] = hex_lower_nibble(b & 0x0f);
-        i += 1;
-    }
-    hex
-}
-
-#[inline]
-fn format_u64_decimal_bytes(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
-    if v == 0 {
-        buf[19] = b'0';
-        return &buf[19..20];
-    }
-    let mut pos = 20usize;
-    let mut digits = 0usize;
-    while digits < 20 && v > 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (v % 10) as u8;
-        v /= 10;
-        digits += 1;
-    }
-    &buf[pos..20]
+/// Pure AAD framing kernel for [`circle_key_aad`] over the formatted decimal
+/// `key_version` and lowercase-hex 32-byte epoch heads.
+pub(crate) fn circle_key_aad_from_encoded(
+    circle_id: &str,
+    key_version_dec: &str,
+    recipient_hex: &[u8],
+    sender_hex: &[u8],
+    space_uri: &str,
+) -> Vec<u8> {
+    const STATIC_PREFIX_LEN: usize = 32 + 13 + 17 + 14 + 7;
+    let mut out = Vec::with_capacity(
+        STATIC_PREFIX_LEN
+            + circle_id.len()
+            + key_version_dec.len()
+            + recipient_hex.len()
+            + sender_hex.len()
+            + space_uri.len(),
+    );
+    out.extend_from_slice(b"catbird.circle.key.v1:circle_id=");
+    out.extend_from_slice(circle_id.as_bytes());
+    out.extend_from_slice(b";key_version=");
+    out.extend_from_slice(key_version_dec.as_bytes());
+    out.extend_from_slice(b";recipient_epoch=");
+    out.extend_from_slice(recipient_hex);
+    out.extend_from_slice(b";sender_epoch=");
+    out.extend_from_slice(sender_hex);
+    out.extend_from_slice(b";space=");
+    out.extend_from_slice(space_uri.as_bytes());
+    out
 }
 
 /// The Hawk AAD binding one wrap to its Circle, key version, recipient epoch,
@@ -167,51 +159,12 @@ pub fn circle_key_aad(
     sender_head: &[u8; 32],
     space_uri: &str,
 ) -> Vec<u8> {
-    const P0: &[u8] = b"catbird.circle.key.v1:circle_id=";
-    const P1: &[u8] = b";key_version=";
-    const P2: &[u8] = b";recipient_epoch=";
-    const P3: &[u8] = b";sender_epoch=";
-    const P4: &[u8] = b";space=";
-
-    let mut ver_buf = [0u8; 20];
-    let ver_bytes = format_u64_decimal_bytes(key_version, &mut ver_buf);
-    let cid_bytes = circle_id.as_bytes();
-    let space_bytes = space_uri.as_bytes();
-    let total_len = P0.len()
-        + cid_bytes.len()
-        + P1.len()
-        + ver_bytes.len()
-        + P2.len()
-        + 64
-        + P3.len()
-        + 64
-        + P4.len()
-        + space_bytes.len();
-
-    let mut out = vec![0u8; total_len];
-    let mut pos = 0;
-    out[pos..pos + P0.len()].copy_from_slice(P0);
-    pos += P0.len();
-    out[pos..pos + cid_bytes.len()].copy_from_slice(cid_bytes);
-    pos += cid_bytes.len();
-    out[pos..pos + P1.len()].copy_from_slice(P1);
-    pos += P1.len();
-    out[pos..pos + ver_bytes.len()].copy_from_slice(ver_bytes);
-    pos += ver_bytes.len();
-    out[pos..pos + P2.len()].copy_from_slice(P2);
-    pos += P2.len();
-    let hex_r = encode_hex_32(recipient_head);
-    out[pos..pos + 64].copy_from_slice(&hex_r);
-    pos += 64;
-    out[pos..pos + P3.len()].copy_from_slice(P3);
-    pos += P3.len();
-    let hex_s = encode_hex_32(sender_head);
-    out[pos..pos + 64].copy_from_slice(&hex_s);
-    pos += 64;
-    out[pos..pos + P4.len()].copy_from_slice(P4);
-    pos += P4.len();
-    out[pos..pos + space_bytes.len()].copy_from_slice(space_bytes);
-    out
+    let mut r_hex = [0u8; 64];
+    let mut s_hex = [0u8; 64];
+    let _ = hex::encode_to_slice(recipient_head, &mut r_hex);
+    let _ = hex::encode_to_slice(sender_head, &mut s_hex);
+    let ver = key_version.to_string();
+    circle_key_aad_from_encoded(circle_id, &ver, &r_hex, &s_hex, space_uri)
 }
 
 fn crypto(e: ::labyrinth::Error) -> CircleError {
@@ -450,10 +403,10 @@ pub fn open_circle_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::labyrinth::hpke::hawk::{hawk_decrypt, hawk_encrypt};
-    use ::labyrinth::mailbox::{EpochPublic, MailboxKeys};
-    use ::labyrinth::sign::TransportSigner;
     use ed25519_dalek::Signer as _;
+    use labyrinth::hpke::hawk::{hawk_decrypt, hawk_encrypt};
+    use labyrinth::mailbox::{EpochPublic, MailboxKeys};
+    use labyrinth::sign::TransportSigner;
 
     const SPACE: &str = "at://did:plc:owner/blue.catbird.circle.encrypted/3kcircle";
     const CIRCLE_ID: &str = "3kcircleid22a";

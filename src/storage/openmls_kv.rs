@@ -148,9 +148,26 @@ pub fn decode_kv_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
     }
 }
 
-fn byte_of(item: &ciborium::Value) -> Option<u8> {
+/// Pure packing kernel called directly by [`pack_byte_arrays`]: packs a non-empty sequence of
+/// optional CBOR integer values into raw bytes iff every element is an integer in `0..=255`.
+pub(crate) fn try_pack_cbor_bytes(ints: &[Option<i128>]) -> Option<Vec<u8>> {
+    if ints.is_empty() {
+        return None;
+    }
+    ints.iter()
+        .map(|opt| opt.and_then(cbor_int_to_packed_byte))
+        .collect()
+}
+
+/// Pure unpacking kernel called directly by [`unpack_byte_arrays`]: restores packed `Tag(6)`
+/// bytes back into their exact CBOR integer sequence.
+pub(crate) fn unpack_cbor_bytes_to_ints(bytes: &[u8]) -> Vec<i128> {
+    bytes.iter().map(|&b| i128::from(b)).collect()
+}
+
+fn cbor_int_of(item: &ciborium::Value) -> Option<i128> {
     match item {
-        ciborium::Value::Integer(i) => cbor_int_to_packed_byte(i128::from(*i)),
+        ciborium::Value::Integer(i) => Some(i128::from(*i)),
         _ => None,
     }
 }
@@ -158,8 +175,8 @@ fn byte_of(item: &ciborium::Value) -> Option<u8> {
 pub(crate) fn pack_byte_arrays(value: &mut ciborium::Value) {
     match value {
         ciborium::Value::Array(items) => {
-            if !items.is_empty() && items.iter().all(|item| byte_of(item).is_some()) {
-                let bytes = items.iter().filter_map(byte_of).collect();
+            let candidates: Vec<Option<i128>> = items.iter().map(cbor_int_of).collect();
+            if let Some(bytes) = try_pack_cbor_bytes(&candidates) {
                 *value = ciborium::Value::Tag(
                     PACKED_BYTE_ARRAY_TAG,
                     Box::new(ciborium::Value::Bytes(bytes)),
@@ -183,9 +200,9 @@ pub(crate) fn unpack_byte_arrays(value: &mut ciborium::Value) {
             if matches!(**inner, ciborium::Value::Bytes(_)) =>
         {
             if let ciborium::Value::Bytes(bytes) = &**inner {
-                let items = bytes
-                    .iter()
-                    .map(|b| ciborium::Value::Integer((*b).into()))
+                let items = unpack_cbor_bytes_to_ints(bytes)
+                    .into_iter()
+                    .map(|n| ciborium::Value::Integer((n as u8).into()))
                     .collect();
                 *value = ciborium::Value::Array(items);
             }
@@ -377,13 +394,16 @@ impl<T: KvBackend + ?Sized> KvBackend for std::sync::Arc<T> {
 /// a timeout cannot prove the ciphertext was not published.
 #[derive(Clone, Debug, Default)]
 pub struct KvWriteBatch {
-    entries: std::collections::BTreeMap<(u16, String, Vec<u8>), Option<Vec<u8>>>,
+    /// Sorted unique `((version, scope, key), Option<value>)` sequence — preserves deterministic
+    /// serialization order identical to `BTreeMap` while avoiding per-lookup `String`/`Vec`
+    /// allocations on `KvWriteOverlay::kv_get`.
+    entries: Vec<((u16, String, Vec<u8>), Option<Vec<u8>>)>,
 }
 
 // JSON object keys cannot represent the composite KV key; encode ordered entries as a sequence.
 impl serde::Serialize for KvWriteBatch {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(&self.entries)
+        serializer.collect_seq(self.entries.iter().map(|(k, v)| (k, v)))
     }
 }
 
@@ -404,7 +424,7 @@ impl<'de> serde::Deserialize<'de> for KvWriteBatch {
             ) -> Result<Self::Value, A::Error> {
                 let mut batch = KvWriteBatch::new();
                 while let Some((key, value)) = seq.next_element()? {
-                    batch.entries.insert(key, value);
+                    batch.upsert(key, value);
                 }
                 Ok(batch)
             }
@@ -421,6 +441,27 @@ impl KvWriteBatch {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    fn get_staged(&self, version: u16, scope: &str, key: &[u8]) -> Option<&Option<Vec<u8>>> {
+        self.entries
+            .binary_search_by(|((v, s, k), _)| {
+                v.cmp(&version)
+                    .then_with(|| s.as_str().cmp(scope))
+                    .then_with(|| k.as_slice().cmp(key))
+            })
+            .ok()
+            .map(|idx| &self.entries[idx].1)
+    }
+
+    fn upsert(&mut self, key: (u16, String, Vec<u8>), value: Option<Vec<u8>>) {
+        match self
+            .entries
+            .binary_search_by(|(existing, _)| existing.cmp(&key))
+        {
+            Ok(idx) => self.entries[idx].1 = value,
+            Err(idx) => self.entries.insert(idx, (key, value)),
+        }
     }
 
     pub fn apply<B: KvBackend>(&self, backend: &B) -> Result<(), OpenMlsKvError> {
@@ -465,8 +506,7 @@ impl<B: KvBackend> KvBackend for KvWriteOverlay<B> {
         scope: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, OpenMlsKvError> {
-        let lookup = (version, scope.to_string(), key.to_vec());
-        if let Some(staged) = self.batch.borrow().entries.get(&lookup) {
+        if let Some(staged) = self.batch.borrow().get_staged(version, scope, key) {
             return Ok(staged.clone());
         }
         self.base.kv_get(version, scope, key)
@@ -479,7 +519,7 @@ impl<B: KvBackend> KvBackend for KvWriteOverlay<B> {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), OpenMlsKvError> {
-        self.batch.borrow_mut().entries.insert(
+        self.batch.borrow_mut().upsert(
             (version, scope.to_string(), key.to_vec()),
             Some(value.to_vec()),
         );
@@ -489,8 +529,7 @@ impl<B: KvBackend> KvBackend for KvWriteOverlay<B> {
     fn kv_delete(&self, version: u16, scope: &str, key: &[u8]) -> Result<(), OpenMlsKvError> {
         self.batch
             .borrow_mut()
-            .entries
-            .insert((version, scope.to_string(), key.to_vec()), None);
+            .upsert((version, scope.to_string(), key.to_vec()), None);
         Ok(())
     }
 
@@ -539,20 +578,6 @@ impl<B: KvBackend> KvBackend for KvWriteOverlay<B> {
             delta += overlay_entry_count_delta(existed, val_opt.is_some());
         }
         Ok((base_count + delta).max(0) as usize)
-    }
-}
-
-/// Pure copy-on-write lookup resolution for [`KvWriteOverlay::kv_get`]:
-/// staged `Some(Some(v))` returns `Some(v)`, staged `Some(None)` tombstones `base` to `None`,
-/// and `None` (unstaged) reads through to `base`.
-#[inline]
-pub(crate) const fn overlay_resolve_value<V: Copy>(
-    base: Option<V>,
-    staged: Option<Option<V>>,
-) -> Option<V> {
-    match staged {
-        Some(entry) => entry,
-        None => base,
     }
 }
 
