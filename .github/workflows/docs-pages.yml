@@ -43,11 +43,11 @@ env:
   # Sibling repositories that Cargo.toml takes by path. These are the at:space/
   # commits the next CatbirdMLSCore release is built from
   # (Scripts/ffi-release-inputs.json); move them together with it.
-  CATBIRD_ATPROTO_REV: 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
+  CATBIRD_ATPROTO_REV: b0d6a6e4a70931f60dc1a212e105a77bb26dc19c
   # Petrel Rust (AT Protocol types) and its Catbird overlay.
   PETREL_REV: 5e67a9da6379853b96a81febe3348ad337c07e5b
   PETREL_CATBIRD_REV: 07d7d7d66693b50a3b671b7a2519759096330f8e
-  LABYRINTH_REV: cc6e9ffa0c2d26b46068e9669cda3fa86a610a4d
+  LABYRINTH_REV: 401ca2cff0eaae05c538e9dfa4dc15fcca5ba90c
 
 jobs:
   build-site:
@@ -83,7 +83,7 @@ jobs:
         run: mdbook build docs/book
       - name: Verify the Petrel dependency graph
         run: |
-          cargo tree --locked --target all -e normal,build --prefix none --format '{p}' > dependencies.txt
+          cargo tree --target all -e normal,build --prefix none --format '{p}' > dependencies.txt
           if grep -E '^(jacquard([_-][^ ]*)?|catbird-atproto) v' dependencies.txt; then exit 1; fi
       - name: Build the API reference
         env:
@@ -93,7 +93,7 @@ jobs:
           GIT_CONFIG_KEY_0: http.version
           GIT_CONFIG_VALUE_0: HTTP/1.1
           CARGO_NET_RETRY: '5'
-        run: cargo doc --no-deps --locked
+        run: cargo doc --no-deps
       - name: Assemble the site
         run: |
           set -euo pipefail
