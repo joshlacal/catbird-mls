@@ -2121,6 +2121,8 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
             fn notify_check(token: i32, check: *mut i32) -> u32;
         }
         let mut check: i32 = 0;
+        // SAFETY: `token` is a live libnotify registration token and `&mut check` is a valid
+        // aligned `i32` out-pointer.
         unsafe {
             assert_eq!(notify_check(token, &mut check), 0);
         }
@@ -2329,6 +2331,8 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
         let c_name = CString::new(crate::push::DARWIN_NSE_DID_COMMIT_NOTIFICATION).unwrap();
         let mut token: i32 = 0;
         let mut initial: i32 = 0;
+        // SAFETY: `c_name` is a valid NUL-terminated C string, and `&mut token` / `&mut initial`
+        // are valid out-pointers for Darwin `libnotify`.
         unsafe {
             assert_eq!(notify_register_check(c_name.as_ptr(), &mut token), 0);
             assert_eq!(notify_check(token, &mut initial), 0);
@@ -2360,6 +2364,8 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
         extern "C" {
             fn notify_cancel(token: i32) -> u32;
         }
+        // SAFETY: `darwin_token` was registered via `notify_register_check` above and is
+        // cancelled once at scope exit.
         unsafe {
             let _ = notify_cancel(darwin_token);
         }

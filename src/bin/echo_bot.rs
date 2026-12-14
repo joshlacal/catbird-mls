@@ -1009,8 +1009,7 @@ fn ensure_private_state_dir(dir: &std::path::Path) -> Result<(), Box<dyn std::er
             )
             .into());
         }
-        // SAFETY: `geteuid()` has no preconditions and cannot fail.
-        let euid = unsafe { libc_geteuid() };
+        let euid = libc_geteuid();
         if refreshed.uid() != euid {
             return Err(format!(
                 "echo-bot state_dir `{}` is not owned by current user",
@@ -1027,11 +1026,13 @@ fn ensure_private_state_dir(dir: &std::path::Path) -> Result<(), Box<dyn std::er
 }
 
 #[cfg(unix)]
-unsafe fn libc_geteuid() -> u32 {
+fn libc_geteuid() -> u32 {
     extern "C" {
         fn geteuid() -> u32;
     }
-    geteuid()
+    // SAFETY: POSIX `geteuid()` (`uid_t` == `u32` across supported Unix targets, matching
+    // `MetadataExt::uid() -> u32`) takes no arguments, cannot fail, and has no preconditions.
+    unsafe { geteuid() }
 }
 
 #[tokio::main]

@@ -12,6 +12,8 @@
 ))]
 compile_error!("the XCTest fixture archive requires a macOS debug build");
 
+// SAFETY: `CATBIRD_MLS_XCTEST_FIXTURE_ONLY` is uniquely namespaced to `catbird_mls` and emitted
+// exclusively in macOS debug `catbird_mls_xctest_fixture` archives as a link-time sentinel.
 #[cfg(catbird_mls_xctest_fixture)]
 #[no_mangle]
 pub static CATBIRD_MLS_XCTEST_FIXTURE_ONLY: u8 = 1;

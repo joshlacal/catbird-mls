@@ -195,52 +195,71 @@ static VFS_REGISTRY: LazyLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<DbFamilyState>>>
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 struct SyncVfsNode(UnsafeCell<ffi::sqlite3_vfs>);
-// SAFETY: SQLite protects `sqlite3_vfs` registry list links (`pNext`) with its internal mutex.
+// SAFETY: Once initialized inside `TORN_VFS_NODE`, the `sqlite3_vfs` fields written by Rust are
+// immutable; only SQLite's global VFS registry mutates `pNext`, which SQLite serializes under its
+// internal master mutex (`SQLITE_MUTEX_STATIC_VFSList`).
 unsafe impl Sync for SyncVfsNode {}
+// SAFETY: `SyncVfsNode` holds a static C descriptor with static function pointers and a process-
+// lifetime `unix` `sqlite3_vfs` pointer; transferring ownership across threads introduces no race.
 unsafe impl Send for SyncVfsNode {}
 
-static TORN_VFS_NODE: LazyLock<SyncVfsNode> = LazyLock::new(|| unsafe {
-    let init_rc = ffi::sqlite3_initialize();
-    assert_eq!(
-        init_rc,
-        ffi::SQLITE_OK,
-        "sqlite3_initialize failed: {init_rc}"
-    );
-    let unix_vfs = ffi::sqlite3_vfs_find(UNIX_VFS_CSTR.as_ptr());
-    assert!(!unix_vfs.is_null(), "SQLite built-in unix VFS not found");
-    assert!(
-        (*unix_vfs).iVersion >= 2,
-        "SQLite unix VFS must support iVersion >= 2 (got {})",
-        (*unix_vfs).iVersion
-    );
-    let sz_os_file = std::mem::size_of::<TornFileHeader>() as c_int + (*unix_vfs).szOsFile;
-    SyncVfsNode(UnsafeCell::new(ffi::sqlite3_vfs {
-        iVersion: 2,
-        szOsFile: sz_os_file,
-        mxPathname: (*unix_vfs).mxPathname,
-        pNext: ptr::null_mut(),
-        zName: TORN_VFS_NAME_CSTR.as_ptr(),
-        pAppData: unix_vfs.cast::<c_void>(),
-        xOpen: Some(torn_x_open),
-        xDelete: Some(torn_x_delete),
-        xAccess: Some(torn_x_access),
-        xFullPathname: Some(torn_x_full_pathname),
-        xDlOpen: Some(torn_x_dl_open),
-        xDlError: Some(torn_x_dl_error),
-        xDlSym: Some(torn_x_dl_sym),
-        xDlClose: Some(torn_x_dl_close),
-        xRandomness: Some(torn_x_randomness),
-        xSleep: Some(torn_x_sleep),
-        xCurrentTime: Some(torn_x_current_time),
-        xGetLastError: Some(torn_x_get_last_error),
-        xCurrentTimeInt64: Some(torn_x_current_time_int64),
-        xSetSystemCall: None,
-        xGetSystemCall: None,
-        xNextSystemCall: None,
-    }))
+static TORN_VFS_NODE: LazyLock<SyncVfsNode> = LazyLock::new(|| {
+    // SAFETY: `sqlite3_initialize` is idempotent and thread-safe; `UNIX_VFS_CSTR` is a static
+    // NUL-terminated C string. Once non-null, `unix_vfs` points to SQLite's static built-in
+    // `unix` VFS descriptor, whose `iVersion`, `szOsFile`, and `mxPathname` fields are immutable.
+    unsafe {
+        let init_rc = ffi::sqlite3_initialize();
+        assert_eq!(
+            init_rc,
+            ffi::SQLITE_OK,
+            "sqlite3_initialize failed: {init_rc}"
+        );
+        let unix_vfs = ffi::sqlite3_vfs_find(UNIX_VFS_CSTR.as_ptr());
+        assert!(!unix_vfs.is_null(), "SQLite built-in unix VFS not found");
+        assert!(
+            (*unix_vfs).iVersion >= 2,
+            "SQLite unix VFS must support iVersion >= 2 (got {})",
+            (*unix_vfs).iVersion
+        );
+        assert!(
+            (*unix_vfs).szOsFile > 0,
+            "SQLite unix VFS reported invalid szOsFile {}",
+            (*unix_vfs).szOsFile
+        );
+        let sz_os_file = c_int::try_from(std::mem::size_of::<TornFileHeader>())
+            .ok()
+            .and_then(|hdr| hdr.checked_add((*unix_vfs).szOsFile))
+            .expect("TornFileHeader + unix szOsFile overflow");
+        SyncVfsNode(UnsafeCell::new(ffi::sqlite3_vfs {
+            iVersion: 2,
+            szOsFile: sz_os_file,
+            mxPathname: (*unix_vfs).mxPathname,
+            pNext: ptr::null_mut(),
+            zName: TORN_VFS_NAME_CSTR.as_ptr(),
+            pAppData: unix_vfs.cast::<c_void>(),
+            xOpen: Some(torn_x_open),
+            xDelete: Some(torn_x_delete),
+            xAccess: Some(torn_x_access),
+            xFullPathname: Some(torn_x_full_pathname),
+            xDlOpen: Some(torn_x_dl_open),
+            xDlError: Some(torn_x_dl_error),
+            xDlSym: Some(torn_x_dl_sym),
+            xDlClose: Some(torn_x_dl_close),
+            xRandomness: Some(torn_x_randomness),
+            xSleep: Some(torn_x_sleep),
+            xCurrentTime: Some(torn_x_current_time),
+            xGetLastError: Some(torn_x_get_last_error),
+            xCurrentTimeInt64: Some(torn_x_current_time_int64),
+            xSetSystemCall: None,
+            xGetSystemCall: None,
+            xNextSystemCall: None,
+        }))
+    }
 });
 
 static VFS_INSTALL: LazyLock<()> = LazyLock::new(|| {
+    // SAFETY: `TORN_VFS_NODE` resides in `'static` storage (`LazyLock`) as required by
+    // `sqlite3_vfs_register`, and `LazyLock` guarantees single-execution registration.
     unsafe {
         let reg_rc = ffi::sqlite3_vfs_register(TORN_VFS_NODE.0.get(), 0);
         assert_eq!(
@@ -285,7 +304,7 @@ fn family_for_raw_path(
     (family, kind)
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 struct TornFileHeader {
     base: ffi::sqlite3_file,
     family_ptr: *const Mutex<DbFamilyState>,
@@ -293,6 +312,14 @@ struct TornFileHeader {
     inner_offset: usize,
 }
 
+const _: () = assert!(std::mem::size_of::<TornFileHeader>().is_multiple_of(8));
+
+/// Returns a pointer to the embedded `unix` `sqlite3_file` allocated immediately after
+/// `TornFileHeader` inside SQLite's `szOsFile` buffer.
+///
+/// # Safety
+/// `p_file` must be a valid `sqlite3_file` buffer opened by `torn_x_open` with `inner_offset`
+/// initialized and at least `size_of::<TornFileHeader>() + (*unix_vfs).szOsFile` bytes allocated.
 unsafe fn inner_file(p_file: *mut ffi::sqlite3_file) -> *mut ffi::sqlite3_file {
     let hdr = p_file.cast::<TornFileHeader>();
     p_file
@@ -301,6 +328,10 @@ unsafe fn inner_file(p_file: *mut ffi::sqlite3_file) -> *mut ffi::sqlite3_file {
         .cast::<ffi::sqlite3_file>()
 }
 
+/// Extracts the underlying `unix` `sqlite3_vfs` stored in `p_vfs->pAppData`.
+///
+/// # Safety
+/// `p_vfs` must point to `TORN_VFS_NODE` (whose `pAppData` was initialized to `unix_vfs`).
 unsafe fn base_vfs(p_vfs: *mut ffi::sqlite3_vfs) -> *mut ffi::sqlite3_vfs {
     (*p_vfs).pAppData.cast::<ffi::sqlite3_vfs>()
 }
@@ -440,7 +471,7 @@ unsafe extern "C" fn torn_x_write(
             fam.rejected_post_crash_ops += 1;
             return ffi::SQLITE_IOERR;
         }
-        if hdr.kind == FileKind::Wal && amt > 0 {
+        if hdr.kind == FileKind::Wal && amt > 0 && !z_buf.is_null() {
             if let Some((remaining, seed)) = fam.arm_wal_write_cut {
                 if remaining <= 1 {
                     fam.arm_wal_write_cut = None;
@@ -487,7 +518,7 @@ unsafe extern "C" fn torn_x_write(
             }
         }
         let rc = ((*(*inner).pMethods).xWrite.expect("unix xWrite"))(inner, z_buf, i_amt, i_ofst);
-        if rc == ffi::SQLITE_OK && amt > 0 {
+        if rc == ffi::SQLITE_OK && amt > 0 && !z_buf.is_null() {
             let slice = std::slice::from_raw_parts(z_buf.cast::<u8>(), amt);
             if let Some(slot) = fam.slot_mut(hdr.kind) {
                 slot.apply_write(offset, slice);
