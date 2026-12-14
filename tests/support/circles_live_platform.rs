@@ -38,6 +38,7 @@ pub struct LiveState {
     /// Enrolled chat device signing keys `(device_id, $bytes)` per DID.
     chat_keys: HashMap<String, Vec<(String, Value)>>,
     /// V3 erasable recovery shares keyed by `(did, vdevice_id)` -> `(share, fetch_verifier)`.
+    #[allow(clippy::type_complexity)]
     recovery_shares: HashMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     /// `"<METHOD> <url>"` of every request, for diagnostics.
     pub log: Vec<String>,

@@ -295,6 +295,7 @@ struct MockDsState {
     invite_links: BTreeMap<String, Value>,
     join_requests: BTreeMap<String, Value>,
     pds_repo_status_for: BTreeMap<String, (u16, String)>,
+    #[allow(clippy::type_complexity)]
     recovery_shares: BTreeMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     mock_clock_ms: Option<i64>,
 }

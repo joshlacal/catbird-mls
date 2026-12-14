@@ -143,7 +143,8 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
     let db = MlsAccountDb::open_native(&db_path, &db_key, OpenMode::App).expect("initial open");
 
     // 1. Populate real 0x0010 OpenMLS group state, keypackages, and application rows.
-    let mut created_groups: Vec<(String, Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    type CreatedGroup = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+    let mut created_groups: Vec<CreatedGroup> = Vec::new();
     let mut expected_msg_count = 0usize;
 
     db.write_tx(|tx| {
@@ -558,7 +559,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 .expect("merge post-migration");
 
             let MlsMessageBodyIn::Welcome(w) =
-                MlsMessageIn::tls_deserialize_exact(&welcome.tls_serialize_detached().unwrap())
+                MlsMessageIn::tls_deserialize_exact(welcome.tls_serialize_detached().unwrap())
                     .unwrap()
                     .extract()
             else {

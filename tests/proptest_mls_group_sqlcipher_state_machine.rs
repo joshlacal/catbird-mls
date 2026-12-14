@@ -141,6 +141,7 @@ fn create_config() -> MlsGroupCreateConfig {
         .build()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn coord_json(
     cid: &str,
     generation: i64,

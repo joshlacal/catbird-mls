@@ -131,6 +131,7 @@ struct PlumbingState {
     head_floors: HashMap<String, u64>,
     chat_keys: HashMap<String, Vec<Value>>,
     devices: HashMap<String, Vec<EnrolledDeviceRecord>>,
+    #[allow(clippy::type_complexity)]
     recovery_shares: HashMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     log: Vec<String>,
     created_spaces: BTreeSet<String>,
@@ -2426,7 +2427,7 @@ fn failed_idle_flush_backs_off_instead_of_reopening_every_drain() {
     let start = request_log_len(&world);
     let report = alice.flush_labyrinth_queue_report().unwrap();
     assert_eq!(report.state, LabyrinthFlushState::Flushed);
-    assert!(requests_since(&world, start).len() > 0);
+    assert!(!requests_since(&world, start).is_empty());
     let report = alice.flush_labyrinth_queue_report().unwrap();
     assert_eq!(report.state, LabyrinthFlushState::IdleFresh);
 
@@ -2440,7 +2441,7 @@ fn failed_idle_flush_backs_off_instead_of_reopening_every_drain() {
     let start = request_log_len(&world);
     let _ = alice.flush_labyrinth_queue_report();
     assert!(
-        requests_since(&world, start).len() > 0,
+        !requests_since(&world, start).is_empty(),
         "the backoff restarts at 30 s after a success"
     );
 }

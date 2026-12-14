@@ -1015,8 +1015,7 @@ mod tests {
         let forged_accept = serde_json::to_vec(&accept_val).unwrap();
         let initiator_err = new_dev
             .accept_kem_reply(&forged_accept)
-            .err()
-            .expect("initiator must reject small-order X25519 ephemeral key");
+            .expect_err("initiator must reject small-order X25519 ephemeral key");
         assert!(
             initiator_err.to_string().contains("non-contributory X25519"),
             "initiator must fail specifically on non-contributory X25519 DH check, got: {initiator_err}"

@@ -718,15 +718,9 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
     c1_bad_ep["epoch"] = json!(5);
     assert!(verify_coordinate_step(&c0, &c1_bad_ep, CID, "active").is_err());
 
-    assert_eq!(steps_from_local(&c0, &c1, None, false, CID).unwrap(), true);
-    assert_eq!(
-        steps_from_local(&c0, &c1, Some(&c0), false, CID).unwrap(),
-        true
-    );
-    assert_eq!(
-        steps_from_local(&c0, &c1, Some(&c1), true, CID).unwrap(),
-        false
-    );
+    assert!(steps_from_local(&c0, &c1, None, false, CID).unwrap());
+    assert!(steps_from_local(&c0, &c1, Some(&c0), false, CID).unwrap());
+    assert!(!steps_from_local(&c0, &c1, Some(&c1), true, CID).unwrap());
     assert!(steps_from_local(&c0, &c1, Some(&c1), false, CID).is_err());
     assert!(steps_from_local(&c0, &c1, Some(&sample_coord(CID, 1, 9, 4, 1)), true, CID).is_err());
 
@@ -1102,7 +1096,7 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
             2,
             Some(&active_roster),
             true,
-            Some(&[link.clone()]),
+            Some(std::slice::from_ref(&link)),
         )
         .unwrap()
     else {
@@ -1449,7 +1443,7 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
         "stateVersion": 0,
         "groupId": { "$bytes": STANDARD.encode(group.group_id().as_slice()) },
         "epoch": group.epoch().as_u64(),
-        "groupContextHash": { "$bytes": STANDARD.encode(&gch) },
+        "groupContextHash": { "$bytes": STANDARD.encode(gch) },
         "confirmationTag": { "$bytes": STANDARD.encode(&tag) },
         "lifecycle": "active",
     });
@@ -1541,7 +1535,7 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
         .unwrap();
     g_a2.merge_pending_commit(&alice2_prov).unwrap();
     let MlsMessageBodyIn::Welcome(w) =
-        MlsMessageIn::tls_deserialize_exact(&w_msg.tls_serialize_detached().unwrap())
+        MlsMessageIn::tls_deserialize_exact(w_msg.tls_serialize_detached().unwrap())
             .unwrap()
             .extract()
     else {

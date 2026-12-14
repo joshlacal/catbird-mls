@@ -2104,7 +2104,7 @@ mod tests {
                 .unwrap();
             let derived = derive_invite_link_keys(&secret);
             assert_eq!(
-                hex::encode(&*derived.signing_seed),
+                hex::encode(*derived.signing_seed),
                 vec["inviteSigningSeedHex"].as_str().unwrap(),
                 "signingSeed mismatch on {}",
                 vec["id"]
@@ -2122,7 +2122,7 @@ mod tests {
                 vec["id"]
             );
             assert_eq!(
-                hex::encode(&*derived.preview_key),
+                hex::encode(*derived.preview_key),
                 vec["invitePreviewKeyHex"].as_str().unwrap(),
                 "previewKey mismatch on {}",
                 vec["id"]
@@ -2175,7 +2175,7 @@ mod tests {
                 .unwrap();
             let keys = derive_invite_link_keys(&secret);
             assert_eq!(
-                hex::encode(&*keys.preview_key),
+                hex::encode(*keys.preview_key),
                 vec["invitePreviewKeyHex"].as_str().unwrap()
             );
             let link_id = vec["inviteLinkId"].as_str().unwrap();
