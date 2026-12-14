@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 
 rm -rf _site target/doc
-cargo doc --no-deps --locked --features labyrinth,legacy-orchestrator,fork-resolution
+cargo doc --no-deps --features labyrinth,legacy-orchestrator,fork-resolution
 test -f "target/doc/catbird_mls/index.html"
 mkdir -p _site
 cp -R target/doc/. _site/
