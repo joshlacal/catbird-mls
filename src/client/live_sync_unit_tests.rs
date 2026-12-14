@@ -158,16 +158,8 @@ fn seed_recovery_chain_proof(
     };
     let ep0_keys = labyrinth::mailbox::MailboxKeys::derive(&[0xB0; 32], 0);
     let ep1_keys = labyrinth::mailbox::MailboxKeys::derive(&[0xB1; 32], 1);
-    let ep0 = labyrinth::mailbox::EpochPublic::sign(
-        did,
-        0,
-        &ep0_keys,
-        [0x10; 32],
-        None,
-        None,
-        &t0,
-    )
-    .unwrap();
+    let ep0 = labyrinth::mailbox::EpochPublic::sign(did, 0, &ep0_keys, [0x10; 32], None, None, &t0)
+        .unwrap();
     let ep1 = labyrinth::mailbox::EpochPublic::sign(
         did,
         1,
@@ -213,11 +205,19 @@ fn seed_recovery_chain_proof(
     {
         let mut st = state.lock().unwrap();
         st.pds_sync_records.insert(
-            (did.to_string(), COLLECTION.to_string(), "000000000000".to_string()),
+            (
+                did.to_string(),
+                COLLECTION.to_string(),
+                "000000000000".to_string(),
+            ),
             car0,
         );
         st.pds_sync_records.insert(
-            (did.to_string(), COLLECTION.to_string(), "000000000001".to_string()),
+            (
+                did.to_string(),
+                COLLECTION.to_string(),
+                "000000000001".to_string(),
+            ),
             car1.clone(),
         );
     }
@@ -1811,14 +1811,8 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
     // to Alice's pinned Partridge epoch head for Bob), first confirming an unanchored
     // PDS-fabricated chain attested solely by the requester is rejected (`Ok(0)`).
     let bob_prior_signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
-    let (bob_unanchored_proof, _, _) = seed_recovery_chain_proof(
-        &state,
-        BOB_DID,
-        DEV_B1,
-        &bob_signer,
-        DEV_B1,
-        &bob_signer,
-    );
+    let (bob_unanchored_proof, _, _) =
+        seed_recovery_chain_proof(&state, BOB_DID, DEV_B1, &bob_signer, DEV_B1, &bob_signer);
     state.lock().unwrap().pending_leaf_recoveries = vec![make_recovery_view(
         "55555555-5555-4555-8555-55555555555b",
         BOB_DID,
@@ -3516,14 +3510,13 @@ fn kicked_device_rejoins_same_conversation_via_welcome_and_decrypts_new_messages
                 sender_transport_public_key: alice_signer.public().to_vec(),
                 signature: alice_signer.sign(&attestation_transcript).unwrap(),
             };
-            let inner_plaintext =
-                crate::messaging::receive::PrivateMessagePlaintextEnvelope {
-                    frame_nonce,
-                    canonical_payload_bytes: frame_json.as_bytes().to_vec(),
-                    original_sender_attestation: Some(original_sender_attestation.clone()),
-                }
-                .to_padded_bytes()
-                .unwrap();
+            let inner_plaintext = crate::messaging::receive::PrivateMessagePlaintextEnvelope {
+                frame_nonce,
+                canonical_payload_bytes: frame_json.as_bytes().to_vec(),
+                original_sender_attestation: Some(original_sender_attestation.clone()),
+            }
+            .to_padded_bytes()
+            .unwrap();
             let aad_prior = chat_wire::build_aad_prior_coordinate(
                 &convo_uuid,
                 &group_id,
@@ -3682,7 +3675,10 @@ fn s2b_malicious_pds_fabricated_recovery_chain_fails_closed_for_peers_and_own_si
             ALICE_DID.to_string(),
             vec![
                 (DEV_A1.to_string(), alice_signer.public().to_vec()),
-                (DEV_A_ROGUE.to_string(), rogue_alice_signer.public().to_vec()),
+                (
+                    DEV_A_ROGUE.to_string(),
+                    rogue_alice_signer.public().to_vec(),
+                ),
             ],
         );
         st.pds_devices.insert(

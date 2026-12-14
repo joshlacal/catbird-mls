@@ -349,8 +349,8 @@ mod tests {
     #[test]
     fn witness_url_rejects_insecure_non_local_http() {
         assert!(build_witness_actor_url("http://evil.example", "did:plc:alice").is_err());
-        let url = build_witness_actor_url("https://witness.catbird.blue/", "did:plc:alice")
-            .unwrap();
+        let url =
+            build_witness_actor_url("https://witness.catbird.blue/", "did:plc:alice").unwrap();
         assert_eq!(
             url,
             "https://witness.catbird.blue/witness/v1/actor?did=did%3Aplc%3Aalice"

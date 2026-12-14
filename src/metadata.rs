@@ -365,8 +365,8 @@ pub fn unpad_metadata_bucket(padded: &[u8]) -> Result<Vec<u8>, MetadataError> {
 
 /// Low-level AES-256-GCM AEAD encrypt: returns `nonce || ciphertext || tag`.
 fn aead_encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, MetadataError> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| MetadataError::Encryption(format!("{e}")))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|e| MetadataError::Encryption(format!("{e}")))?;
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let ciphertext = cipher
         .encrypt(
@@ -393,8 +393,8 @@ fn aead_decrypt(key: &[u8; 32], blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, Meta
     let nonce_arr: [u8; NONCE_SIZE] = nonce_bytes
         .try_into()
         .map_err(|_| MetadataError::CiphertextTooShort)?;
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| MetadataError::Decryption(format!("{e}")))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|e| MetadataError::Decryption(format!("{e}")))?;
     cipher
         .decrypt(
             &Nonce::from(nonce_arr),
@@ -452,8 +452,8 @@ pub fn encrypt_metadata_snapshot_plaintext_with_nonce(
 ) -> Result<Vec<u8>, MetadataError> {
     let padded = pad_metadata_bucket(plaintext)?;
     let aad = build_metadata_aad(group_id, epoch, metadata_version);
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| MetadataError::Encryption(format!("{e}")))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|e| MetadataError::Encryption(format!("{e}")))?;
     let nonce_arr = Nonce::from(*nonce);
     cipher
         .encrypt(
@@ -496,8 +496,8 @@ pub fn decrypt_metadata_snapshot_plaintext(
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, MetadataError> {
     let aad = build_metadata_aad(group_id, epoch, metadata_version);
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| MetadataError::Decryption(format!("{e}")))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|e| MetadataError::Decryption(format!("{e}")))?;
     let nonce_arr = Nonce::from(*nonce);
     let padded = cipher
         .decrypt(

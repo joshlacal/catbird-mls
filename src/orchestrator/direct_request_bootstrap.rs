@@ -1266,22 +1266,20 @@ mod opening_vector_tests {
         .is_err());
         let v2_signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
         let v2_pk: [u8; 32] = v2_signer.public().try_into().unwrap();
-        let v2_transcript =
-            labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
-                publication["actorDid"].as_str().unwrap(),
-                publication["actorDeviceId"].as_str().unwrap(),
-                &v2_pk,
-                publication["conversationId"].as_str().unwrap(),
-                publication["firstMessageId"].as_str().unwrap(),
-                &opening.archive_commitment,
-            );
-        let v2_attestation =
-            crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope {
-                sender_did: publication["actorDid"].as_str().unwrap().to_owned(),
-                sender_device_id: publication["actorDeviceId"].as_str().unwrap().to_owned(),
-                sender_transport_public_key: v2_pk.to_vec(),
-                signature: v2_signer.sign(&v2_transcript).unwrap(),
-            };
+        let v2_transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            publication["actorDid"].as_str().unwrap(),
+            publication["actorDeviceId"].as_str().unwrap(),
+            &v2_pk,
+            publication["conversationId"].as_str().unwrap(),
+            publication["firstMessageId"].as_str().unwrap(),
+            &opening.archive_commitment,
+        );
+        let v2_attestation = crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope {
+            sender_did: publication["actorDid"].as_str().unwrap().to_owned(),
+            sender_device_id: publication["actorDeviceId"].as_str().unwrap().to_owned(),
+            sender_transport_public_key: v2_pk.to_vec(),
+            signature: v2_signer.sign(&v2_transcript).unwrap(),
+        };
         verify_opening_receipt_binding(
             publication,
             &publication["next"],

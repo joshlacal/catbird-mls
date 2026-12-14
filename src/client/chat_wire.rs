@@ -1054,7 +1054,8 @@ pub fn verify_sibling_leaf_approval(
 ) -> Result<(), MLSError> {
     let refused = |msg: &str| MLSError::Cryptography(format!("siblingLeafApproval: {msg}"));
     let obj = proof.as_object().ok_or_else(|| refused("not an object"))?;
-    if obj.get("$type").and_then(Value::as_str) != Some("blue.catbird.chat.defs#siblingLeafApproval")
+    if obj.get("$type").and_then(Value::as_str)
+        != Some("blue.catbird.chat.defs#siblingLeafApproval")
     {
         return Err(refused("unexpected $type"));
     }
@@ -1116,7 +1117,9 @@ pub fn verify_sibling_leaf_approval(
         return Err(refused("requesterAuthGeneration mismatch"));
     }
     if derive_key_id(&approver_pk) != approver_key_id {
-        return Err(refused("approverKeyId does not match approverSigningPublicKey"));
+        return Err(refused(
+            "approverKeyId does not match approverSigningPublicKey",
+        ));
     }
     if issued_at.len() != 24 || !issued_at.ends_with('Z') {
         return Err(refused("invalid issuedAt canonical datetime"));
@@ -1153,7 +1156,8 @@ pub fn parse_mailbox_keys_record_to_header(
     record_value: &Value,
 ) -> Result<labyrinth_protocol::EpochPublicHeader, MLSError> {
     let err = |msg: &str| MLSError::Cryptography(format!("mailboxKeys header: {msg}"));
-    if record_value.get("$type").and_then(Value::as_str) != Some("blue.catbird.partridge.mailboxKeys")
+    if record_value.get("$type").and_then(Value::as_str)
+        != Some("blue.catbird.partridge.mailboxKeys")
     {
         return Err(err("unexpected $type"));
     }
@@ -1225,9 +1229,7 @@ pub fn parse_recovery_chain_proof_wire(
     {
         return Err(refused("unexpected $type"));
     }
-    let has_inline = obj
-        .get("mailboxKeysProof")
-        .is_some_and(|v| !v.is_null());
+    let has_inline = obj.get("mailboxKeysProof").is_some_and(|v| !v.is_null());
     let expected_len = if has_inline { 5 } else { 4 };
     if obj.len() != expected_len {
         return Err(refused("unexpected field count"));

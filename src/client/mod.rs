@@ -26,11 +26,11 @@ mod live_plane;
 mod live_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod message_erase;
+pub mod qr_rendezvous;
 pub mod send_counter;
 pub mod spaces_gate;
 pub mod traits;
 pub mod witness;
-pub mod qr_rendezvous;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,12 @@ pub use config::wipe_pre_cutover_local_artifacts;
 pub use config::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClientConfig,
     PreCutoverWipeReport,
+};
+pub use qr_rendezvous::{
+    classify_and_validate_channel_url, compute_offer_digest, PartridgeAppHandoff,
+    QrRendezvousChannelKind, QrRendezvousHandoffFrame, QrRendezvousInitiator,
+    QrRendezvousKemAccept, QrRendezvousOffer, QrRendezvousQrPayload, QrRendezvousResponder,
+    RendezvousChannelCreated, RendezvousHandoffBundle, RendezvousPollResult,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use spaces_gate::probe_and_check_spaces_eligibility;
@@ -58,12 +64,6 @@ pub use witness::{
     build_witness_actor_url, cross_check_devices_against_witness, validate_witness_endpoint,
     WitnessActorHead, WitnessActorSnapshot, WitnessAnomaly, WitnessChatDevice,
     WitnessCrossCheckReport, WitnessMailboxHead,
-};
-pub use qr_rendezvous::{
-    classify_and_validate_channel_url, compute_offer_digest, PartridgeAppHandoff,
-    QrRendezvousChannelKind, QrRendezvousHandoffFrame, QrRendezvousInitiator,
-    QrRendezvousKemAccept, QrRendezvousOffer, QrRendezvousQrPayload, QrRendezvousResponder,
-    RendezvousChannelCreated, RendezvousHandoffBundle, RendezvousPollResult,
 };
 
 /// Invite-link admission mode (`open` vs `approvalRequired`).
@@ -1310,9 +1310,9 @@ pub(crate) mod native_client {
             did: &str,
             pds_devices: &std::collections::BTreeMap<String, Vec<u8>>,
         ) -> Result<super::witness::WitnessCrossCheckReport, MLSError> {
-            let endpoint = self.db.read_tx(|tx| {
-                tx.get_account_meta(super::witness::WITNESS_ENDPOINT_META_KEY)
-            })?;
+            let endpoint = self
+                .db
+                .read_tx(|tx| tx.get_account_meta(super::witness::WITNESS_ENDPOINT_META_KEY))?;
             let Some(endpoint) = endpoint.filter(|s| !s.trim().is_empty()) else {
                 return Ok(super::witness::WitnessCrossCheckReport::default());
             };
@@ -3125,11 +3125,7 @@ pub(crate) mod native_client {
             }
             let prf_output_32 = Zeroizing::new(prf_output_32);
             #[cfg(feature = "labyrinth")]
-            self.persist_native_passkey_recovery(
-                &credential_id,
-                &prf_output_32,
-                rp_id.as_deref(),
-            )?;
+            self.persist_native_passkey_recovery(&credential_id, &prf_output_32, rp_id.as_deref())?;
             #[cfg(not(feature = "labyrinth"))]
             return Err(MLSError::InvalidState(
                 "Labyrinth feature is disabled".into(),

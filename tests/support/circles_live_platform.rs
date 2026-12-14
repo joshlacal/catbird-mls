@@ -541,7 +541,10 @@ impl LiveTransport {
                 use base64::Engine as _;
                 let decode_b = |field: &str| -> Option<Vec<u8>> {
                     let s = body.get(field)?.get("$bytes")?.as_str()?;
-                    STANDARD_NO_PAD.decode(s).or_else(|_| STANDARD.decode(s)).ok()
+                    STANDARD_NO_PAD
+                        .decode(s)
+                        .or_else(|_| STANDARD.decode(s))
+                        .ok()
                 };
                 let (Some(vid_v), Some(share_v), Some(ver_v)) = (
                     decode_b("vdeviceId"),
@@ -566,7 +569,10 @@ impl LiveTransport {
                 use base64::Engine as _;
                 let decode_b = |field: &str| -> Option<Vec<u8>> {
                     let s = body.get(field)?.get("$bytes")?.as_str()?;
-                    STANDARD_NO_PAD.decode(s).or_else(|_| STANDARD.decode(s)).ok()
+                    STANDARD_NO_PAD
+                        .decode(s)
+                        .or_else(|_| STANDARD.decode(s))
+                        .ok()
                 };
                 let (Some(vid_v), Some(tok_v), Some(rpk_v)) = (
                     decode_b("vdeviceId"),
@@ -584,7 +590,9 @@ impl LiveTransport {
                 ) else {
                     return reply(400, json!({ "error": "InvalidRequest" }));
                 };
-                let Some((share, verifier)) = st.recovery_shares.get(&(self.did.clone(), vid)).copied() else {
+                let Some((share, verifier)) =
+                    st.recovery_shares.get(&(self.did.clone(), vid)).copied()
+                else {
                     return reply(404, json!({ "error": "RecoveryShareNotFound" }));
                 };
                 let expected = labyrinth::recovery_share::fetch_verifier(&self.did, &vid, &tok);
@@ -595,7 +603,12 @@ impl LiveTransport {
                     &self.did, &vid, &rpk, &share,
                 ) {
                     Ok(pair) => pair,
-                    Err(e) => return reply(500, json!({ "error": "InternalServerError", "message": e.to_string() })),
+                    Err(e) => {
+                        return reply(
+                            500,
+                            json!({ "error": "InternalServerError", "message": e.to_string() }),
+                        )
+                    }
                 };
                 ok(json!({
                     "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vid) },
@@ -610,7 +623,12 @@ impl LiveTransport {
                     .get("vdeviceId")
                     .and_then(|v| v.get("$bytes"))
                     .and_then(Value::as_str)
-                    .and_then(|s| STANDARD_NO_PAD.decode(s).or_else(|_| STANDARD.decode(s)).ok())
+                    .and_then(|s| {
+                        STANDARD_NO_PAD
+                            .decode(s)
+                            .or_else(|_| STANDARD.decode(s))
+                            .ok()
+                    })
                 else {
                     return reply(400, json!({ "error": "InvalidRequest" }));
                 };

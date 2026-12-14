@@ -13427,11 +13427,7 @@ fn own_leaf_recovery_fails_closed_when_device_inventory_is_unavailable_or_missin
     );
     let alice_second_proof = f
         .alice
-        .sign_sibling_leaf_approval(
-            &alice_second_id,
-            enrolled_signer(&alice_second).public(),
-            1,
-        )
+        .sign_sibling_leaf_approval(&alice_second_id, enrolled_signer(&alice_second).public(), 1)
         .expect("alice signs siblingLeafApproval for alice_second");
     alice_second
         .store_own_admission_proof(&alice_second_proof)
@@ -15725,11 +15721,7 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
         .expect("enroll Eve's second device");
     let eve_second_proof = f
         .eve
-        .sign_sibling_leaf_approval(
-            &eve_second_device,
-            enrolled_signer(&eve_second).public(),
-            1,
-        )
+        .sign_sibling_leaf_approval(&eve_second_device, enrolled_signer(&eve_second).public(), 1)
         .expect("Eve signs siblingLeafApproval for eve_second");
     eve_second
         .store_own_admission_proof(&eve_second_proof)

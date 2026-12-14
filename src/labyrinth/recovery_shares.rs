@@ -390,8 +390,7 @@ fn parse_share_mutation(raw: &[u8], expected_vid: &[u8; 16]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn prepare_hpke_ephemeral(
-) -> Result<(
+pub(crate) fn prepare_hpke_ephemeral() -> Result<(
     RecoveryTransitKeypair,
     [u8; RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN],
 )> {
@@ -415,7 +414,9 @@ pub(crate) fn open_hpke_sealed_share(
         ));
     }
     let enc = response.enc.decode::<RECOVERY_SHARE_ENC_LEN>()?;
-    let sealed = response.sealed_share.decode::<RECOVERY_SHARE_SEALED_LEN>()?;
+    let sealed = response
+        .sealed_share
+        .decode::<RECOVERY_SHARE_SEALED_LEN>()?;
     let clear = keypair
         .open(did, vdevice_id, &enc, &sealed)
         .map_err(|_| Error::Decrypt)?;

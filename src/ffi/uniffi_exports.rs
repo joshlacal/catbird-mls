@@ -1009,9 +1009,9 @@ impl QrRendezvousInitiatorHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
-        let init = guard
-            .as_ref()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous initiator already consumed".into()))?;
+        let init = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
         Ok(init.offer_bytes.clone())
     }
 
@@ -1020,9 +1020,9 @@ impl QrRendezvousInitiatorHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
-        let init = guard
-            .as_ref()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous initiator already consumed".into()))?;
+        let init = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
         init.qr_payload(&channel_url)?.to_qr_json()
     }
 
@@ -1031,9 +1031,9 @@ impl QrRendezvousInitiatorHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
-        let init = guard
-            .as_mut()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous initiator already consumed".into()))?;
+        let init = guard.as_mut().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
         init.accept_kem_reply(&kem_accept_bytes)
     }
 
@@ -1045,9 +1045,9 @@ impl QrRendezvousInitiatorHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
-        let init = guard
-            .take()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous initiator already consumed".into()))?;
+        let init = guard.take().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
         init.finish_handoff(&handoff_frame_bytes)
     }
 }
@@ -1063,10 +1063,8 @@ impl QrRendezvousResponderHandle {
     #[uniffi::constructor]
     pub fn accept_offer(qr_json: String, offer_bytes: Vec<u8>) -> Result<Self, MLSError> {
         let qr = crate::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json)?;
-        let resp = crate::client::qr_rendezvous::QrRendezvousResponder::accept_offer(
-            &qr,
-            &offer_bytes,
-        )?;
+        let resp =
+            crate::client::qr_rendezvous::QrRendezvousResponder::accept_offer(&qr, &offer_bytes)?;
         Ok(Self {
             inner: std::sync::Mutex::new(Some(resp)),
         })
@@ -1077,9 +1075,9 @@ impl QrRendezvousResponderHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
-        let resp = guard
-            .as_ref()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous responder already consumed".into()))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
         Ok(resp.kem_accept_bytes.clone())
     }
 
@@ -1088,9 +1086,9 @@ impl QrRendezvousResponderHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
-        let resp = guard
-            .as_ref()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous responder already consumed".into()))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
         Ok(resp.check_code().to_owned())
     }
 
@@ -1099,9 +1097,9 @@ impl QrRendezvousResponderHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
-        let resp = guard
-            .as_ref()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous responder already consumed".into()))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
         Ok(resp.offer.jkt_new.clone())
     }
 
@@ -1110,9 +1108,9 @@ impl QrRendezvousResponderHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
-        let resp = guard
-            .as_ref()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous responder already consumed".into()))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
         Ok(resp.offer.device_label.clone())
     }
 
@@ -1125,9 +1123,9 @@ impl QrRendezvousResponderHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
-        let resp = guard
-            .take()
-            .ok_or_else(|| MLSError::InvalidState("QR rendezvous responder already consumed".into()))?;
+        let resp = guard.take().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
         resp.seal_confirmed_handoff(&entered_check_code, &bundle)
     }
 }

@@ -329,10 +329,9 @@ pub(crate) fn apply_verified_roster_effects(
             "true",
             now_ms,
         )?;
-        if let (Some(dev_id), Some(key_id)) = (
-            body["actorDeviceId"].as_str(),
-            body["keyId"].as_str(),
-        ) {
+        if let (Some(dev_id), Some(key_id)) =
+            (body["actorDeviceId"].as_str(), body["keyId"].as_str())
+        {
             tx.put_account_meta(
                 &chat_wire::verified_admitted_device_key(cid, did),
                 &format!("{dev_id}|{key_id}"),
@@ -3742,36 +3741,38 @@ impl CatbirdMlsClient {
             })
         };
 
-        let fetch_one = |rkey: &str| -> Result<Option<labyrinth_protocol::EpochPublicHeader>, MLSError> {
-            let url = format!(
-                "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
-                pds_endpoint.trim_end_matches('/'),
-                chat_wire::urlencode_form_component(target_did),
-                chat_wire::urlencode_form_component(COLLECTION),
-                chat_wire::urlencode_form_component(rkey),
-            );
-            let resp = self.transport.get_public(&url, max_car_bytes)?;
-            if resp.status == 404 {
-                return Ok(None);
-            }
-            if resp.status >= 400 {
-                return Err(MLSError::Cryptography(format!(
-                    "S2b sync.getRecord({target_did}/{COLLECTION}/{rkey}) HTTP {}",
-                    resp.status
-                )));
-            }
-            let Some((header, commit_rev)) = chat_wire::decode_verified_car_mailbox_keys_header(
-                &resp.body,
-                target_did,
-                rkey,
-                &atproto_key,
-            )?
-            else {
-                return Ok(None);
+        let fetch_one =
+            |rkey: &str| -> Result<Option<labyrinth_protocol::EpochPublicHeader>, MLSError> {
+                let url = format!(
+                    "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
+                    pds_endpoint.trim_end_matches('/'),
+                    chat_wire::urlencode_form_component(target_did),
+                    chat_wire::urlencode_form_component(COLLECTION),
+                    chat_wire::urlencode_form_component(rkey),
+                );
+                let resp = self.transport.get_public(&url, max_car_bytes)?;
+                if resp.status == 404 {
+                    return Ok(None);
+                }
+                if resp.status >= 400 {
+                    return Err(MLSError::Cryptography(format!(
+                        "S2b sync.getRecord({target_did}/{COLLECTION}/{rkey}) HTTP {}",
+                        resp.status
+                    )));
+                }
+                let Some((header, commit_rev)) =
+                    chat_wire::decode_verified_car_mailbox_keys_header(
+                        &resp.body,
+                        target_did,
+                        rkey,
+                        &atproto_key,
+                    )?
+                else {
+                    return Ok(None);
+                };
+                observe_rev_floor(&commit_rev)?;
+                Ok(Some(header))
             };
-            observe_rev_floor(&commit_rev)?;
-            Ok(Some(header))
-        };
 
         let tip_rkey = format!("{tip_epoch:012}");
         let tip_header = if let Some(inline) = inline_tip_car {
@@ -3843,10 +3844,7 @@ impl CatbirdMlsClient {
         requester_key: &[u8],
         group_leaves_with_keys: &[(String, String, [u8; 32])],
     ) -> Result<Option<VerifiedAdmissionProofKind>, MLSError> {
-        let Some(proof) = authorization
-            .get("admissionProof")
-            .filter(|v| !v.is_null())
-        else {
+        let Some(proof) = authorization.get("admissionProof").filter(|v| !v.is_null()) else {
             return Ok(None);
         };
         let req_pk: [u8; 32] = requester_key.try_into().map_err(|_| {
@@ -3892,9 +3890,7 @@ impl CatbirdMlsClient {
                             } else {
                                 let pk_hex = hex::encode(leaf_pk);
                                 if tx
-                                    .get_account_meta(&format!(
-                                        "recognized_own_device:{leaf_dev}"
-                                    ))?
+                                    .get_account_meta(&format!("recognized_own_device:{leaf_dev}"))?
                                     .is_some_and(|stored| stored.eq_ignore_ascii_case(&pk_hex))
                                 {
                                     trusted.push(*leaf_pk);
@@ -3929,9 +3925,8 @@ impl CatbirdMlsClient {
                         &verified.latest.head,
                     );
                     let now_ms = self.hooks.now_ms();
-                    self.db.write_tx(|tx| {
-                        tx.put_account_meta(&anchor_key, &encoded, now_ms)
-                    })?;
+                    self.db
+                        .write_tx(|tx| tx.put_account_meta(&anchor_key, &encoded, now_ms))?;
                 }
                 Ok(Some(VerifiedAdmissionProofKind::RecoveryChainProof))
             }
@@ -4264,9 +4259,9 @@ impl CatbirdMlsClient {
                                 == "add"
                                 && !has_admission_proof_field
                                 && verified_proof_kind.is_none()
-                                && !leaves
-                                    .iter()
-                                    .any(|(leaf_did, leaf_dev)| leaf_did == did && leaf_dev == device)
+                                && !leaves.iter().any(|(leaf_did, leaf_dev)| {
+                                    leaf_did == did && leaf_dev == device
+                                })
                                 && {
                                     let req_key_id =
                                         crate::orchestrator::canonical_transport::derive_key_id(
@@ -5809,10 +5804,9 @@ impl CatbirdMlsClient {
                             "true",
                             now_ms,
                         )?;
-                        if let (Some(dev_id), Some(key_id)) = (
-                            body["actorDeviceId"].as_str(),
-                            body["keyId"].as_str(),
-                        ) {
+                        if let (Some(dev_id), Some(key_id)) =
+                            (body["actorDeviceId"].as_str(), body["keyId"].as_str())
+                        {
                             tx.put_account_meta(
                                 &chat_wire::verified_admitted_device_key(cid, did),
                                 &format!("{dev_id}|{key_id}"),

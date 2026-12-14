@@ -1215,16 +1215,20 @@ impl CatbirdMlsClient {
                 if report.anomalies_detected {
                     if target_did == self.normalized_did {
                         for dev in &report.missing_from_pds_devices {
-                            self.notify_change(PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
-                                device_id: dev.clone(),
-                                status: "witness_only".to_owned(),
-                            });
+                            self.notify_change(
+                                PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                                    device_id: dev.clone(),
+                                    status: "witness_only".to_owned(),
+                                },
+                            );
                         }
                         for dev in &report.divergent_device_keys {
-                            self.notify_change(PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
-                                device_id: dev.clone(),
-                                status: "witness_divergent".to_owned(),
-                            });
+                            self.notify_change(
+                                PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                                    device_id: dev.clone(),
+                                    status: "witness_divergent".to_owned(),
+                                },
+                            );
                         }
                     } else {
                         self.notify_change(PlatformChangeEvent::PeerIdentityKeyChanged {
@@ -2442,9 +2446,9 @@ impl CatbirdMlsClient {
         // getOwnDevices read by itself never silently accepts a new or changed key.
         // Also mint a canonical `#siblingLeafApproval` certificate (`P0 S2b`) so the approved
         // sibling can attach it as `admissionProof` when requesting leaf recovery `add`.
-        let target_pk_arr: [u8; 32] = target_signature_public_key.try_into().map_err(|_| {
-            MLSError::invalid_input("target_signature_public_key must be 32 bytes")
-        })?;
+        let target_pk_arr: [u8; 32] = target_signature_public_key
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("target_signature_public_key must be 32 bytes"))?;
         let sibling_proof = chat_wire::build_sibling_leaf_approval(
             &signer,
             &actor_dev_id,
@@ -2543,9 +2547,8 @@ impl CatbirdMlsClient {
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
-        let parsed: Value = serde_json::from_str(proof_json).map_err(|e| {
-            MLSError::invalid_input(format!("invalid admissionProof JSON: {e}"))
-        })?;
+        let parsed: Value = serde_json::from_str(proof_json)
+            .map_err(|e| MLSError::invalid_input(format!("invalid admissionProof JSON: {e}")))?;
         let ty = parsed.get("$type").and_then(Value::as_str);
         if !matches!(
             ty,

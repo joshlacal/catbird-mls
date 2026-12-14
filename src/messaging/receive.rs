@@ -222,9 +222,8 @@ pub fn padme_len(len: usize) -> usize {
 
 /// Wrap live MLS application plaintext in `u32_be(len) || data || zeros` padded to `padme_len(len)`.
 pub fn pad_live_plaintext(data: &[u8]) -> Result<Vec<u8>, MLSError> {
-    let len_u32 = u32::try_from(data.len()).map_err(|_| {
-        MLSError::invalid_input("live MLS plaintext exceeds u32 length prefix")
-    })?;
+    let len_u32 = u32::try_from(data.len())
+        .map_err(|_| MLSError::invalid_input("live MLS plaintext exceeds u32 length prefix"))?;
     let total = LIVE_PADME_PREFIX_LEN
         .checked_add(padme_len(data.len()))
         .ok_or_else(|| MLSError::invalid_input("live MLS PADMÉ length overflow"))?;
@@ -778,7 +777,8 @@ mod tests {
         .unwrap();
 
         let (env_short, aad_short) = sealed(MID, true);
-        let mut env_medium = PrivateMessagePlaintextEnvelope::from_padded_bytes(&env_short).unwrap();
+        let mut env_medium =
+            PrivateMessagePlaintextEnvelope::from_padded_bytes(&env_short).unwrap();
         env_medium.canonical_payload_bytes = br#"{"text":"hello world 123456"}"#.to_vec();
         let padded_medium = env_medium.to_padded_bytes().unwrap();
 

@@ -1,12 +1,12 @@
-//! P2 Hybrid Post-Quantum (`ML-KEM-768 + X25519`) QR Rendezvous & Unified E2EE Handoff
-//! (`docs/specs/atproto-device-delegation-rendezvous-draft.md` §3–§4).
+//! P2 Hybrid Post-Quantum (`ML-KEM-768 + X25519`) Stateless QR Rendezvous & Post-OAuth
+//! 1-Scan Partridge E2EE Handoff (`docs/specs/partridge-stateless-qr-rendezvous.md`).
 //!
-//! Supports both:
+//! Runs strictly after standard AT Protocol OAuth 2.1 (PAR + PKCE + DPoP) sign-in without any
+//! custom Authorization Server extension or OAuth token transfer. Supports both:
 //! - **Untrusted stateless rendezvous relay** (`POST /rendezvous`, `GET/PUT/DELETE /rendezvous/:id`,
-//!   1..=16,384 B opaque frames, 180 s TTL, monotonic ETag `"1"` → `"2"` → `"3"`), AND
-//! - **Universal baseline `OwnerMailbox` Space fallback** (any Spaces-capable PDS without AS
-//!   device delegation: carries the same encrypted `app_handoff` post-OAuth without
-//!   `delegated_auth_code`).
+//!   1..=16,384 B opaque frames, 180 s hard TTL, monotonic strong ETag `"1"` → `"2"` → `"3"`), AND
+//! - **Authenticated `OwnerMailbox` Space fallback** (any Spaces-capable PDS: carries the same
+//!   3-stage hybrid-PQ Partridge handoff frames without an external HTTP relay).
 //!
 //! Security properties:
 //! - Hybrid PQ KEM (`ML-KEM-768` FIPS 203 + `X25519` RFC 7748) prevents HNDL decryption (`I16`).
@@ -14,7 +14,7 @@
 //!   MitM relay from substituting `offer_bytes` (`mlkem768_ek`, `x25519_pk`, `jkt_new`).
 //! - 3-stage handshake (`seq = 1` offer → `seq = 2` `kem_accept` → `seq = 3` `handoff_bundle`)
 //!   ensures the 2-digit transcript check code is derived and verified by the user AFTER the
-//!   existing device scans the QR code and BEFORE any OAuth or Partridge secret is released.
+//!   existing device scans the QR code and BEFORE any Partridge secret is released.
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -258,9 +258,7 @@ impl DerivedRendezvousSession {
         bundle: &RendezvousHandoffBundle,
     ) -> Result<Vec<u8>, MLSError> {
         if bundle.v != RENDEZVOUS_PROTOCOL_VERSION {
-            return Err(MLSError::invalid_input(
-                "handoff bundle version must be 1",
-            ));
+            return Err(MLSError::invalid_input("handoff bundle version must be 1"));
         }
         let plaintext = Zeroizing::new(serde_json::to_vec(bundle).map_err(|e| {
             MLSError::Internal(format!("serialize rendezvous handoff bundle: {e}"))
@@ -281,9 +279,8 @@ impl DerivedRendezvousSession {
             stage: "handoff_bundle".to_owned(),
             ciphertext: URL_SAFE_NO_PAD.encode(&ciphertext),
         };
-        let encoded = serde_json::to_vec(&frame).map_err(|e| {
-            MLSError::Internal(format!("serialize handoff frame: {e}"))
-        })?;
+        let encoded = serde_json::to_vec(&frame)
+            .map_err(|e| MLSError::Internal(format!("serialize handoff frame: {e}")))?;
         if encoded.len() > MAX_RENDEZVOUS_FRAME_BYTES {
             return Err(MLSError::invalid_input(format!(
                 "handoff frame ({}B) exceeds {}B relay limit",
@@ -550,10 +547,7 @@ impl QrRendezvousResponder {
     /// Verify `offer_bytes` against QR commitment `qr.k` in constant time, perform hybrid
     /// `ML-KEM-768 + X25519` encapsulation, and produce the Stage-2 `kem_accept` frame + 2-digit
     /// check code.
-    pub fn accept_offer(
-        qr: &QrRendezvousQrPayload,
-        offer_bytes: &[u8],
-    ) -> Result<Self, MLSError> {
+    pub fn accept_offer(qr: &QrRendezvousQrPayload, offer_bytes: &[u8]) -> Result<Self, MLSError> {
         if offer_bytes.is_empty() || offer_bytes.len() > MAX_RENDEZVOUS_FRAME_BYTES {
             return Err(MLSError::Cryptography(
                 "rendezvous offer outside valid byte bounds".into(),
@@ -563,9 +557,7 @@ impl QrRendezvousResponder {
             .decode(&qr.k)
             .map_err(|_| MLSError::invalid_input("invalid QR offer digest base64url"))?;
         if expected_digest.len() != 32 {
-            return Err(MLSError::invalid_input(
-                "QR offer digest must be 32 bytes",
-            ));
+            return Err(MLSError::invalid_input("QR offer digest must be 32 bytes"));
         }
         let actual_digest = compute_offer_digest(offer_bytes);
         if !bool::from(actual_digest.as_slice().ct_eq(expected_digest.as_slice())) {
@@ -598,9 +590,7 @@ impl QrRendezvousResponder {
             .decode(&offer.x25519_pk)
             .map_err(|_| MLSError::Cryptography("invalid x25519_pk base64url".into()))?;
         if xpk_bytes.len() != X25519_KEY_LEN {
-            return Err(MLSError::Cryptography(
-                "x25519_pk must be 32 bytes".into(),
-            ));
+            return Err(MLSError::Cryptography("x25519_pk must be 32 bytes".into()));
         }
 
         let mut rng = rand::rngs::OsRng;
@@ -903,7 +893,8 @@ mod tests {
         )
         .unwrap();
 
-        let channel_url = "https://chat.catbird.blue/rendezvous/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let channel_url =
+            "https://chat.catbird.blue/rendezvous/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let qr = new_dev.qr_payload(channel_url).unwrap();
         let qr_json = qr.to_qr_json().unwrap();
         let scanned_qr = QrRendezvousQrPayload::from_qr_json(&qr_json).unwrap();
@@ -919,8 +910,8 @@ mod tests {
         assert!(QrRendezvousResponder::accept_offer(&scanned_qr, &tampered_offer).is_err());
 
         // Existing device accepts verified offer -> Stage 2 `kem_accept` + 2-digit check code.
-        let responder = QrRendezvousResponder::accept_offer(&scanned_qr, &new_dev.offer_bytes)
-            .unwrap();
+        let responder =
+            QrRendezvousResponder::accept_offer(&scanned_qr, &new_dev.offer_bytes).unwrap();
         let old_check_code = responder.check_code().to_owned();
         assert_eq!(old_check_code.len(), 2);
         assert!(old_check_code.bytes().all(|b| b.is_ascii_digit()));
@@ -972,8 +963,7 @@ mod tests {
     fn owner_mailbox_baseline_qr_uri_is_supported() {
         let jkt_new = URL_SAFE_NO_PAD.encode([0x11u8; 32]);
         let new_dev = QrRendezvousInitiator::start(&jkt_new, None, Some("iPhone")).unwrap();
-        let space_uri =
-            "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self#session-abc123";
+        let space_uri = "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self#session-abc123";
         let qr = new_dev.qr_payload(space_uri).unwrap();
         assert_eq!(
             qr.channel_kind().unwrap(),
@@ -986,7 +976,8 @@ mod tests {
     fn small_order_x25519_keys_fail_closed_on_both_responder_and_initiator() {
         let jkt_new = URL_SAFE_NO_PAD.encode([0x33u8; 32]);
         let mut new_dev = QrRendezvousInitiator::start(&jkt_new, None, None).unwrap();
-        let channel_url = "https://chat.catbird.blue/rendezvous/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let channel_url =
+            "https://chat.catbird.blue/rendezvous/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
         // 1. Forge an offer whose X25519 public key is the all-zero small-order point, with a
         // matching QR commitment `k`, and verify responder rejects it via all-zero DH check.
@@ -1009,7 +1000,8 @@ mod tests {
         // 2. Valid offer accepted by responder, then tamper responder's `x25519_epk` to all-zero;
         // initiator must reject it via all-zero DH check.
         let valid_qr = new_dev.qr_payload(channel_url).unwrap();
-        let responder = QrRendezvousResponder::accept_offer(&valid_qr, &new_dev.offer_bytes).unwrap();
+        let responder =
+            QrRendezvousResponder::accept_offer(&valid_qr, &new_dev.offer_bytes).unwrap();
         let mut accept_val: Value = serde_json::from_slice(&responder.kem_accept_bytes).unwrap();
         accept_val["x25519_epk"] = serde_json::json!(URL_SAFE_NO_PAD.encode([0u8; 32]));
         let forged_accept = serde_json::to_vec(&accept_val).unwrap();

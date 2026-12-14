@@ -33,8 +33,7 @@ use crate::orchestrator::canonical_transport::{
 
 /// NSID prefix of every `mls-ds` Partridge endpoint.
 pub const NSID_PREFIX: &str = "blue.catbird.partridge.";
-const RECOVERY_SHARE_CAPABILITY_NSID: &str =
-    "blue.catbird.partridge.getRecoveryShareCapabilities";
+const RECOVERY_SHARE_CAPABILITY_NSID: &str = "blue.catbird.partridge.getRecoveryShareCapabilities";
 
 /// Transport-level error from a Labyrinth XRPC call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1176,11 +1175,10 @@ impl MailboxDirectory for DsDirectoryStore {
                     .map(ms_from_datetime)
                     .transpose()?;
                 let status = match item.status.as_deref() {
-                    Some(raw_status) => ChatDeviceStatus::from_wire(
-                        raw_status,
-                        item.verification_tier.as_deref(),
-                    )
-                    .ok_or(labyrinth::Error::Malformed("getChatDeviceKeys status"))?,
+                    Some(raw_status) => {
+                        ChatDeviceStatus::from_wire(raw_status, item.verification_tier.as_deref())
+                            .ok_or(labyrinth::Error::Malformed("getChatDeviceKeys status"))?
+                    }
                     None => {
                         if removed_at.is_some() {
                             ChatDeviceStatus::Revoked

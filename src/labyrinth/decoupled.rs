@@ -1156,7 +1156,7 @@ struct ThreadShardEntry {
 /// Owner-authority sharded [`ThreadStore`] (`CB-45`):
 ///
 /// - Each writer stores outbound batches, MEKs, redactions, and attachment
-///   manifests in `at:space/{writer_did}/blue.catbird.labyrinth.conversation/{conversation_id}-{generation}`
+///   manifests in `at:space/{writer_did}/blue.catbird.partridge.conversation/{conversation_id}-{generation}`
 ///   on its own `#atproto_spaces` sidecar / PDS (`atproto-spacesd`).
 /// - Capability registration uploads ONLY `pk_space_read` (derived from `gen_secret`) —
 ///   ZERO member DID lists ever reach any Space ACL.
@@ -2386,7 +2386,7 @@ impl KeyPublisher for WitnessDirectoryClient {
 // PDS PublicRepoBackend HTTP client (`com.atproto.repo.*` for `mailboxKeys`)
 // ---------------------------------------------------------------------------
 
-/// Direct HTTP [`PublicRepoBackend`] for `blue.catbird.labyrinth.mailboxKeys`
+/// Direct HTTP [`PublicRepoBackend`] for `blue.catbird.partridge.mailboxKeys`
 /// against a PDS (`com.atproto.repo.{putRecord,createRecord,getRecord,listRecords,deleteRecord}`).
 pub struct PdsPublicRepoClient {
     endpoints_by_did: RwLock<BTreeMap<String, String>>,
@@ -3055,8 +3055,8 @@ pub async fn rotate_recovery_custodian(
 // Primitive 4: Offline `I13` receipt & multi-DS migration helpers (`CB-44`)
 // ---------------------------------------------------------------------------
 
-/// Encrypted snapshot persisted in `at:space/{self_did}/blue.catbird.labyrinth.mailbox/self`
-/// under collection `blue.catbird.labyrinth.threadMeta`.
+/// Encrypted snapshot persisted in `at:space/{self_did}/blue.catbird.partridge.mailbox/self`
+/// under collection `blue.catbird.partridge.threadMeta`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadMetadataSnapshot {
@@ -3110,7 +3110,7 @@ fn thread_meta_aad(did: &str, collection: &str, rkey: &str, epoch_seq: u64) -> V
 }
 
 /// Encrypt and persist `ThreadBindings` (plus optional shard metadata) into the account's
-/// personal mailbox Space (`at:space/{self_did}/blue.catbird.labyrinth.mailbox/self`) so a
+/// personal mailbox Space (`at:space/{self_did}/blue.catbird.partridge.mailbox/self`) so a
 /// wiped device can restore offline `I13` & `[CB-27]` verification keys before `load_thread`
 /// with zero calls to `mls-ds` (`CB-44`).
 pub async fn persist_thread_metadata_to_mailbox(
@@ -3272,7 +3272,7 @@ pub async fn restore_thread_bindings_from_mailbox(
         .map(|s| s.bindings))
 }
 
-/// Restore ALL encrypted `blue.catbird.labyrinth.threadMeta` entries from personal mailbox into `lab`.
+/// Restore ALL encrypted `blue.catbird.partridge.threadMeta` entries from personal mailbox into `lab`.
 pub async fn restore_all_thread_bindings_from_mailbox(
     lab: &mut Labyrinth,
     space: &dyn SpaceRpc,

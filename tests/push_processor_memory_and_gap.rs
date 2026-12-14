@@ -2847,14 +2847,9 @@ fn device_added_security_wake_returns_alert_preview_without_conversation_lookup(
             sender_did: Some("did:plc:alice".to_owned()),
             inline_ciphertext: None,
         };
-        let preview = process_push_notification(
-            tmp.path(),
-            account_hash,
-            keystore.clone(),
-            None,
-            &wake,
-        )
-        .expect("DeviceAdded push wake must succeed without conversation DB");
+        let preview =
+            process_push_notification(tmp.path(), account_hash, keystore.clone(), None, &wake)
+                .expect("DeviceAdded push wake must succeed without conversation DB");
         assert_eq!(
             preview.group_title.as_deref(),
             Some("New device on your account")

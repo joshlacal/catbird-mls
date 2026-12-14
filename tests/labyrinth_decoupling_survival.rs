@@ -83,7 +83,16 @@ static WORKSPACE_BINS: LazyLock<BinPaths> = LazyLock::new(|| {
         let status = Command::new("cargo")
             .args(["build", "--manifest-path"])
             .arg(root.join("labyrinth/Cargo.toml"))
-            .args(["--bin", "labyrinth-witness", "--bin", "labyrinth-recovery"])
+            .args([
+                "-p",
+                "labyrinth-witness",
+                "-p",
+                "labyrinth-recovery",
+                "--bin",
+                "labyrinth-witness",
+                "--bin",
+                "labyrinth-recovery",
+            ])
             .status()
             .expect("build labyrinth-witness and labyrinth-recovery");
         assert!(
@@ -187,6 +196,8 @@ impl SpacesdProc {
             .env("SPACESD_ENDPOINT", &base_url)
             .env("SPACESD_DB_PATH", &db_path)
             .env("SPACESD_ALLOW_HTTP_DID_WEB", "1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -246,6 +257,8 @@ impl WitnessProc {
             .env("LABYRINTH_WITNESS_DID", &service_did)
             .env("LABYRINTH_WITNESS_DB", &db_path)
             .env("LABYRINTH_WITNESS_SIGNING_KEY_HEX", &key_hex)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -315,6 +328,8 @@ impl RecoveryProc {
             .env("LABYRINTH_RECOVERY_TOMBSTONE_FILE", &cfg.tombstone_path)
             .env("LABYRINTH_RECOVERY_SHARE_KEK_ID", "kek-test-1")
             .env("LABYRINTH_RECOVERY_SHARE_KEK_FILE", &cfg.kek_path)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

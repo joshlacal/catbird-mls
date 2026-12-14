@@ -430,7 +430,11 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("&")
         );
-        assert!(scope_granted(std::slice::from_ref(&canonical), mailbox, did));
+        assert!(scope_granted(
+            std::slice::from_ref(&canonical),
+            mailbox,
+            did
+        ));
         let other_account = canonical.replace("scopeuser", "someoneelse");
         assert!(!scope_granted(&[other_account], mailbox, did));
         assert!(!scope_granted(
