@@ -788,7 +788,10 @@ impl DsDirectoryStore {
             return Ok(None);
         };
         pin.validate()?;
-        let Some(ref space_uri) = pin.space else {
+        if let Some(seq) = &pin.sequencer_did {
+            return Ok(Some(normalize_sequencer_did(seq)));
+        }
+        let Some(space_uri) = &pin.space else {
             return Ok(None);
         };
         let parsed = labyrinth::store::space::SpaceRef::parse(space_uri)?;
@@ -872,7 +875,7 @@ impl DsDirectoryStore {
                     .map(labyrinth::store::space::SpaceRef::parse)
                     .transpose()?
                     .map(|space| normalize_sequencer_did(&space.space_did));
-                for candidate in [state_did, space_did].into_iter().flatten() {
+                if let Some(candidate) = state_did.or(space_did) {
                     if sequencer_did
                         .as_ref()
                         .is_some_and(|expected| expected != &candidate)
@@ -1475,6 +1478,7 @@ mod tests {
                 ),
                 generation: 1,
                 group_id: None,
+                sequencer_did: None,
             },
         )]))
         .unwrap();

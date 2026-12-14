@@ -352,12 +352,25 @@ fn build_deps(
         state: ds_state,
     });
     let placements = Arc::new(MemoryVault::default());
-    super::recovery_shares::pin_proven_home_service(
+    let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+        account_did: did.to_owned(),
+        custodian_did: "did:web:fixture-recovery.example".to_owned(),
+        share_generation: 1,
+        prev_custodian_did: None,
+        epoch_number: 0,
+        signer_device_id: device_id.to_owned(),
+        signature: Vec::new(),
+    };
+    binding
+        .sign(&signer.signing)
+        .expect("sign custodian binding");
+    super::recovery_shares::verify_and_pin_custodian_binding(
         placements.as_ref(),
-        did,
-        "did:web:fixture-home.example",
+        &binding,
+        &signer.signing.verifying_key(),
+        None,
     )
-    .expect("fixture home service pin");
+    .expect("fixture custodian binding pin");
     SessionDeps {
         did: did.to_owned(),
         transport: Arc::new(
@@ -1191,6 +1204,7 @@ async fn fault_line_5_did_document_url_ssrf_and_fail_closed_on_403_503_with_plac
             )),
             generation: 0,
             group_id: None,
+            sequencer_did: None,
         },
     );
     pinned_placements

@@ -1938,6 +1938,79 @@ impl LabyrinthSession {
         self.transport_key
     }
 
+    /// Underlying [`Labyrinth`] state machine.
+    pub fn labyrinth(&self) -> &Labyrinth {
+        &self.lab
+    }
+
+    /// Mutable access to the underlying [`Labyrinth`] state machine.
+    pub fn labyrinth_mut(&mut self) -> &mut Labyrinth {
+        &mut self.lab
+    }
+
+    /// Persist an epoch-scoped `I13` sequencer receipt key binding for offline
+    /// verification (`CB-44`).
+    pub fn register_sequencer_receipt_key_binding(
+        &mut self,
+        thread_id: &str,
+        binding: labyrinth::protocol::bindings::SequencerReceiptKeyBinding,
+    ) -> Result<()> {
+        let out = self
+            .lab
+            .register_sequencer_receipt_key_binding(thread_id, binding);
+        self.finish(out)
+    }
+
+    /// Close prior open sequencer receipt key binding(s) at `split_epoch - 1`
+    /// and append `new_binding` starting at `split_epoch` (`CB-44`).
+    pub fn record_sequencer_migration(
+        &mut self,
+        thread_id: &str,
+        new_binding: labyrinth::protocol::bindings::SequencerReceiptKeyBinding,
+        split_epoch: u64,
+    ) -> Result<()> {
+        let out = self
+            .lab
+            .record_sequencer_migration(thread_id, new_binding, split_epoch);
+        self.finish(out)
+    }
+
+    /// Persist a conversation member device key binding for offline `[CB-27]`
+    /// sender attestation verification (`CB-44`).
+    pub fn register_member_device_binding(
+        &mut self,
+        thread_id: &str,
+        binding: labyrinth::protocol::bindings::MemberDeviceKeyBinding,
+    ) -> Result<()> {
+        let out = self.lab.register_member_device_binding(thread_id, binding);
+        self.finish(out)
+    }
+
+    /// Export archived receipt and member device bindings for `thread_id` (`CB-44`).
+    pub fn export_thread_bindings(&self, thread_id: &str) -> labyrinth::client::ThreadBindings {
+        self.lab.export_thread_bindings(thread_id)
+    }
+
+    /// Import archived receipt and member device bindings before `load_history` (`CB-44`).
+    pub fn import_thread_bindings(
+        &mut self,
+        bindings: labyrinth::client::ThreadBindings,
+    ) -> Result<()> {
+        let out = self.lab.import_thread_bindings(bindings);
+        self.finish(out)
+    }
+
+    /// Roll up verified history from `thread_id` into `ownerBatch` checkpoints
+    /// in the personal mailbox Space (`CB-45`).
+    pub async fn checkpoint_thread_to_owner_mailbox(&mut self, thread_id: &str) -> Result<usize> {
+        let out = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab.checkpoint_thread_to_owner_mailbox(thread_id).await
+        }
+        .await;
+        self.finish(out)
+    }
+
     /// Whether the vault still holds exactly the state this session last saved: false when
     /// another handle or process (the NSE twin) advanced it, so a cached session must reopen.
     pub fn is_current(&self) -> Result<bool> {

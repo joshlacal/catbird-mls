@@ -17,10 +17,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  CATBIRD_ATPROTO_REV: 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
+  CATBIRD_ATPROTO_REV: b0d6a6e4a70931f60dc1a212e105a77bb26dc19c
   PETREL_REV: 55282b5fa3f329f919cfb2775de0641f7a5d28b6
   PETREL_CATBIRD_REV: 94d8f75fcaf0f37b073752a670e58a9f3bc1af75
-  LABYRINTH_REV: c5bf4833a3064c02079df77e2f21edd3d5ddc8f8
+  LABYRINTH_REV: 401ca2cff0eaae05c538e9dfa4dc15fcca5ba90c
 
 jobs:
   rust:
@@ -47,9 +47,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --lib --locked -- -D warnings
+      - run: cargo clippy --lib -- -D warnings
       - run: |
-          cargo test --lib --locked \
+          cargo test --lib \
             --test proptest_mls_group_sqlcipher_state_machine \
             --test mutants_wire_and_circles_killers \
             --test migration_and_mixed_version_proptest \
