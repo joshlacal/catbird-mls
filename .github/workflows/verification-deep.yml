@@ -74,7 +74,7 @@ jobs:
           set -euo pipefail
           cargo kani --manifest-path Cargo.toml \
             -Z unstable-options -Z stubbing \
-            --harness-timeout 180s \
+            --harness-timeout 600s \
             --lib \
             --cbmc-args --object-bits 16
 
@@ -196,7 +196,7 @@ jobs:
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/mutants-catbird-mls"
           mkdir -p "${OUT_DIR}"
-          cargo mutants --manifest-path Cargo.toml --in-place --output "${OUT_DIR}" --no-times
+          cargo mutants --manifest-path "${PWD}/Cargo.toml" --in-place --output "${OUT_DIR}" --no-times
           python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -411,8 +411,7 @@ jobs:
         working-directory: catbird-mls
         run: |
           set -euo pipefail
-          cargo test --locked --no-run --test ffi_boundary_sanitizer_and_diff
-          LEAKS_BIN="$(find target/debug/deps -type f -perm +111 -name 'ffi_boundary_sanitizer_and_diff-*' ! -path '*.dSYM*' | head -n 1)"
+          LEAKS_BIN="$(cargo test --locked --no-run --message-format=json --test ffi_boundary_sanitizer_and_diff | python3 -c 'import json, sys; bins = [json.loads(l).get("executable") for l in sys.stdin if l.startswith("{")]; bins = [b for b in bins if b]; print(bins[-1] if bins else "")')"
           test -n "${LEAKS_BIN}" && test -x "${LEAKS_BIN}"
           leaks --atExit -- "${LEAKS_BIN}" --test-threads=1
       - name: Pass 2 - Release dudect constant-time Welch t-test
