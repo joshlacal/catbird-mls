@@ -1,0 +1,423 @@
+name: Verification Deep (Tier 2)
+
+on:
+  schedule:
+    - cron: '37 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verification-deep-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CATBIRD_ATPROTO_REV: 4b74ef3d7dbe40d3850d88dfe72a6bb43460c439
+  PETREL_REV: 55282b5fa3f329f919cfb2775de0641f7a5d28b6
+  PETREL_CATBIRD_REV: 94d8f75fcaf0f37b073752a670e58a9f3bc1af75
+  LABYRINTH_REV: c5bf4833a3064c02079df77e2f21edd3d5ddc8f8
+
+jobs:
+  kani:
+    name: Kani CBMC proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REV }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REV }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REV }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REV }}
+          path: labyrinth
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls
+          shared-key: kani
+      - name: Install Kani 0.68.0
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Run all Kani library proofs
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          cargo kani --manifest-path Cargo.toml \
+            -Z unstable-options -Z stubbing \
+            --harness-timeout 180s \
+            --lib \
+            --cbmc-args --object-bits 16
+
+  miri:
+    name: Miri strict provenance & aliasing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REV }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REV }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REV }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REV }}
+          path: labyrinth
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - name: Install nightly toolchain with Miri
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls
+          shared-key: miri
+      - name: Run Miri across pure-Rust catbird-mls slices
+        working-directory: catbird-mls
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-preemption-rate=0.05 -Zmiri-disable-isolation -Zmiri-many-seeds=0..16"
+          RUSTFLAGS: '--cfg aes_backend="soft" --cfg aes_force_soft --cfg sha2_backend="soft" --cfg keccak_backend="soft" --cfg polyval_force_soft'
+        run: |
+          set -euo pipefail
+          export MIRI_SYSROOT="${RUNNER_TEMP}/miri-sysroot"
+          cargo +nightly-2026-08-21 miri setup
+          cargo +nightly-2026-08-21 miri test --lib -- \
+            client::send_counter::tests \
+            circles::keys::tests::bucket_size_rounds_up_and_caps \
+            circles::keys::tests::circle_key_aad_golden \
+            circles::keys::tests::space_authority_comes_from_the_shared_space_uri_parser \
+            circles::records::tests::header_rejects_separator_chars \
+            circles::records::tests::consistency_rejects_rethreaded_reply \
+            circles::post::tests::seal_rejects_non_rfc3339_created_at \
+            circles::post::tests::post_uri_must_be_a_circle_post_in_the_author_repo \
+            ffi::circles_ffi::tests \
+            storage::openmls_kv::kv_codec_tests::codec2_round_trips_and_reads_legacy_json \
+            kani_proofs::tests::sqlcipher_96hex_matches_driver_derivation_and_rejects_mutations \
+            kani_proofs::tests::openmls_kv_codec_v2_and_welcome_admission_parity_properties
+
+  mutants:
+    name: cargo-mutants security gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REV }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REV }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REV }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REV }}
+          path: labyrinth
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls
+          shared-key: mutants
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+      - name: Run cargo-mutants and enforce 0 missed/timeout
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/mutants-catbird-mls"
+          mkdir -p "${OUT_DIR}"
+          cargo mutants --manifest-path Cargo.toml --in-place --output "${OUT_DIR}" --no-times
+          python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          counts = {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0}
+          for entry in data.get("outcomes", []):
+              sc = entry.get("scenario")
+              if not isinstance(sc, dict) or "Mutant" not in sc:
+                  continue
+              s = entry.get("summary", "")
+              if s == "CaughtMutant":
+                  counts["caught"] += 1
+              elif s == "MissedMutant":
+                  counts["missed"] += 1
+                  print(f"MISSED: {sc['Mutant'].get('name')}", file=sys.stderr)
+              elif s == "Timeout":
+                  counts["timeout"] += 1
+                  print(f"TIMEOUT: {sc['Mutant'].get('name')}", file=sys.stderr)
+              elif s == "Unviable":
+                  counts["unviable"] += 1
+          print(counts)
+          assert counts["caught"] > 0 and counts["missed"] == 0 and counts["timeout"] == 0
+          PY
+
+  fuzz:
+    name: cargo-fuzz (60s/target)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REV }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REV }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REV }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REV }}
+          path: labyrinth
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - name: Install nightly toolchain for fuzzing
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src
+          cargo install --locked cargo-fuzz
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls/fuzz
+          shared-key: fuzz
+      - name: Run 4 Arbitrary fuzz targets (60s each)
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ART_DIR="${RUNNER_TEMP}/fuzz-artifacts"
+          mkdir -p "${ART_DIR}"
+          for tgt in circle_wire_in owner_state_crdt_cbor join_add_wire_canonical mls_commit_welcome_0x0010; do
+            work_corpus="${RUNNER_TEMP}/fuzz-corpus/${tgt}"
+            mkdir -p "${work_corpus}"
+            cargo +nightly-2026-08-21 fuzz run \
+              --fuzz-dir fuzz \
+              "${tgt}" "${work_corpus}" "fuzz/corpus/${tgt}" \
+              -- -max_total_time=60 -artifact_prefix="${ART_DIR}/${tgt}-"
+            if compgen -G "${ART_DIR}/${tgt}-*" > /dev/null; then
+              echo "Crash artifact produced for ${tgt}" >&2
+              exit 1
+            fi
+          done
+      - name: Upload fuzz crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: catbird-mls-fuzz-artifacts
+          path: ${{ runner.temp }}/fuzz-artifacts/
+          if-no-files-found: ignore
+
+  proptest-deep:
+    name: High-case proptest (PROPTEST_CASES=2000)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REV }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REV }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REV }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REV }}
+          path: labyrinth
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls
+          shared-key: proptest
+      - name: Run stateful & migration proptests (PROPTEST_CASES=2000)
+        working-directory: catbird-mls
+        env:
+          PROPTEST_CASES: '2000'
+        run: |
+          cargo test --locked \
+            --test proptest_mls_group_sqlcipher_state_machine \
+            --test migration_and_mixed_version_proptest \
+            --test mutants_wire_and_circles_killers
+
+  sanitizers-and-dudect-macos:
+    name: ASan/UBSan + leaks + dudect (macOS)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: catbird-mls
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/catbird-atproto
+          ref: ${{ env.CATBIRD_ATPROTO_REV }}
+          path: catbird-atproto
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/Petrel
+          ref: ${{ env.PETREL_REV }}
+          path: Petrel
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/PetrelCatbird
+          ref: ${{ env.PETREL_CATBIRD_REV }}
+          path: PetrelCatbird
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: joshlacal/labyrinth
+          ref: ${{ env.LABYRINTH_REV }}
+          path: labyrinth
+          persist-credentials: false
+      - name: Install Homebrew LLVM and nightly toolchain
+        run: |
+          set -euo pipefail
+          brew install llvm
+          rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catbird-mls
+          shared-key: macos-san-dudect
+      - name: Pass 1 - ASan + C UBSan
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+          NIGHTLY_BIN="$(dirname "$(rustup which --toolchain nightly-2026-08-21 cargo)")"
+          export PATH="${LLVM_BIN}:${NIGHTLY_BIN}:${PATH}"
+          export RUSTC="${NIGHTLY_BIN}/rustc"
+          export CC="${LLVM_BIN}/clang"
+          export CXX="${LLVM_BIN}/clang++"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP}/target-asan"
+          export RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes"
+          export CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          export CXXFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          cargo test --locked --target aarch64-apple-darwin \
+            --test ffi_boundary_sanitizer_and_diff \
+            --test circles_ffi \
+            --test sqlcipher_96hex_and_openmls_kv \
+            --test two_process_data_version_and_background
+      - name: Pass 1b - macOS leaks --atExit --
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-run --test ffi_boundary_sanitizer_and_diff
+          LEAKS_BIN="$(find target/debug/deps -type f -perm +111 -name 'ffi_boundary_sanitizer_and_diff-*' ! -path '*.dSYM*' | head -n 1)"
+          test -n "${LEAKS_BIN}" && test -x "${LEAKS_BIN}"
+          leaks --atExit -- "${LEAKS_BIN}" --test-threads=1
+      - name: Pass 2 - Release dudect constant-time Welch t-test
+        working-directory: catbird-mls
+        env:
+          CATBIRD_RUN_DUDECT_CI: '1'
+        run: |
+          cargo test --release --locked --test secret_hygiene_and_dudect -- --nocapture --test-threads=1
