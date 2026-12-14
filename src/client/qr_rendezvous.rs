@@ -494,7 +494,12 @@ impl QrRendezvousInitiator {
             .map_err(|e| MLSError::Cryptography(format!("decode X25519 epk: {e:?}")))?;
         let ss_x_vec = Zeroizing::new(
             x_ct.decapsulate(&x_sk)
-                .map_err(|e| MLSError::Cryptography(format!("X25519 decaps: {e:?}")))?
+                .map_err(|e| match e {
+                    libcrux_kem::Error::EcDhError(_) => {
+                        MLSError::Cryptography("non-contributory X25519 shared secret".into())
+                    }
+                    other => MLSError::Cryptography(format!("X25519 decaps: {other:?}")),
+                })?
                 .encode(),
         );
         let ss_x = Zeroizing::new(
@@ -618,9 +623,12 @@ impl QrRendezvousResponder {
 
         let x_pk = PublicKey::decode(Algorithm::X25519, &xpk_bytes)
             .map_err(|e| MLSError::Cryptography(format!("invalid X25519 pk: {e:?}")))?;
-        let (ss_x_raw, epk_old_raw) = x_pk
-            .encapsulate_derand(&*x_seed)
-            .map_err(|e| MLSError::Cryptography(format!("X25519 encaps: {e:?}")))?;
+        let (ss_x_raw, epk_old_raw) = x_pk.encapsulate_derand(&*x_seed).map_err(|e| match e {
+            libcrux_kem::Error::EcDhError(_) => {
+                MLSError::Cryptography("non-contributory X25519 shared secret".into())
+            }
+            other => MLSError::Cryptography(format!("X25519 encaps: {other:?}")),
+        })?;
         let epk_old: [u8; 32] = epk_old_raw
             .encode()
             .try_into()
@@ -988,11 +996,14 @@ mod tests {
         let forged_qr = QrRendezvousQrPayload {
             v: RENDEZVOUS_PROTOCOL_VERSION,
             r: channel_url.to_owned(),
-            k: URL_SAFE_NO_PAD.encode(Sha256::digest(&forged_offer)),
+            k: URL_SAFE_NO_PAD.encode(compute_offer_digest(&forged_offer)),
         };
+        let responder_err = QrRendezvousResponder::accept_offer(&forged_qr, &forged_offer)
+            .err()
+            .expect("responder must reject small-order X25519 public key");
         assert!(
-            QrRendezvousResponder::accept_offer(&forged_qr, &forged_offer).is_err(),
-            "responder must reject small-order X25519 public key"
+            responder_err.to_string().contains("non-contributory X25519"),
+            "responder must fail specifically on non-contributory X25519 DH check, got: {responder_err}"
         );
 
         // 2. Valid offer accepted by responder, then tamper responder's `x25519_epk` to all-zero;
@@ -1002,9 +1013,13 @@ mod tests {
         let mut accept_val: Value = serde_json::from_slice(&responder.kem_accept_bytes).unwrap();
         accept_val["x25519_epk"] = serde_json::json!(URL_SAFE_NO_PAD.encode([0u8; 32]));
         let forged_accept = serde_json::to_vec(&accept_val).unwrap();
+        let initiator_err = new_dev
+            .accept_kem_reply(&forged_accept)
+            .err()
+            .expect("initiator must reject small-order X25519 ephemeral key");
         assert!(
-            new_dev.accept_kem_reply(&forged_accept).is_err(),
-            "initiator must reject small-order X25519 ephemeral key"
+            initiator_err.to_string().contains("non-contributory X25519"),
+            "initiator must fail specifically on non-contributory X25519 DH check, got: {initiator_err}"
         );
     }
 

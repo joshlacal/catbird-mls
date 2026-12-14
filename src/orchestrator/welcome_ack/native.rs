@@ -272,6 +272,7 @@ pub(crate) fn adopt(
                 config.maximum_forward_distance,
             ))
             .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
             .use_ratchet_tree_extension(true)
             .build();
 

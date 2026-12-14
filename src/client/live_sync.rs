@@ -3833,8 +3833,10 @@ impl CatbirdMlsClient {
     /// Cryptographically verify the `admissionProof` (`#siblingLeafApproval` or
     /// `#recoveryChainProof`) attached to a `requestLeafRecovery` (`recoveryKind = "add"`,
     /// `P0 S2b`). Returns `Ok(None)` when absent; returns `Err` when present but invalid.
+    #[allow(clippy::too_many_arguments)]
     fn verify_leaf_recovery_admission_proof(
         &self,
+        canonical_dev_id: &str,
         authorization: &Value,
         requester_did: &str,
         requester_device_id: &str,
@@ -3871,15 +3873,66 @@ impl CatbirdMlsClient {
                     epoch_number,
                     inline_car.as_deref(),
                 )?;
-                chat_wire::verify_recovery_chain_proof_wire(
+                let anchor_key = chat_wire::partridge_epoch_anchor_key(requester_did);
+                let (pinned_anchor, trusted_ancestor_keys) = self.db.read_tx(|tx| {
+                    let pinned = tx
+                        .get_account_meta(&anchor_key)?
+                        .and_then(|raw| chat_wire::decode_partridge_epoch_anchor(&raw));
+                    let mut trusted = Vec::new();
+                    if requester_did == self.normalized_did {
+                        for (leaf_did, leaf_dev, leaf_pk) in group_leaves_with_keys {
+                            if leaf_did != requester_did
+                                || leaf_dev == requester_device_id
+                                || *leaf_pk == req_pk
+                            {
+                                continue;
+                            }
+                            if leaf_dev == canonical_dev_id {
+                                trusted.push(*leaf_pk);
+                            } else {
+                                let pk_hex = hex::encode(leaf_pk);
+                                if tx
+                                    .get_account_meta(&format!(
+                                        "recognized_own_device:{leaf_dev}"
+                                    ))?
+                                    .is_some_and(|stored| stored.eq_ignore_ascii_case(&pk_hex))
+                                {
+                                    trusted.push(*leaf_pk);
+                                }
+                            }
+                        }
+                    } else {
+                        for (leaf_did, leaf_dev, leaf_pk) in group_leaves_with_keys {
+                            if leaf_did == requester_did
+                                && leaf_dev != requester_device_id
+                                && *leaf_pk != req_pk
+                            {
+                                trusted.push(*leaf_pk);
+                            }
+                        }
+                    }
+                    Ok((pinned, trusted))
+                })?;
+                let verified = chat_wire::verify_recovery_chain_proof_anchored(
                     proof,
                     requester_did,
                     requester_device_id,
                     &req_pk,
                     &chain,
                     floor_seq,
-                    None,
+                    pinned_anchor,
+                    &trusted_ancestor_keys,
                 )?;
+                if pinned_anchor.is_none_or(|(pin_seq, _)| verified.latest.seq > pin_seq) {
+                    let encoded = chat_wire::encode_partridge_epoch_anchor(
+                        verified.latest.seq,
+                        &verified.latest.head,
+                    );
+                    let now_ms = self.hooks.now_ms();
+                    self.db.write_tx(|tx| {
+                        tx.put_account_meta(&anchor_key, &encoded, now_ms)
+                    })?;
+                }
                 Ok(Some(VerifiedAdmissionProofKind::RecoveryChainProof))
             }
             other => Err(MLSError::Cryptography(format!(
@@ -4179,6 +4232,7 @@ impl CatbirdMlsClient {
                                 .is_some_and(|v| !v.is_null());
                             let verified_proof_kind = if authorization["recoveryKind"] == "add" {
                                 match self.verify_leaf_recovery_admission_proof(
+                                    canonical_dev_id,
                                     &authorization,
                                     did,
                                     device,

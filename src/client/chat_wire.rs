@@ -1260,6 +1260,26 @@ pub fn parse_recovery_chain_proof_wire(
     Ok((epoch_number, epoch_head, promotion_sig, mailbox_keys_proof))
 }
 
+/// `account_meta` key storing the locally pinned monotonic Partridge epoch head anchor
+/// `"{seq}:{hex_head}"` for `did` (`P0 S2b`).
+pub fn partridge_epoch_anchor_key(did: &str) -> String {
+    format!("partridge_epoch_anchor:{did}")
+}
+
+/// Encode a monotonic Partridge epoch head anchor `"{seq}:{hex_head}"` for `account_meta`.
+pub fn encode_partridge_epoch_anchor(seq: u64, head: &[u8; 32]) -> String {
+    format!("{seq}:{}", hex::encode(head))
+}
+
+/// Decode a monotonic Partridge epoch head anchor `"{seq}:{hex_head}"` from `account_meta`.
+pub fn decode_partridge_epoch_anchor(raw: &str) -> Option<(u64, [u8; 32])> {
+    let (seq_str, head_hex) = raw.split_once(':')?;
+    let seq = seq_str.parse::<u64>().ok()?;
+    let head_bytes = hex::decode(head_hex).ok()?;
+    let head: [u8; 32] = head_bytes.try_into().ok()?;
+    Some((seq, head))
+}
+
 /// Verify a `blue.catbird.chat.defs#recoveryChainProof` against a CARv1-verified contiguous
 /// Partridge `mailboxKeys` epoch chain (`P0 S2b`).
 pub fn verify_recovery_chain_proof_wire(
@@ -1286,6 +1306,72 @@ pub fn verify_recovery_chain_proof_wire(
         return Err(MLSError::Cryptography(
             "recoveryChainProof epochNumber/epochHead does not match verified chain tip".into(),
         ));
+    }
+    Ok(verified)
+}
+
+/// Verify a `blue.catbird.chat.defs#recoveryChainProof` with cryptographic trust-root anchoring
+/// (`P0 S2b`), closing the compromised-PDS unanchored-chain fabrication attack:
+///
+/// - When `pinned_anchor` is `Some((pin_seq, pin_head))`, enforces `verified.latest.seq >= pin_seq`
+///   and verifies that `epoch_chain` descends from `(pin_seq, pin_head)`.
+/// - When `pinned_anchor` is `None` (no local Partridge head pinned yet for `expected_requester_did`),
+///   requires at least one strict ancestor epoch `h` (`h.seq < verified.latest.seq`) in
+///   `epoch_chain` whose verified `h.attestation_pubkey` matches a trusted live MLS leaf in
+///   `trusted_ancestor_keys` (strictly excluding `expected_requester_key`).
+///   Unanchored chains attested solely by the requester or unknown devices fail closed.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_recovery_chain_proof_anchored(
+    proof: &Value,
+    expected_requester_did: &str,
+    expected_requester_device_id: &str,
+    expected_requester_key: &[u8; 32],
+    epoch_chain: &[labyrinth_protocol::EpochPublicHeader],
+    floor_seq: u64,
+    pinned_anchor: Option<(u64, [u8; 32])>,
+    trusted_ancestor_keys: &[[u8; 32]],
+) -> Result<labyrinth_protocol::VerifiedEpochChain, MLSError> {
+    let (effective_floor, anchor_head_ref) = match pinned_anchor.as_ref() {
+        Some((pin_seq, pin_head)) => (floor_seq.max(*pin_seq), Some(pin_head)),
+        None => (floor_seq, None),
+    };
+    let verified = verify_recovery_chain_proof_wire(
+        proof,
+        expected_requester_did,
+        expected_requester_device_id,
+        expected_requester_key,
+        epoch_chain,
+        effective_floor,
+        anchor_head_ref,
+    )?;
+    if let Some((pin_seq, pin_head)) = pinned_anchor {
+        let matched_pin = epoch_chain
+            .iter()
+            .any(|h| h.seq == pin_seq && bool::from(h.head.ct_eq(&pin_head)));
+        if !matched_pin {
+            return Err(MLSError::Cryptography(
+                "recoveryChainProof rejected: epoch chain does not descend from pinned epoch anchor"
+                    .into(),
+            ));
+        }
+    } else {
+        let has_trusted_ancestor = epoch_chain.iter().any(|h| {
+            if h.seq >= verified.latest.seq {
+                return false;
+            }
+            if bool::from(h.attestation_pubkey.ct_eq(expected_requester_key)) {
+                return false;
+            }
+            trusted_ancestor_keys
+                .iter()
+                .any(|tk| bool::from(tk.ct_eq(&h.attestation_pubkey)))
+        });
+        if !has_trusted_ancestor {
+            return Err(MLSError::Cryptography(
+                "recoveryChainProof rejected: unanchored epoch chain lacks any ancestor attested by a trusted MLS leaf"
+                    .into(),
+            ));
+        }
     }
     Ok(verified)
 }

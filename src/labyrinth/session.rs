@@ -2454,6 +2454,11 @@ impl LabyrinthSession {
         self.finish(out)
     }
 
+    /// Return `(seq, head)` of the currently pinned Partridge epoch for `did`, if any (`[CB-29]`).
+    pub fn peer_pin_anchor(&self, did: &str) -> Option<(u64, [u8; 32])> {
+        self.lab.peer_pin(did).map(|p| (p.seq, p.head))
+    }
+
     pub async fn list_threads(&mut self) -> Result<ThreadList> {
         let out = self.lab.list_threads_report().await;
         self.finish(out)
