@@ -123,11 +123,24 @@ impl SignerFault {
 pub struct LatchedTransportSigner {
     signer: Arc<dyn ChatKeySigner>,
     fault: SignerFault,
+    device_id: Option<String>,
 }
 
 impl LatchedTransportSigner {
     pub fn new(signer: Arc<dyn ChatKeySigner>, fault: SignerFault) -> Self {
-        Self { signer, fault }
+        Self {
+            signer,
+            fault,
+            device_id: None,
+        }
+    }
+
+    pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
+        let id = device_id.into();
+        if !id.is_empty() {
+            self.device_id = Some(id);
+        }
+        self
     }
 }
 
@@ -145,5 +158,9 @@ impl TransportSigner for LatchedTransportSigner {
                 [0u8; 64]
             }
         }
+    }
+
+    fn transport_device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
     }
 }

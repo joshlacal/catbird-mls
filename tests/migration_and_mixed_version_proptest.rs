@@ -182,7 +182,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 format!("at://{}/app.bsky.feed.post/{}", spec.did, spec.rkey)
             } else {
                 format!(
-                    "at://{}/space/blue.catbird.labyrinth.thread/{}",
+                    "at://{}/space/blue.catbird.partridge.thread/{}",
                     spec.did, spec.rkey
                 )
             };
@@ -276,7 +276,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 &json!({
                     "archive": {
                         "conversation_id": cid,
-                        "space_uri": format!("at://{}/space/blue.catbird.labyrinth.thread/{}", spec.did, spec.rkey),
+                        "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                         "ciphertext_b64": STANDARD.encode(b"opaque-encrypted-bytes"),
                     }
                 })
@@ -291,7 +291,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 group_id_hex: gid_hex.clone(),
                 seq: 1,
                 payload_bytes: serde_json::to_vec(&json!({
-                    "space_uri": format!("at://{}/space/blue.catbird.labyrinth.thread/{}", spec.did, spec.rkey),
+                    "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                     "sealed": "do-not-touch"
                 }))
                 .unwrap(),
@@ -302,7 +302,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
             tx.put_labyrinth_state(
                 &format!("native.placements:{cid}"),
                 &serde_json::to_vec(&json!({
-                    "space_uri": format!("at://{}/space/blue.catbird.labyrinth.thread/{}", spec.did, spec.rkey),
+                    "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                     "generation": 0
                 }))
                 .unwrap(),
@@ -311,7 +311,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
             tx.put_account_meta(
                 &format!("c33_pending_opening:{cid}"),
                 &json!({
-                    "space_uri": format!("at://{}/space/blue.catbird.labyrinth.thread/{}", spec.did, spec.rkey),
+                    "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                     "seq": 1
                 })
                 .to_string(),
@@ -463,7 +463,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 } else {
                     assert_eq!(
                         c.space_uri.as_deref(),
-                        Some(format!("at:space/{}/blue.catbird.labyrinth.thread/{}", spec.did, spec.rkey).as_str())
+                        Some(format!("at:space/{}/blue.catbird.partridge.thread/{}", spec.did, spec.rkey).as_str())
                     );
                 }
                 // Verify alias message was migrated to canonical conversation_id and non-empty group_id.
@@ -481,7 +481,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                     .expect("pending_op");
                 let po_val: Value = serde_json::from_str(&po_json).unwrap();
                 let expected_space = format!(
-                    "at:space/{}/blue.catbird.labyrinth.thread/{}",
+                    "at:space/{}/blue.catbird.partridge.thread/{}",
                     spec.did, spec.rkey
                 );
                 assert_eq!(po_val["archive"]["space_uri"].as_str(), Some(expected_space.as_str()));

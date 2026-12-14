@@ -66,7 +66,7 @@ impl CircleKeyRecord {
             return Err(malformed(format!("unexpected record type {}", self.type_)));
         }
         let MekSenderDef::Labyrinth(sender) = &self.sender else {
-            return Err(malformed("key record sender is not a labyrinthSender"));
+            return Err(malformed("key record sender is not a partridgeSender"));
         };
         let head: [u8; 32] = sender
             .sender_epoch_head
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(v["$type"], "blue.catbird.circle.key");
         assert_eq!(
             v["sender"]["$type"],
-            "blue.catbird.labyrinth.mek#labyrinthSender"
+            "blue.catbird.partridge.mek#partridgeSender"
         );
         assert_eq!(keys_of(&v["sender"]), keys_of(&fixture["sender"]));
         assert_eq!(
@@ -330,7 +330,7 @@ mod tests {
 
         let mut v = serde_json::to_value(CircleKeyRecord::from_body(&body())).unwrap();
         v["sender"] = json!({
-            "$type": "blue.catbird.labyrinth.mek#transportSender",
+            "$type": "blue.catbird.partridge.mek#transportSender",
             "transportPubkey": {"$bytes": "AAAA"},
             "ephemeralAuthPubkey": {"$bytes": "AAAA"},
             "sig": {"$bytes": "AAAA"},

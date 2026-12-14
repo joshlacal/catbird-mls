@@ -2551,16 +2551,21 @@ where
         let archive_commitment =
             labyrinth_protocol::receipt::compute_archive_commitment(&frame_nonce, plaintext);
         let identity = format!("{user_did}#{actor_device_id}").into_bytes();
+        let sender_pk_vec = self.mls_context().identity_public_key(identity.clone())?;
+        let sender_pk: [u8; 32] = sender_pk_vec.as_slice().try_into().map_err(|_| {
+            OrchestratorError::InvalidInput("identity public key is not 32 bytes".into())
+        })?;
         let original_sender_attestation =
             crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope {
                 sender_did: user_did.clone(),
                 sender_device_id: actor_device_id.clone(),
-                sender_transport_public_key: self
-                    .mls_context()
-                    .identity_public_key(identity.clone())?,
+                sender_transport_public_key: sender_pk_vec,
                 signature: self.mls_context().sign_with_identity_key(
                     identity,
-                    labyrinth_protocol::transcripts::original_sender_archive_transcript(
+                    labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                        &user_did,
+                        &actor_device_id,
+                        &sender_pk,
                         &canonical_convo_id,
                         &canonical_msg_id,
                         &archive_commitment,
@@ -2577,13 +2582,12 @@ where
         body["aad"]["originalSenderAttestation"] = original_sender_attestation.to_aad_json();
         let aad_bytes = super::canonical_transport::canonical_application_aad_bytes(&body["aad"])
             .map_err(|error| OrchestratorError::Serialization(error.to_string()))?;
-        let envelope = serde_json::to_vec(
-            &crate::messaging::receive::PrivateMessagePlaintextEnvelope {
-                frame_nonce,
-                canonical_payload_bytes: plaintext.to_vec(),
-                original_sender_attestation: Some(original_sender_attestation),
-            },
-        )
+        let envelope = crate::messaging::receive::PrivateMessagePlaintextEnvelope {
+            frame_nonce,
+            canonical_payload_bytes: plaintext.to_vec(),
+            original_sender_attestation: Some(original_sender_attestation),
+        }
+        .to_padded_bytes()
         .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
         let payload_json = String::from_utf8(plaintext.to_vec()).map_err(|e| {
             OrchestratorError::InvalidInput(format!("message payload is not UTF-8: {e}"))

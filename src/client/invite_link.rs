@@ -576,9 +576,10 @@ pub fn encrypt_invite_preview(
     let aad = invite_preview_aad(invite_link_id, sequencer_did)?;
     let cipher = Aes256Gcm::new_from_slice(invite_preview_key)
         .map_err(|_| MLSError::Cryptography("invalid AES-256-GCM invitePreviewKey".into()))?;
+    let nonce = Nonce::from(*preview_nonce);
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(preview_nonce),
+            &nonce,
             Payload {
                 msg: &msg,
                 aad: &aad,
@@ -621,9 +622,13 @@ pub fn decrypt_invite_preview(
     let aad = invite_preview_aad(invite_link_id, sequencer_did)?;
     let cipher = Aes256Gcm::new_from_slice(invite_preview_key)
         .map_err(|_| MLSError::Cryptography("invalid AES-256-GCM invitePreviewKey".into()))?;
+    let nonce_arr: [u8; INVITE_PREVIEW_NONCE_LEN] = preview_nonce
+        .try_into()
+        .map_err(|_| MLSError::invalid_input("invite preview nonce must be 12 bytes"))?;
+    let nonce = Nonce::from(nonce_arr);
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(preview_nonce),
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad: &aad,
@@ -1678,7 +1683,7 @@ impl PendingInviteLinkCreate {
     }
 }
 
-/// Record stored in admin `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`,
+/// Record stored in admin `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`,
 /// `rkey = inviteLinkId`) and cached in local SQLCipher (`Spec §5.3`).
 #[derive(Clone, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

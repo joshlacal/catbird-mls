@@ -5267,6 +5267,9 @@ where
             leaves,
             None,
             false,
+            // P0 S2b: legacy orchestrator lacks live-tree leaf key + CARv1 mailboxKeys
+            // admissionProof verification; fail closed on `add` (replace still allowed).
+            false,
             own_did,
             own_device,
         ) {

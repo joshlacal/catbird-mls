@@ -102,6 +102,7 @@ impl PlatformKeyStore for UnitMemKeyStore {
 struct SyncMockState {
     authority_keys: BTreeMap<String, P256SigningKey>,
     pds_devices: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+    pds_sync_records: BTreeMap<(String, String, String), Vec<u8>>,
     fail_next_did_resolve_for: Option<String>,
     entries_by_after: BTreeMap<i64, Vec<Value>>,
     conversation_state: Option<Value>,
@@ -109,6 +110,117 @@ struct SyncMockState {
     submitted_transitions: Vec<Value>,
     acked_welcomes: Vec<Value>,
     before_conversation_state_response: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct MlsSignerTransport<'a> {
+    signer: &'a SignatureKeyPair,
+    device_id: &'a str,
+}
+
+impl<'a> labyrinth::sign::TransportSigner for MlsSignerTransport<'a> {
+    fn transport_public_key(&self) -> [u8; 32] {
+        self.signer.public().try_into().expect("32-byte Ed25519 pk")
+    }
+
+    fn sign_transport(&self, msg: &[u8]) -> [u8; 64] {
+        self.signer
+            .sign(msg)
+            .expect("ed25519 sign")
+            .try_into()
+            .expect("64-byte Ed25519 sig")
+    }
+
+    fn transport_device_id(&self) -> Option<&str> {
+        Some(self.device_id)
+    }
+}
+
+/// Seed a contiguous 2-epoch `blue.catbird.partridge.mailboxKeys` chain (`000000000000` ->
+/// `000000000001`) into `SyncMockState::pds_sync_records` with CARv1 proofs signed under
+/// `did#atproto`, returning a valid `#recoveryChainProof` bound to `(did, device_id, signer)`.
+fn seed_recovery_chain_proof(
+    state: &Arc<Mutex<SyncMockState>>,
+    did: &str,
+    device_id: &str,
+    signer: &SignatureKeyPair,
+) -> Value {
+    const COLLECTION: &str = "blue.catbird.partridge.mailboxKeys";
+    let t = MlsSignerTransport { signer, device_id };
+    let ep0_keys = labyrinth::mailbox::MailboxKeys::derive(&[0xB0; 32], 0);
+    let ep1_keys = labyrinth::mailbox::MailboxKeys::derive(&[0xB1; 32], 1);
+    let ep0 = labyrinth::mailbox::EpochPublic::sign(
+        did,
+        0,
+        &ep0_keys,
+        [0x10; 32],
+        None,
+        None,
+        &t,
+    )
+    .unwrap();
+    let ep1 = labyrinth::mailbox::EpochPublic::sign(
+        did,
+        1,
+        &ep1_keys,
+        [0x11; 32],
+        Some(ep0.head),
+        Some(&ep0_keys.sig_secret),
+        &t,
+    )
+    .unwrap();
+    let rec0 = serde_json::to_value(labyrinth::records::MailboxKeysRecord::from_public(
+        &ep0,
+        None,
+        "2026-11-13T00:00:00.000Z".into(),
+    ))
+    .unwrap();
+    let rec1 = serde_json::to_value(labyrinth::records::MailboxKeysRecord::from_public(
+        &ep1,
+        None,
+        "2026-11-13T00:01:00.000Z".into(),
+    ))
+    .unwrap();
+    let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+        &plc_atproto_secret(did),
+        format!("{did}#atproto"),
+    );
+    let (_, cbor0) = crate::repo_proof::encode_atproto_json_record_dagcbor(&rec0).unwrap();
+    let (_, cbor1) = crate::repo_proof::encode_atproto_json_record_dagcbor(&rec1).unwrap();
+    let (_, car0) = crate::repo_proof::build_repo_proof_car_v1(
+        did,
+        "3lb2zzzzzzzzz",
+        &[(format!("{COLLECTION}/000000000000"), cbor0)],
+        &signing_key,
+    )
+    .unwrap();
+    let (_, car1) = crate::repo_proof::build_repo_proof_car_v1(
+        did,
+        "3lb2zzzzzzzzz",
+        &[(format!("{COLLECTION}/000000000001"), cbor1)],
+        &signing_key,
+    )
+    .unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.pds_sync_records.insert(
+            (did.to_string(), COLLECTION.to_string(), "000000000000".to_string()),
+            car0,
+        );
+        st.pds_sync_records.insert(
+            (did.to_string(), COLLECTION.to_string(), "000000000001".to_string()),
+            car1.clone(),
+        );
+    }
+    let pk32: [u8; 32] = signer.public().try_into().expect("32-byte Ed25519 pk");
+    let promotion_sig = labyrinth_protocol::epoch_chain::sign_promotion_sig(
+        &ep1_keys.sig_secret.to_bytes(),
+        did,
+        device_id,
+        &pk32,
+        &ep1.head,
+    )
+    .unwrap();
+    chat_wire::build_recovery_chain_proof(1, &ep1.head, &promotion_sig, Some(&car1))
 }
 
 struct SyncMockTransport {
@@ -262,6 +374,7 @@ impl PlatformTransport for SyncMockTransport {
                         "device": {
                             "deviceId": device_id,
                             "status": "active",
+                            "verificationTier": "verified",
                             "authGeneration": 1,
                             "signaturePublicKey": {
                                 "$bytes": STANDARD.encode(public_key)
@@ -271,6 +384,22 @@ impl PlatformTransport for SyncMockTransport {
                 })
                 .collect();
             return json_http(200, &json!({ "items": items }));
+        }
+        if request.url.contains("/xrpc/com.atproto.sync.getRecord") {
+            let did = q.get("did").cloned().unwrap_or_default();
+            let collection = q.get("collection").cloned().unwrap_or_default();
+            let rkey = q.get("rkey").cloned().unwrap_or_default();
+            if let Some(car) = st.pds_sync_records.get(&(did, collection, rkey)).cloned() {
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![PlatformHttpHeader {
+                        name: "content-type".to_string(),
+                        value: "application/vnd.ipld.car".to_string(),
+                    }],
+                    body: car,
+                });
+            }
+            return json_http(404, &json!({ "error": "RecordNotFound" }));
         }
         if request.url.contains("/xrpc/com.atproto.repo.listRecords") {
             if request
@@ -1092,7 +1221,11 @@ fn finish_received_archive_evidence_validates_outer_sender_own_device_and_counte
         let payload_json = serde_json::to_string(&MLSMessagePayload::text("hello unit")).unwrap();
         let nonce = [0x24u8; 32];
         let commitment = compute_archive_commitment(&nonce, payload_json.as_bytes());
-        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+        let sender_pk: [u8; 32] = sender_signer.public().try_into().unwrap();
+        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            sender_did,
+            sender_dev,
+            &sender_pk,
             CONVO_ID,
             msg_id,
             &commitment,
@@ -1362,7 +1495,11 @@ fn record_undecryptable_entry_tracks_sibling_counter_without_touching_own_device
         |msg_id: &str, seq: i64, dev_id: &str, signer: &SignatureKeyPair, counter: u64| {
             let msg_uuid = uuid::Uuid::parse_str(msg_id).unwrap();
             let commitment = [0x5Au8; 32];
-            let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+            let sender_pk: [u8; 32] = signer.public().try_into().unwrap();
+            let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                ALICE_DID,
+                dev_id,
+                &sender_pk,
                 CONVO_ID,
                 msg_id,
                 &commitment,
@@ -1516,8 +1653,9 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
                               dev: &str,
                               kind: &str,
                               signer: &SignatureKeyPair,
-                              kp_val: &Value| {
-        let body = chat_wire::leaf_recovery_request_body(
+                              kp_val: &Value,
+                              admission_proof: Option<&Value>| {
+        let body = chat_wire::leaf_recovery_request_body_with_admission_proof(
             req_id,
             did,
             dev,
@@ -1526,6 +1664,7 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
             &prior_coords,
             kind,
             "2026-11-13T00:00:00.000Z",
+            admission_proof,
         )
         .unwrap();
         let prepared = sign_clean_chat_mutation(
@@ -1575,6 +1714,7 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
         "replace",
         &carol_signer,
         &carol_kp_val,
+        None,
     )];
     assert_eq!(
         alice
@@ -1591,6 +1731,7 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
         "add",
         &alice_signer,
         &alice_kp_val,
+        None,
     )];
     assert_eq!(
         alice
@@ -1621,15 +1762,36 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
         "add",
         &carol_signer,
         &carol_kp_val,
+        None,
     )];
     assert!(matches!(
         alice.fulfill_leaf_recovery(CONVO_ID, DEV_A1, &alice_signer, 1),
         Err(MLSError::AdmissionProofUnavailable { .. })
     ));
 
-    // 4. Fulfill Bob's valid `"add"` recovery, then re-sign the fulfillment receipt under
-    // `PINNED_SEQUENCER_DID` while `getConversationState` advertises `UNTRUSTED_SEQUENCER_DID`.
-    // Bob's retired row with `sequencer_did = PINNED_SEQUENCER_DID` must keep its pinned authority!
+    // 3b. P0 S2b: Bob's `"add"` without `admissionProof` must NOT be fulfilled (`Ok(0)`).
+    state.lock().unwrap().pending_leaf_recoveries = vec![make_recovery_view(
+        "55555555-5555-4555-8555-55555555555a",
+        BOB_DID,
+        DEV_B1,
+        "add",
+        &bob_signer,
+        &bob_kp_val,
+        None,
+    )];
+    assert_eq!(
+        alice
+            .fulfill_leaf_recovery(CONVO_ID, DEV_A1, &alice_signer, 1)
+            .unwrap(),
+        0,
+        "P0 S2b: add without admissionProof must not be fulfilled"
+    );
+
+    // 4. Fulfill Bob's valid `"add"` recovery (with CARv1-verified `#recoveryChainProof`), then
+    // re-sign the fulfillment receipt under `PINNED_SEQUENCER_DID` while `getConversationState`
+    // advertises `UNTRUSTED_SEQUENCER_DID`. Bob's retired row with `sequencer_did =
+    // PINNED_SEQUENCER_DID` must keep its pinned authority!
+    let bob_recovery_proof = seed_recovery_chain_proof(&state, BOB_DID, DEV_B1, &bob_signer);
     state.lock().unwrap().pending_leaf_recoveries = vec![make_recovery_view(
         "55555555-5555-4555-8555-555555555554",
         BOB_DID,
@@ -1637,6 +1799,7 @@ fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
         "add",
         &bob_signer,
         &bob_kp_val,
+        Some(&bob_recovery_proof),
     )];
     // The call began while backup was ON. Complete an authenticated OFF control while recovery
     // discovery I/O is outstanding; GroupInfo must read policy after that I/O, not from preflight.
@@ -2286,7 +2449,11 @@ fn apply_conversation_entries_reset_pruned_redelivery_fork_and_counter_boundarie
                                  ct_bytes: &[u8]| {
         let msg_uuid = uuid::Uuid::parse_str(msg_id).unwrap();
         let commitment = [0x33u8; 32];
-        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+        let sender_pk: [u8; 32] = att_signer.public().try_into().unwrap();
+        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            actor_did,
+            att_dev,
+            &sender_pk,
             CONVO_ID,
             msg_id,
             &commitment,
@@ -3101,8 +3268,9 @@ fn kicked_device_rejoins_same_conversation_via_welcome_and_decrypts_new_messages
         })
         .unwrap();
 
+    let bob_rejoin_proof = seed_recovery_chain_proof(&state, BOB_DID, DEV_B1, &bob_signer);
     let req_id = "99999999-9999-4999-8999-999999999904";
-    let req_body = chat_wire::leaf_recovery_request_body(
+    let req_body = chat_wire::leaf_recovery_request_body_with_admission_proof(
         req_id,
         BOB_DID,
         DEV_B1,
@@ -3111,6 +3279,7 @@ fn kicked_device_rejoins_same_conversation_via_welcome_and_decrypts_new_messages
         &epoch2_coords,
         "add",
         "2026-11-13T00:02:00.000Z",
+        Some(&bob_rejoin_proof),
     )
     .unwrap();
     let req_prep = sign_clean_chat_mutation(
@@ -3251,8 +3420,12 @@ fn kicked_device_rejoins_same_conversation_via_welcome_and_decrypts_new_messages
             let frame_nonce = [0x55u8; 32];
             let archive_commitment =
                 compute_archive_commitment(&frame_nonce, frame_json.as_bytes());
+            let sender_pk: [u8; 32] = alice_signer.public().try_into().unwrap();
             let attestation_transcript =
-                labyrinth_protocol::transcripts::original_sender_archive_transcript(
+                labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                    ALICE_DID,
+                    DEV_A1,
+                    &sender_pk,
                     CONVO_ID,
                     msg_id,
                     &archive_commitment,
@@ -3263,14 +3436,14 @@ fn kicked_device_rejoins_same_conversation_via_welcome_and_decrypts_new_messages
                 sender_transport_public_key: alice_signer.public().to_vec(),
                 signature: alice_signer.sign(&attestation_transcript).unwrap(),
             };
-            let inner_plaintext = serde_json::to_vec(
-                &crate::messaging::receive::PrivateMessagePlaintextEnvelope {
+            let inner_plaintext =
+                crate::messaging::receive::PrivateMessagePlaintextEnvelope {
                     frame_nonce,
                     canonical_payload_bytes: frame_json.as_bytes().to_vec(),
                     original_sender_attestation: Some(original_sender_attestation.clone()),
-                },
-            )
-            .unwrap();
+                }
+                .to_padded_bytes()
+                .unwrap();
             let aad_prior = chat_wire::build_aad_prior_coordinate(
                 &convo_uuid,
                 &group_id,

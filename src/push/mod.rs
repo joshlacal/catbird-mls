@@ -25,7 +25,7 @@ pub fn should_inline_push_ciphertext(ciphertext: &[u8]) -> bool {
 pub use processor::{
     process_push_notification, process_push_notification_with_hooks, AuthorizedPeerDeviceKey,
     FetchedMetadataSnapshot, FetchedPushEntry, NotificationPreview, PushFetchBundle,
-    PushFetchTransport, PushKeystore, PushWakePayload,
+    PushFetchTransport, PushKeystore, PushWakeKind, PushWakePayload,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use processor::{

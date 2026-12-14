@@ -26,7 +26,11 @@ fn stage_nse_message(
     let payload_json = serde_json::to_string(&MLSMessagePayload::text("hello unit")).unwrap();
     let nonce = [0x24u8; 32];
     let commitment = compute_archive_commitment(&nonce, payload_json.as_bytes());
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let sender_pk: [u8; 32] = sender_signer.public().try_into().unwrap();
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        sender_did,
+        sender_dev,
+        &sender_pk,
         CONVO_ID,
         msg_id,
         &commitment,

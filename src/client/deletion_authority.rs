@@ -22,7 +22,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 /// Signature domain of `labyrinthWriteBody` (same bytes as the delivery service verifies).
-pub const WRITE_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-WRITE\0";
+pub const WRITE_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-WRITE\0";
 
 /// `labyrinthWriteBody`, field for field, as the delivery service parses it.
 #[derive(Debug, Deserialize)]
@@ -37,7 +37,7 @@ struct WriteBody {
 }
 
 /// The endpoint a deletion's `actorWrite` must be signed for.
-pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.labyrinth.deleteAccountData";
+pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.partridge.deleteAccountData";
 /// The collection whose record `keyProof` proves.
 pub const DEVICE_RECORD_COLLECTION: &str = "blue.catbird.chat.device";
 /// The collection whose record `revocationProof` proves.
@@ -920,7 +920,7 @@ mod tests {
             Err(UnverifiedDeletionReason::NoActorWrite)
         );
         let (_, entry) = signed(
-            "blue.catbird.labyrinth.putArchive",
+            "blue.catbird.partridge.putArchive",
             "2026-11-16T11:59:00.000Z",
         );
         assert_eq!(

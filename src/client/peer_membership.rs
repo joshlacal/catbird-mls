@@ -325,6 +325,7 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
                 tx.get_account_meta(&verified_participant_admission_key(cid, did))?
                     .is_some()
                     || direct.as_ref().is_some_and(|(a, b)| a == did || b == did),
+                true,
                 &actor.0,
                 &actor.1,
             ) || roster

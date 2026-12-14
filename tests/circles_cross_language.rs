@@ -235,7 +235,7 @@ fn padded_base64_in_records_is_accepted() {
 #[test]
 fn nested_type_in_sender_epoch_is_rejected() {
     let mut v: Value = serde_json::from_str(KEY_RECORD).unwrap();
-    v["sender"]["senderEpoch"]["$type"] = json!("blue.catbird.labyrinth.defs#epochPublic");
+    v["sender"]["senderEpoch"]["$type"] = json!("blue.catbird.partridge.defs#epochPublic");
     // EpochPublicDef denies unknown fields, so a re-encoder that injects a
     // `$type` there (Petrel did) breaks parsing. Swift must pass the raw
     // record bytes through to the FFI instead of re-encoding.

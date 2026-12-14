@@ -812,6 +812,7 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         &leaves,
         None,
         false,
+        false,
         ALICE,
         "dev1"
     ));
@@ -820,6 +821,7 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         &leaves,
         None,
         false,
+        true,
         ALICE,
         "dev1"
     ));
@@ -827,6 +829,16 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         &json!({ "requesterDid": BOB, "requesterDeviceId": "dev2", "recoveryKind": "add" }),
         &leaves,
         None,
+        false,
+        true,
+        ALICE,
+        "dev1"
+    ));
+    assert!(!recovery_request_entitled(
+        &json!({ "requesterDid": BOB, "requesterDeviceId": "dev2", "recoveryKind": "add" }),
+        &leaves,
+        None,
+        false,
         false,
         ALICE,
         "dev1"
@@ -836,6 +848,7 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         &leaves,
         None,
         false,
+        true,
         ALICE,
         "dev1"
     ));
@@ -849,6 +862,16 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         &leaves,
         Some(&active_roster),
         true,
+        true,
+        ALICE,
+        "dev1"
+    ));
+    assert!(!recovery_request_entitled(
+        &json!({ "requesterDid": CAROL, "requesterDeviceId": "c1", "recoveryKind": "add" }),
+        &leaves,
+        Some(&active_roster),
+        true,
+        false,
         ALICE,
         "dev1"
     ));
@@ -857,6 +880,7 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         &leaves,
         Some(&active_roster),
         false,
+        true,
         ALICE,
         "dev1"
     ));

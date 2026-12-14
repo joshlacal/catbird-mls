@@ -115,6 +115,7 @@ fn clean_group_join_config() -> MlsGroupJoinConfig {
     let config = crate::types::GroupConfig::default();
     MlsGroupJoinConfig::builder()
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
         .max_past_epochs(config.max_past_epochs as usize)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(
             config.out_of_order_tolerance,
@@ -2645,6 +2646,7 @@ impl MLSContext {
                 config.maximum_forward_distance,
             ))
             .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
             .capabilities(capabilities) // Set required capabilities
             .lifetime(leaf_lifetime)
             .use_ratchet_tree_extension(true); // CRITICAL: Include ratchet tree in Welcome messages

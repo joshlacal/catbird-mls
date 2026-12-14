@@ -1357,7 +1357,7 @@ fn setup_push_unit_fixture(
                     last_seq: 1,
                     sequencer_did: "did:web:ds.example".into(),
                     space_uri: Some(format!(
-                        "at:space/did:web:ds.example/blue.catbird.labyrinth.conversation/{conversation_id}-0"
+                        "at:space/did:web:ds.example/blue.catbird.partridge.conversation/{conversation_id}-0"
                     )),
                     title: Some("Unit Push Group".into()),
                     unread_count: 0,
@@ -1439,7 +1439,11 @@ fn encrypt_bob_push_app_msg(
         &frame_nonce,
         payload_json.as_bytes(),
     );
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let sender_pk: [u8; 32] = fixture.bob_signer_1.public().try_into().unwrap();
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        &fixture.bob_did,
+        BOB_DEV_1,
+        &sender_pk,
         &fixture.conversation_id,
         message_id,
         &commitment,
@@ -1478,11 +1482,12 @@ fn encrypt_bob_push_app_msg(
                     "originalSenderAttestation": attestation.to_aad_json(),
                 }))
                 .unwrap();
-            let inner = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+            let inner = PrivateMessagePlaintextEnvelope {
                 frame_nonce,
                 canonical_payload_bytes: payload_json.as_bytes().to_vec(),
                 original_sender_attestation: Some(attestation),
-            })
+            }
+            .to_padded_bytes()
             .unwrap();
             group.set_aad(aad);
             Ok(group

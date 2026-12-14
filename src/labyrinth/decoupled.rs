@@ -3,7 +3,7 @@
 //! Completely severs `mls-ds` from Labyrinth history, epoch directory
 //! witnessing, and v3 recovery-share custody:
 //! - [`ShardedCapabilityThreadStore`]: owner-authority conversation shards
-//!   (`at:space/{writerDid}/blue.catbird.labyrinth.conversation/{convId}-{gen}`)
+//!   (`at:space/{writerDid}/blue.catbird.partridge.conversation/{convId}-{gen}`)
 //!   with domain-separated Ed25519 capability grants (`catbird-space-read-cap+jwt`)
 //!   and resilient partial-shard reads.
 //! - [`WitnessDirectoryClient`]: `#labyrinth_witness` HTTP client implementing
@@ -11,12 +11,12 @@
 //!   offline own-chain fallback).
 //! - [`HttpRecoveryShareStore`] + [`rotate_recovery_custodian`]: `#labyrinth_recovery`
 //!   HTTP client implementing [`ShareStore`] with verified
-//!   [`RecoveryCustodianBinding`] enforcement and RFC 9180 HPKE unsealing.
+//!   [`RecoveryCustodianBinding`] enforcement and hybrid-PQ unsealing (`Rule I16`).
 //! - [`SpacesdOwnerSpaceRpc`] + [`PdsPublicRepoClient`]: direct HTTP clients for
 //!   personal mailbox Spaces on `atproto-spacesd` and public `mailboxKeys` on PDS.
 //! - Offline `I13` receipt & multi-DS migration persistence helpers storing
 //!   [`SequencerReceiptKeyBinding`] & [`MemberDeviceKeyBinding`] inside
-//!   personal mailbox metadata (`blue.catbird.labyrinth.threadMeta`).
+//!   personal mailbox metadata (`blue.catbird.partridge.threadMeta`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -84,8 +84,8 @@ use super::recovery_shares::{
 use super::state::StateVault;
 use crate::orchestrator::canonical_transport::encode_query;
 
-pub const THREAD_META_COLLECTION: &str = "blue.catbird.labyrinth.threadMeta";
-pub const CUSTODIAN_META_COLLECTION: &str = "blue.catbird.labyrinth.custodianMeta";
+pub const THREAD_META_COLLECTION: &str = "blue.catbird.partridge.threadMeta";
+pub const CUSTODIAN_META_COLLECTION: &str = "blue.catbird.partridge.custodianMeta";
 pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
 const SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS: u64 = 30;
 const REGISTER_CAPABILITY_NSID: &str = "com.atproto.space.registerCapability";
@@ -93,16 +93,16 @@ const REVOKE_CAPABILITY_NSID: &str = "com.atproto.space.revokeCapability";
 const PUT_RECORD_NSID: &str = "com.atproto.space.putRecord";
 const DELETE_RECORD_NSID: &str = "com.atproto.space.deleteRecord";
 const AUTHORIZE_SPACE_SYNC_NSID: &str = "com.atproto.space.authorizeSpaceSync";
-const GET_RECOVERY_CAP_NSID: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
-const PUT_RECOVERY_SHARE_NSID: &str = "blue.catbird.labyrinth.putRecoveryShare";
-const GET_RECOVERY_SHARE_NSID: &str = "blue.catbird.labyrinth.getRecoveryShare";
-const DELETE_RECOVERY_SHARE_NSID: &str = "blue.catbird.labyrinth.deleteRecoveryShare";
-const LIST_RECOVERY_SHARES_NSID: &str = "blue.catbird.labyrinth.listRecoveryShares";
-const PUBLISH_EPOCH_HEAD_NSID: &str = "blue.catbird.labyrinth.publishEpochHead";
-const GET_EPOCH_HEAD_NSID: &str = "blue.catbird.labyrinth.getEpochHead";
-const PURGE_MAILBOX_NSID: &str = "blue.catbird.labyrinth.purgeMailbox";
-const PUBLISH_CUSTODIAN_NSID: &str = "blue.catbird.labyrinth.publishCustodianBinding";
-const GET_CUSTODIAN_NSID: &str = "blue.catbird.labyrinth.getCustodianBinding";
+const GET_RECOVERY_CAP_NSID: &str = "blue.catbird.partridge.getRecoveryShareCapabilities";
+const PUT_RECOVERY_SHARE_NSID: &str = "blue.catbird.partridge.putRecoveryShare";
+const GET_RECOVERY_SHARE_NSID: &str = "blue.catbird.partridge.getRecoveryShare";
+const DELETE_RECOVERY_SHARE_NSID: &str = "blue.catbird.partridge.deleteRecoveryShare";
+const LIST_RECOVERY_SHARES_NSID: &str = "blue.catbird.partridge.listRecoveryShares";
+const PUBLISH_EPOCH_HEAD_NSID: &str = "blue.catbird.partridge.publishEpochHead";
+const GET_EPOCH_HEAD_NSID: &str = "blue.catbird.partridge.getEpochHead";
+const PURGE_MAILBOX_NSID: &str = "blue.catbird.partridge.purgeMailbox";
+const PUBLISH_CUSTODIAN_NSID: &str = "blue.catbird.partridge.publishCustodianBinding";
+const GET_CUSTODIAN_NSID: &str = "blue.catbird.partridge.getCustodianBinding";
 
 fn now_unix_secs() -> u64 {
     web_time::SystemTime::now()
@@ -147,6 +147,14 @@ pub trait HttpTransport: MaybeSend + MaybeSync {
 #[derive(Clone)]
 pub struct ReqwestHttpTransport {
     client: reqwest::Client,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReqwestHttpTransport {
+    /// Construct a transport backed by a caller-configured [`reqwest::Client`].
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2292,6 +2300,7 @@ impl MailboxDirectory for WitnessDirectoryClient {
                         key: h.attestation_pubkey,
                         removed_at: None,
                         device_id: None,
+                        status: labyrinth::store::ChatDeviceStatus::Active,
                     });
                 }
             }
@@ -2839,9 +2848,9 @@ impl ShareStore for HttpRecoveryShareStore {
         vdevice_id: &[u8; 16],
         fetch_token: &[u8; 32],
     ) -> Result<Option<RecoveryShare>> {
-        // Verify RecoveryCustodianBinding pin & HPKE capability BEFORE transmitting fetchToken.
+        // Verify RecoveryCustodianBinding pin & hybrid-PQ capability BEFORE transmitting fetchToken.
         self.check_capability().await?;
-        let (hpke, secret, recipient_key) = prepare_hpke_ephemeral()?;
+        let (keypair, recipient_key) = prepare_hpke_ephemeral()?;
         let token_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(fetch_token));
         let purpose = if self
             .verify_vids
@@ -2883,7 +2892,7 @@ impl ShareStore for HttpRecoveryShareStore {
         if !(200..300).contains(&resp.status) {
             return Err(Self::map_recovery_http_error(resp.status, &resp.body));
         }
-        open_hpke_sealed_share(&hpke, &secret, &self.did, vdevice_id, &resp.body).map(Some)
+        open_hpke_sealed_share(&keypair, &self.did, vdevice_id, &resp.body).map(Some)
     }
 
     async fn delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {

@@ -111,7 +111,7 @@ impl LabyrinthGateway for MockGateway {
     async fn submit_labyrinth(&self, request: LabyrinthRequest) -> Result<GatewayResponse, String> {
         let mut st = self.state.lock().unwrap();
         match request.nsid.as_str() {
-            "blue.catbird.labyrinth.publishEpochHead" => {
+            "blue.catbird.partridge.publishEpochHead" => {
                 let parsed: Value =
                     serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
                         .map_err(|e| e.to_string())?;
@@ -123,7 +123,7 @@ impl LabyrinthGateway for MockGateway {
                 list.sort_by_key(|e| e.epoch_number);
                 Ok(ok_json(json!({})))
             }
-            "blue.catbird.labyrinth.getEpochHead" => {
+            "blue.catbird.partridge.getEpochHead" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
                 let seq =
                     query_param(&request.path, "epochNumber").and_then(|s| s.parse::<u64>().ok());
@@ -154,8 +154,8 @@ impl LabyrinthGateway for MockGateway {
                     }),
                 }
             }
-            "blue.catbird.labyrinth.getChatDeviceKeys"
-            | "blue.catbird.labyrinth.getMemberDevices" => {
+            "blue.catbird.partridge.getChatDeviceKeys"
+            | "blue.catbird.partridge.getMemberDevices" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
                 let device_keys = request.nsid.ends_with("getChatDeviceKeys");
                 let items: Vec<_> = st

@@ -110,8 +110,19 @@ fn reserve_free_port() -> u16 {
     listener.local_addr().expect("local_addr").port()
 }
 
+fn loopback_http_transport() -> ReqwestHttpTransport {
+    ReqwestHttpTransport::with_client(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("loopback reqwest client"),
+    )
+}
+
 async fn wait_did_ready(base_url: &str) -> Vec<u8> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -185,7 +196,7 @@ impl SpacesdProc {
             name: "atproto-spacesd",
         };
         let _did_bytes = wait_did_ready(&base_url).await;
-        let http = ReqwestHttpTransport::default();
+        let http = loopback_http_transport();
         let host_info = fetch_space_host_info(&http, &base_url, Some(&service_did))
             .await
             .expect("parse spacesd DID doc");
@@ -597,7 +608,7 @@ impl MockPdsServer {
                     let repo = req.query.get("repo").cloned().unwrap_or_default();
                     let col = req.query.get("collection").cloned().unwrap_or_default();
                     let rkey = req.query.get("rkey").cloned().unwrap_or_default();
-                    if col == "blue.catbird.labyrinth.mailboxKeys" && rkey == SELF_RKEY {
+                    if col == "blue.catbird.partridge.mailboxKeys" && rkey == SELF_RKEY {
                         if let Some(ref rogue) = g.rogue_self_mailbox_keys {
                             return SimpleHttpResp::json(
                                 200,
@@ -734,7 +745,7 @@ impl MockSequencerServer {
                         }],
                     }),
                 ),
-                ("GET", "/xrpc/blue.catbird.labyrinth.getSequencerReceiptKey") => {
+                ("GET", "/xrpc/blue.catbird.partridge.getSequencerReceiptKey") => {
                     SimpleHttpResp::json(
                         200,
                         &json!({
@@ -905,8 +916,8 @@ impl MockEvilCustodianServer {
                 200,
                 &json!({
                     "supported": true,
-                    "version": 1,
-                    "hpkeSuite": "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM",
+                    "version": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                    "hpkeSuite": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_PQ_SUITE,
                 }),
             )
         });
@@ -1019,6 +1030,7 @@ impl PdsDeviceDirectory {
                 key: pubkey,
                 removed_at: None,
                 device_id: None,
+                status: labyrinth::store::ChatDeviceStatus::Active,
             });
     }
 }
@@ -1068,7 +1080,7 @@ fn build_decoupled_backends(
     offline_own_fallback: bool,
     trusted_root: Option<EpochPublic>,
 ) -> Backends {
-    let http: Arc<dyn HttpTransport> = Arc::new(ReqwestHttpTransport::default());
+    let http: Arc<dyn HttpTransport> = Arc::new(loopback_http_transport());
     let space_rpc: Arc<dyn SpaceRpc> = Arc::new(SpacesdOwnerSpaceRpc::with_transport(
         did,
         owner_signer.clone(),
@@ -1301,7 +1313,7 @@ async fn send_i13_message(
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
-    let http: Arc<dyn HttpTransport> = Arc::new(ReqwestHttpTransport::default());
+    let http: Arc<dyn HttpTransport> = Arc::new(loopback_http_transport());
     let mut alice_spacesd = SpacesdProc::start().await;
     let mut bob_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t1", 0x41).await;
@@ -1864,7 +1876,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdown() {
-    let http: Arc<dyn HttpTransport> = Arc::new(ReqwestHttpTransport::default());
+    let http: Arc<dyn HttpTransport> = Arc::new(loopback_http_transport());
     let mut alice_spacesd = SpacesdProc::start().await;
     let mut bob_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t2", 0x42).await;
@@ -2297,7 +2309,7 @@ async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdo
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_old_share() {
-    let http: Arc<dyn HttpTransport> = Arc::new(ReqwestHttpTransport::default());
+    let http: Arc<dyn HttpTransport> = Arc::new(loopback_http_transport());
     let mut alice_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t3", 0x43).await;
     let rec1_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-1-t3.test", 0x61);
@@ -2584,7 +2596,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
-    let http: Arc<dyn HttpTransport> = Arc::new(ReqwestHttpTransport::default());
+    let http: Arc<dyn HttpTransport> = Arc::new(loopback_http_transport());
     let mut alice_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t4", 0x44).await;
     let rec_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-t4.test", 0x71);

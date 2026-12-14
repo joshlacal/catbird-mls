@@ -72,12 +72,12 @@ fn spaces_eligibility_requires_full_wave2_oauth_scopes_and_rejects_partial_grant
     let reordered_gateway_grants = vec![
         "atproto".to_owned(),
         "blob:*/*".to_owned(),
-        "repo:blue.catbird.labyrinth.mailboxKeys?action=delete&action=update&action=create"
+        "repo:blue.catbird.partridge.mailboxKeys?action=delete&action=update&action=create"
             .to_owned(),
         "repo:blue.catbird.chat.device?action=create&action=delete".to_owned(),
         "repo:blue.catbird.chat.deviceRevocation?action=create".to_owned(),
-        "space:blue.catbird.labyrinth.mailbox?manage=delete&manage=create&collection=blue.catbird.labyrinth.virtualDevice&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.inviteLinkSecret&action=update&action=read&action=delete&action=create".to_owned(),
-        "space:blue.catbird.labyrinth.conversation?collection=blue.catbird.labyrinth.mek&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.attachmentManifest&authority=*&action=update&action=read&action=delete&action=create".to_owned(),
+        "space:blue.catbird.partridge.mailbox?manage=delete&manage=create&collection=blue.catbird.partridge.virtualDevice&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.inviteLinkSecret&action=update&action=read&action=delete&action=create".to_owned(),
+        "space:blue.catbird.partridge.conversation?collection=blue.catbird.partridge.mek&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.attachmentManifest&authority=*&action=update&action=read&action=delete&action=create".to_owned(),
     ];
     let gateway_ok = ffi_evaluate_spaces_eligibility(SpacesEligibilityInput {
         account_did: ALICE.to_owned(),
@@ -87,10 +87,10 @@ fn spaces_eligibility_requires_full_wave2_oauth_scopes_and_rejects_partial_grant
     });
     assert!(gateway_ok.eligible, "{gateway_ok:?}");
 
-    // Missing `repo:blue.catbird.labyrinth.mailboxKeys` fails closed while preserving standard DMs.
+    // Missing `repo:blue.catbird.partridge.mailboxKeys` fails closed while preserving standard DMs.
     let without_mailbox_keys: Vec<String> = all_scopes()
         .into_iter()
-        .filter(|s| *s != "repo:blue.catbird.labyrinth.mailboxKeys")
+        .filter(|s| *s != "repo:blue.catbird.partridge.mailboxKeys")
         .collect();
     let missing_repo = ffi_evaluate_spaces_eligibility(SpacesEligibilityInput {
         account_did: ALICE.to_owned(),
@@ -103,7 +103,7 @@ fn spaces_eligibility_requires_full_wave2_oauth_scopes_and_rejects_partial_grant
     assert_eq!(
         missing_repo.reason,
         SpacesUnavailableReason::MissingOAuthScopes {
-            missing_scopes: vec!["repo:blue.catbird.labyrinth.mailboxKeys".to_owned()],
+            missing_scopes: vec!["repo:blue.catbird.partridge.mailboxKeys".to_owned()],
         }
     );
 
@@ -136,9 +136,9 @@ fn spaces_eligibility_requires_full_wave2_oauth_scopes_and_rejects_partial_grant
     let missing_mailbox_collections: Vec<String> = all_scopes()
         .into_iter()
         .map(|s| {
-            if s.starts_with("space:blue.catbird.labyrinth.mailbox?") {
-                s.replace("&collection=blue.catbird.labyrinth.readState", "")
-                    .replace("&collection=blue.catbird.labyrinth.circleOwnerState", "")
+            if s.starts_with("space:blue.catbird.partridge.mailbox?") {
+                s.replace("&collection=blue.catbird.partridge.readState", "")
+                    .replace("&collection=blue.catbird.partridge.circleOwnerState", "")
             } else {
                 s
             }
@@ -155,7 +155,7 @@ fn spaces_eligibility_requires_full_wave2_oauth_scopes_and_rejects_partial_grant
         denied_collections.reason,
         SpacesUnavailableReason::MissingOAuthScopes { ref missing_scopes }
             if missing_scopes.len() == 1
-                && missing_scopes[0].starts_with("space:blue.catbird.labyrinth.mailbox?")
+                && missing_scopes[0].starts_with("space:blue.catbird.partridge.mailbox?")
     ));
 }
 
@@ -336,7 +336,7 @@ fn passkey_prf_registration_and_second_device_restore_roundtrip() {
         world.mailbox_keys(ALICE, "000000000001").is_some(),
         "rotated epoch 1 mailboxKeys must be published to PDS"
     );
-    let mailbox_space = format!("at:space/{ALICE}/blue.catbird.labyrinth.mailbox/self");
+    let mailbox_space = format!("at:space/{ALICE}/blue.catbird.partridge.mailbox/self");
     let epoch1_members: Vec<String> = world
         .archive_auth
         .space_record_rkeys(
@@ -890,7 +890,7 @@ fn concurrent_two_device_circle_owner_state_create_cas_preserves_acl_tombstone_a
         assert_eq!(ops[&acl_key].as_str(), Some("aclRemovePending:rotated"));
     }
 
-    let mailbox_space = format!("at:space/{ALICE}/blue.catbird.labyrinth.mailbox/self");
+    let mailbox_space = format!("at:space/{ALICE}/blue.catbird.partridge.mailbox/self");
     let remaining_rkeys = world.archive_auth.space_record_rkeys(
         &mailbox_space,
         ALICE,

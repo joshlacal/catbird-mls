@@ -5,9 +5,9 @@
 //! blob on the server; a lightweight `MetadataReference` in the MLS group
 //! context points to the blob by locator and integrity hash.
 
-use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
-    ChaCha20Poly1305,
+use aes_gcm::{
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    Aes256Gcm, Nonce,
 };
 use openmls::prelude::*;
 use openmls::storage::StorageProvider;
@@ -122,10 +122,15 @@ pub const METADATA_REFERENCE_COMPONENT_ID: u16 = 0x8001;
 pub const RETIRED_PLAINTEXT_METADATA_EXTENSION_TYPE: u16 = 0xff00;
 
 const EXPORTER_KEY_LENGTH: usize = 32;
-/// ChaCha20-Poly1305 nonce size in bytes.
+/// AES-256-GCM nonce size in bytes.
 const NONCE_SIZE: usize = 12;
-/// Poly1305 tag size in bytes.
+/// AES-256-GCM authentication tag size in bytes.
 const TAG_SIZE: usize = 16;
+/// Fixed ciphertext buckets (`512B`, `2KB`, `8KB`, `16KB`) for encrypted `GroupMetadataV1`
+/// snapshots (`P1 S5`, matching `MAX_METADATA_SNAPSHOT_BYTES = 16 KiB`).
+pub const METADATA_CIPHERTEXT_BUCKETS: [usize; 4] = [512, 2048, 8192, 16 * 1024];
+/// 4-byte big-endian plaintext length prefix inside bucket-padded metadata.
+const METADATA_PAD_PREFIX: usize = 4;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Group state helpers
@@ -199,7 +204,7 @@ pub fn planned_metadata_reference_json(
 /// Derive the metadata encryption key from a staged commit's next-epoch
 /// exporter secret.
 ///
-/// The returned 32-byte key is suitable for ChaCha20-Poly1305 AEAD and is
+/// The returned 32-byte key is suitable for AES-256-GCM AEAD (`exporterAes256Gcm1`) and is
 /// identical for every group member that processes the same staged commit.
 ///
 /// # Arguments
@@ -297,15 +302,76 @@ fn build_avatar_aad(group_id: &[u8], epoch: u64, metadata_version: u64) -> Vec<u
     aad
 }
 
-/// Low-level AEAD encrypt: returns `nonce || ciphertext || tag`.
+/// Select the smallest fixed ciphertext bucket (`512B`, `2KB`, `8KB`, `16KB`) that can carry
+/// `plaintext_len` bytes plus the 4-byte length prefix and 16-byte AES-GCM tag.
+pub fn metadata_bucket_ciphertext_size(plaintext_len: usize) -> Result<usize, MetadataError> {
+    let required_padded = METADATA_PAD_PREFIX
+        .checked_add(plaintext_len)
+        .ok_or_else(|| MetadataError::Encryption("metadata plaintext length overflow".into()))?;
+    METADATA_CIPHERTEXT_BUCKETS
+        .iter()
+        .copied()
+        .find(|&bucket| bucket - TAG_SIZE >= required_padded)
+        .ok_or_else(|| {
+            MetadataError::Encryption(format!(
+                "metadata plaintext ({plaintext_len} bytes) exceeds 16 KiB bucket ceiling"
+            ))
+        })
+}
+
+/// Pad serialized `GroupMetadataV1` bytes to the minimal fixed bucket size (`bucket - TAG_SIZE`)
+/// using `u32_be(len) || plaintext || 0x00*`.
+pub fn pad_metadata_bucket(plaintext: &[u8]) -> Result<Vec<u8>, MetadataError> {
+    let bucket = metadata_bucket_ciphertext_size(plaintext.len())?;
+    let padded_len = bucket - TAG_SIZE;
+    let len_u32 = u32::try_from(plaintext.len())
+        .map_err(|_| MetadataError::Encryption("metadata plaintext exceeds u32 length".into()))?;
+    let mut out = Vec::with_capacity(padded_len);
+    out.extend_from_slice(&len_u32.to_be_bytes());
+    out.extend_from_slice(plaintext);
+    out.resize(padded_len, 0u8);
+    Ok(out)
+}
+
+/// Strictly unpad a fixed-bucket padded metadata plaintext buffer, verifying minimal bucket
+/// selection and all-zero trailing padding bytes.
+pub fn unpad_metadata_bucket(padded: &[u8]) -> Result<Vec<u8>, MetadataError> {
+    let Some((prefix, rest)) = padded.split_first_chunk::<METADATA_PAD_PREFIX>() else {
+        return Err(MetadataError::Decryption(
+            "metadata padded plaintext shorter than length prefix".into(),
+        ));
+    };
+    let len = usize::try_from(u32::from_be_bytes(*prefix))
+        .map_err(|_| MetadataError::Decryption("metadata length prefix overflow".into()))?;
+    if len > rest.len() {
+        return Err(MetadataError::Decryption(
+            "metadata length prefix exceeds padded buffer".into(),
+        ));
+    }
+    let expected_bucket = metadata_bucket_ciphertext_size(len)
+        .map_err(|e| MetadataError::Decryption(e.to_string()))?;
+    if padded.len() != expected_bucket - TAG_SIZE {
+        return Err(MetadataError::Decryption(
+            "metadata padded plaintext is not in its canonical fixed bucket".into(),
+        ));
+    }
+    if rest[len..].iter().any(|&b| b != 0) {
+        return Err(MetadataError::Decryption(
+            "non-zero metadata bucket padding byte".into(),
+        ));
+    }
+    Ok(rest[..len].to_vec())
+}
+
+/// Low-level AES-256-GCM AEAD encrypt: returns `nonce || ciphertext || tag`.
 fn aead_encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, MetadataError> {
-    let cipher = ChaCha20Poly1305::new_from_slice(key)
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| MetadataError::Encryption(format!("{e}")))?;
-    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let ciphertext = cipher
         .encrypt(
             &nonce,
-            chacha20poly1305::aead::Payload {
+            Payload {
                 msg: plaintext,
                 aad,
             },
@@ -318,7 +384,7 @@ fn aead_encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Low-level AEAD decrypt: expects `nonce || ciphertext || tag`.
+/// Low-level AES-256-GCM AEAD decrypt: expects `nonce || ciphertext || tag`.
 fn aead_decrypt(key: &[u8; 32], blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, MetadataError> {
     if blob.len() < NONCE_SIZE + TAG_SIZE {
         return Err(MetadataError::CiphertextTooShort);
@@ -327,12 +393,12 @@ fn aead_decrypt(key: &[u8; 32], blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, Meta
     let nonce_arr: [u8; NONCE_SIZE] = nonce_bytes
         .try_into()
         .map_err(|_| MetadataError::CiphertextTooShort)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(key)
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| MetadataError::Decryption(format!("{e}")))?;
     cipher
         .decrypt(
-            &chacha20poly1305::Nonce::from(nonce_arr),
-            chacha20poly1305::aead::Payload {
+            &Nonce::from(nonce_arr),
+            Payload {
                 msg: ciphertext,
                 aad,
             },
@@ -344,7 +410,7 @@ fn aead_decrypt(key: &[u8; 32], blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, Meta
 // Public encrypt / decrypt — metadata
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Encrypt a `GroupMetadataV1` into an opaque blob (`nonce || ciphertext || tag`).
+/// Encrypt a `GroupMetadataV1` into a fixed-bucket-padded opaque blob (`nonce || ciphertext || tag`).
 pub fn encrypt_metadata_blob(
     key: &[u8; 32],
     group_id: &[u8],
@@ -353,11 +419,12 @@ pub fn encrypt_metadata_blob(
     metadata: &GroupMetadataV1,
 ) -> Result<Vec<u8>, MetadataError> {
     let plaintext = serde_json::to_vec(metadata)?;
+    let padded = pad_metadata_bucket(&plaintext)?;
     let aad = build_metadata_aad(group_id, epoch, metadata_version);
-    aead_encrypt(key, &plaintext, &aad)
+    aead_encrypt(key, &padded, &aad)
 }
 
-/// Decrypt an opaque blob back into `GroupMetadataV1`.
+/// Decrypt a fixed-bucket-padded opaque blob back into `GroupMetadataV1`.
 pub fn decrypt_metadata_blob(
     key: &[u8; 32],
     group_id: &[u8],
@@ -366,13 +433,15 @@ pub fn decrypt_metadata_blob(
     ciphertext: &[u8],
 ) -> Result<GroupMetadataV1, MetadataError> {
     let aad = build_metadata_aad(group_id, epoch, metadata_version);
-    let plaintext = aead_decrypt(key, ciphertext, &aad)?;
+    let padded = aead_decrypt(key, ciphertext, &aad)?;
+    let plaintext = unpad_metadata_bucket(&padded)?;
     Ok(serde_json::from_slice(&plaintext)?)
 }
 
-/// Encrypt exact serialized `GroupMetadataV1` bytes with an explicit 12-byte nonce for a
-/// clean-chat `metadataSnapshot`, returning only `ciphertext || tag`. Commit carry-forward uses
-/// this form so it never normalizes, reorders, or adds fields to authenticated prior plaintext.
+/// Encrypt exact serialized `GroupMetadataV1` bytes with an explicit 12-byte nonce under
+/// AES-256-GCM (`exporterAes256Gcm1`) with fixed bucket padding (`512B`, `2KB`, `8KB`, `16KB`),
+/// returning only `ciphertext || tag`. Commit carry-forward uses this form so it never normalizes,
+/// reorders, or adds fields to authenticated prior plaintext.
 pub fn encrypt_metadata_snapshot_plaintext_with_nonce(
     key: &[u8; 32],
     group_id: &[u8],
@@ -381,15 +450,16 @@ pub fn encrypt_metadata_snapshot_plaintext_with_nonce(
     nonce: &[u8; 12],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, MetadataError> {
+    let padded = pad_metadata_bucket(plaintext)?;
     let aad = build_metadata_aad(group_id, epoch, metadata_version);
-    let cipher = ChaCha20Poly1305::new_from_slice(key)
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| MetadataError::Encryption(format!("{e}")))?;
-    let nonce_arr = chacha20poly1305::Nonce::from(*nonce);
+    let nonce_arr = Nonce::from(*nonce);
     cipher
         .encrypt(
             &nonce_arr,
-            chacha20poly1305::aead::Payload {
-                msg: plaintext,
+            Payload {
+                msg: &padded,
                 aad: &aad,
             },
         )
@@ -426,18 +496,19 @@ pub fn decrypt_metadata_snapshot_plaintext(
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, MetadataError> {
     let aad = build_metadata_aad(group_id, epoch, metadata_version);
-    let cipher = ChaCha20Poly1305::new_from_slice(key)
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| MetadataError::Decryption(format!("{e}")))?;
-    let nonce_arr = chacha20poly1305::Nonce::from(*nonce);
-    cipher
+    let nonce_arr = Nonce::from(*nonce);
+    let padded = cipher
         .decrypt(
             &nonce_arr,
-            chacha20poly1305::aead::Payload {
+            Payload {
                 msg: ciphertext,
                 aad: &aad,
             },
         )
-        .map_err(|e| MetadataError::Decryption(format!("{e}")))
+        .map_err(|e| MetadataError::Decryption(format!("{e}")))?;
+    unpad_metadata_bucket(&padded)
 }
 
 /// Decrypt a clean-chat `metadataSnapshot` into a typed `GroupMetadataV1`.
@@ -768,5 +839,87 @@ mod tests {
         let blob = encrypt_avatar_blob(&key, group_id, 10, 2, &avatar).unwrap();
         let decrypted = decrypt_avatar_blob(&key, group_id, 10, 2, &blob).unwrap();
         assert_eq!(decrypted, avatar);
+    }
+
+    #[test]
+    fn metadata_snapshot_uses_aes256_gcm_and_fixed_buckets() {
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+        let group_id = b"bucket-test-group";
+
+        let short = GroupMetadataV1::new("Hi", "");
+        let medium = GroupMetadataV1::new(
+            "Engineering Team Alpha",
+            "Longer description with plenty of details still under 492 bytes",
+        );
+        let ct_short =
+            encrypt_metadata_snapshot_with_nonce(&key, group_id, 1, 1, &nonce, &short).unwrap();
+        let ct_medium =
+            encrypt_metadata_snapshot_with_nonce(&key, group_id, 1, 1, &nonce, &medium).unwrap();
+        assert_eq!(ct_short.len(), 512);
+        assert_eq!(ct_medium.len(), 512);
+
+        // Verify the ciphertext is genuinely AES-256-GCM (matching `exporterAes256Gcm1`).
+        let aad = build_metadata_aad(group_id, 1, 1);
+        let raw_padded = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &ct_short,
+                    aad: &aad,
+                },
+            )
+            .expect("AES-256-GCM must open metadata snapshot");
+        assert_eq!(raw_padded.len(), 512 - TAG_SIZE);
+        let unpadded = unpad_metadata_bucket(&raw_padded).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<GroupMetadataV1>(&unpadded).unwrap(),
+            short
+        );
+
+        // Verify all 4 bucket boundaries: 512B, 2KB, 8KB, 16KB.
+        for (plain_len, expected_ct_len) in [
+            (0usize, 512usize),
+            (492, 512),
+            (493, 2048),
+            (2028, 2048),
+            (2029, 8192),
+            (8172, 8192),
+            (8173, 16 * 1024),
+            (16 * 1024 - TAG_SIZE - METADATA_PAD_PREFIX, 16 * 1024),
+        ] {
+            let payload = vec![b'a'; plain_len];
+            let ct = encrypt_metadata_snapshot_plaintext_with_nonce(
+                &key, group_id, 2, 1, &nonce, &payload,
+            )
+            .unwrap();
+            assert_eq!(ct.len(), expected_ct_len, "plain_len={plain_len}");
+            let back =
+                decrypt_metadata_snapshot_plaintext(&key, group_id, 2, 1, &nonce, &ct).unwrap();
+            assert_eq!(back, payload);
+        }
+
+        // One byte over the 16 KiB bucket fails cleanly.
+        let oversized = vec![b'x'; 16 * 1024 - TAG_SIZE - METADATA_PAD_PREFIX + 1];
+        assert!(encrypt_metadata_snapshot_plaintext_with_nonce(
+            &key, group_id, 2, 1, &nonce, &oversized
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn metadata_unpad_rejects_non_zero_and_non_canonical_buckets() {
+        let mut padded = pad_metadata_bucket(b"{\"version\":1}").unwrap();
+        assert_eq!(padded.len(), 512 - TAG_SIZE);
+        // Non-zero trailing byte rejected.
+        *padded.last_mut().unwrap() = 1;
+        assert!(unpad_metadata_bucket(&padded).is_err());
+        // Over-padded into 2KB bucket when 512B suffices is rejected.
+        let mut non_minimal = vec![0u8; 2048 - TAG_SIZE];
+        let msg = b"short";
+        non_minimal[..4].copy_from_slice(&(msg.len() as u32).to_be_bytes());
+        non_minimal[4..4 + msg.len()].copy_from_slice(msg);
+        assert!(unpad_metadata_bucket(&non_minimal).is_err());
     }
 }

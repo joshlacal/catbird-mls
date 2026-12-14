@@ -5,8 +5,8 @@
 //!    co-signed by `#labyrinth_witness`) is verified and pinned in the
 //!    placement vault;
 //! 2. The target recovery custodian DID matches that verified binding; and
-//! 3. The custodian's explicit HPKE capability (`DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM`)
-//!    has been checked.
+//! 3. The custodian's explicit hybrid-PQ transit capability (`RECOVERY_SHARE_PQ_SUITE`,
+//!    protocol version 2) has been checked (`Rule I16` / `P1 S6`).
 //!
 //! Completely independent of `#mls_ds`: changing the account's home delivery
 //! service has zero effect on existing v3 recovery shares or restore.
@@ -17,26 +17,29 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
-use hpke_rs::{hpke_types::*, Hpke, Mode};
-use hpke_rs_libcrux::HpkeLibcrux;
 use labyrinth::protocol::bindings::RecoveryCustodianBinding;
 use labyrinth::protocol::transcripts::push_len_prefixed;
 use labyrinth::protocol::ProtocolError;
 use labyrinth::recovery_share::{RecoveryShare, ShareStore};
 use labyrinth::virtual_device::Mechanism;
 use labyrinth::{Error, Result};
+use labyrinth_protocol::limits::{
+    RECOVERY_SHARE_ENC_LEN, RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN, RECOVERY_SHARE_SEALED_LEN,
+};
+use labyrinth_protocol::recovery_transit::{
+    RecoveryTransitKeypair, RECOVERY_SHARE_PQ_SUITE, RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::state::StateVault;
 use super::transport::{map_xrpc_error, GatewayXrpcTransport, XrpcTransportError};
 
-const CAPABILITY_NSID: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
-const PUT_NSID: &str = "blue.catbird.labyrinth.putRecoveryShare";
-const GET_NSID: &str = "blue.catbird.labyrinth.getRecoveryShare";
-const DELETE_NSID: &str = "blue.catbird.labyrinth.deleteRecoveryShare";
-pub(crate) const EXPECTED_SUITE: &str = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM";
-pub(crate) const HPKE_INFO: &[u8] = b"catbird.labyrinth.recovery_share.seal.v1";
+const CAPABILITY_NSID: &str = "blue.catbird.partridge.getRecoveryShareCapabilities";
+const PUT_NSID: &str = "blue.catbird.partridge.putRecoveryShare";
+const GET_NSID: &str = "blue.catbird.partridge.getRecoveryShare";
+const DELETE_NSID: &str = "blue.catbird.partridge.deleteRecoveryShare";
+pub(crate) const EXPECTED_SUITE: &str = RECOVERY_SHARE_PQ_SUITE;
 
 /// Domain separator used by `#labyrinth_witness` when co-signing a [`RecoveryCustodianBinding`].
 pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
@@ -50,7 +53,7 @@ pub(crate) fn diagnostic_key_id_key(did: &str) -> String {
 }
 
 /// Witness co-signed wrapper over a [`RecoveryCustodianBinding`] returned by
-/// `#labyrinth_witness` (`blue.catbird.labyrinth.{publish,get}CustodianBinding`).
+/// `#labyrinth_witness` (`blue.catbird.partridge.{publish,get}CustodianBinding`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WitnessedCustodianBinding {
@@ -350,7 +353,7 @@ pub(crate) fn validate_and_cache_capability(
     let capability: Capability = serde_json::from_slice(raw)
         .map_err(|_| Error::Malformed("recovery-share capability response"))?;
     if !capability.supported
-        || capability.version != 1
+        || capability.version != RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION
         || capability.hpke_suite != EXPECTED_SUITE
         || capability.key_id.is_empty()
         || capability.key_id.len() > 128
@@ -388,27 +391,18 @@ fn parse_share_mutation(raw: &[u8], expected_vid: &[u8; 16]) -> Result<()> {
 }
 
 pub(crate) fn prepare_hpke_ephemeral(
-) -> Result<(Hpke<HpkeLibcrux>, hpke_rs::HpkePrivateKey, [u8; 32])> {
-    let mut hpke = Hpke::<HpkeLibcrux>::new(
-        Mode::Base,
-        KemAlgorithm::DhKem25519,
-        KdfAlgorithm::HkdfSha256,
-        AeadAlgorithm::Aes256Gcm,
-    );
-    let (secret, public) = hpke
-        .generate_key_pair()
-        .map_err(|_| Error::Rng)?
-        .into_keys();
-    let recipient_key: [u8; 32] = public
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::Malformed("recovery-share recipient key length"))?;
-    Ok((hpke, secret, recipient_key))
+) -> Result<(
+    RecoveryTransitKeypair,
+    [u8; RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN],
+)> {
+    let keypair = RecoveryTransitKeypair::generate().map_err(|_| Error::Rng)?;
+    let recipient_key = keypair.public_key_bytes();
+    debug_assert_eq!(recipient_key.len(), RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN);
+    Ok((keypair, recipient_key))
 }
 
 pub(crate) fn open_hpke_sealed_share(
-    hpke: &Hpke<HpkeLibcrux>,
-    secret: &hpke_rs::HpkePrivateKey,
+    keypair: &RecoveryTransitKeypair,
     did: &str,
     vdevice_id: &[u8; 16],
     raw: &[u8],
@@ -420,21 +414,12 @@ pub(crate) fn open_hpke_sealed_share(
             "recovery-share response vdeviceId mismatch",
         ));
     }
-    let enc = response.enc.decode::<32>()?;
-    let sealed = response.sealed_share.decode::<48>()?;
-    let mut aad = Vec::with_capacity(did.len() + 1 + vdevice_id.len());
-    aad.extend_from_slice(did.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(vdevice_id);
-    let clear = Zeroizing::new(
-        hpke.open(&enc, secret, HPKE_INFO, &aad, &sealed, None, None, None)
-            .map_err(|_| Error::Decrypt)?,
-    );
-    let share_bytes: [u8; 32] = clear
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::Malformed("recovery-share plaintext length"))?;
-    Ok(RecoveryShare::from_bytes(share_bytes))
+    let enc = response.enc.decode::<RECOVERY_SHARE_ENC_LEN>()?;
+    let sealed = response.sealed_share.decode::<RECOVERY_SHARE_SEALED_LEN>()?;
+    let clear = keypair
+        .open(did, vdevice_id, &enc, &sealed)
+        .map_err(|_| Error::Decrypt)?;
+    Ok(RecoveryShare::from_bytes(*clear))
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -487,10 +472,10 @@ impl ShareStore for CustodianRecoveryShareStore {
         vdevice_id: &[u8; 16],
         fetch_token: &[u8; 32],
     ) -> Result<Option<RecoveryShare>> {
-        // Signed custodian binding verification and HPKE capability check
-        // happen BEFORE `fetch_token` is serialized or sent.
+        // Signed custodian binding verification and hybrid-PQ capability check
+        // happen BEFORE `fetch_token` is serialized or sent (`Rule I16` / `P1 S6`).
         self.check_capability().await?;
-        let (hpke, secret, recipient_key) = prepare_hpke_ephemeral()?;
+        let (keypair, recipient_key) = prepare_hpke_ephemeral()?;
         let vid = STANDARD_NO_PAD.encode(vdevice_id);
         let token = Zeroizing::new(STANDARD_NO_PAD.encode(fetch_token));
         let recipient = STANDARD_NO_PAD.encode(recipient_key);
@@ -530,7 +515,7 @@ impl ShareStore for CustodianRecoveryShareStore {
             }) if name == "RecoveryShareUnavailable" => return Ok(None),
             Err(error) => return Err(map_xrpc_error(error)),
         };
-        open_hpke_sealed_share(&hpke, &secret, &self.did, vdevice_id, &raw).map(Some)
+        open_hpke_sealed_share(&keypair, &self.did, vdevice_id, &raw).map(Some)
     }
 
     async fn delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {
@@ -668,8 +653,10 @@ impl ShareStore for GatewayRecoveryShareStore {
         vdevice_id: &[u8; 16],
         fetch_token: &[u8; 32],
     ) -> Result<Option<RecoveryShare>> {
+        // This signed read and exact hybrid-PQ suite check happen before the token is
+        // serialized or sent to the custodian (`Rule I16` / `P1 S6`).
         self.check_capability().await?;
-        let (hpke, secret, recipient_key) = prepare_hpke_ephemeral()?;
+        let (keypair, recipient_key) = prepare_hpke_ephemeral()?;
         let vid = STANDARD_NO_PAD.encode(vdevice_id);
         let token = Zeroizing::new(STANDARD_NO_PAD.encode(fetch_token));
         let recipient = STANDARD_NO_PAD.encode(recipient_key);
@@ -709,7 +696,7 @@ impl ShareStore for GatewayRecoveryShareStore {
             }) if name == "RecoveryShareUnavailable" => return Ok(None),
             Err(error) => return Err(map_xrpc_error(error)),
         };
-        open_hpke_sealed_share(&hpke, &secret, &self.did, vdevice_id, &raw).map(Some)
+        open_hpke_sealed_share(&keypair, &self.did, vdevice_id, &raw).map(Some)
     }
 
     async fn delete_share(&self, vdevice_id: &[u8; 16]) -> Result<()> {
@@ -818,7 +805,7 @@ mod tests {
                     content_type: Some("application/json".into()),
                     body: serde_json::to_vec(&serde_json::json!({
                         "supported": *self.supported.lock().unwrap(),
-                        "version": 1,
+                        "version": RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
                         "hpkeSuite": EXPECTED_SUITE,
                         "keyId": self.key_id.lock().unwrap().as_str(),
                     }))

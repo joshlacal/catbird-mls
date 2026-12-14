@@ -16,11 +16,11 @@ use crate::error::MLSError;
 pub const REQUIRED_LABYRINTH_OAUTH_SCOPES: &[&str; 7] = &[
     "atproto",
     "blob:*/*",
-    "repo:blue.catbird.labyrinth.mailboxKeys",
+    "repo:blue.catbird.partridge.mailboxKeys",
     "repo:blue.catbird.chat.device?action=create",
     "repo:blue.catbird.chat.deviceRevocation?action=create",
-    "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
-    "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek",
+    "space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete",
+    "space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek",
 ];
 
 /// Reason why MLS chat over ATProto Spaces is available or unavailable (`I15`).
@@ -240,7 +240,7 @@ fn scope_granted(granted_scopes: &[String], required: &str, account_did: &str) -
         if !authority_matches {
             return false;
         }
-        let personal = family == "space:blue.catbird.labyrinth.mailbox";
+        let personal = family == "space:blue.catbird.partridge.mailbox";
         if skey.is_some_and(|key| key != "*" && !(personal && key == "self")) {
             return false;
         }
@@ -400,8 +400,8 @@ mod tests {
             assert!(!scope_granted(&[duplicate_authority], required, did));
         }
         for legacy in [
-            "space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete",
-            "space:blue.catbird.labyrinth.conversation?authority=*",
+            "space:blue.catbird.partridge.mailbox?manage=create&manage=delete",
+            "space:blue.catbird.partridge.conversation?authority=*",
         ] {
             assert!(!REQUIRED_LABYRINTH_OAUTH_SCOPES[5..]
                 .iter()
@@ -412,14 +412,14 @@ mod tests {
         // and the default `action` set omitted (Swan / upstream `format`).
         let mailbox = REQUIRED_LABYRINTH_OAUTH_SCOPES[5];
         assert!(
-            mailbox.contains("collection=blue.catbird.labyrinth.inviteLinkSecret"),
-            "3a: mailbox scope must require blue.catbird.labyrinth.inviteLinkSecret"
+            mailbox.contains("collection=blue.catbird.partridge.inviteLinkSecret"),
+            "3a: mailbox scope must require blue.catbird.partridge.inviteLinkSecret"
         );
         let without_invite_link_secret =
-            mailbox.replace("&collection=blue.catbird.labyrinth.inviteLinkSecret", "");
+            mailbox.replace("&collection=blue.catbird.partridge.inviteLinkSecret", "");
         assert!(
             !scope_granted(&[without_invite_link_secret], mailbox, did),
-            "grant missing blue.catbird.labyrinth.inviteLinkSecret must be rejected"
+            "grant missing blue.catbird.partridge.inviteLinkSecret must be rejected"
         );
         let (family, query) = mailbox.split_once('?').unwrap();
         let canonical = format!(
@@ -459,12 +459,12 @@ mod tests {
         // `mailboxKeys` requires full CRUD (`putRecord` updates on epoch rotation),
         // while `chat.device` and `chat.deviceRevocation` are create-only (`?action=create`).
         let mailbox_req = REQUIRED_LABYRINTH_OAUTH_SCOPES[2];
-        assert_eq!(mailbox_req, "repo:blue.catbird.labyrinth.mailboxKeys");
+        assert_eq!(mailbox_req, "repo:blue.catbird.partridge.mailboxKeys");
         assert!(scope_granted(&[mailbox_req.to_string()], mailbox_req, did));
         assert!(scope_granted(&["repo:*".to_string()], mailbox_req, did));
         assert!(
             !scope_granted(
-                &["repo:blue.catbird.labyrinth.mailboxKeys?action=create".to_string()],
+                &["repo:blue.catbird.partridge.mailboxKeys?action=create".to_string()],
                 mailbox_req,
                 did
             ),

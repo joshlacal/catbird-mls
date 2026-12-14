@@ -314,13 +314,13 @@ impl SharedPerfDs {
             }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.publishEpochHead") {
+        if url.contains("/xrpc/blue.catbird.partridge.publishEpochHead") {
             let chain = g.labyrinth_epochs.entry(account.to_owned()).or_default();
             chain.push(body_json["epoch"].clone());
             return ok_json(json!({}));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getEpochHead") {
+        if url.contains("/xrpc/blue.catbird.partridge.getEpochHead") {
             let chain = g
                 .labyrinth_epochs
                 .get(q.get("did").map_or("", String::as_str))
@@ -333,7 +333,7 @@ impl SharedPerfDs {
             return ok_json(json!({ "epoch": last, "chain": chain, "floorSeq": floor }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getMailboxKeysRecord") {
+        if url.contains("/xrpc/blue.catbird.partridge.getMailboxKeysRecord") {
             let repo = q.get("did").cloned().unwrap_or_default();
             let rkey = q.get("rkey").cloned().unwrap_or_default();
             let coll = labyrinth::records::nsid::MAILBOX_KEYS.to_string();
@@ -347,7 +347,7 @@ impl SharedPerfDs {
             }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getChatDeviceKeys") {
+        if url.contains("/xrpc/blue.catbird.partridge.getChatDeviceKeys") {
             let did = q.get("did").cloned().unwrap_or_default();
             let items: Vec<Value> = g
                 .device_keys
@@ -363,7 +363,7 @@ impl SharedPerfDs {
             return ok_json(json!({ "items": items }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getMemberDevices") {
+        if url.contains("/xrpc/blue.catbird.partridge.getMemberDevices") {
             let did = q.get("did").cloned().unwrap_or_default();
             let items: Vec<Value> = g
                 .device_keys

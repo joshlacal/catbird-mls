@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq;
 use crate::MLSError;
 
 /// Domain-separation prefix for deterministic frame commitments when no separate nonce is supplied.
-pub const ARCHIVE_COMMITMENT_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-ARCHIVE-COMMITMENT-V1\0";
+pub const ARCHIVE_COMMITMENT_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-ARCHIVE-COMMITMENT-V1\0";
 
 /// OpenMLS `PrivateMessage` AAD envelope (`Spec §5 I13`):
 /// carries **only** `archive_commitment = HMAC-SHA256(frame_nonce, canonical_payload_bytes)`
@@ -111,16 +111,8 @@ impl OriginalSenderArchiveAttestationEnvelope {
             message_id,
             archive_commitment,
         );
-        if key.verify_strict(&transcript_v2, &sig).is_ok() {
-            return Ok(());
-        }
-        let transcript_v1 = labyrinth_protocol::transcripts::original_sender_archive_transcript(
-            thread_id,
-            message_id,
-            archive_commitment,
-        );
-        key.verify_strict(&transcript_v1, &sig).map_err(|_| {
-            MLSError::Cryptography("invalid original sender archive attestation".into())
+        key.verify_strict(&transcript_v2, &sig).map_err(|_| {
+            MLSError::Cryptography("invalid v2 original sender archive attestation".into())
         })
     }
 
@@ -211,7 +203,85 @@ pub struct PrivateMessagePlaintextEnvelope {
     pub original_sender_attestation: Option<OriginalSenderArchiveAttestationEnvelope>,
 }
 
+/// OpenMLS `PrivateMessage` padding block size (`P1 S5`, defense-in-depth alongside PADMÉ).
+pub const LIVE_MLS_PADDING_SIZE: usize = 64;
+
+const LIVE_PADME_MIN_LEN: usize = 10;
+const LIVE_PADME_PREFIX_LEN: usize = 4;
+
+/// PADMÉ padded length for an input of `len` bytes (Nikitin et al., PoPETs 2019, Algorithm 1;
+/// ≤12% overhead, minimum 10 data bytes matching `labyrinth::padding::padme_len`).
+pub fn padme_len(len: usize) -> usize {
+    let l = len.max(LIVE_PADME_MIN_LEN);
+    let e = usize::BITS - 1 - l.leading_zeros();
+    let s = (u32::BITS - 1 - e.leading_zeros()) + 1;
+    let last_bits = e - s;
+    let mask = (1usize << last_bits) - 1;
+    (l + mask) & !mask
+}
+
+/// Wrap live MLS application plaintext in `u32_be(len) || data || zeros` padded to `padme_len(len)`.
+pub fn pad_live_plaintext(data: &[u8]) -> Result<Vec<u8>, MLSError> {
+    let len_u32 = u32::try_from(data.len()).map_err(|_| {
+        MLSError::invalid_input("live MLS plaintext exceeds u32 length prefix")
+    })?;
+    let total = LIVE_PADME_PREFIX_LEN
+        .checked_add(padme_len(data.len()))
+        .ok_or_else(|| MLSError::invalid_input("live MLS PADMÉ length overflow"))?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&len_u32.to_be_bytes());
+    out.extend_from_slice(data);
+    out.resize(total, 0u8);
+    Ok(out)
+}
+
+/// Strictly unpad a length-prefixed PADMÉ live MLS application plaintext frame.
+pub fn unpad_live_plaintext(padded: &[u8]) -> Result<Vec<u8>, MLSError> {
+    let Some((prefix, rest)) = padded.split_first_chunk::<LIVE_PADME_PREFIX_LEN>() else {
+        return Err(MLSError::Cryptography(
+            "P1 S5: live MLS plaintext shorter than 4-byte PADMÉ length prefix".into(),
+        ));
+    };
+    let len = usize::try_from(u32::from_be_bytes(*prefix)).map_err(|_| {
+        MLSError::Cryptography("P1 S5: live MLS PADMÉ length prefix overflow".into())
+    })?;
+    if len > rest.len() {
+        return Err(MLSError::Cryptography(
+            "P1 S5: live MLS PADMÉ length prefix exceeds buffer".into(),
+        ));
+    }
+    if rest.len() != padme_len(len) {
+        return Err(MLSError::Cryptography(
+            "P1 S5: live MLS plaintext length does not match PADMÉ padded length".into(),
+        ));
+    }
+    if rest[len..].iter().any(|&b| b != 0) {
+        return Err(MLSError::Cryptography(
+            "P1 S5: non-zero byte in live MLS PADMÉ padding".into(),
+        ));
+    }
+    Ok(rest[..len].to_vec())
+}
+
 impl PrivateMessagePlaintextEnvelope {
+    /// Serialize and wrap this envelope in length-prefixed PADMÉ padding (`P1 S5`).
+    pub fn to_padded_bytes(&self) -> Result<Vec<u8>, MLSError> {
+        let raw = serde_json::to_vec(self).map_err(|e| {
+            MLSError::Internal(format!("serialize PrivateMessagePlaintextEnvelope: {e}"))
+        })?;
+        pad_live_plaintext(&raw)
+    }
+
+    /// Strictly unpad a length-prefixed PADMÉ frame and decode `PrivateMessagePlaintextEnvelope`.
+    pub fn from_padded_bytes(padded: &[u8]) -> Result<Self, MLSError> {
+        let raw = unpad_live_plaintext(padded)?;
+        serde_json::from_slice(&raw).map_err(|e| {
+            MLSError::Cryptography(format!(
+                "I13/S5: invalid PADMÉ-wrapped PrivateMessagePlaintextEnvelope: {e}"
+            ))
+        })
+    }
+
     pub fn seal_with_aad(
         frame_nonce: [u8; FRAME_NONCE_LEN],
         canonical_payload_bytes: Vec<u8>,
@@ -223,9 +293,7 @@ impl PrivateMessagePlaintextEnvelope {
             canonical_payload_bytes,
             original_sender_attestation: None,
         };
-        let plaintext = serde_json::to_vec(&inner).map_err(|e| {
-            MLSError::Internal(format!("serialize PrivateMessagePlaintextEnvelope: {e}"))
-        })?;
+        let plaintext = inner.to_padded_bytes()?;
         Ok((plaintext, aad))
     }
 }
@@ -480,12 +548,7 @@ pub fn extract_plaintext_body_and_verify_aad(
 > {
     if let Some(cbor_aad) = aad_bytes.strip_prefix(CANONICAL_APP_AAD_PREFIX) {
         let (_, _, commitment, attestation) = canonical_aad_archive_evidence(cbor_aad)?;
-        let inner: PrivateMessagePlaintextEnvelope = serde_json::from_slice(decrypted_bytes)
-            .map_err(|e| {
-                MLSError::Cryptography(format!(
-                    "I13: canonical applicationAad requires PrivateMessagePlaintextEnvelope: {e}"
-                ))
-            })?;
+        let inner = PrivateMessagePlaintextEnvelope::from_padded_bytes(decrypted_bytes)?;
         let actual = labyrinth_protocol::receipt::compute_archive_commitment(
             &inner.frame_nonce,
             &inner.canonical_payload_bytes,
@@ -526,9 +589,9 @@ pub fn extract_plaintext_body_and_verify_aad(
         return Ok((body, frame_json, Some(commitment), None));
     }
 
-    // Support both PrivateMessagePlaintextEnvelope (carrying secret 32-byte frame_nonce)
-    // and direct JSON/UTF-8 payloads when AAD is empty.
-    if let Ok(inner) = serde_json::from_slice::<PrivateMessagePlaintextEnvelope>(decrypted_bytes) {
+    // Support both PADMÉ-padded PrivateMessagePlaintextEnvelope (carrying secret 32-byte
+    // frame_nonce) and direct JSON/UTF-8 payloads when AAD is empty.
+    if let Ok(inner) = PrivateMessagePlaintextEnvelope::from_padded_bytes(decrypted_bytes) {
         let commitment = if !aad_bytes.is_empty() {
             let aad_env = PrivateMessageAadEnvelope::from_aad_bytes(aad_bytes)?;
             aad_env.verify_payload(&inner.frame_nonce, &inner.canonical_payload_bytes)?;
@@ -587,7 +650,10 @@ mod tests {
     fn sealed(attested_mid: &str, aad_evidence: bool) -> (Vec<u8>, Vec<u8>) {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         let commitment = labyrinth_protocol::receipt::compute_archive_commitment(&NONCE, PAYLOAD);
-        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            "did:plc:bob",
+            "b0b00000-0000-4000-8000-000000000001",
+            &key.verifying_key().to_bytes(),
             CID,
             attested_mid,
             &commitment,
@@ -612,11 +678,12 @@ mod tests {
             aad["archiveCommitment"] = serde_json::json!({ "$bytes": STANDARD.encode(commitment) });
             aad["originalSenderAttestation"] = attestation.to_aad_json();
         }
-        let envelope = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+        let envelope = PrivateMessagePlaintextEnvelope {
             frame_nonce: NONCE,
             canonical_payload_bytes: PAYLOAD.to_vec(),
             original_sender_attestation: Some(attestation),
-        })
+        }
+        .to_padded_bytes()
         .unwrap();
         let aad = crate::orchestrator::canonical_transport::canonical_application_aad_bytes(&aad)
             .unwrap();
@@ -656,5 +723,87 @@ mod tests {
             assert_eq!(body, "hello");
             assert!(attestation.is_none(), "AAD {aad:?}");
         }
+    }
+
+    #[test]
+    fn live_padme_roundtrip_overhead_and_malformed_rejection() {
+        for len in [0usize, 1, 9, 10, 11, 63, 64, 255, 256, 257, 1000, 1500] {
+            let data: Vec<u8> = (0..len).map(|i| ((i % 251) + 1) as u8).collect();
+            let padded = pad_live_plaintext(&data).unwrap();
+            assert_eq!(padded.len(), 4 + padme_len(len));
+            #[cfg(feature = "labyrinth")]
+            assert_eq!(padded, labyrinth::padding::pad(&data));
+            if len >= 10 {
+                assert!((padme_len(len) - len) * 100 <= len * 12 + 100);
+            }
+            assert_eq!(unpad_live_plaintext(&padded).unwrap(), data);
+        }
+
+        // Unpadded raw JSON is rejected under canonical AAD (clean-slate, zero v1 shim).
+        let (padded_env, aad) = sealed(MID, true);
+        let raw_json = unpad_live_plaintext(&padded_env).unwrap();
+        assert!(extract_plaintext_body_and_verify_aad(&raw_json, &aad).is_err());
+
+        // Non-zero padding byte is rejected.
+        let mut tampered = pad_live_plaintext(b"hello world!!").unwrap();
+        *tampered.last_mut().unwrap() = 0x01;
+        assert!(unpad_live_plaintext(&tampered).is_err());
+    }
+
+    #[test]
+    fn live_padme_with_openmls_padding_size_64_respects_i12_inline_push_ceiling() {
+        use openmls::prelude::tls_codec::Serialize as _;
+        use openmls::prelude::*;
+        use openmls_basic_credential::SignatureKeyPair;
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+
+        let provider = OpenMlsRustCrypto::default();
+        let suite = crate::CLEAN_CHAT_CIPHERSUITE;
+        let signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+        let cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(suite)
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(LIVE_MLS_PADDING_SIZE)
+            .build();
+        let mut group = MlsGroup::new(
+            &provider,
+            &signer,
+            &cfg,
+            CredentialWithKey {
+                credential: BasicCredential::new(b"did:plc:alice#dev-1".to_vec()).into(),
+                signature_key: signer.public().into(),
+            },
+        )
+        .unwrap();
+
+        let (env_short, aad_short) = sealed(MID, true);
+        let mut env_medium = PrivateMessagePlaintextEnvelope::from_padded_bytes(&env_short).unwrap();
+        env_medium.canonical_payload_bytes = br#"{"text":"hello world 123456"}"#.to_vec();
+        let padded_medium = env_medium.to_padded_bytes().unwrap();
+
+        group.set_aad(aad_short.clone());
+        let ct_short = group
+            .create_message(&provider, &signer, &env_short)
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap();
+        group.set_aad(aad_short);
+        let ct_medium = group
+            .create_message(&provider, &signer, &padded_medium)
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap();
+        group.set_aad(Vec::new());
+
+        // Distinct short messages collapse into the same PADMÉ + 64B padded ciphertext length.
+        assert_eq!(ct_short.len(), ct_medium.len());
+        // Standard short chat messages remain well below the I12 2,200-byte inline push ceiling.
+        assert!(
+            crate::push::should_inline_push_ciphertext(&ct_short),
+            "short PADMÉ + 64B live MLS ciphertext ({}B) must fit I12 inline push cap ({}B)",
+            ct_short.len(),
+            crate::push::INLINE_CIPHERTEXT_MAX_BYTES,
+        );
     }
 }
