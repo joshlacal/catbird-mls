@@ -386,7 +386,7 @@ pub(super) fn apply_verified_invite_admission(
 /// Shared receipt check for an already authenticated control body. Foreground sync resolves the
 /// key normally; the NSE supplies only the matching key retained in local account state.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_control_entry_receipt_with_key(
+pub(crate) fn verify_control_entry_receipt_with_key_stored(
     sequencer_did: &str,
     cid: &str,
     entry_id: &str,
@@ -396,7 +396,7 @@ pub(crate) fn verify_control_entry_receipt_with_key(
     request_digest: &[u8; 32],
     receipt_key: &[u8],
     fallback_coordinate: Option<&Value>,
-) -> Result<(), MLSError> {
+) -> Result<chat_wire::StoredArchivedReceipt, MLSError> {
     let coordinate = ["next", "successor", "retired", "prior"]
         .iter()
         .find_map(|field| verified_body.get(field))
@@ -408,7 +408,7 @@ pub(crate) fn verify_control_entry_receipt_with_key(
     let actor_device_id = verified_body["actorDeviceId"]
         .as_str()
         .ok_or_else(|| MLSError::Cryptography("control body missing actorDeviceId".into()))?;
-    chat_wire::verify_control_sequencer_receipt(
+    chat_wire::verify_control_sequencer_receipt_stored(
         receipt,
         receipt_key,
         sequencer_did,
@@ -420,6 +420,32 @@ pub(crate) fn verify_control_entry_receipt_with_key(
         coordinate,
         request_digest,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_control_entry_receipt_with_key(
+    sequencer_did: &str,
+    cid: &str,
+    entry_id: &str,
+    entry_seq: i64,
+    receipt: &Value,
+    verified_body: &Value,
+    request_digest: &[u8; 32],
+    receipt_key: &[u8],
+    fallback_coordinate: Option<&Value>,
+) -> Result<(), MLSError> {
+    let _ = verify_control_entry_receipt_with_key_stored(
+        sequencer_did,
+        cid,
+        entry_id,
+        entry_seq,
+        receipt,
+        verified_body,
+        request_digest,
+        receipt_key,
+        fallback_coordinate,
+    )?;
+    Ok(())
 }
 
 impl CatbirdMlsClient {
@@ -1014,7 +1040,7 @@ impl CatbirdMlsClient {
         keys: &[AuthorizedPeerDeviceKey],
         canonical_dev_id: &str,
         signer: &SignatureKeyPair,
-    ) -> Result<Value, MLSError> {
+    ) -> Result<(Value, Option<chat_wire::VerifiedControlSeqReceipt>), MLSError> {
         let cid = convo.conversation_id.as_str();
         let refused = |what: &str| MLSError::Cryptography(format!("C33 acceptance entry: {what}"));
         let mut entry = entry.clone();
@@ -1094,7 +1120,7 @@ impl CatbirdMlsClient {
             .ok_or_else(|| refused("missing I13 sequencerReceipt"))?;
         let mut receipt_entry = entry;
         receipt_entry["sequencerReceipt"] = receipt;
-        self.verify_control_entry_receipt(
+        let verified_ctrl = self.verify_control_entry_receipt(
             &convo.sequencer_did,
             cid,
             &receipt_entry,
@@ -1102,7 +1128,8 @@ impl CatbirdMlsClient {
             body,
             accepted.request_digest(),
         )?;
-        chat_wire::canonicalize_wire_coordinate(&body["next"], Some(cid))
+        let next = chat_wire::canonicalize_wire_coordinate(&body["next"], Some(cid))?;
+        Ok((next, verified_ctrl))
     }
 
     /// Complete NSE-retained plaintext proof without replaying its consumed MLS ratchet. The
@@ -3517,7 +3544,7 @@ impl CatbirdMlsClient {
             })
             .unwrap_or(&sequencer_did)
             .to_owned();
-        self.verify_control_entry_receipt(
+        let verified_ctrl = self.verify_control_entry_receipt(
             &sequencer,
             cid,
             &fulfillment,
@@ -3672,6 +3699,7 @@ impl CatbirdMlsClient {
             let had_tracked_recovery = tx.get_account_meta(&own_recovery_key)?.is_some();
             tx.delete_account_meta(&own_recovery_key)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
+            self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
             Ok((had_tracked_recovery, unexpected_own_leaves))
         })?;
 
@@ -5029,7 +5057,9 @@ impl CatbirdMlsClient {
     }
 
     /// Verify a generic control entry's I13 receipt against its signed request and post-entry
-    /// coordinate. This runs before every transition effect.
+    /// coordinate. This runs before every transition effect, returning the verified receipt
+    /// envelope so callers can enqueue an encrypted `ControlSeqMarker` (`P2-6`) atomically
+    /// when committing the transition.
     pub(super) fn verify_control_entry_receipt(
         &self,
         sequencer_did: &str,
@@ -5038,7 +5068,7 @@ impl CatbirdMlsClient {
         entry_seq: i64,
         verified_body: &Value,
         request_digest: &[u8; 32],
-    ) -> Result<(), MLSError> {
+    ) -> Result<Option<chat_wire::VerifiedControlSeqReceipt>, MLSError> {
         let receipt = entry
             .get("sequencerReceipt")
             .filter(|value| value.is_object())
@@ -5076,7 +5106,7 @@ impl CatbirdMlsClient {
         } else {
             (*request_digest, self.local_coordinates(cid)?)
         };
-        verify_control_entry_receipt_with_key(
+        let stored_receipt = verify_control_entry_receipt_with_key_stored(
             sequencer_did,
             cid,
             entry_id,
@@ -5086,7 +5116,18 @@ impl CatbirdMlsClient {
             &commitment,
             &key,
             fallback_coordinate.as_ref(),
-        )
+        )?;
+        let marker =
+            chat_wire::canonical_control_entry_kind(entry, verified_body).and_then(|entry_kind| {
+                (stored_receipt.seq >= 1).then(|| chat_wire::VerifiedControlSeqReceipt {
+                    seq: stored_receipt.seq,
+                    entry_kind: entry_kind.to_owned(),
+                    generation: stored_receipt.generation,
+                    epoch: stored_receipt.epoch,
+                    stored_receipt,
+                })
+            });
+        Ok(marker)
     }
     /// A valid current leaf signature over a different prior at our current epoch proves a fork,
     /// but durable evidence is written only after `authenticate` verifies this entry's exact I13
@@ -5938,14 +5979,15 @@ impl CatbirdMlsClient {
             {
                 // Only a verified direct-request acceptance touches the request, its pending
                 // acceptance and the staged opening.
-                let next = serde_json::to_string(&self.verify_direct_request_acceptance_entry(
+                let (next_val, verified_ctrl) = self.verify_direct_request_acceptance_entry(
                     convo,
                     entry_seq,
                     entry,
                     &flat_auth_keys,
                     canonical_dev_id,
                     signer,
-                )?)?;
+                )?;
+                let next = serde_json::to_string(&next_val)?;
                 self.db.write_tx(|tx| {
                     let mut reqs = tx.list_requests(None)?;
                     for r in &mut reqs {
@@ -5982,6 +6024,7 @@ impl CatbirdMlsClient {
                         c.updated_at_ms = now_ms;
                         tx.upsert_conversation(&c)?;
                     }
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
                     Ok(())
                 })?;
                 pass.saw_c33_accept = true;
@@ -6044,7 +6087,7 @@ impl CatbirdMlsClient {
                 };
                 let (verified, request_digest) =
                     chat_wire::verify_signed_mutation_body_and_digest(signed_req, kind, &key)?;
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -6173,7 +6216,9 @@ impl CatbirdMlsClient {
                     }
                     c.last_seq = c.last_seq.max(entry_seq);
                     c.updated_at_ms = now_ms;
-                    tx.upsert_conversation(&c)
+                    tx.upsert_conversation(&c)?;
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
+                    Ok(())
                 })?;
                 if is_metadata {
                     self.notify_change(PlatformChangeEvent::GroupMetadataUpdated {
@@ -6204,7 +6249,7 @@ impl CatbirdMlsClient {
                         "invite link entry conversationId mismatch".into(),
                     ));
                 }
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -6304,7 +6349,9 @@ impl CatbirdMlsClient {
                     }
                     c.last_seq = c.last_seq.max(entry_seq);
                     c.updated_at_ms = now_ms;
-                    tx.upsert_conversation(&c)
+                    tx.upsert_conversation(&c)?;
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
+                    Ok(())
                 })?;
                 self.notify_change(PlatformChangeEvent::InviteLinksUpdated {
                     conversation_id: cid.to_string(),
@@ -6321,7 +6368,7 @@ impl CatbirdMlsClient {
                     SignedMutationKind::InviteLinkRedemption,
                     &key,
                 )?;
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -6423,7 +6470,9 @@ impl CatbirdMlsClient {
                     }
                     c.last_seq = c.last_seq.max(entry_seq);
                     c.updated_at_ms = now_ms;
-                    tx.upsert_conversation(&c)
+                    tx.upsert_conversation(&c)?;
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
+                    Ok(())
                 })?;
                 self.notify_change(PlatformChangeEvent::InviteLinksUpdated {
                     conversation_id: cid.to_string(),
@@ -6454,7 +6503,7 @@ impl CatbirdMlsClient {
                         "joinRequestApprovedEntry conversationId or decision mismatch".into(),
                     ));
                 }
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -6593,7 +6642,9 @@ impl CatbirdMlsClient {
                     }
                     c.last_seq = c.last_seq.max(entry_seq);
                     c.updated_at_ms = now_ms;
-                    tx.upsert_conversation(&c)
+                    tx.upsert_conversation(&c)?;
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
+                    Ok(())
                 })?;
                 self.notify_change(PlatformChangeEvent::InviteLinksUpdated {
                     conversation_id: cid.to_string(),
@@ -6637,7 +6688,7 @@ impl CatbirdMlsClient {
                     SignedMutationKind::ConversationClose,
                     &key,
                 )?;
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -6673,6 +6724,7 @@ impl CatbirdMlsClient {
                     cid,
                 )?;
                 self.apply_terminal_close(cid, Some(&retired), Some(entry_seq))?;
+                self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
                 pass.was_closed = true;
                 pass.max_seq = pass.max_seq.max(entry_seq);
                 pass.applied = pass.applied.saturating_add(1);
@@ -6709,7 +6761,7 @@ impl CatbirdMlsClient {
                     SignedMutationKind::ResetActivation,
                     &key,
                 )?;
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -6730,6 +6782,7 @@ impl CatbirdMlsClient {
                             c.updated_at_ms = now_ms;
                             tx.upsert_conversation(&c)?;
                         }
+                        self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
                         Ok(())
                     })?;
                     pass.max_seq = pass.max_seq.max(entry_seq);
@@ -6768,6 +6821,7 @@ impl CatbirdMlsClient {
                         Some(entry_seq),
                         Some((&journal.kv_batch, &verified["metadataSnapshot"])),
                     )?;
+                    self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
                     pass.max_seq = pass.max_seq.max(entry_seq);
                     pass.applied = pass.applied.saturating_add(1);
                     continue;
@@ -6814,6 +6868,7 @@ impl CatbirdMlsClient {
                     Some(entry_seq),
                     None,
                 )?;
+                self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
                 pass.was_retired = true;
                 pass.max_seq = pass.max_seq.max(entry_seq);
                 pass.applied = pass.applied.saturating_add(1);
@@ -6855,7 +6910,7 @@ impl CatbirdMlsClient {
                     )?;
                     verified
                 };
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -6917,6 +6972,7 @@ impl CatbirdMlsClient {
                         c.updated_at_ms = now_ms;
                         tx.upsert_conversation(&c)?;
                     }
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
                     Ok(())
                 })?;
                 pass.max_seq = pass.max_seq.max(entry_seq);
@@ -6945,7 +7001,7 @@ impl CatbirdMlsClient {
                     )?;
                     chat_wire::verify_signed_mutation_body_and_digest(signed_req, kind, &key)?
                 };
-                self.verify_control_entry_receipt(
+                let verified_ctrl = self.verify_control_entry_receipt(
                     &convo.sequencer_did,
                     cid,
                     entry,
@@ -7036,6 +7092,12 @@ impl CatbirdMlsClient {
                             c.last_seq = c.last_seq.max(entry_seq);
                             c.updated_at_ms = now_ms;
                             tx.upsert_conversation(&c)?;
+                            self.enqueue_control_marker_in_tx(
+                                tx,
+                                cid,
+                                verified_ctrl.as_ref(),
+                                now_ms,
+                            );
                             return Ok((false, Vec::new()));
                         }
                         if next_generation != c.generation {
@@ -7393,6 +7455,7 @@ impl CatbirdMlsClient {
                     c.last_seq = c.last_seq.max(entry_seq);
                     c.updated_at_ms = now_ms;
                     tx.upsert_conversation(&c)?;
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
                     Ok((removed_self, leaf_events))
                 })?;
 

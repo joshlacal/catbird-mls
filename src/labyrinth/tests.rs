@@ -1790,3 +1790,291 @@ async fn try_enable_caches_existing_mailbox_space_and_self_heals_after_external_
         "self-healing recreates the Space exactly once"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_censorship() {
+    use base64::engine::general_purpose::STANDARD;
+    use labyrinth::message::ControlSeqMarker;
+    use labyrinth::protocol::receipt::{
+        compute_archive_commitment, expected_receipt_key_id, sign_sequencer_receipt,
+        SequencerReceiptPayload,
+    };
+    use labyrinth::store::SequencerReceiptKey;
+    use p256::ecdsa::SigningKey;
+
+    let alice = "did:plc:p26alice00000000000000000";
+    let bob = "did:plc:p26bob0000000000000000000";
+    let alice_dev = "11111111-2222-4333-8444-555555555501";
+    let bob_dev = "11111111-2222-4333-8444-555555555502";
+    let ds_did = "did:web:mls.catbird.blue";
+    let conv_clean = "11111111-1111-4111-8111-111111111111";
+    let conv_gap = "22222222-2222-4222-8222-222222222222";
+
+    let seq_sk = SigningKey::from_bytes((&[0x61u8; 32]).into()).expect("valid p256 key");
+    let seq_pk_sec1 = seq_sk
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec();
+    let seq_rk = SequencerReceiptKey {
+        did: ds_did.to_owned(),
+        public_key_sec1: seq_pk_sec1,
+    };
+    let kid = expected_receipt_key_id(ds_did);
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([
+            (
+                conv_clean.to_owned(),
+                (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+            ),
+            (
+                conv_gap.to_owned(),
+                (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+            ),
+        ]),
+        ..Default::default()
+    }));
+
+    let mut alice_deps = build_deps(
+        alice,
+        alice_dev,
+        61,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_deps.sequencer_receipt_key = Some(seq_rk.clone());
+    let mut bob_deps = build_deps(
+        bob,
+        bob_dev,
+        62,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    bob_deps.sequencer_receipt_key = Some(seq_rk);
+
+    let alice_signer = TestChatSigner::from_seed(61);
+    let mut alice_s = alice_deps.clone().enable().await.expect("alice enable");
+    let mut bob_s = bob_deps.clone().enable().await.expect("bob enable");
+    let members = vec![alice.to_owned(), bob.to_owned()];
+
+    let make_queued_app = |conv_id: &str,
+                           msg_id: &str,
+                           seq: u64,
+                           epoch: u64,
+                           ts_ms: i64,
+                           nonce_byte: u8,
+                           text: &str|
+     -> crate::client::QueuedLabyrinthArchivePayload {
+        let frame_json = format!(r#"{{"version":1,"messageType":"text","text":"{text}"}}"#);
+        let nonce = [nonce_byte; 32];
+        let commitment = compute_archive_commitment(&nonce, frame_json.as_bytes());
+        let payload = SequencerReceiptPayload {
+            sequencer_did: ds_did.to_owned(),
+            conversation_id: conv_id.to_owned(),
+            group_id: vec![0x7au8; 32],
+            epoch,
+            sender_device_did_url: format!("{alice}#{alice_dev}"),
+            entry_id: format!("app-{conv_id}-{seq}"),
+            archive_commitment: commitment,
+            seq,
+            issued_at_ms: ts_ms,
+        };
+        let signed = sign_sequencer_receipt(&seq_sk, &kid, &payload).expect("sign app receipt");
+        let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            alice,
+            alice_dev,
+            &alice_signer.public_key(),
+            conv_id,
+            msg_id,
+            &commitment,
+        );
+        let att_sig = alice_signer.sign(&transcript).expect("sign attestation");
+        let att = crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope {
+            sender_did: alice.to_owned(),
+            sender_device_id: alice_dev.to_owned(),
+            sender_transport_public_key: alice_signer.public_key().to_vec(),
+            signature: att_sig.to_vec(),
+        };
+        let stored_rcpt = crate::client::chat_wire::StoredArchivedReceipt {
+            sequencer_did: ds_did.to_owned(),
+            conversation_id: conv_id.to_owned(),
+            group_id: payload.group_id,
+            epoch,
+            sender_device_did_url: payload.sender_device_did_url,
+            entry_id: payload.entry_id,
+            archive_commitment: commitment.to_vec(),
+            seq,
+            issued_at_ms: ts_ms,
+            key_id: signed.key_id,
+            signature: signed.signature.to_vec(),
+            generation: 1,
+            original_sender_attestation: Some(att.clone()),
+        };
+        crate::client::QueuedLabyrinthArchivePayload {
+            version: 1,
+            message_id: msg_id.to_owned(),
+            conversation_id: conv_id.to_owned(),
+            group_id_hex: hex::encode([0x7au8; 32]),
+            epoch: epoch as i64,
+            expected_member_dids: members.clone(),
+            seq: seq as i64,
+            sender_did: alice.to_owned(),
+            sender_device_id: alice_dev.to_owned(),
+            sequencer_did: ds_did.to_owned(),
+            space_uri: None,
+            plaintext_json: frame_json.clone(),
+            labyrinth_frame_json: frame_json,
+            mls_ciphertext_b64: String::new(),
+            frame_nonce_b64: Some(STANDARD.encode(nonce)),
+            sequencer_receipt_json: Some(serde_json::to_string(&stored_rcpt).unwrap()),
+            original_sender_attestation_json: Some(serde_json::to_string(&att).unwrap()),
+            created_at_ms: ts_ms,
+        }
+    };
+
+    let make_ctrl_marker =
+        |conv_id: &str, entry_kind: &str, seq: u64, epoch: u64, ts_ms: i64| -> ControlSeqMarker {
+            let payload = SequencerReceiptPayload {
+                sequencer_did: ds_did.to_owned(),
+                conversation_id: conv_id.to_owned(),
+                group_id: vec![0x7au8; 32],
+                epoch,
+                sender_device_did_url: format!("{alice}#{alice_dev}"),
+                entry_id: format!("ctrl-{conv_id}-{seq}"),
+                archive_commitment: [seq as u8; 32],
+                seq,
+                issued_at_ms: ts_ms,
+            };
+            let signed =
+                sign_sequencer_receipt(&seq_sk, &kid, &payload).expect("sign ctrl receipt");
+            ControlSeqMarker {
+                seq,
+                entry_kind: entry_kind.to_owned(),
+                generation: 1,
+                epoch,
+                sequencer_receipt: signed,
+            }
+        };
+
+    // Case 1: Clean epoch boundary — msg(seq=1) -> Commit marker(seq=2) -> msg(seq=3).
+    let m1 = make_queued_app(conv_clean, "m1", 1, 0, 1_791_300_001_000, 0x11, "before");
+    let c2 = make_ctrl_marker(
+        conv_clean,
+        "blue.catbird.chat.defs#commitEntry",
+        2,
+        1,
+        1_791_300_002_000,
+    );
+    let m3 = make_queued_app(conv_clean, "m3", 3, 1, 1_791_300_003_000, 0x33, "after");
+
+    assert_eq!(
+        alice_s
+            .archive_native_sender(conv_clean, &members, &[m1, m3])
+            .await
+            .expect("archive clean msgs")
+            .expect("not denied"),
+        false
+    );
+    assert!(alice_s
+        .archive_control_markers(conv_clean, &members, &[c2])
+        .await
+        .expect("archive clean ctrl")
+        .expect("ctrl ok")
+        .is_empty());
+
+    let clean_hist = bob_s
+        .load_history(conv_clean, TimeRange::ALL)
+        .await
+        .expect("bob load_history clean");
+    assert_eq!(clean_hist.undecryptable, 0);
+    assert_eq!(clean_hist.messages.len(), 2);
+    assert!(
+        clean_hist.missing_receipt_seqs.is_empty(),
+        "Commit control marker at seq=2 must yield empty missing_receipt_seqs: {:?}",
+        clean_hist.missing_receipt_seqs
+    );
+
+    let (clean_page, next_cursor) = bob_s
+        .load_history_page(conv_clean, None, 10, true)
+        .await
+        .expect("bob load_history_page clean");
+    assert!(next_cursor.is_none());
+    assert_eq!(clean_page.messages.len(), 2);
+    assert!(clean_page.missing_receipt_seqs.is_empty());
+
+    // Owner fallback via rearchive_before_leave also preserves gap-free continuity.
+    let rearchived = bob_s
+        .rearchive_before_leave(conv_clean)
+        .await
+        .expect("rearchive clean");
+    assert_eq!(rearchived, 2);
+    let owner_clean = bob_s
+        .load_owner_history_page(conv_clean)
+        .await
+        .expect("owner history clean");
+    assert_eq!(owner_clean.messages.len(), 2);
+    assert!(owner_clean.missing_receipt_seqs.is_empty());
+
+    // Case 2: Censored message right next to an epoch boundary —
+    // msg(seq=1) -> Commit marker(seq=2) -> [dropped msg(seq=3)] -> msg(seq=4).
+    let g1 = make_queued_app(conv_gap, "g1", 1, 0, 1_791_300_011_000, 0x12, "g1");
+    let gc2 = make_ctrl_marker(
+        conv_gap,
+        "blue.catbird.chat.defs#commitEntry",
+        2,
+        1,
+        1_791_300_012_000,
+    );
+    let g4 = make_queued_app(conv_gap, "g4", 4, 1, 1_791_300_014_000, 0x42, "g4");
+
+    assert_eq!(
+        alice_s
+            .archive_native_sender(conv_gap, &members, &[g1, g4])
+            .await
+            .expect("archive gap msgs")
+            .expect("not denied"),
+        false
+    );
+    assert!(alice_s
+        .archive_control_markers(conv_gap, &members, &[gc2])
+        .await
+        .expect("archive gap ctrl")
+        .expect("ctrl ok")
+        .is_empty());
+
+    let gap_hist = bob_s
+        .load_history(conv_gap, TimeRange::ALL)
+        .await
+        .expect("bob load_history gap");
+    assert_eq!(gap_hist.undecryptable, 0);
+    assert_eq!(gap_hist.messages.len(), 2);
+    assert_eq!(
+        gap_hist.missing_receipt_seqs,
+        vec![3],
+        "censored seq=3 adjacent to Commit seq=2 must surface in HistoryPage.missing_receipt_seqs"
+    );
+
+    let (gap_page, _) = bob_s
+        .load_history_page(conv_gap, None, 10, true)
+        .await
+        .expect("bob load_history_page gap");
+    assert_eq!(gap_page.missing_receipt_seqs, vec![3]);
+
+    let _ = bob_s
+        .rearchive_before_leave(conv_gap)
+        .await
+        .expect("rearchive gap");
+    let owner_gap = bob_s
+        .load_owner_history_page(conv_gap)
+        .await
+        .expect("owner history gap");
+    assert_eq!(owner_gap.missing_receipt_seqs, vec![3]);
+}

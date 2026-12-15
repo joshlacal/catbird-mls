@@ -78,7 +78,11 @@ pub(crate) fn stamp_current_metadata_policy(
     Ok(())
 }
 
-fn enabled_at_seq(tx: &SqlReadTx<'_>, conversation_id: &str, seq: i64) -> Result<bool, MLSError> {
+pub(crate) fn enabled_at_seq(
+    tx: &SqlReadTx<'_>,
+    conversation_id: &str,
+    seq: i64,
+) -> Result<bool, MLSError> {
     let flips = flips(tx, conversation_id)?;
     if !flips.is_empty() && seq > 0 {
         return Ok(flips

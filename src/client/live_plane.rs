@@ -941,7 +941,7 @@ impl CatbirdMlsClient {
                 )
             })?,
         };
-        self.verify_control_entry_receipt(
+        let verified_ctrl = self.verify_control_entry_receipt(
             &sequencer_did,
             cid,
             entry,
@@ -949,6 +949,7 @@ impl CatbirdMlsClient {
             &verified_body,
             &request_digest,
         )?;
+        self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
         Ok((answer, sent["signedRequest"].take()))
     }
 
@@ -5344,39 +5345,40 @@ impl CatbirdMlsClient {
                 continue;
             }
 
-            let verified_answer = (|| -> Result<i64, MLSError> {
-                if response.body.iter().all(|byte| byte.is_ascii_whitespace()) {
-                    return Err(MLSError::Internal(
-                        "empty group creation response body".into(),
-                    ));
-                }
-                let answer: Value = serde_json::from_slice(&response.body).map_err(|e| {
-                    MLSError::Internal(format!("parse group creation response: {e}"))
-                })?;
-                let signed = &attempt.submitted["signedRequest"];
-                let server_seq =
-                    verify_own_answer(&answer, signed, conversation_id, CREATION_ENTRY_KIND)?;
-                if server_seq != 1 {
-                    return Err(MLSError::Cryptography(format!(
-                        "own creation answer: seq {server_seq} is not the first entry"
-                    )));
-                }
-                let result = answer.get("result").unwrap_or(&answer);
-                let entry = result.get("entry").ok_or_else(|| {
-                    MLSError::Cryptography("creation answer missing entry".into())
-                })?;
-                self.verify_control_entry_receipt(
-                    &pending.sequencer_did,
-                    conversation_id,
-                    entry,
-                    server_seq,
-                    &attempt.body,
-                    &attempt.digest,
-                )?;
-                Ok(server_seq)
-            })();
+            let verified_answer =
+                (|| -> Result<(i64, Option<chat_wire::VerifiedControlSeqReceipt>), MLSError> {
+                    if response.body.iter().all(|byte| byte.is_ascii_whitespace()) {
+                        return Err(MLSError::Internal(
+                            "empty group creation response body".into(),
+                        ));
+                    }
+                    let answer: Value = serde_json::from_slice(&response.body).map_err(|e| {
+                        MLSError::Internal(format!("parse group creation response: {e}"))
+                    })?;
+                    let signed = &attempt.submitted["signedRequest"];
+                    let server_seq =
+                        verify_own_answer(&answer, signed, conversation_id, CREATION_ENTRY_KIND)?;
+                    if server_seq != 1 {
+                        return Err(MLSError::Cryptography(format!(
+                            "own creation answer: seq {server_seq} is not the first entry"
+                        )));
+                    }
+                    let result = answer.get("result").unwrap_or(&answer);
+                    let entry = result.get("entry").ok_or_else(|| {
+                        MLSError::Cryptography("creation answer missing entry".into())
+                    })?;
+                    let verified_ctrl = self.verify_control_entry_receipt(
+                        &pending.sequencer_did,
+                        conversation_id,
+                        entry,
+                        server_seq,
+                        &attempt.body,
+                        &attempt.digest,
+                    )?;
+                    Ok((server_seq, verified_ctrl))
+                })();
             match verified_answer {
-                Ok(server_seq) => {
+                Ok((server_seq, verified_ctrl)) => {
                     match self.adopt_pending_group_creation(
                         &journal_id,
                         &payload,
@@ -5384,7 +5386,13 @@ impl CatbirdMlsClient {
                         attempt,
                         server_seq,
                     ) {
-                        Ok(row) => return Ok(GroupCreationResolution::Adopted(row)),
+                        Ok(row) => {
+                            self.enqueue_control_marker_standalone(
+                                conversation_id,
+                                verified_ctrl.as_ref(),
+                            );
+                            return Ok(GroupCreationResolution::Adopted(row));
+                        }
                         Err(error) => {
                             self.defer_pending_group_creation_retry(
                                 &journal_id,
@@ -7565,7 +7573,7 @@ impl CatbirdMlsClient {
                 .read_tx(|tx| tx.get_conversation(conversation_id))?
                 .map(|conversation| conversation.sequencer_did)
                 .unwrap_or_else(|| self.config.home_ds_did.clone());
-            self.verify_control_entry_receipt(
+            let verified_ctrl = self.verify_control_entry_receipt(
                 &sequencer_did,
                 conversation_id,
                 entry,
@@ -7616,6 +7624,12 @@ impl CatbirdMlsClient {
                     new_seq,
                     now_ms,
                 )?;
+                self.enqueue_control_marker_in_tx(
+                    tx,
+                    conversation_id,
+                    verified_ctrl.as_ref(),
+                    now_ms,
+                );
                 Ok(false)
             })?;
         }
@@ -8982,7 +8996,7 @@ impl CatbirdMlsClient {
                 &conversation.sequencer_did,
             )
         })?;
-        self.verify_control_entry_receipt(
+        let verified_ctrl = self.verify_control_entry_receipt(
             &sequencer_did,
             cid,
             entry,
@@ -9007,7 +9021,11 @@ impl CatbirdMlsClient {
             ));
         }
 
-        self.apply_terminal_close(cid, Some(&retired_canon), terminal_seq)
+        let res = self.apply_terminal_close(cid, Some(&retired_canon), terminal_seq);
+        if res.is_ok() {
+            self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+        }
+        res
     }
 
     /// `sync` replays every journaled close before any conversation's entries (a lost close
@@ -9521,7 +9539,7 @@ impl CatbirdMlsClient {
             SignedMutationKind::ResetActivation,
             signer.public(),
         )?;
-        self.verify_control_entry_receipt(
+        let verified_ctrl = self.verify_control_entry_receipt(
             &sequencer_did,
             &cid,
             entry,
@@ -9559,6 +9577,7 @@ impl CatbirdMlsClient {
             Some((&journal.kv_batch, &snapshot)),
             bootstrap_meta,
         )?;
+        self.enqueue_control_marker_standalone(&cid, verified_ctrl.as_ref());
         self.notify_change(PlatformChangeEvent::ConversationsUpdated);
         self.db
             .read_tx(|tx| tx.get_conversation(&cid))?

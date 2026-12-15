@@ -392,6 +392,9 @@ where
             };
 
             report.undecryptable = report.undecryptable.saturating_add(page.undecryptable);
+            report
+                .missing_receipt_seqs
+                .extend(page.missing_receipt_seqs);
 
             for m in page.messages {
                 if m.conflict {
@@ -472,6 +475,16 @@ where
                 ));
             }
             before = Some(next);
+        }
+        report.missing_receipt_seqs.sort_unstable();
+        report.missing_receipt_seqs.dedup();
+        if !report.missing_receipt_seqs.is_empty() {
+            tracing::warn!(
+                conversation_id,
+                missing_count = report.missing_receipt_seqs.len(),
+                missing_receipt_seqs = ?report.missing_receipt_seqs,
+                "labyrinth import: detected missing I13 receipt sequence gaps"
+            );
         }
         Ok(report)
     }
