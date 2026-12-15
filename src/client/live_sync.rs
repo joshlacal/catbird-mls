@@ -656,6 +656,22 @@ impl CatbirdMlsClient {
         cursor: Option<i64>,
         own: Option<(&crate::storage::KvWriteBatch, &Value)>,
     ) -> Result<(), MLSError> {
+        self.apply_reset_activation_with_bootstrap(cid, successor, roster, cursor, own, None)
+    }
+
+    /// Variant of [`Self::apply_reset_activation`] that also supports creating the local
+    /// `ConversationRow` from scratch when a wiped / zero-leaf active admin activates a reset
+    /// (`P1-3`). `bootstrap_meta` is `(sequencer_did, conversation_kind)` and is only honored when
+    /// `own.is_some()`.
+    pub(super) fn apply_reset_activation_with_bootstrap(
+        &self,
+        cid: &str,
+        successor: &Value,
+        roster: &Value,
+        cursor: Option<i64>,
+        own: Option<(&crate::storage::KvWriteBatch, &Value)>,
+        bootstrap_meta: Option<(&str, Option<&str>)>,
+    ) -> Result<(), MLSError> {
         let successor_group = chat_wire::json_bytes(&successor["groupId"])?;
         let generation = successor["generation"]
             .as_i64()
@@ -664,47 +680,77 @@ impl CatbirdMlsClient {
         let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
             self.clear_cached_groups();
-            let mut convo = tx
-                .get_conversation(cid)?
-                .ok_or_else(|| MLSError::group_not_found(cid))?;
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            if let Some(mut group) =
-                MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                    .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
-            {
-                // Preserve exact verified leaf keys from the retired generation so those
-                // previously-admitted devices can rejoin `generation` after reset while
-                // keeping `P0 S2b` `admissionProof` mandatory for any new device.
-                let prior_leaves: Vec<(String, String, String)> = group
-                    .members()
-                    .filter_map(|m| {
-                        let (leaf_did, leaf_dev) = crate::push::root_did_from_credential_bytes(
-                            m.credential.serialized_content(),
-                        )
-                        .ok()?;
-                        Some((leaf_did, leaf_dev, hex::encode(m.signature_key.as_slice())))
-                    })
-                    .collect();
-                group
-                    .delete(provider.storage())
-                    .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
-                for (leaf_did, leaf_dev, pk_hex) in prior_leaves {
-                    tx.put_account_meta(
-                        &chat_wire::verified_reset_prior_leaf_key(
-                            cid, generation, &leaf_did, &leaf_dev,
-                        ),
-                        &pk_hex,
-                        now_ms,
-                    )?;
+            let existing_convo = tx.get_conversation(cid)?;
+            let had_existing_convo = existing_convo.is_some();
+            let (mut convo, old_generation) = match existing_convo {
+                Some(convo) => {
+                    let old_gen = convo.generation;
+                    (convo, old_gen)
+                }
+                None => match (own.is_some(), bootstrap_meta) {
+                    (true, Some((seq_did, _))) => (
+                        ConversationRow {
+                            conversation_id: cid.to_owned(),
+                            group_id: successor_group.clone(),
+                            generation,
+                            epoch: 0,
+                            last_seq: cursor.unwrap_or(0),
+                            sequencer_did: seq_did.to_owned(),
+                            space_uri: Some(conversation_space_uri(seq_did, cid, generation)),
+                            title: None,
+                            unread_count: 0,
+                            updated_at_ms: now_ms,
+                        },
+                        generation.saturating_sub(1),
+                    ),
+                    _ => return Err(MLSError::group_not_found(cid)),
+                },
+            };
+            if let Some((_, Some(kind))) = bootstrap_meta.filter(|_| own.is_some()) {
+                if !kind.is_empty() {
+                    tx.put_account_meta(&format!("conversation_kind:{cid}"), kind, now_ms)?;
                 }
             }
-            tx.conn()
-                .execute(
-                    "DELETE FROM epoch_secrets WHERE group_id_hex = ?1",
-                    [hex::encode(&convo.group_id)],
-                )
-                .map_err(|e| map_rusqlite_err("erase retired epoch secrets", &e))?;
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = self.hooks.openmls_provider(storage);
+            if had_existing_convo {
+                if let Some(mut group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                {
+                    // Preserve exact verified leaf keys from the retired generation so those
+                    // previously-admitted devices can rejoin `generation` after reset while
+                    // keeping `P0 S2b` `admissionProof` mandatory for any new device.
+                    let prior_leaves: Vec<(String, String, String)> = group
+                        .members()
+                        .filter_map(|m| {
+                            let (leaf_did, leaf_dev) = crate::push::root_did_from_credential_bytes(
+                                m.credential.serialized_content(),
+                            )
+                            .ok()?;
+                            Some((leaf_did, leaf_dev, hex::encode(m.signature_key.as_slice())))
+                        })
+                        .collect();
+                    group
+                        .delete(provider.storage())
+                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+                    for (leaf_did, leaf_dev, pk_hex) in prior_leaves {
+                        tx.put_account_meta(
+                            &chat_wire::verified_reset_prior_leaf_key(
+                                cid, generation, &leaf_did, &leaf_dev,
+                            ),
+                            &pk_hex,
+                            now_ms,
+                        )?;
+                    }
+                }
+                tx.conn()
+                    .execute(
+                        "DELETE FROM epoch_secrets WHERE group_id_hex = ?1",
+                        [hex::encode(&convo.group_id)],
+                    )
+                    .map_err(|e| map_rusqlite_err("erase retired epoch secrets", &e))?;
+            }
             Self::prune_pending_commit_transitions(tx, cid, generation, 0, true)?;
             tx.conn()
                 .execute(
@@ -741,8 +787,15 @@ impl CatbirdMlsClient {
                     now_ms,
                 )?;
             }
+            let effective_sequencer =
+                tx.effective_conversation_sequencer(cid, old_generation, &convo.sequencer_did)?;
+            let prior_pin = tx.get_pair_coordinator_pin(cid, old_generation)?;
+            let is_direct = tx
+                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"));
             convo.group_id = successor_group;
             convo.generation = generation;
+            convo.sequencer_did = effective_sequencer.clone();
             convo.space_uri = Some(conversation_space_uri(
                 &convo.sequencer_did,
                 cid,
@@ -754,6 +807,22 @@ impl CatbirdMlsClient {
             }
             convo.updated_at_ms = now_ms;
             tx.upsert_conversation(&convo)?;
+            if is_direct || prior_pin.is_some() {
+                let (peer_home_ds_did, peer_did) = prior_pin
+                    .as_ref()
+                    .map(|p| (p.peer_home_ds_did.clone(), p.peer_did.clone()))
+                    .unwrap_or_default();
+                if !effective_sequencer.is_empty() {
+                    tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                        conversation_id: cid.to_owned(),
+                        generation,
+                        coordinator_did: effective_sequencer,
+                        peer_home_ds_did,
+                        peer_did,
+                        pinned_at_ms: now_ms,
+                    })?;
+                }
+            }
             tx.put_account_meta(
                 &format!("conversation_coords:{cid}"),
                 &successor_str,
@@ -1050,9 +1119,10 @@ impl CatbirdMlsClient {
         canonical_device_id: &str,
     ) -> Result<(), MLSError> {
         let authority = self.db.read_tx(|tx| {
-            tx.get_conversation(cid)?
-                .map(|row| row.sequencer_did)
-                .ok_or_else(|| MLSError::group_not_found(cid))
+            let row = tx
+                .get_conversation(cid)?
+                .ok_or_else(|| MLSError::group_not_found(cid))?;
+            tx.effective_conversation_sequencer(cid, row.generation, &row.sequencer_did)
         })?;
         let kid = chat_wire::sequencer_receipt_kid(&authority, receipt)?;
         let key = self
@@ -1630,6 +1700,9 @@ impl CatbirdMlsClient {
         if let Err(error) = self.retry_pending_invite_secret_uploads() {
             tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
         }
+        if let Err(error) = self.flush_pending_existing_direct_intros() {
+            tracing::warn!(%error, "ordinary sync could not flush preserved ExistingDirect intros");
+        }
         // A failed conversation may still have applied the entries before its failing one.
         if total_applied > 0 || !failures.is_empty() {
             self.notify_change(PlatformChangeEvent::ConversationsUpdated);
@@ -2115,11 +2188,23 @@ impl CatbirdMlsClient {
 
     /// Pin an initially unknown authority. Inventory JSON is not a transfer proof and
     /// must never replace an existing `I13` trust anchor or its journaled sends.
-    fn repair_conversation_authority(&self, cid: &str, authority: &str) -> Result<(), MLSError> {
+    pub(super) fn repair_conversation_authority(
+        &self,
+        cid: &str,
+        authority: &str,
+    ) -> Result<(), MLSError> {
         self.db.write_tx(|tx| {
             let Some(mut row) = tx.get_conversation(cid)? else {
                 return Ok(());
             };
+            if let Some(pin) = tx.get_pair_coordinator_pin(cid, row.generation)? {
+                if pin.coordinator_did != authority {
+                    return Err(MLSError::Cryptography(
+                        "unsigned conversation inventory cannot replace a pinned pair coordinator"
+                            .into(),
+                    ));
+                }
+            }
             if row.sequencer_did == authority {
                 return Ok(());
             }
@@ -2272,7 +2357,7 @@ impl CatbirdMlsClient {
     /// without one. Only a verified recovery/rejoin Welcome joins it again
     /// ([`Self::join_pending_welcome`]); until then this device owes its own recovery request
     /// when it is still an active participant ([`Self::ensure_own_leaf_recovery`]).
-    fn is_retired(&self, row: &ConversationRow) -> Result<bool, MLSError> {
+    pub(super) fn is_retired(&self, row: &ConversationRow) -> Result<bool, MLSError> {
         if self.is_conversation_closed(&row.conversation_id)? {
             return Ok(false);
         }
@@ -2394,7 +2479,7 @@ impl CatbirdMlsClient {
             .write_tx(|tx| tx.put_account_meta(&key, &record.to_string(), now_ms))
     }
 
-    fn import_incoming_c33_direct_request(
+    pub(super) fn import_incoming_c33_direct_request(
         &self,
         canonical_dev_id: &str,
         signer: &SignatureKeyPair,
@@ -2600,14 +2685,23 @@ impl CatbirdMlsClient {
         } else {
             recipient_did
         };
-        let peer_ds = self.resolve_peer_home_ds_did(peer_did)?.ok_or_else(|| {
-            MLSError::Cryptography("C33 peer home DS authority unavailable".into())
-        })?;
-        let effective_seq_did = dr_transcript::derive_deterministic_coordinator(
-            self.config.home_ds_did.trim(),
-            &peer_ds,
-        )
-        .map_err(|e| MLSError::Cryptography(format!("C33 coordinator: {e}")))?;
+        // P0-2: If `(cid, 0)` is already pinned in SQLCipher, keep the immutable genesis
+        // coordinator instead of recomputing `min()` from live peer declarations.
+        let (effective_seq_did, peer_ds) =
+            match self.db.read_tx(|tx| tx.get_pair_coordinator_pin(cid, 0))? {
+                Some(pin) => (pin.coordinator_did, pin.peer_home_ds_did),
+                None => {
+                    let peer_ds = self.resolve_peer_home_ds_did(peer_did)?.ok_or_else(|| {
+                        MLSError::Cryptography("C33 peer home DS authority unavailable".into())
+                    })?;
+                    let effective_seq_did = dr_transcript::derive_deterministic_coordinator(
+                        self.config.home_ds_did.trim(),
+                        &peer_ds,
+                    )
+                    .map_err(|e| MLSError::Cryptography(format!("C33 coordinator: {e}")))?;
+                    (effective_seq_did, peer_ds)
+                }
+            };
         let publication_receipt = raw_dr_entry.get("publicationReceipt").ok_or_else(|| {
             MLSError::Cryptography("C33 entry missing signed publicationReceipt".into())
         })?;
@@ -2786,6 +2880,15 @@ impl CatbirdMlsClient {
                 updated_at_ms: now_ms,
             };
             tx.upsert_conversation(&convo_row)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: cid.to_string(),
+                generation: 0,
+                coordinator_did: effective_seq_did.clone(),
+                peer_home_ds_did: peer_ds.clone(),
+                peer_did: Some(peer_did.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            tx.put_account_meta(&format!("conversation_kind:{cid}"), "direct", now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &coords_str, now_ms)?;
             tx.put_account_meta(
                 &format!("c33_publication_json:{cid}"),
@@ -2936,14 +3039,21 @@ impl CatbirdMlsClient {
             return Ok(false);
         }
         let recipient_did = self.normalized_did.as_str();
-        let sender_home = self
-            .resolve_peer_home_ds_did(sender_did)?
-            .ok_or_else(|| missing("sender home DS authority"))?;
-        let authority = dr_transcript::derive_deterministic_coordinator(
-            &sender_home,
-            self.config.home_ds_did.trim(),
-        )
-        .map_err(|e| MLSError::Cryptography(format!("C33 coordinator: {e}")))?;
+        let (authority, sender_home) =
+            match self.db.read_tx(|tx| tx.get_pair_coordinator_pin(cid, 0))? {
+                Some(pin) => (pin.coordinator_did, pin.peer_home_ds_did),
+                None => {
+                    let sender_home = self
+                        .resolve_peer_home_ds_did(sender_did)?
+                        .ok_or_else(|| missing("sender home DS authority"))?;
+                    let authority = dr_transcript::derive_deterministic_coordinator(
+                        &sender_home,
+                        self.config.home_ds_did.trim(),
+                    )
+                    .map_err(|e| MLSError::Cryptography(format!("C33 coordinator: {e}")))?;
+                    (authority, sender_home)
+                }
+            };
         let document = self
             .resolve_did_document(&authority)?
             .ok_or_else(|| missing("receipt authority document"))?;
@@ -2968,7 +3078,19 @@ impl CatbirdMlsClient {
             expires_at_ms: 0,
             updated_at_ms: self.hooks.now_ms(),
         };
-        self.db.write_tx(|tx| tx.upsert_request(&row))?;
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            tx.upsert_request(&row)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: cid.to_string(),
+                generation: 0,
+                coordinator_did: authority.clone(),
+                peer_home_ds_did: sender_home.clone(),
+                peer_did: Some(sender_did.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })?;
         self.notify_change(PlatformChangeEvent::RequestsUpdated);
         Ok(false)
     }
@@ -3378,12 +3500,21 @@ impl CatbirdMlsClient {
                 all_auth_keys.extend(keys);
             }
         }
-        // A retired row's pinned authority remains the I13 trust anchor; an unsigned inventory
-        // view cannot replace it.
-        let sequencer = retired
+        // A retired row's pinned authority (or an immutable per-generation 1:1 pair pin) remains
+        // the I13 trust anchor; an unsigned inventory view cannot replace it.
+        let next_generation = next["generation"].as_i64().unwrap_or(0);
+        let pinned_for_gen = self
+            .db
+            .read_tx(|tx| tx.get_pair_coordinator_pin(cid, next_generation))?;
+        let sequencer = pinned_for_gen
             .as_ref()
-            .map(|row| row.sequencer_did.as_str())
-            .filter(|pinned| !pinned.is_empty())
+            .map(|pin| pin.coordinator_did.as_str())
+            .or_else(|| {
+                retired
+                    .as_ref()
+                    .map(|row| row.sequencer_did.as_str())
+                    .filter(|pinned| !pinned.is_empty())
+            })
             .unwrap_or(&sequencer_did)
             .to_owned();
         self.verify_control_entry_receipt(
@@ -3505,6 +3636,28 @@ impl CatbirdMlsClient {
                 updated_at_ms: now_ms,
             };
             tx.upsert_conversation(&row)?;
+            if tx
+                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"))
+                && !row.sequencer_did.is_empty()
+            {
+                let prev_pin = retired
+                    .as_ref()
+                    .map(|old| tx.get_pair_coordinator_pin(cid, old.generation))
+                    .transpose()?
+                    .flatten();
+                let (peer_home_ds_did, peer_did) = prev_pin
+                    .map(|p| (p.peer_home_ds_did, p.peer_did))
+                    .unwrap_or_default();
+                tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                    conversation_id: cid.to_string(),
+                    generation: row.generation,
+                    coordinator_did: row.sequencer_did.clone(),
+                    peer_home_ds_did,
+                    peer_did,
+                    pinned_at_ms: now_ms,
+                })?;
+            }
             Self::prune_pending_commit_transitions(tx, cid, row.generation, row.epoch, false)?;
             match &roster {
                 Some(roster) => store_roster(tx, cid, roster, now_ms)?,
@@ -5041,6 +5194,16 @@ impl CatbirdMlsClient {
         convo: &ConversationRow,
         prefetched: Option<PrefetchedEntryPage>,
     ) -> Result<(u32, Option<Value>, bool), MLSError> {
+        // P0-2: Always enforce the pinned `(conversation_id, generation)` coordinator during sync.
+        let mut convo = convo.clone();
+        convo.sequencer_did = self.db.read_tx(|tx| {
+            tx.effective_conversation_sequencer(
+                &convo.conversation_id,
+                convo.generation,
+                &convo.sequencer_did,
+            )
+        })?;
+        let convo = &convo;
         let mut pass = EntryPass {
             max_seq: convo.last_seq,
             ..EntryPass::default()

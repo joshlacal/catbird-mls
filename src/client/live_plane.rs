@@ -395,6 +395,24 @@ pub(super) struct PendingResetActivation {
 const DIRECT_REQUEST_CREATION_OP: &str = "direct_request_creation";
 const DIRECT_REQUEST_CREATION_VERSION: u32 = 1;
 
+/// `pending_ops` kind preserving a caller's opening `intro_text` when losing a simultaneous 1:1
+/// direct-request creation tie (`ExistingDirect`, `P1-4c`), keyed by the winning conversation ID.
+pub(super) const EXISTING_DIRECT_INTRO_OP: &str = "existing_direct_intro";
+
+#[derive(Serialize, Deserialize)]
+struct PendingExistingDirectIntro {
+    conversation_id: String,
+    message_id: String,
+    peer_did: String,
+    intro_text: String,
+}
+
+enum PrepareC33Outcome {
+    ReadyToPublish,
+    ReloadJournal,
+    AdoptedExisting(ConversationRow),
+}
+
 #[derive(Serialize, Deserialize)]
 struct PendingDirectRequestCreation {
     version: u32,
@@ -414,6 +432,10 @@ struct PendingDirectRequestCreation {
 struct PendingDirectRequestPublication {
     group_id: Vec<u8>,
     sequencer_did: String,
+    /// Peer home delivery service DID resolved at genesis (`P0-2`) and pinned immutably per
+    /// `(conversation_id, generation)` upon publication commit.
+    #[serde(default)]
+    peer_home_ds_did: String,
     bootstrap: direct_request_bootstrap::DirectRequestBootstrap,
     kv_batch: KvWriteBatch,
     publish_wrapper: Vec<u8>,
@@ -908,11 +930,16 @@ impl CatbirdMlsClient {
             .ok_or_else(|| MLSError::Cryptography("own control answer missing seq".into()))?;
         let sequencer_did = match receipt_authority {
             Some(authority) => authority.to_owned(),
-            None => self
-                .db
-                .read_tx(|tx| tx.get_conversation(cid))?
-                .map(|conversation| conversation.sequencer_did)
-                .unwrap_or_else(|| self.config.home_ds_did.clone()),
+            None => self.db.read_tx(|tx| {
+                let Some(conversation) = tx.get_conversation(cid)? else {
+                    return Ok(self.config.home_ds_did.clone());
+                };
+                tx.effective_conversation_sequencer(
+                    cid,
+                    conversation.generation,
+                    &conversation.sequencer_did,
+                )
+            })?,
         };
         self.verify_control_entry_receipt(
             &sequencer_did,
@@ -3279,8 +3306,8 @@ impl CatbirdMlsClient {
                 signer.public(),
             )
             .map_err(|e| MLSError::Cryptography(format!("verify self C33 prepare: {e}")))?;
-            if pending.publish.is_none()
-                && !self.prepare_c33_publication(
+            if pending.publish.is_none() {
+                match self.prepare_c33_publication(
                     &mut pending,
                     &mut raw,
                     &prepare,
@@ -3289,9 +3316,11 @@ impl CatbirdMlsClient {
                     &signer,
                     &key_id,
                     auth_generation,
-                )?
-            {
-                continue;
+                )? {
+                    PrepareC33Outcome::ReadyToPublish => {}
+                    PrepareC33Outcome::ReloadJournal => continue,
+                    PrepareC33Outcome::AdoptedExisting(row) => return Ok(row),
+                }
             }
             return self.publish_c33_direct_request(
                 pending,
@@ -3323,7 +3352,7 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
         key_id: &str,
         auth_generation: i64,
-    ) -> Result<bool, MLSError> {
+    ) -> Result<PrepareC33Outcome, MLSError> {
         // Verify PDS `blue.catbird.chat.device` keys (`I4`) for both accounts up front.
         let mut auth_keys_by_did: BTreeMap<String, Vec<AuthorizedPeerDeviceKey>> = BTreeMap::new();
         for did in [self.normalized_did.as_str(), peer_did] {
@@ -3345,15 +3374,26 @@ impl CatbirdMlsClient {
 
         let prep_outer: Value = serde_json::from_slice(&prepare_http.body)
             .map_err(|e| MLSError::Internal(format!("parse prepareDirectRequest: {e}")))?;
-        // The coordinator signs both a preparation and a terminal receipt.
-        let peer_ds = self.resolve_peer_home_ds_did(peer_did)?.ok_or_else(|| {
-            MLSError::Cryptography("C33 peer home DS authority unavailable".into())
-        })?;
-        let effective_sequencer = dr_transcript::derive_deterministic_coordinator(
-            self.config.home_ds_did.trim(),
-            &peer_ds,
-        )
-        .map_err(|e| MLSError::Cryptography(format!("C33 coordinator: {e}")))?;
+        // P0-2: Reuse an existing immutable `(conversation_id, 0)` pin if present; otherwise
+        // compute `min(own_home_ds, peer_home_ds)` at genesis ONLY and carry both DIDs through
+        // publication into durable per-generation pinning.
+        let (effective_sequencer, peer_ds) = match self
+            .db
+            .read_tx(|tx| tx.get_pair_coordinator_pin(&pending.conversation_id, 0))?
+        {
+            Some(pin) => (pin.coordinator_did, pin.peer_home_ds_did),
+            None => {
+                let peer_ds = self.resolve_peer_home_ds_did(peer_did)?.ok_or_else(|| {
+                    MLSError::Cryptography("C33 peer home DS authority unavailable".into())
+                })?;
+                let effective_sequencer = dr_transcript::derive_deterministic_coordinator(
+                    self.config.home_ds_did.trim(),
+                    &peer_ds,
+                )
+                .map_err(|e| MLSError::Cryptography(format!("C33 coordinator: {e}")))?;
+                (effective_sequencer, peer_ds)
+            }
+        };
         let authority_did = effective_sequencer.as_str();
         let authority_doc = self.resolve_did_document(authority_did)?.ok_or_else(|| {
             MLSError::Cryptography(format!(
@@ -3376,6 +3416,17 @@ impl CatbirdMlsClient {
             let receipt = chat_wire::verify_c33_outcome(outcome, authority_did, &key)?;
             let code = chat_wire::c33_terminal_receipt_code(&receipt, prepare, None)?
                 .ok_or_else(|| MLSError::Cryptography("C33 outcome binding mismatch".into()))?;
+            if code == "ExistingDirect" {
+                let adopted = self.handle_c33_existing_direct_tie(
+                    peer_did,
+                    raw,
+                    pending,
+                    &receipt,
+                    canonical_dev_id,
+                    signer,
+                )?;
+                return Ok(PrepareC33Outcome::AdoptedExisting(adopted));
+            }
             return Err(self.forget_c33_creation(peer_did, raw, MLSError::InvalidState(code)));
         }
         let preparation = prep_outer
@@ -3617,13 +3668,18 @@ impl CatbirdMlsClient {
         pending.publish = Some(PendingDirectRequestPublication {
             group_id: group_id_bytes,
             sequencer_did: effective_sequencer,
+            peer_home_ds_did: peer_ds,
             bootstrap,
             kv_batch,
             publish_wrapper,
         });
         // CAS before send: a concurrent builder that lost ownership reloads this exact winner
         // instead of publishing a second MLS bootstrap.
-        self.save_direct_request_creation(peer_did, pending, raw)
+        if self.save_direct_request_creation(peer_did, pending, raw)? {
+            Ok(PrepareC33Outcome::ReadyToPublish)
+        } else {
+            Ok(PrepareC33Outcome::ReloadJournal)
+        }
     }
 
     /// Publish stage of [`Self::create_c33_direct_request_live`]: replay the journaled
@@ -3686,6 +3742,7 @@ impl CatbirdMlsClient {
         let PendingDirectRequestPublication {
             group_id: group_id_bytes,
             sequencer_did: effective_sequencer,
+            peer_home_ds_did,
             bootstrap,
             kv_batch,
             ..
@@ -3712,12 +3769,23 @@ impl CatbirdMlsClient {
         .map_err(|e| MLSError::Cryptography(format!("C33 publication receipt key: {e}")))?;
         let publication_receipt =
             chat_wire::verify_c33_outcome(outcome, effective_sequencer, &authority_key)?;
-        // A signed decision not to publish (e.g. the lease expired before this replay).
+        // A signed decision not to publish (e.g. the lease expired before this replay, or a
+        // simultaneous 1:1 create race resolved to an existing direct conversation).
         if let Some(code) = chat_wire::c33_terminal_receipt_code(
             &publication_receipt,
             prepare,
             Some(&verified_publication),
         )? {
+            if code == "ExistingDirect" {
+                return self.handle_c33_existing_direct_tie(
+                    peer_did,
+                    &raw,
+                    &pending,
+                    &publication_receipt,
+                    canonical_dev_id,
+                    signer,
+                );
+            }
             return Err(self.forget_c33_creation(peer_did, &raw, MLSError::InvalidState(code)));
         }
         if publication_receipt["$type"] != "blue.catbird.chat.defs#directRequestPublishedReceipt"
@@ -3821,6 +3889,19 @@ impl CatbirdMlsClient {
                 updated_at_ms: now_ms,
             };
             tx.upsert_conversation(&row)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: effective_convo_id.clone(),
+                generation: 0,
+                coordinator_did: effective_sequencer.clone(),
+                peer_home_ds_did: peer_home_ds_did.clone(),
+                peer_did: Some(peer_did.to_owned()),
+                pinned_at_ms: now_ms,
+            })?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{effective_convo_id}"),
+                "direct",
+                now_ms,
+            )?;
             tx.put_account_meta(
                 &format!("conversation_coords:{effective_convo_id}"),
                 &coords_str,
@@ -3969,6 +4050,188 @@ impl CatbirdMlsClient {
             Ok(false) => MLSError::InvalidState("DirectRequestOwnershipChanged".into()),
             Err(db) => db,
         }
+    }
+
+    /// P1-4(c): Handle a verified `directRequestExistingDirectReceipt` (`ExistingDirect`) without
+    /// silently dropping the caller's opening `intro_text`.
+    ///
+    /// Atomically retires the losing creation journal and durably queues `intro_text` for the
+    /// winning `conversationId` in one `BEGIN IMMEDIATE` transaction, then adopts the winning
+    /// conversation (importing and accepting an incoming request from `peer_did` if needed) and
+    /// immediately re-encrypts/sends `intro_text` into it. If the winning conversation cannot be
+    /// imported or sent yet, `intro_text` remains durably queued in [`EXISTING_DIRECT_INTRO_OP`]
+    /// for [`Self::flush_pending_existing_direct_intros`] during `sync()`.
+    fn handle_c33_existing_direct_tie(
+        &self,
+        peer_did: &str,
+        expected_raw: &str,
+        pending: &PendingDirectRequestCreation,
+        receipt: &Value,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<ConversationRow, MLSError> {
+        let winner_raw = receipt["conversationId"].as_str().ok_or_else(|| {
+            MLSError::Cryptography("ExistingDirect receipt missing conversationId".into())
+        })?;
+        let winner_cid = uuid_v4(winner_raw, "conversationId")?
+            .hyphenated()
+            .to_string();
+        let requires_acceptance = receipt["requiresAcceptance"].as_bool().unwrap_or(false);
+        let now_ms = self.hooks.now_ms();
+        let queued = (!pending.intro_text.trim().is_empty()).then(|| PendingExistingDirectIntro {
+            conversation_id: winner_cid.clone(),
+            message_id: pending.first_message_id.clone(),
+            peer_did: peer_did.to_owned(),
+            intro_text: pending.intro_text.clone(),
+        });
+        let queued_json = queued
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| MLSError::Internal(format!("serialize existing direct intro: {e}")))?;
+
+        let owned = self.db.write_tx(|tx| {
+            let deleted = tx.delete_pending_op_if_payload(
+                DIRECT_REQUEST_CREATION_OP,
+                peer_did,
+                expected_raw,
+            )?;
+            if !deleted {
+                return Ok(false);
+            }
+            if let Some(ref payload) = queued_json {
+                if tx
+                    .get_pending_op(EXISTING_DIRECT_INTRO_OP, &winner_cid)?
+                    .is_none()
+                {
+                    tx.put_pending_op(EXISTING_DIRECT_INTRO_OP, &winner_cid, payload, now_ms)?;
+                }
+            }
+            Ok(true)
+        })?;
+        if !owned {
+            return Err(MLSError::InvalidState(
+                "DirectRequestOwnershipChanged".into(),
+            ));
+        }
+
+        // Adopt the winning conversation locally if it is not already present.
+        if self
+            .db
+            .read_tx(|tx| tx.get_conversation(&winner_cid))?
+            .is_none()
+        {
+            let _ = self.import_incoming_c33_direct_request(canonical_dev_id, signer, &winner_cid);
+        }
+        let Some(_) = self.db.read_tx(|tx| tx.get_conversation(&winner_cid))? else {
+            return Err(MLSError::InvalidState("ExistingDirect".into()));
+        };
+
+        // If the winning conversation is an incoming pending request from the same peer,
+        // accept it automatically (the user just explicitly initiated a 1:1 with `peer_did`).
+        let incoming_req_id = self.db.read_tx(|tx| {
+            let rows = tx.list_requests(None)?;
+            Ok(rows
+                .into_iter()
+                .find(|r| {
+                    r.conversation_id == winner_cid
+                        && r.sender_did == peer_did
+                        && r.recipient_did == self.normalized_did
+                        && (r.consent == "incomingPending"
+                            || (requires_acceptance && r.consent == "pending"))
+                })
+                .map(|r| r.request_id))
+        })?;
+        if let Some(req_id) = incoming_req_id {
+            let _ = self.accept_direct_request_live_or_offline(&req_id);
+        }
+
+        let _ = self.try_flush_existing_direct_intro(&winner_cid);
+        self.db
+            .read_tx(|tx| tx.get_conversation(&winner_cid))?
+            .ok_or_else(|| MLSError::InvalidState("ExistingDirect".into()))
+    }
+
+    /// Attempt to re-encrypt and send a preserved `ExistingDirect` opening `intro_text` into its
+    /// winning conversation, deleting the durable queue row once sent.
+    fn try_flush_existing_direct_intro(&self, winner_cid: &str) -> Result<bool, MLSError> {
+        let Some(raw) = self
+            .db
+            .read_tx(|tx| tx.get_pending_op(EXISTING_DIRECT_INTRO_OP, winner_cid))?
+        else {
+            return Ok(false);
+        };
+        let queued: PendingExistingDirectIntro = serde_json::from_str(&raw)
+            .map_err(|e| MLSError::Internal(format!("parse existing direct intro: {e}")))?;
+        let Some(convo) = self.db.read_tx(|tx| tx.get_conversation(winner_cid))? else {
+            return Ok(false);
+        };
+        if self.is_conversation_closed(winner_cid)? || self.is_retired(&convo)? {
+            return Ok(false);
+        }
+        // If still an unaccepted incoming request from `queued.peer_did`, accept it first.
+        let pending_incoming_req_id = self.db.read_tx(|tx| {
+            let rows = tx.list_requests(None)?;
+            Ok(rows
+                .into_iter()
+                .find(|r| {
+                    r.conversation_id == winner_cid
+                        && r.sender_did == queued.peer_did
+                        && r.recipient_did == self.normalized_did
+                        && matches!(r.consent.as_str(), "incomingPending" | "pending")
+                })
+                .map(|r| r.request_id))
+        })?;
+        if let Some(req_id) = pending_incoming_req_id {
+            self.accept_direct_request_live_or_offline(&req_id)?;
+        }
+        // Refuse to send while an unrelated request for this conversation is still unaccepted.
+        let still_unaccepted = self.db.read_tx(|tx| {
+            let rows = tx.list_requests(None)?;
+            Ok(rows.into_iter().any(|r| {
+                r.conversation_id == winner_cid
+                    && matches!(
+                        r.consent.as_str(),
+                        "incomingPending" | "outgoingPending" | "pending"
+                    )
+            }))
+        })?;
+        if still_unaccepted {
+            return Ok(false);
+        }
+        self.send_message_live(
+            &queued.conversation_id,
+            &queued.message_id,
+            &queued.intro_text,
+        )?;
+        self.db.write_tx(|tx| {
+            tx.delete_pending_op(EXISTING_DIRECT_INTRO_OP, winner_cid)?;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// Drain all preserved `ExistingDirect` opening messages whose winning conversations are now
+    /// locally active and accepted (`P1-4c`).
+    pub(super) fn flush_pending_existing_direct_intros(&self) -> Result<u32, MLSError> {
+        let items = self
+            .db
+            .read_tx(|tx| tx.list_pending_ops_by_kind(EXISTING_DIRECT_INTRO_OP))?;
+        let mut flushed = 0u32;
+        for (winner_cid, _) in items {
+            match self.try_flush_existing_direct_intro(&winner_cid) {
+                Ok(true) => flushed = flushed.saturating_add(1),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        cid = %winner_cid,
+                        %error,
+                        "deferred flush of preserved ExistingDirect intro_text"
+                    );
+                }
+            }
+        }
+        Ok(flushed)
     }
 
     /// A refused prepare may resolve its pre-publication journal. Once publication bytes exist,
@@ -5759,7 +6022,13 @@ impl CatbirdMlsClient {
         let msg_uuid = uuid_v4(message_id, "message_id")?;
         let canonical_dev_id = self.live_device_id()?;
         let canonical_convo_id = convo_uuid.hyphenated().to_string();
-        let canonical_msg_id = msg_uuid.hyphenated().to_string();
+        // P1-4(a): Serialize concurrent sends for the same conversation across the entire
+        // encrypt + HTTP submit + finish boundary so pipelined sends / retries cannot invert
+        // per-sender MLS ratchet generations relative to server `seq`.
+        let send_lock = self.conversation_send_lock(&canonical_convo_id)?;
+        let send_guard = send_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("CatbirdMlsClient.conversation_send_lock"))?;
         // D3 leaves Commit/control pushes untouched. A durable NSE marker is the reason to
         // foreground-sync before reserving sender state; ordinary sends make no preflight request.
         // An existing send journal keeps its exact-ciphertext retry semantics until a definitive
@@ -5782,10 +6051,10 @@ impl CatbirdMlsClient {
             }
             Ok(())
         };
-        let reserve = |check_deferred_control: bool| {
+        let reserve = |active_msg_uuid: uuid::Uuid, check_deferred_control: bool| {
             self.try_reserve_application_send(
                 convo_uuid,
-                msg_uuid,
+                active_msg_uuid,
                 &canonical_dev_id,
                 &display_json,
                 &frame_json,
@@ -5796,6 +6065,7 @@ impl CatbirdMlsClient {
         // verified controls and retries once from fresh MLS state. `StaleSend` proves that this
         // counter is at or below the sequencer's accepted watermark, so advances it first.
         let discard_refused = |pending: &PendingApplicationSend,
+                               active_msg_id: &str,
                                stale_send: bool|
          -> Result<(), MLSError> {
             self.db.write_tx(|tx| {
@@ -5810,12 +6080,8 @@ impl CatbirdMlsClient {
                     )?;
                     tx.put_account_meta(&counter_key, &confirmed.to_string(), self.hooks.now_ms())?;
                 }
-                tx.delete_message_pending_op(
-                    "application_send",
-                    &canonical_convo_id,
-                    &canonical_msg_id,
-                )
-                .map(drop)
+                tx.delete_message_pending_op("application_send", &canonical_convo_id, active_msg_id)
+                    .map(drop)
             })
         };
         // Strictly outside `write_tx` (`I6`); retries reuse the journal's exact signed body.
@@ -5908,11 +6174,15 @@ impl CatbirdMlsClient {
                 )
             })
         };
+        let mut active_msg_uuid = msg_uuid;
+        let mut active_msg_id = active_msg_uuid.hyphenated().to_string();
         let mut check_deferred_control = true;
         let mut retried_refusal = false;
+        let mut saw_stale_coordinates = false;
+        let mut rotated_stale_id = false;
         let (signer, pending, send_retry, resp_val) = loop {
             let (signer, auth_generation, pending, send_retry) =
-                match reserve(check_deferred_control)? {
+                match reserve(active_msg_uuid, check_deferred_control)? {
                     ApplicationSendReservation::CatchUpControls => {
                         catch_up_controls()?;
                         check_deferred_control = false;
@@ -5930,7 +6200,7 @@ impl CatbirdMlsClient {
                                 .confirmed_application_send(
                                     tx,
                                     &canonical_convo_id,
-                                    &canonical_msg_id,
+                                    &active_msg_id,
                                     &canonical_dev_id,
                                     &display_json,
                                 )?
@@ -5958,13 +6228,33 @@ impl CatbirdMlsClient {
                 Err((error, terminal)) => {
                     let stale_send = chat_wire::is_stale_send(&error);
                     let stale_coordinates = error.is_stale_coordinates();
-                    if terminal || stale_send || (!retried_refusal && stale_coordinates) {
-                        discard_refused(&pending, stale_send)?;
+                    // P1-4(d): If the server tombstoned Attempt 1's `(conversation_id, message_id)`
+                    // under `ApplicationSendDisposition::Stale` (`delivery.rs:379-382`), retrying
+                    // at the caught-up epoch with the same `message_id` fails with
+                    // `IdempotencyConflict`. Rotate once to a fresh UUIDv4 `message_id` and
+                    // re-encrypt cleanly at the caught-up epoch.
+                    let stale_idempotency_clash = saw_stale_coordinates
+                        && !rotated_stale_id
+                        && matches!(&error, MLSError::InvalidState(code) if code == "IdempotencyConflict");
+                    if terminal
+                        || stale_send
+                        || (!retried_refusal && stale_coordinates)
+                        || stale_idempotency_clash
+                    {
+                        discard_refused(&pending, &active_msg_id, stale_send)?;
+                    }
+                    if stale_idempotency_clash {
+                        active_msg_uuid = self.hooks.uuid_v4();
+                        active_msg_id = active_msg_uuid.hyphenated().to_string();
+                        rotated_stale_id = true;
+                        check_deferred_control = false;
+                        continue;
                     }
                     if retried_refusal || !(stale_send || stale_coordinates) {
                         return Err(error);
                     }
                     if stale_coordinates {
+                        saw_stale_coordinates = true;
                         catch_up_controls()?;
                     }
                     retried_refusal = true;
@@ -5990,7 +6280,7 @@ impl CatbirdMlsClient {
         let expected_entry_id = resp_val
             .pointer("/entry/entryId")
             .and_then(|v| v.as_str())
-            .unwrap_or(&canonical_msg_id);
+            .unwrap_or(&active_msg_id);
         let acknowledged_seq = resp_val
             .get("acknowledgedSeq")
             .and_then(Value::as_i64)
@@ -6019,7 +6309,7 @@ impl CatbirdMlsClient {
                 super::message_erase::is_frame_erased(
                     tx,
                     &canonical_convo_id,
-                    &canonical_msg_id,
+                    &active_msg_id,
                     &self.normalized_did,
                     &display_json,
                 )
@@ -6027,6 +6317,7 @@ impl CatbirdMlsClient {
         {
             return Err(MLSError::invalid_input("message was erased"));
         }
+        drop(send_guard);
         self.notify_change(PlatformChangeEvent::MessagesUpdated {
             conversation_id: canonical_convo_id,
         });
@@ -6347,6 +6638,11 @@ impl CatbirdMlsClient {
                 },
                 "blobBindings": [],
             });
+            let pinned_sequencer_did = tx.effective_conversation_sequencer(
+                &canonical_convo_id,
+                convo.generation,
+                &convo.sequencer_did,
+            )?;
             let pending = PendingApplicationSend {
                 body,
                 archive: QueuedLabyrinthArchivePayload {
@@ -6359,7 +6655,7 @@ impl CatbirdMlsClient {
                     seq: 0,
                     sender_did: self.normalized_did.clone(),
                     sender_device_id: canonical_dev_id.to_owned(),
-                    sequencer_did: convo.sequencer_did,
+                    sequencer_did: pinned_sequencer_did,
                     space_uri: convo.space_uri,
                     plaintext_json: display_json.to_owned(),
                     labyrinth_frame_json: frame_json,
@@ -8236,11 +8532,16 @@ impl CatbirdMlsClient {
             .as_object_mut()
             .ok_or_else(|| refused("acceptance entry is not an object".into()))?
             .remove("sequencerReceipt");
-        let authority = self
-            .db
-            .read_tx(|tx| tx.get_conversation(conversation_id))?
-            .ok_or_else(|| MLSError::group_not_found(conversation_id))?
-            .sequencer_did;
+        let authority = self.db.read_tx(|tx| {
+            let convo = tx
+                .get_conversation(conversation_id)?
+                .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
+            tx.effective_conversation_sequencer(
+                conversation_id,
+                convo.generation,
+                &convo.sequencer_did,
+            )
+        })?;
         let document = self
             .resolve_did_document(&authority)?
             .ok_or_else(|| refused("coordinator document unavailable".into()))?;
@@ -8671,11 +8972,16 @@ impl CatbirdMlsClient {
             SignedMutationKind::ConversationClose,
             signer.public(),
         )?;
-        let sequencer_did = self
-            .db
-            .read_tx(|tx| tx.get_conversation(cid))?
-            .map(|conversation| conversation.sequencer_did)
-            .unwrap_or_else(|| self.config.home_ds_did.clone());
+        let sequencer_did = self.db.read_tx(|tx| {
+            let Some(conversation) = tx.get_conversation(cid)? else {
+                return Ok(self.config.home_ds_did.clone());
+            };
+            tx.effective_conversation_sequencer(
+                cid,
+                conversation.generation,
+                &conversation.sequencer_did,
+            )
+        })?;
         self.verify_control_entry_receipt(
             &sequencer_did,
             cid,
@@ -8764,51 +9070,314 @@ impl CatbirdMlsClient {
         let canonical_dev_id = self.live_device_id()?;
         let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
         let cid = convo_uuid.hyphenated().to_string();
-        let mut convo = self
-            .db
-            .read_tx(|tx| tx.get_conversation(&cid))?
-            .ok_or_else(|| MLSError::group_not_found(&cid))?;
         if self.is_conversation_closed(&cid)? {
             return Err(MLSError::InvalidState("conversation is closed".into()));
         }
-        let mut roster = self
-            .db
-            .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?;
-        chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
-        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
-        self.sync_conversation_entries(&canonical_dev_id, &signer, &convo)?;
-        convo = self
-            .db
-            .read_tx(|tx| tx.get_conversation(&cid))?
-            .ok_or_else(|| MLSError::group_not_found(&cid))?;
-        if self.is_conversation_closed(&cid)? {
-            return Err(MLSError::InvalidState("conversation is closed".into()));
-        }
-        roster = self
-            .db
-            .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?;
-        chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
-        let stale = || MLSError::InvalidState("StaleCoordinates".into());
-        let prior = self.local_coordinates(&cid)?.ok_or_else(stale)?;
+        let local_convo = self.db.read_tx(|tx| tx.get_conversation(&cid))?;
+        let has_active_local_group = match local_convo.as_ref() {
+            Some(row) => !self.is_retired(row)?,
+            None => false,
+        };
+        let (signer, auth_gen, state, prior, reset_request_id, origin_seq, sequencer_did) =
+            if has_active_local_group {
+                let mut convo = local_convo.ok_or_else(|| MLSError::group_not_found(&cid))?;
+                let mut roster = self
+                    .db
+                    .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?;
+                chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
+                let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+                self.sync_conversation_entries(&canonical_dev_id, &signer, &convo)?;
+                convo = self
+                    .db
+                    .read_tx(|tx| tx.get_conversation(&cid))?
+                    .ok_or_else(|| MLSError::group_not_found(&cid))?;
+                if self.is_conversation_closed(&cid)? {
+                    return Err(MLSError::InvalidState("conversation is closed".into()));
+                }
+                roster = self
+                    .db
+                    .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?;
+                chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
+                let stale = || MLSError::InvalidState("StaleCoordinates".into());
+                let prior = self.local_coordinates(&cid)?.ok_or_else(stale)?;
 
-        let view = self.query_signed_chat_ds(
-            "blue.catbird.chat.getConversationState",
-            &[
-                ("actorDeviceId", &canonical_dev_id),
-                ("conversationId", &cid),
-            ],
-            &canonical_dev_id,
-            &signer,
-        )?;
-        let state = &view["state"];
-        if chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))? != prior {
-            return Err(stale());
-        }
-        if chat_wire::roster_from_participants(&state["participants"]).ok() != roster {
-            return Err(MLSError::Cryptography(
-                "reset: mls-ds roster is not this device's verified roster".into(),
-            ));
-        }
+                let view = self.query_signed_chat_ds(
+                    "blue.catbird.chat.getConversationState",
+                    &[
+                        ("actorDeviceId", &canonical_dev_id),
+                        ("conversationId", &cid),
+                    ],
+                    &canonical_dev_id,
+                    &signer,
+                )?;
+                let state = view["state"].clone();
+                if chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))?
+                    != prior
+                {
+                    return Err(stale());
+                }
+                if chat_wire::roster_from_participants(&state["participants"]).ok() != roster {
+                    return Err(MLSError::Cryptography(
+                        "reset: mls-ds roster is not this device's verified roster".into(),
+                    ));
+                }
+                let verified_pending = || -> Result<Option<String>, MLSError> {
+                    let raw = self.db.read_tx(|tx| {
+                        tx.get_account_meta(&chat_wire::verified_reset_request_key(&cid))
+                    })?;
+                    let Some(raw) = raw else {
+                        return Ok(None);
+                    };
+                    let request: Value = serde_json::from_str(&raw)?;
+                    if request["actorDid"] != self.normalized_did.as_str()
+                        || request["actorDeviceId"] != canonical_dev_id.as_str()
+                        || chat_wire::canonicalize_wire_coordinate(&request["prior"], Some(&cid))?
+                            != prior
+                    {
+                        return Ok(None);
+                    }
+                    Ok(request["resetRequestId"].as_str().map(str::to_owned))
+                };
+                let reset_request_id = match verified_pending()? {
+                    Some(id) => id,
+                    None => {
+                        let id = self.hooks.uuid_v4().to_string();
+                        let body = json!({
+                            "$type": "blue.catbird.chat.defs#resetRequestBody",
+                            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+                            "resetRequestId": id,
+                            "idempotencyKey": id,
+                            "actorDid": self.normalized_did,
+                            "actorDeviceId": canonical_dev_id,
+                            "keyId": derive_key_id(signer.public()),
+                            "authGeneration": auth_gen,
+                            "prior": prior,
+                            "reason": "manualRecovery",
+                            "signedAt": self.hooks.now_rfc3339_millis(),
+                        });
+                        let (answer, sent) = self.submit_own_control(
+                            &canonical_dev_id,
+                            auth_gen,
+                            CanonicalOperation::RequestReset,
+                            &body,
+                            &signer,
+                        )?;
+                        let request_seq = verify_own_answer(
+                            &answer,
+                            &sent,
+                            &cid,
+                            crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+                        )?;
+                        let current = self
+                            .db
+                            .read_tx(|tx| tx.get_conversation(&cid))?
+                            .ok_or_else(|| MLSError::group_not_found(&cid))?;
+                        self.sync_conversation_entries(&canonical_dev_id, &signer, &current)?;
+                        convo = self
+                            .db
+                            .read_tx(|tx| tx.get_conversation(&cid))?
+                            .ok_or_else(|| MLSError::group_not_found(&cid))?;
+                        if convo.last_seq < request_seq
+                            || verified_pending()?.as_deref() != Some(&id)
+                        {
+                            return Err(MLSError::Cryptography(
+                                "own reset request did not enter the verified contiguous tail"
+                                    .into(),
+                            ));
+                        }
+                        id
+                    }
+                };
+                // The activation lands one past the normal sync path's authenticated contiguous tail.
+                let origin_seq = convo.last_seq.checked_add(1).ok_or_else(|| {
+                    MLSError::Cryptography("reset: entry sequence exhausted".into())
+                })?;
+                let sequencer_did = self.db.read_tx(|tx| {
+                    tx.effective_conversation_sequencer(
+                        &cid,
+                        convo.generation,
+                        &convo.sequencer_did,
+                    )
+                })?;
+                (
+                    signer,
+                    auth_gen,
+                    state,
+                    prior,
+                    reset_request_id,
+                    origin_seq,
+                    sequencer_did,
+                )
+            } else {
+                // P1-3: Zero-leaf / wiped-device active admin recovery path (ZERO External Commits).
+                // When this device has no active local MLS group (e.g., reinstalled phone or
+                // simultaneous 1:1 amnesia), accept authoritative server-side coordinates, roster,
+                // and active-admin status from `getConversationState`, authenticate `requestReset`
+                // under the conversation's sequencer I13 receipt, and activate a fresh epoch-0
+                // successor generation without requiring local OpenMLS state or local `last_seq`.
+                if let Some(local_roster) = self
+                    .db
+                    .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?
+                {
+                    chat_wire::require_active_admin(
+                        Some(&local_roster),
+                        &self.normalized_did,
+                        &cid,
+                    )?;
+                }
+                let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+                let view = self.query_signed_chat_ds(
+                    "blue.catbird.chat.getConversationState",
+                    &[
+                        ("actorDeviceId", &canonical_dev_id),
+                        ("conversationId", &cid),
+                    ],
+                    &canonical_dev_id,
+                    &signer,
+                )?;
+                let state = view["state"].clone();
+                if state["coordinates"]["lifecycle"].as_str() != Some("active") {
+                    return Err(MLSError::InvalidState("conversation is closed".into()));
+                }
+                let prior =
+                    chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))?;
+                let server_roster = chat_wire::roster_from_participants(&state["participants"])?;
+                chat_wire::require_active_admin(Some(&server_roster), &self.normalized_did, &cid)?;
+                let prior_gen = prior["generation"]
+                    .as_i64()
+                    .ok_or_else(|| MLSError::Cryptography("reset: prior generation".into()))?;
+                let sequencer_did = self.db.read_tx(|tx| {
+                    if let Some(pin) = tx.get_pair_coordinator_pin(&cid, prior_gen)? {
+                        return Ok(pin.coordinator_did);
+                    }
+                    if let Some(local) = local_convo.as_ref() {
+                        if !local.sequencer_did.is_empty() {
+                            return Ok(local.sequencer_did.clone());
+                        }
+                    }
+                    if let Some(state_seq) = state
+                        .get("sequencerDid")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Ok(state_seq.to_owned());
+                    }
+                    Ok(self.config.home_ds_did.clone())
+                })?;
+                let find_pending_in_view = |v: &Value| -> Option<(String, Option<i64>)> {
+                    let pending = v.get("pendingResetRequests").and_then(Value::as_array)?;
+                    for item in pending {
+                        let status = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending");
+                        if status != "pending" {
+                            continue;
+                        }
+                        let Ok(item_prior) =
+                            chat_wire::canonicalize_wire_coordinate(&item["prior"], Some(&cid))
+                        else {
+                            continue;
+                        };
+                        if item_prior != prior {
+                            continue;
+                        }
+                        if let Some(rid) = item
+                            .get("resetRequestId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let snap_seq = v.pointer("/state/snapshotSeq").and_then(Value::as_i64);
+                            return Some((rid.to_owned(), snap_seq));
+                        }
+                    }
+                    None
+                };
+                let (reset_request_id, origin_seq) = match find_pending_in_view(&view) {
+                    Some((existing_id, Some(snap_seq))) if snap_seq >= 1 => (
+                        existing_id,
+                        snap_seq.checked_add(1).ok_or_else(|| {
+                            MLSError::Cryptography("reset: entry sequence exhausted".into())
+                        })?,
+                    ),
+                    _ => {
+                        let id = self.hooks.uuid_v4().to_string();
+                        let body = json!({
+                            "$type": "blue.catbird.chat.defs#resetRequestBody",
+                            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+                            "resetRequestId": id,
+                            "idempotencyKey": id,
+                            "actorDid": self.normalized_did,
+                            "actorDeviceId": canonical_dev_id,
+                            "keyId": derive_key_id(signer.public()),
+                            "authGeneration": auth_gen,
+                            "prior": prior,
+                            "reason": "manualRecovery",
+                            "signedAt": self.hooks.now_rfc3339_millis(),
+                        });
+                        match self.submit_own_control_for_authority(
+                            &canonical_dev_id,
+                            auth_gen,
+                            CanonicalOperation::RequestReset,
+                            &body,
+                            &signer,
+                            Some(&sequencer_did),
+                        ) {
+                            Ok((answer, sent)) => {
+                                let request_seq = verify_own_answer(
+                                    &answer,
+                                    &sent,
+                                    &cid,
+                                    crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+                                )?;
+                                let snapshot_seq = state
+                                    .get("snapshotSeq")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                let tail_seq = request_seq.max(snapshot_seq);
+                                let origin_seq = tail_seq.checked_add(1).ok_or_else(|| {
+                                    MLSError::Cryptography("reset: entry sequence exhausted".into())
+                                })?;
+                                (id, origin_seq)
+                            }
+                            Err(MLSError::InvalidState(code)) if code == "ResetAlreadyPending" => {
+                                let refreshed = self.query_signed_chat_ds(
+                                    "blue.catbird.chat.getConversationState",
+                                    &[
+                                        ("actorDeviceId", &canonical_dev_id),
+                                        ("conversationId", &cid),
+                                    ],
+                                    &canonical_dev_id,
+                                    &signer,
+                                )?;
+                                let (existing_id, snap_seq) = find_pending_in_view(&refreshed)
+                                    .and_then(|(rid, seq)| {
+                                        seq.filter(|s| *s >= 1).map(|s| (rid, s))
+                                    })
+                                    .ok_or_else(|| {
+                                        MLSError::InvalidState("ResetAlreadyPending".into())
+                                    })?;
+                                let origin_seq = snap_seq.checked_add(1).ok_or_else(|| {
+                                    MLSError::Cryptography("reset: entry sequence exhausted".into())
+                                })?;
+                                (existing_id, origin_seq)
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
+                (
+                    signer,
+                    auth_gen,
+                    state,
+                    prior,
+                    reset_request_id,
+                    origin_seq,
+                    sequencer_did,
+                )
+            };
+
         // The manifest echoes mls-ds's participant rows exactly: order, role, status, provenance.
         let participants: Vec<Value> = state["participants"]
             .as_array()
@@ -8830,75 +9399,6 @@ impl CatbirdMlsClient {
             .as_u64()
             .and_then(|version| version.checked_add(1))
             .ok_or_else(|| MLSError::InvalidState("reset: no metadata version".into()))?;
-        let verified_pending = || -> Result<Option<String>, MLSError> {
-            let raw = self
-                .db
-                .read_tx(|tx| tx.get_account_meta(&chat_wire::verified_reset_request_key(&cid)))?;
-            let Some(raw) = raw else {
-                return Ok(None);
-            };
-            let request: Value = serde_json::from_str(&raw)?;
-            if request["actorDid"] != self.normalized_did.as_str()
-                || request["actorDeviceId"] != canonical_dev_id.as_str()
-                || chat_wire::canonicalize_wire_coordinate(&request["prior"], Some(&cid))? != prior
-            {
-                return Ok(None);
-            }
-            Ok(request["resetRequestId"].as_str().map(str::to_owned))
-        };
-        let reset_request_id = match verified_pending()? {
-            Some(id) => id,
-            None => {
-                let id = self.hooks.uuid_v4().to_string();
-                let body = json!({
-                    "$type": "blue.catbird.chat.defs#resetRequestBody",
-                    "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
-                    "resetRequestId": id,
-                    "idempotencyKey": id,
-                    "actorDid": self.normalized_did,
-                    "actorDeviceId": canonical_dev_id,
-                    "keyId": derive_key_id(signer.public()),
-                    "authGeneration": auth_gen,
-                    "prior": prior,
-                    "reason": "manualRecovery",
-                    "signedAt": self.hooks.now_rfc3339_millis(),
-                });
-                let (answer, sent) = self.submit_own_control(
-                    &canonical_dev_id,
-                    auth_gen,
-                    CanonicalOperation::RequestReset,
-                    &body,
-                    &signer,
-                )?;
-                let request_seq = verify_own_answer(
-                    &answer,
-                    &sent,
-                    &cid,
-                    crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
-                )?;
-                let current = self
-                    .db
-                    .read_tx(|tx| tx.get_conversation(&cid))?
-                    .ok_or_else(|| MLSError::group_not_found(&cid))?;
-                self.sync_conversation_entries(&canonical_dev_id, &signer, &current)?;
-                convo = self
-                    .db
-                    .read_tx(|tx| tx.get_conversation(&cid))?
-                    .ok_or_else(|| MLSError::group_not_found(&cid))?;
-                if convo.last_seq < request_seq || verified_pending()?.as_deref() != Some(&id) {
-                    return Err(MLSError::Cryptography(
-                        "own reset request did not enter the verified contiguous tail".into(),
-                    ));
-                }
-                id
-            }
-        };
-
-        // The activation lands one past the normal sync path's authenticated contiguous tail.
-        let origin_seq = convo
-            .last_seq
-            .checked_add(1)
-            .ok_or_else(|| MLSError::Cryptography("reset: entry sequence exhausted".into()))?;
 
         let generation = prior["generation"]
             .as_i64()
@@ -9021,11 +9521,6 @@ impl CatbirdMlsClient {
             SignedMutationKind::ResetActivation,
             signer.public(),
         )?;
-        let sequencer_did = self
-            .db
-            .read_tx(|tx| tx.get_conversation(&cid))?
-            .map(|conversation| conversation.sequencer_did)
-            .unwrap_or_else(|| self.config.home_ds_did.clone());
         self.verify_control_entry_receipt(
             &sequencer_did,
             &cid,
@@ -9049,14 +9544,20 @@ impl CatbirdMlsClient {
             .db
             .read_tx(|tx| tx.get_conversation(&cid))?
             .map(|c| c.last_seq);
-        let cursor =
-            Some(seq).filter(|seq| last_seq.map(|last| last.saturating_add(1)) == Some(*seq));
-        self.apply_reset_activation(
+        let cursor = if has_active_local_group {
+            Some(seq).filter(|seq| last_seq.map(|last| last.saturating_add(1)) == Some(*seq))
+        } else {
+            Some(seq)
+        };
+        let bootstrap_meta = (!has_active_local_group)
+            .then_some((sequencer_did.as_str(), state["conversationKind"].as_str()));
+        self.apply_reset_activation_with_bootstrap(
             &cid,
             &successor,
             &roster,
             cursor,
             Some((&journal.kv_batch, &snapshot)),
+            bootstrap_meta,
         )?;
         self.notify_change(PlatformChangeEvent::ConversationsUpdated);
         self.db

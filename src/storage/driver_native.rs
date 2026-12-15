@@ -33,7 +33,7 @@ use crate::types::EpochSecretStorage;
 use super::openmls_kv::{KvBackend, OpenMlsKvError, OpenMlsKvProvider, OpenMlsKvStorage};
 use super::queries::{
     ConversationRow, GroupMetadataRow, LabyrinthQueueRow, MessageRow, MutationJournalRow,
-    RequestRow, RoutingCacheRow,
+    PairCoordinatorPin, RequestRow, RoutingCacheRow,
 };
 use super::schema::{
     CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, KV_CODEC_KEY, KV_CODEC_VERSION,
@@ -184,20 +184,22 @@ fn record_kv_codec(conn: &Connection) -> Result<(), MLSError> {
     .map_err(|e| map_rusqlite_err("record kv_codec", &e))
 }
 
-/// Bring an already-initialized database up to the current native indexes and `kv_codec`
-/// declaration. Read-only when both are present, so steady-state opens issue no writes.
+/// Bring an already-initialized database up to the current native indexes, additive columns, and
+/// `kv_codec` declaration. Read-only when all are present, so steady-state opens issue no writes.
 fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSError> {
-    let present: (i64, i64) = conn
+    let present: (i64, i64, i64) = conn
         .query_row(
             "SELECT \
                (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
                   AND name = 'idx_pending_ops_kind_conversation'), \
-               (SELECT COUNT(*) FROM account_meta WHERE key = ?1)",
+               (SELECT COUNT(*) FROM account_meta WHERE key = ?1), \
+               (SELECT COUNT(*) FROM pragma_table_info('conversations') \
+                  WHERE name = 'peer_home_ds_did')",
             [KV_CODEC_KEY],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|e| map_rusqlite_err("native index / kv_codec check", &e))?;
-    if present == (1, 1) {
+        .map_err(|e| map_rusqlite_err("native index / kv_codec / column check", &e))?;
+    if present == (1, 1, 1) {
         return Ok(());
     }
     let tx = conn
@@ -205,6 +207,17 @@ fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSEr
         .map_err(|e| map_rusqlite_err("native index BEGIN", &e))?;
     tx.execute_batch(NATIVE_INDEXES_DDL)
         .map_err(|e| map_rusqlite_err("native index CREATE", &e))?;
+    let has_peer_home_col: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = 'peer_home_ds_did'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| map_rusqlite_err("peer_home_ds_did column recheck", &e))?;
+    if has_peer_home_col == 0 {
+        tx.execute_batch("ALTER TABLE conversations ADD COLUMN peer_home_ds_did TEXT;")
+            .map_err(|e| map_rusqlite_err("add conversations.peer_home_ds_did", &e))?;
+    }
     record_kv_codec(&tx)?;
     tx.commit()
         .map_err(|e| map_rusqlite_err("native index COMMIT", &e))
@@ -1604,6 +1617,51 @@ impl<'a> SqlReadTx<'a> {
             .map_err(|e| map_rusqlite_err("get_conversation", &e))
     }
 
+    pub fn pair_coordinator_pin_key(conversation_id: &str, generation: i64) -> String {
+        format!("pair_coordinator_pin:{conversation_id}:{generation}")
+    }
+
+    /// Read the immutable 1:1 pair coordinator & peer home DS pin for `(conversation_id, generation)`.
+    pub fn get_pair_coordinator_pin(
+        &self,
+        conversation_id: &str,
+        generation: i64,
+    ) -> Result<Option<PairCoordinatorPin>, MLSError> {
+        let key = Self::pair_coordinator_pin_key(conversation_id, generation);
+        let Some(raw) = self.get_account_meta(&key)? else {
+            return Ok(None);
+        };
+        let pin: PairCoordinatorPin = serde_json::from_str(&raw).map_err(|e| {
+            MLSError::Cryptography(format!(
+                "corrupt pair coordinator pin for ({conversation_id}, gen={generation}): {e}"
+            ))
+        })?;
+        if pin.conversation_id != conversation_id
+            || pin.generation != generation
+            || pin.coordinator_did.trim().is_empty()
+        {
+            return Err(MLSError::Cryptography(format!(
+                "malformed pair coordinator pin for ({conversation_id}, gen={generation})"
+            )));
+        }
+        Ok(Some(pin))
+    }
+
+    /// Return the authoritative sequencer DID for `(conversation_id, generation)`: if an immutable
+    /// 1:1 pair coordinator pin exists for that generation it ALWAYS wins over dynamic lookups or
+    /// drifted row metadata; otherwise returns `row_sequencer_did`.
+    pub fn effective_conversation_sequencer(
+        &self,
+        conversation_id: &str,
+        generation: i64,
+        row_sequencer_did: &str,
+    ) -> Result<String, MLSError> {
+        if let Some(pin) = self.get_pair_coordinator_pin(conversation_id, generation)? {
+            return Ok(pin.coordinator_did);
+        }
+        Ok(row_sequencer_did.to_owned())
+    }
+
     pub fn get_conversation_by_group_id(
         &self,
         group_id: &[u8],
@@ -2053,6 +2111,26 @@ impl<'a> SqlReadTx<'a> {
             .map_err(|e| map_rusqlite_err("get_pending_op", &e))
     }
 
+    pub fn list_pending_ops_by_kind(
+        &self,
+        op_kind: &str,
+    ) -> Result<Vec<(String, String)>, MLSError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT op_key, payload_json FROM pending_ops \
+                 WHERE op_kind = ?1 ORDER BY created_at_ms ASC",
+            )
+            .map_err(|e| map_rusqlite_err("list_pending_ops_by_kind.prepare", &e))?;
+        let rows = stmt
+            .query_map([op_kind], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| map_rusqlite_err("list_pending_ops_by_kind.query", &e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_rusqlite_err("list_pending_ops_by_kind.collect", &e))
+    }
+
     pub fn get_message_pending_op(
         &self,
         kind: &str,
@@ -2280,6 +2358,103 @@ impl<'a> SqlTx<'a> {
             .prepare_cached("DELETE FROM conversations WHERE conversation_id = ?1")
             .and_then(|mut stmt| stmt.execute([conversation_id]))
             .map_err(|e| map_rusqlite_err("delete_conversation", &e))?;
+        Ok(())
+    }
+
+    /// Persist `(coordinator_did, peer_home_ds_did)` immutably for `(conversation_id, generation)`.
+    ///
+    /// Once pinned for a `(conversation_id, generation)`, a conflicting `coordinator_did` or
+    /// non-empty `peer_home_ds_did` is refused with `MLSError::Cryptography` so live declaration
+    /// migrations can never split an active 1:1 generation.
+    pub fn pin_pair_coordinator_immutable(
+        &self,
+        pin: &PairCoordinatorPin,
+    ) -> Result<PairCoordinatorPin, MLSError> {
+        let coordinator = pin.coordinator_did.trim();
+        if coordinator.is_empty() {
+            return Err(MLSError::invalid_input(
+                "pair coordinator pin requires non-empty coordinator_did",
+            ));
+        }
+        let peer_home = pin.peer_home_ds_did.trim();
+        let key = SqlReadTx::pair_coordinator_pin_key(&pin.conversation_id, pin.generation);
+        if let Some(mut existing) = self
+            .read
+            .get_pair_coordinator_pin(&pin.conversation_id, pin.generation)?
+        {
+            if existing.coordinator_did != coordinator {
+                return Err(MLSError::Cryptography(format!(
+                    "immutable pair coordinator pin conflict for ({}, gen={}): pinned `{}` != `{coordinator}`",
+                    pin.conversation_id, pin.generation, existing.coordinator_did
+                )));
+            }
+            if !existing.peer_home_ds_did.is_empty()
+                && !peer_home.is_empty()
+                && existing.peer_home_ds_did != peer_home
+            {
+                return Err(MLSError::Cryptography(format!(
+                    "immutable peer home DS pin conflict for ({}, gen={}): pinned `{}` != `{peer_home}`",
+                    pin.conversation_id, pin.generation, existing.peer_home_ds_did
+                )));
+            }
+            if existing.peer_home_ds_did.is_empty() && !peer_home.is_empty() {
+                existing.peer_home_ds_did = peer_home.to_owned();
+                if existing.peer_did.is_none() {
+                    existing.peer_did = pin.peer_did.clone();
+                }
+                let encoded = serde_json::to_string(&existing)
+                    .map_err(|e| MLSError::Internal(format!("encode pair coordinator pin: {e}")))?;
+                self.put_account_meta(&key, &encoded, pin.pinned_at_ms)?;
+                self.sync_conversation_peer_home_ds(
+                    &existing.conversation_id,
+                    existing.generation,
+                    &existing.peer_home_ds_did,
+                )?;
+            }
+            return Ok(existing);
+        }
+        let normalized = PairCoordinatorPin {
+            conversation_id: pin.conversation_id.clone(),
+            generation: pin.generation,
+            coordinator_did: coordinator.to_owned(),
+            peer_home_ds_did: peer_home.to_owned(),
+            peer_did: pin.peer_did.clone(),
+            pinned_at_ms: pin.pinned_at_ms,
+        };
+        let encoded = serde_json::to_string(&normalized)
+            .map_err(|e| MLSError::Internal(format!("encode pair coordinator pin: {e}")))?;
+        self.put_account_meta(&key, &encoded, normalized.pinned_at_ms)?;
+        if !normalized.peer_home_ds_did.is_empty() {
+            self.sync_conversation_peer_home_ds(
+                &normalized.conversation_id,
+                normalized.generation,
+                &normalized.peer_home_ds_did,
+            )?;
+        }
+        Ok(normalized)
+    }
+
+    fn sync_conversation_peer_home_ds(
+        &self,
+        conversation_id: &str,
+        generation: i64,
+        peer_home_ds_did: &str,
+    ) -> Result<(), MLSError> {
+        self.read
+            .conn
+            .prepare_cached(
+                "UPDATE conversations SET peer_home_ds_did = ?2 \
+                 WHERE conversation_id = ?1 AND generation = ?3 \
+                   AND (peer_home_ds_did IS NULL OR peer_home_ds_did = '')",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    conversation_id,
+                    peer_home_ds_did,
+                    generation
+                ])
+            })
+            .map_err(|e| map_rusqlite_err("sync_conversation_peer_home_ds", &e))?;
         Ok(())
     }
 

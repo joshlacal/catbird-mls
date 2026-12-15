@@ -93,3 +93,21 @@ pub struct LabyrinthQueueRow {
     pub payload_bytes: Vec<u8>,
     pub created_at_ms: i64,
 }
+
+/// Immutable 1:1 pair coordinator and peer home DS pin scoped to `(conversation_id, generation)`.
+///
+/// Computed at genesis only (`min(own_home_ds, peer_home_ds)`) and never overwritten for an
+/// existing `(conversation_id, generation)` even if either peer migrates their live
+/// `blue.catbird.chat.declaration/self` record mid-conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairCoordinatorPin {
+    pub conversation_id: String,
+    pub generation: i64,
+    pub coordinator_did: String,
+    #[serde(default)]
+    pub peer_home_ds_did: String,
+    #[serde(default)]
+    pub peer_did: Option<String>,
+    pub pinned_at_ms: i64,
+}

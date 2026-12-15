@@ -3,9 +3,10 @@
 //! Enforces:
 //! - `G1`: Zero Tokio worker pool; `OpenMode::PushExtension` (`cache_size = -512`, `mmap_size = 0`);
 //!   lazy-loads **only** the target `MlsGroup` (never all groups or all KeyPackages).
-//! - `I4` (`F-02`): Every `ApplicationMessage` sender leaf and every NSE-applied Commit must match
-//!   a DID-rooted authorized ATProto device signature key before persisting. Unverified controls
-//!   remain for foreground sync.
+//! - `I4` (`F-02`): Every `ApplicationMessage` sender leaf must match a DID-rooted authorized
+//!   ATProto device signature key before persisting. All MLS Commits and control operations are
+//!   unconditionally deferred to foreground sync via `NSE_DEFERRED_CONTROL_OP` so the NSE never
+//!   executes PQ ratchet-tree mutations under iOS's 24 MB memory cap.
 //! - `I6`: All network fetches (`fetch_missing_entries`) execute
 //!   strictly **outside** `BEGIN IMMEDIATE`.
 //! - `I7`: `MlsAccountDb::write_tx` reconciles `PRAGMA data_version` inside `BEGIN IMMEDIATE`.
@@ -21,28 +22,31 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+#[cfg(test)]
 use openmls::prelude::tls_codec::Deserialize as TlsDeserialize;
 use openmls::prelude::*;
 use openmls_traits::OpenMlsProvider;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::chat_v2::transcript::SignedMutationKind;
-use crate::client::{
-    apply_verified_roster_effects, chat_wire, verify_control_entry_receipt_with_key,
-    CatbirdMlsClient, PlatformHttpHeader,
-};
+#[cfg(test)]
+use crate::client::verify_control_entry_receipt_with_key;
+use crate::client::{chat_wire, CatbirdMlsClient, PlatformHttpHeader};
 use crate::error::MLSError;
 use crate::keychain::KeychainAccess;
 use crate::metadata::{decrypt_metadata_snapshot, derive_metadata_key_from_group};
 use crate::storage::{
-    ConversationRow, GroupMetadataRow, KvWriteBatch, KvWriteOverlay, MessageRow, MlsAccountDb,
-    OpenMlsKvStorage, OpenMode, RusqliteKvBackend, SqlReadTx, SqlTx,
+    ConversationRow, GroupMetadataRow, MessageRow, MlsAccountDb, OpenMlsKvStorage, OpenMode,
+    RusqliteKvBackend, SqlReadTx, SqlTx,
 };
+#[cfg(test)]
+use crate::storage::{KvWriteBatch, KvWriteOverlay};
 
 use super::{
     should_inline_push_ciphertext, DARWIN_NSE_DID_COMMIT_NOTIFICATION, INLINE_CIPHERTEXT_MAX_BYTES,
@@ -511,6 +515,7 @@ fn fetched_entry_kind_matches(actual: &str, expected: &str) -> bool {
             && matches!(actual, "application_message" | "applicationMessage"))
 }
 
+#[cfg(test)]
 struct VerifiedPushCommit {
     kind: SignedMutationKind,
     body: Value,
@@ -558,11 +563,16 @@ fn verify_push_application_receipt(
         .map_err(|error| {
             MLSError::Cryptography(format!("push application sequencerReceipt JSON: {error}"))
         })?;
-    let key = cached_receipt_key(tx, &conversation.sequencer_did, &receipt, now_ms)?;
+    let sequencer_did = tx.effective_conversation_sequencer(
+        &conversation.conversation_id,
+        conversation.generation,
+        &conversation.sequencer_did,
+    )?;
+    let key = cached_receipt_key(tx, &sequencer_did, &receipt, now_ms)?;
     let verified = chat_wire::verify_pruned_application_receipt(
         &receipt,
         &key,
-        &conversation.sequencer_did,
+        &sequencer_did,
         &conversation.conversation_id,
         &conversation.group_id,
         &entry.entry_id,
@@ -607,6 +617,7 @@ fn verified_push_send_counter(
     binds.then(|| body["sendCounter"].as_u64()).flatten()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn verify_push_commit_control<P: OpenMlsProvider>(
     tx: &SqlTx<'_>,
@@ -743,6 +754,7 @@ fn verify_push_commit_control<P: OpenMlsProvider>(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn stage_verified_push_commit(
     tx: &SqlTx<'_>,
@@ -1356,6 +1368,11 @@ pub fn process_push_notification_with_hooks(
             .ok_or_else(|| MLSError::GroupNotFound {
                 message: format!("conversation {} missing in write_tx", wake.conversation_id),
             })?;
+        current_convo.sequencer_did = tx.effective_conversation_sequencer(
+            &wake.conversation_id,
+            current_convo.generation,
+            &current_convo.sequencer_did,
+        )?;
 
         let mut resolved_title = tx
             .get_group_metadata(&wake.conversation_id)?
@@ -1376,11 +1393,9 @@ pub fn process_push_notification_with_hooks(
             Arc::clone(&keychain_adapter),
         );
         let provider = hooks.openmls_provider(storage);
-        let mut group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&current_convo.group_id))
-            .map_err(|e| MLSError::Internal(format!("MlsGroup::load failed: {e:?}")))?
-            .ok_or_else(|| MLSError::GroupNotFound {
-                message: format!("MlsGroup missing for conversation {}", wake.conversation_id),
-            })?;
+        // Lazy-load `MlsGroup` only when an application entry actually requires decryption so
+        // Commit/control pushes defer without deserializing a 50-100 leaf PQ ratchet tree in NSE.
+        let mut group: Option<MlsGroup> = None;
 
         let mut entries_to_apply = fetch_bundle.entries;
         entries_to_apply.sort_by_key(|entry| entry.seq);
@@ -1404,7 +1419,19 @@ pub fn process_push_notification_with_hooks(
                 &entry.entry_kind,
                 crate::chat_v2::wire::APPLICATION_ENTRY_KIND,
             );
-            let verified_application_receipt = if is_application && !preview_only {
+            if !is_application {
+                // P0-1: Unconditionally defer all incoming MLS Commits and control operations to
+                // foreground sync so the main app owns all PQ ratchet-tree mutations and NSE stays
+                // safely below iOS's 24 MB extension memory cap.
+                tx.put_pending_op(
+                    NSE_DEFERRED_CONTROL_OP,
+                    &wake.conversation_id,
+                    &entry.seq.to_string(),
+                    now_ms,
+                )?;
+                break;
+            }
+            let verified_application_receipt = if !preview_only {
                 match verify_push_application_receipt(tx, &entry, &current_convo, now_ms) {
                     Ok(receipt) => Some(receipt),
                     Err(_) => return Err(foreground_sync_required()),
@@ -1412,131 +1439,29 @@ pub fn process_push_notification_with_hooks(
             } else {
                 None
             };
-            if !is_application {
-                let verified = match verify_push_commit_control(
-                    tx,
-                    &entry,
-                    &current_convo,
-                    &group,
-                    &provider,
-                    preflight.owner_did.as_deref(),
-                    tx,
-                    now_ms,
-                ) {
-                    Ok(verified) => verified,
-                    Err(_) => {
-                        tx.put_pending_op(
-                            NSE_DEFERRED_CONTROL_OP,
-                            &wake.conversation_id,
-                            &entry.seq.to_string(),
-                            now_ms,
-                        )?;
-                        break;
-                    }
-                };
-                let (batch, removed_self, staged_epoch) = match stage_verified_push_commit(
-                    tx,
-                    Arc::clone(&keychain_adapter),
-                    hooks,
-                    &current_convo,
-                    &entry,
-                    &verified,
-                    preflight.owner_did.as_deref(),
-                    tx,
-                ) {
-                    Ok(staged) => staged,
-                    Err(_) => {
-                        tx.put_pending_op(
-                            NSE_DEFERRED_CONTROL_OP,
-                            &wake.conversation_id,
-                            &entry.seq.to_string(),
-                            now_ms,
-                        )?;
-                        break;
-                    }
-                };
-                batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                group = MlsGroup::load(
-                    provider.storage(),
-                    &GroupId::from_slice(&current_convo.group_id),
-                )
-                .map_err(|e| MLSError::Internal(format!("reload push Commit group: {e:?}")))?
-                .ok_or_else(|| MLSError::GroupNotFound {
-                    message: format!(
-                        "MlsGroup missing after Commit for conversation {}",
-                        wake.conversation_id
-                    ),
-                })?;
-                if group.epoch().as_u64() != staged_epoch {
-                    return Err(MLSError::Internal(
-                        "staged push Commit did not persist its MLS epoch".into(),
-                    ));
-                }
-                tx.put_account_meta(
-                    &format!("conversation_coords:{}", wake.conversation_id),
-                    &verified.next.to_string(),
-                    now_ms,
-                )?;
-                apply_verified_roster_effects(
-                    tx,
-                    &wake.conversation_id,
-                    verified.kind,
-                    &verified.body,
-                    now_ms,
-                )?;
-                tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(
-                    &wake.conversation_id,
-                ))?;
-                for did in chat_wire::removed_participants(verified.kind, &verified.body) {
-                    tx.put_account_meta(
-                        &chat_wire::invitation_closed_key(&wake.conversation_id, &did),
-                        &entry.seq.to_string(),
-                        now_ms,
-                    )?;
-                }
-                if !removed_self {
-                    crate::client::send_counter::advance_send_counter_epoch_chain(
-                        tx,
-                        &wake.conversation_id,
-                        current_convo.generation,
-                        current_convo.epoch,
-                        staged_epoch as i64,
-                        &crate::client::send_counter::group_leaf_devices(&group),
-                        now_ms,
-                    )?;
-                }
-                current_convo.epoch = staged_epoch as i64;
-                current_convo.last_seq = current_convo.last_seq.max(entry.seq);
-                if verified.actor_is_own {
-                    tx.delete_pending_op(
-                        "commit_transition",
-                        verified.body["transitionId"].as_str().unwrap_or_default(),
-                    )?;
-                }
-                CatbirdMlsClient::prune_pending_commit_transitions(
-                    tx,
-                    &wake.conversation_id,
-                    current_convo.generation,
-                    current_convo.epoch,
-                    removed_self,
-                )?;
-                if tx
-                    .get_pending_op(NSE_DEFERRED_CONTROL_OP, &wake.conversation_id)?
-                    .and_then(|seq| seq.parse::<i64>().ok())
-                    .is_some_and(|seq| seq <= entry.seq)
-                {
-                    tx.delete_pending_op(NSE_DEFERRED_CONTROL_OP, &wake.conversation_id)?;
-                }
-                if removed_self {
-                    break;
-                }
-                continue;
-            }
             if entry.mls_bytes.is_empty() {
                 // An `I14`-pruned entry carries nothing the NSE can verify: stop catching up
                 // below it. Foreground sync verifies it under its own receipt.
                 break;
             }
+
+            let group = match group.as_mut() {
+                Some(group) => group,
+                None => {
+                    let loaded = MlsGroup::load(
+                        provider.storage(),
+                        &GroupId::from_slice(&current_convo.group_id),
+                    )
+                    .map_err(|e| MLSError::Internal(format!("MlsGroup::load failed: {e:?}")))?
+                    .ok_or_else(|| MLSError::GroupNotFound {
+                        message: format!(
+                            "MlsGroup missing for conversation {}",
+                            wake.conversation_id
+                        ),
+                    })?;
+                    group.insert(loaded)
+                }
+            };
 
             let mls_in = MlsMessageIn::tls_deserialize_exact(&entry.mls_bytes).map_err(|e| {
                 MLSError::InvalidInput {
@@ -1548,6 +1473,17 @@ pub fn process_push_notification_with_hooks(
                     message: format!("expected ProtocolMessage for {}", entry.entry_id),
                 }
             })?;
+            // Defense-in-depth: even if an envelope is labeled as application, never process
+            // non-application MLS content (Commits or Proposals) in NSE.
+            if protocol_msg.content_type() != ContentType::Application {
+                tx.put_pending_op(
+                    NSE_DEFERRED_CONTROL_OP,
+                    &wake.conversation_id,
+                    &entry.seq.to_string(),
+                    now_ms,
+                )?;
+                break;
+            }
 
             let processed = group
                 .process_message(&provider, protocol_msg)
@@ -1878,89 +1814,109 @@ pub fn process_push_notification_with_hooks(
             }
         }
 
-        // Decrypt and cache fetched metadata_snapshots (1A) once group reaches target epoch.
+        // Decrypt and cache fetched metadata_snapshots (1A) only when the group is already at the
+        // snapshot's epoch (NSE never advances epochs via Commit).
         if let Some(snapshot) = fetched_metadata_snapshot.as_ref() {
-            if group.epoch().as_u64() == snapshot.epoch as u64 {
-                let nonce_12: [u8; 12] =
-                    snapshot.nonce.as_slice().try_into().map_err(|_| {
-                        MLSError::invalid_input("metadata_snapshot nonce must be 12 bytes")
-                    })?;
-                let meta_key = derive_metadata_key_from_group(
-                    &mut group,
-                    provider.crypto(),
-                    provider.storage(),
-                    &current_convo.group_id,
-                    snapshot.epoch as u64,
-                )
-                .map_err(|e| MLSError::Cryptography(format!("derive metadata key: {e}")))?;
+            if current_convo.epoch == snapshot.epoch {
+                let meta_group = match group.as_mut() {
+                    Some(group) => Some(group),
+                    None => MlsGroup::load(
+                        provider.storage(),
+                        &GroupId::from_slice(&current_convo.group_id),
+                    )
+                    .map_err(|e| MLSError::Internal(format!("MlsGroup::load failed: {e:?}")))?
+                    .map(|loaded| group.insert(loaded)),
+                };
+                if let Some(group) = meta_group {
+                    if group.epoch().as_u64() == snapshot.epoch as u64 {
+                        let nonce_12: [u8; 12] =
+                            snapshot.nonce.as_slice().try_into().map_err(|_| {
+                                MLSError::invalid_input("metadata_snapshot nonce must be 12 bytes")
+                            })?;
+                        let meta_key = derive_metadata_key_from_group(
+                            group,
+                            provider.crypto(),
+                            provider.storage(),
+                            &current_convo.group_id,
+                            snapshot.epoch as u64,
+                        )
+                        .map_err(|e| MLSError::Cryptography(format!("derive metadata key: {e}")))?;
 
-                let decrypted_meta = decrypt_metadata_snapshot(
-                    &meta_key,
-                    &current_convo.group_id,
-                    snapshot.epoch as u64,
-                    snapshot.metadata_version as u64,
-                    &nonce_12,
-                    &snapshot.ciphertext,
-                )
-                .map_err(|e| MLSError::Cryptography(format!("decrypt metadata snapshot: {e}")))?;
+                        let decrypted_meta = decrypt_metadata_snapshot(
+                            &meta_key,
+                            &current_convo.group_id,
+                            snapshot.epoch as u64,
+                            snapshot.metadata_version as u64,
+                            &nonce_12,
+                            &snapshot.ciphertext,
+                        )
+                        .map_err(|e| {
+                            MLSError::Cryptography(format!("decrypt metadata snapshot: {e}"))
+                        })?;
 
-                // A wake does not prove this snapshot was authored by a metadata transition.
-                // Store it verbatim, but foreground signed-entry replay is the only authority
-                // allowed to make a policy observation.
-                crate::client::archive_policy::accept_snapshot(
-                    tx,
-                    &wake.conversation_id,
-                    wake.entry_seq,
-                    &decrypted_meta,
-                    crate::client::archive_policy::SnapshotPolicyAuthority::ExactCarry,
-                    now_ms,
-                )?;
+                        // A wake does not prove this snapshot was authored by a metadata transition.
+                        // Store it verbatim, but foreground signed-entry replay is the only authority
+                        // allowed to make a policy observation.
+                        crate::client::archive_policy::accept_snapshot(
+                            tx,
+                            &wake.conversation_id,
+                            wake.entry_seq,
+                            &decrypted_meta,
+                            crate::client::archive_policy::SnapshotPolicyAuthority::ExactCarry,
+                            now_ms,
+                        )?;
 
-                let meta_json = serde_json::to_string(&decrypted_meta)
-                    .map_err(|e| MLSError::Internal(format!("serialize GroupMetadataV1: {e}")))?;
+                        let meta_json = serde_json::to_string(&decrypted_meta).map_err(|e| {
+                            MLSError::Internal(format!("serialize GroupMetadataV1: {e}"))
+                        })?;
 
-                let title_opt = (!decrypted_meta.title.is_empty()).then(|| decrypted_meta.title.clone());
-                let desc_opt =
-                    (!decrypted_meta.description.is_empty()).then(|| decrypted_meta.description.clone());
+                        let title_opt = (!decrypted_meta.title.is_empty())
+                            .then(|| decrypted_meta.title.clone());
+                        let desc_opt = (!decrypted_meta.description.is_empty())
+                            .then(|| decrypted_meta.description.clone());
 
-                tx.upsert_group_metadata(&GroupMetadataRow {
-                    conversation_id: wake.conversation_id.clone(),
-                    metadata_version: snapshot.metadata_version,
-                    epoch: snapshot.epoch,
-                    title: title_opt.clone(),
-                    description: desc_opt,
-                    avatar_setter_did: decrypted_meta
-                        .space_avatar
-                        .as_ref()
-                        .map(|a| a.setter_did.clone()),
-                    avatar_blob_cid: decrypted_meta
-                        .space_avatar
-                        .as_ref()
-                        .map(|a| a.space_blob_cid.clone()),
-                    avatar_sym_key: decrypted_meta
-                        .space_avatar
-                        .as_ref()
-                        .map(|a| a.sym_key.clone()),
-                    avatar_sha256: decrypted_meta
-                        .space_avatar
-                        .as_ref()
-                        .map(|a| a.sha256.clone()),
-                    avatar_mime_type: decrypted_meta
-                        .space_avatar
-                        .as_ref()
-                        .and_then(|a| a.mime_type.clone()),
-                    metadata_json: meta_json,
-                    updated_at_ms: now_ms,
-                })?;
+                        tx.upsert_group_metadata(&GroupMetadataRow {
+                            conversation_id: wake.conversation_id.clone(),
+                            metadata_version: snapshot.metadata_version,
+                            epoch: snapshot.epoch,
+                            title: title_opt.clone(),
+                            description: desc_opt,
+                            avatar_setter_did: decrypted_meta
+                                .space_avatar
+                                .as_ref()
+                                .map(|a| a.setter_did.clone()),
+                            avatar_blob_cid: decrypted_meta
+                                .space_avatar
+                                .as_ref()
+                                .map(|a| a.space_blob_cid.clone()),
+                            avatar_sym_key: decrypted_meta
+                                .space_avatar
+                                .as_ref()
+                                .map(|a| a.sym_key.clone()),
+                            avatar_sha256: decrypted_meta
+                                .space_avatar
+                                .as_ref()
+                                .map(|a| a.sha256.clone()),
+                            avatar_mime_type: decrypted_meta
+                                .space_avatar
+                                .as_ref()
+                                .and_then(|a| a.mime_type.clone()),
+                            metadata_json: meta_json,
+                            updated_at_ms: now_ms,
+                        })?;
 
-                if title_opt.is_some() {
-                    current_convo.title = title_opt.clone();
-                    resolved_title = title_opt;
+                        if title_opt.is_some() {
+                            current_convo.title = title_opt.clone();
+                            resolved_title = title_opt;
+                        }
+                    }
                 }
             }
         }
 
-        current_convo.epoch = group.epoch().as_u64() as i64;
+        if let Some(ref group) = group {
+            current_convo.epoch = group.epoch().as_u64() as i64;
+        }
         current_convo.updated_at_ms = now_ms;
         tx.upsert_conversation(&current_convo)?;
 

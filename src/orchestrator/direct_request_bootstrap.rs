@@ -296,6 +296,7 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
         .use_ratchet_tree_extension(true)
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
         .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
+        .max_past_epochs(5)
         .sender_ratchet_configuration(
             crate::types::GroupConfig::default().sender_ratchet_configuration(),
         )
@@ -684,6 +685,7 @@ pub fn import_with_provider<P: OpenMlsProvider>(
         .use_ratchet_tree_extension(true)
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
         .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
+        .max_past_epochs(5)
         .sender_ratchet_configuration(
             crate::types::GroupConfig::default().sender_ratchet_configuration(),
         )
@@ -1290,5 +1292,191 @@ mod opening_vector_tests {
             &key,
         )
         .unwrap();
+    }
+
+    /// P1-4(b): C33 1:1 initiator and recipient group builders configure `.max_past_epochs(5)` so
+    /// delayed in-flight application messages from an earlier epoch decrypt cleanly after commits.
+    #[test]
+    fn c33_1to1_groups_retain_past_epochs_for_delayed_application_messages() {
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+
+        let alice_provider = OpenMlsRustCrypto::default();
+        let bob_provider = OpenMlsRustCrypto::default();
+        let suite = crate::CLEAN_CHAT_CIPHERSUITE;
+        let alice_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let bob_did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let alice_dev = "11111111-1111-4111-8111-111111111111";
+        let bob_dev = "22222222-2222-4222-8222-222222222222";
+        let bob_id = format!("{bob_did}#{bob_dev}");
+
+        let alice_signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+        alice_signer.store(alice_provider.storage()).unwrap();
+        let bob_signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+        bob_signer.store(bob_provider.storage()).unwrap();
+
+        let now = 1_763_000_000u64;
+        let bob_kp_bundle = KeyPackage::builder()
+            .leaf_node_capabilities(Capabilities::new(
+                Some(&[ProtocolVersion::Mls10]),
+                Some(&[suite]),
+                Some(&[]),
+                Some(&[]),
+                Some(&[CredentialType::Basic]),
+            ))
+            .key_package_lifetime(Lifetime::init(now - 60, now + 29 * 86_400))
+            .build(
+                suite,
+                &bob_provider,
+                &bob_signer,
+                CredentialWithKey {
+                    credential: BasicCredential::new(bob_id.as_bytes().to_vec()).into(),
+                    signature_key: bob_signer.to_public_vec().into(),
+                },
+            )
+            .unwrap();
+        let bob_kp_ref = bob_kp_bundle
+            .key_package()
+            .hash_ref(bob_provider.crypto())
+            .unwrap()
+            .as_slice()
+            .to_vec();
+        let bob_kp_bytes = MlsMessageOut::from(bob_kp_bundle.key_package().clone())
+            .tls_serialize_detached()
+            .unwrap();
+
+        let request_id = "33333333-3333-4333-8333-333333333333";
+        let first_message_id = "44444444-4444-4444-8444-444444444444";
+        let convo_id = "55555555-5555-4555-8555-555555555555";
+        let actor_key_id = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(alice_signer.public()));
+        let context_json = serde_json::to_vec(&json!({
+            "protocolVersion": "2",
+            "requestId": request_id,
+            "firstMessageId": first_message_id,
+            "conversationId": convo_id,
+            "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+            "actorDid": alice_did,
+            "actorDeviceId": alice_dev,
+            "actorKeyId": actor_key_id,
+            "recipientDid": bob_did,
+            "preparationDigest": STANDARD.encode([0x11u8; 32]),
+        }))
+        .unwrap();
+
+        let (mut alice_group, bootstrap) = prepare_with_provider(
+            &alice_provider,
+            &alice_signer,
+            &DirectRequestBootstrapInput {
+                draft_id: request_id.into(),
+                context_json,
+                group_id: vec![0x42u8; 32],
+                generation: 0,
+                state_version: 1,
+                key_packages: vec![bob_kp_bytes],
+                expected_package_refs: vec![bob_kp_ref.clone()],
+                authority_import_until: now + 14 * 86_400,
+                preparation_request_digest: [0x22u8; 32],
+                receipt_authority_key: vec![0x04; 65],
+                sequencer_did: "did:web:chat.catbird.blue".into(),
+                sequencer_receipt_authority_key: vec![0x04; 65],
+                text: "opening intro".into(),
+                invitation: None,
+                metadata: crate::metadata::GroupMetadataV1 {
+                    version: 1,
+                    title: String::new(),
+                    description: String::new(),
+                    avatar_blob_locator: None,
+                    avatar_content_type: None,
+                    extra: Default::default(),
+                    space_avatar: None,
+                },
+            },
+            now,
+        )
+        .unwrap();
+        let mut bob_group = import_with_provider(
+            &bob_provider,
+            &bootstrap,
+            bob_id.as_bytes(),
+            &bob_kp_ref,
+            now,
+        )
+        .unwrap();
+        assert_eq!(alice_group.epoch().as_u64(), 1);
+        assert_eq!(bob_group.epoch().as_u64(), 1);
+
+        // Encrypt application messages at epoch 1 before advancing epochs.
+        let alice_delayed_bytes = alice_group
+            .create_message(
+                &alice_provider,
+                &alice_signer,
+                b"delayed from alice epoch 1",
+            )
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap();
+        let bob_delayed_bytes = bob_group
+            .create_message(&bob_provider, &bob_signer, b"delayed from bob epoch 1")
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap();
+
+        // Advance both sides by 3 epochs (epoch 1 -> epoch 4, well within max_past_epochs(5)).
+        for _ in 0..3 {
+            let commit_bytes = alice_group
+                .self_update(
+                    &alice_provider,
+                    &alice_signer,
+                    LeafNodeParameters::default(),
+                )
+                .unwrap()
+                .into_commit()
+                .tls_serialize_detached()
+                .unwrap();
+            alice_group.merge_pending_commit(&alice_provider).unwrap();
+            let msg_in = MlsMessageIn::tls_deserialize_exact(&commit_bytes)
+                .unwrap()
+                .try_into_protocol_message()
+                .unwrap();
+            let processed = bob_group.process_message(&bob_provider, msg_in).unwrap();
+            let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content()
+            else {
+                panic!("expected staged commit");
+            };
+            bob_group
+                .merge_staged_commit(&bob_provider, *staged)
+                .unwrap();
+        }
+        assert_eq!(alice_group.epoch().as_u64(), 4);
+        assert_eq!(bob_group.epoch().as_u64(), 4);
+
+        // Both C33 initiator and recipient must decrypt the delayed epoch-1 application messages.
+        let bob_proc = bob_group
+            .process_message(
+                &bob_provider,
+                MlsMessageIn::tls_deserialize_exact(&alice_delayed_bytes)
+                    .unwrap()
+                    .try_into_protocol_message()
+                    .unwrap(),
+            )
+            .expect("C33 recipient group must retain past epochs (max_past_epochs=5)");
+        let ProcessedMessageContent::ApplicationMessage(app) = bob_proc.into_content() else {
+            panic!("expected application message");
+        };
+        assert_eq!(app.into_bytes(), b"delayed from alice epoch 1");
+
+        let alice_proc = alice_group
+            .process_message(
+                &alice_provider,
+                MlsMessageIn::tls_deserialize_exact(&bob_delayed_bytes)
+                    .unwrap()
+                    .try_into_protocol_message()
+                    .unwrap(),
+            )
+            .expect("C33 initiator group must retain past epochs (max_past_epochs=5)");
+        let ProcessedMessageContent::ApplicationMessage(app) = alice_proc.into_content() else {
+            panic!("expected application message");
+        };
+        assert_eq!(app.into_bytes(), b"delayed from bob epoch 1");
     }
 }
