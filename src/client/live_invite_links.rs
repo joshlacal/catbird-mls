@@ -1048,21 +1048,16 @@ impl CatbirdMlsClient {
                 credential: BasicCredential::new(scoped_id.into_bytes()).into(),
                 signature_key: signer.public().into(),
             };
-            let caps = Capabilities::new(
-                Some(&[ProtocolVersion::Mls10]),
-                Some(&[CIPHERSUITE]),
-                Some(&[]),
-                Some(&[]),
-                Some(&[CredentialType::Basic]),
-            );
-            let bundle = KeyPackage::builder()
-                .key_package_lifetime(Lifetime::init(
+            let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+            let bundle = super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
+                KeyPackage::builder().key_package_lifetime(Lifetime::init(
                     now_secs.saturating_sub(60),
                     now_secs + INVITE_JOIN_KP_LIFETIME_SECS,
-                ))
-                .leaf_node_capabilities(caps)
-                .build(CIPHERSUITE, &provider, &signer, cred_with_key)
-                .map_err(|e| MLSError::Cryptography(format!("build invite-join KP: {e:?}")))?;
+                )),
+                own_partridge_ext.as_ref(),
+            )?
+            .build(CIPHERSUITE, &provider, &signer, cred_with_key)
+            .map_err(|e| MLSError::Cryptography(format!("build invite-join KP: {e:?}")))?;
             let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
                 .tls_serialize_detached()
                 .map_err(|e| MLSError::Internal(format!("serialize invite-join KP: {e:?}")))?;

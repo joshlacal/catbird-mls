@@ -6903,11 +6903,55 @@ impl MLSContext {
     /// the inner lock held. Does not write bundle rows or checkpoint — the
     /// caller persists the whole batch in one pass (note: OpenMLS itself
     /// stores the private key during `.build()`).
+    /// Rust-only helper to create a KeyPackage optionally carrying a `0xFF02`
+    /// `partridge_epoch_floor` LeafNode extension (`Workstream D §1a`).
+    pub fn create_key_package_with_partridge_ext(
+        &self,
+        identity_bytes: Vec<u8>,
+        partridge_ext: Option<&crate::client::PartridgeEpochFloorExt>,
+    ) -> Result<KeyPackageResult, MLSError> {
+        self.check_suspended()?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::ContextNotInitialized)?;
+        let inner = guard.as_mut().ok_or(MLSError::ContextClosed)?;
+        let identity = String::from_utf8(identity_bytes)
+            .map_err(|_| MLSError::invalid_input("Invalid UTF-8"))?;
+        let signature_keys = Self::resolve_or_create_signer(inner, &identity)?;
+        let (result, row) = Self::build_key_package_locked_with_partridge_ext(
+            inner,
+            &identity,
+            &signature_keys,
+            false,
+            partridge_ext,
+        )?;
+        inner.manifest_storage.insert_bundles(&[row])?;
+        let _ = inner.flush_database();
+        Ok(result)
+    }
+
     fn build_key_package_locked(
         inner: &mut MLSContextInner,
         identity: &str,
         signature_keys: &SignatureKeyPair,
         last_resort: bool,
+    ) -> Result<(KeyPackageResult, (String, String)), MLSError> {
+        Self::build_key_package_locked_with_partridge_ext(
+            inner,
+            identity,
+            signature_keys,
+            last_resort,
+            None,
+        )
+    }
+
+    fn build_key_package_locked_with_partridge_ext(
+        inner: &mut MLSContextInner,
+        identity: &str,
+        signature_keys: &SignatureKeyPair,
+        last_resort: bool,
+        partridge_ext: Option<&crate::client::PartridgeEpochFloorExt>,
     ) -> Result<(KeyPackageResult, (String, String)), MLSError> {
         let credential = Credential::new(CredentialType::Basic, identity.as_bytes().to_vec());
 
@@ -6928,6 +6972,9 @@ impl MLSContext {
         if last_resort {
             extension_caps.push(openmls::prelude::ExtensionType::LastResort);
         }
+        if partridge_ext.is_some() {
+            extension_caps.push(crate::client::partridge_epoch_floor_extension_type());
+        }
 
         #[cfg(feature = "test-utils")]
         let proposals: &[openmls::prelude::ProposalType] =
@@ -6945,6 +6992,9 @@ impl MLSContext {
         let mut builder = KeyPackage::builder()
             .key_package_lifetime(lifetime)
             .leaf_node_capabilities(capabilities);
+        if let Some(ext) = partridge_ext {
+            builder = builder.leaf_node_extensions(crate::client::partridge_leaf_extensions(ext)?);
+        }
         if last_resort {
             builder = builder.mark_as_last_resort();
         }

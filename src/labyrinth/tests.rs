@@ -2078,3 +2078,698 @@ async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_c
         .expect("owner history gap");
     assert_eq!(owner_gap.missing_receipt_seqs, vec![3]);
 }
+
+#[tokio::test]
+async fn workstream_d_v6_mls_bound_archive_restore_tamper_rejection_and_v4_v5_coexistence() {
+    use base64::engine::general_purpose::STANDARD;
+    use labyrinth::message::{sequencer_receipt_hash, ArchivedReceipt, MlsTranscriptBinding};
+    use labyrinth::store::SequencerReceiptKey;
+    use labyrinth_protocol::receipt::{
+        compute_archive_commitment, expected_receipt_key_id, sign_sequencer_receipt,
+        SequencerReceiptPayload,
+    };
+    use p256::ecdsa::SigningKey;
+
+    let alice = "did:plc:wd1balice0000000000000000";
+    let bob = "did:plc:wd1bbob000000000000000000";
+    let alice_dev = "11111111-1111-4111-8111-111111111101";
+    let bob_dev = "22222222-2222-4222-8222-222222222202";
+    let ds_did = "did:web:mls.catbird.blue";
+    let conv_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let group_id = vec![0x42u8; 32];
+    let expected_space_uri =
+        format!("at:space/{ds_did}/blue.catbird.partridge.conversation/{conv_id}-0");
+
+    let seq_sk = SigningKey::from_bytes((&[0x71u8; 32]).into()).expect("valid p256 key");
+    let seq_rk = SequencerReceiptKey {
+        did: ds_did.to_owned(),
+        public_key_sec1: seq_sk
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec(),
+    };
+    let kid = expected_receipt_key_id(ds_did);
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let mut alice_deps = build_deps(
+        alice,
+        alice_dev,
+        71,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_deps.sequencer_receipt_key = Some(seq_rk.clone());
+    let mut bob_deps = build_deps(
+        bob,
+        bob_dev,
+        72,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    bob_deps.sequencer_receipt_key = Some(seq_rk);
+
+    let alice_signer = TestChatSigner::from_seed(71);
+    let mut alice_s = alice_deps.clone().enable().await.expect("alice enable");
+    let mut bob_s = bob_deps.clone().enable().await.expect("bob enable");
+    let members = vec![alice.to_owned(), bob.to_owned()];
+
+    let make_receipt_and_queued =
+        |msg_id: &str, seq: u64, epoch: u64, ts_ms: i64, nonce_byte: u8, text: &str| {
+            let frame_json = format!(r#"{{"version":1,"messageType":"text","text":"{text}"}}"#);
+            let nonce = [nonce_byte; 32];
+            let commitment = compute_archive_commitment(&nonce, frame_json.as_bytes());
+            let payload = SequencerReceiptPayload {
+                sequencer_did: ds_did.to_owned(),
+                conversation_id: conv_id.to_owned(),
+                group_id: group_id.clone(),
+                epoch,
+                sender_device_did_url: format!("{alice}#{alice_dev}"),
+                entry_id: format!("entry-{msg_id}"),
+                archive_commitment: commitment,
+                seq,
+                issued_at_ms: ts_ms,
+            };
+            let signed = sign_sequencer_receipt(&seq_sk, &kid, &payload).expect("sign receipt");
+            let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                alice,
+                alice_dev,
+                &alice_signer.public_key(),
+                conv_id,
+                msg_id,
+                &commitment,
+            );
+            let att_sig = alice_signer.sign(&transcript).expect("sign att");
+            let att = labyrinth::message::OriginalSenderArchiveAttestation {
+                sender_did: alice.to_owned(),
+                sender_device_id: alice_dev.to_owned(),
+                sender_transport_public_key: alice_signer.public_key(),
+                signature: att_sig,
+            };
+            let archived = ArchivedReceipt {
+                signed: signed.clone(),
+                generation: 0,
+                original_sender_attestation: att.clone(),
+            };
+            let stored_rcpt = crate::client::chat_wire::StoredArchivedReceipt {
+            sequencer_did: ds_did.to_owned(),
+            conversation_id: conv_id.to_owned(),
+            group_id: group_id.clone(),
+            epoch,
+            sender_device_did_url: payload.sender_device_did_url.clone(),
+            entry_id: payload.entry_id.clone(),
+            archive_commitment: commitment.to_vec(),
+            seq,
+            issued_at_ms: ts_ms,
+            key_id: signed.key_id,
+            signature: signed.signature.to_vec(),
+            generation: 0,
+            original_sender_attestation: Some(
+                crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope::from_labyrinth(
+                    &att,
+                ),
+            ),
+        };
+            let queued = crate::client::QueuedLabyrinthArchivePayload {
+                version: 1,
+                message_id: msg_id.to_owned(),
+                conversation_id: conv_id.to_owned(),
+                group_id_hex: hex::encode(&group_id),
+                epoch: epoch as i64,
+                expected_member_dids: members.clone(),
+                seq: seq as i64,
+                sender_did: alice.to_owned(),
+                sender_device_id: alice_dev.to_owned(),
+                sequencer_did: ds_did.to_owned(),
+                space_uri: Some(expected_space_uri.clone()),
+                plaintext_json: frame_json.clone(),
+                labyrinth_frame_json: frame_json.clone(),
+                mls_ciphertext_b64: String::new(),
+                frame_nonce_b64: Some(STANDARD.encode(nonce)),
+                sequencer_receipt_json: Some(serde_json::to_string(&stored_rcpt).unwrap()),
+                original_sender_attestation_json: Some(
+                    serde_json::to_string(
+                        stored_rcpt.original_sender_attestation.as_ref().unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                created_at_ms: ts_ms,
+            };
+            (frame_json.into_bytes(), nonce, archived, queued)
+        };
+
+    // 1. Archive a legacy v5 receipt-committed message directly (no MlsTranscriptBinding).
+    let (v5_frame, v5_nonce, v5_archived, _) =
+        make_receipt_and_queued("msg-v5", 1, 2, 1_791_400_001_000, 0x11, "legacy v5");
+    {
+        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+        let roster = alice_s
+            .lab_mut()
+            .resolve_roster(&member_refs)
+            .await
+            .expect("roster");
+        alice_s
+            .lab_mut()
+            .archive_outgoing_committed(
+                conv_id,
+                &roster,
+                "msg-v5",
+                1_791_400_001_000,
+                &v5_nonce,
+                &v5_frame,
+                &v5_archived,
+            )
+            .await
+            .expect("archive v5");
+        alice_s
+            .lab_mut()
+            .flush_thread(conv_id)
+            .await
+            .expect("flush v5");
+    }
+
+    // 2. Archive a v6 MLS-bound message via `LabyrinthSession::archive_sent_mls_bound`.
+    let (v6_frame, v6_nonce, v6_archived, _) =
+        make_receipt_and_queued("msg-v6-direct", 2, 2, 1_791_400_002_000, 0x22, "v6 direct");
+    let v6_binding = MlsTranscriptBinding {
+        space_uri: expected_space_uri.clone(),
+        mls_group_id: group_id.clone(),
+        mls_epoch: 2,
+        sender_did: alice.to_owned(),
+        sender_leaf_ed25519: alice_signer.public_key(),
+        sequencer_receipt_hash: sequencer_receipt_hash(&v6_archived.signed),
+    };
+    alice_s
+        .archive_sent_mls_bound(
+            conv_id,
+            &members,
+            "msg-v6-direct",
+            1_791_400_002_000,
+            &v6_nonce,
+            &v6_frame,
+            &v6_archived,
+            &v6_binding,
+        )
+        .await
+        .expect("archive_sent_mls_bound v6");
+
+    // 3. Archive a v6 MLS-bound message via the native send queue (`archive_native_sender`).
+    let (_, _, v6_q_archived, v6_queued) =
+        make_receipt_and_queued("msg-v6-queue", 3, 2, 1_791_400_003_000, 0x33, "v6 queued");
+    assert_eq!(
+        alice_s
+            .archive_native_sender(conv_id, &members, &[v6_queued])
+            .await
+            .expect("archive_native_sender v6")
+            .expect("not denied"),
+        false
+    );
+
+    // 4. Reject tampered bindings fail-closed on write (`mls_group_id`, `mls_epoch`, `sender_leaf`, `space_uri`).
+    let (t_frame, t_nonce, t_archived, _) =
+        make_receipt_and_queued("msg-tamper", 4, 2, 1_791_400_004_000, 0x44, "tampered");
+    let good_t_binding = MlsTranscriptBinding {
+        space_uri: expected_space_uri.clone(),
+        mls_group_id: group_id.clone(),
+        mls_epoch: 2,
+        sender_did: alice.to_owned(),
+        sender_leaf_ed25519: alice_signer.public_key(),
+        sequencer_receipt_hash: sequencer_receipt_hash(&t_archived.signed),
+    };
+    for mut bad in [
+        {
+            let mut b = good_t_binding.clone();
+            b.mls_group_id[0] ^= 0xff;
+            b
+        },
+        {
+            let mut b = good_t_binding.clone();
+            b.mls_epoch = 99;
+            b
+        },
+        {
+            let mut b = good_t_binding.clone();
+            b.sender_leaf_ed25519[0] ^= 0xff;
+            b
+        },
+        {
+            let mut b = good_t_binding.clone();
+            b.space_uri = format!("at:space/{ds_did}/blue.catbird.partridge.conversation/other-0");
+            b
+        },
+    ] {
+        // Ensure every single field tamper fails closed.
+        let _ = &mut bad;
+        assert!(
+            alice_s
+                .archive_sent_mls_bound(
+                    conv_id,
+                    &members,
+                    "msg-tamper",
+                    1_791_400_004_000,
+                    &t_nonce,
+                    &t_frame,
+                    &t_archived,
+                    &bad,
+                )
+                .await
+                .is_err(),
+            "tampered MlsTranscriptBinding must fail closed: {bad:?}"
+        );
+    }
+
+    // 5. Bob restores all three messages (v5 + 2× v6) cleanly and checks exact bindings.
+    let hist = bob_s
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(hist.undecryptable, 0);
+    assert_eq!(hist.messages.len(), 3);
+    assert!(hist.missing_receipt_seqs.is_empty());
+
+    let msg_v5 = hist
+        .messages
+        .iter()
+        .find(|m| m.message_id == "msg-v5")
+        .expect("v5 present");
+    assert!(msg_v5.mls_binding.is_none());
+
+    let msg_v6_direct = hist
+        .messages
+        .iter()
+        .find(|m| m.message_id == "msg-v6-direct")
+        .expect("v6 direct present");
+    assert_eq!(msg_v6_direct.mls_binding.as_ref(), Some(&v6_binding));
+
+    let msg_v6_queue = hist
+        .messages
+        .iter()
+        .find(|m| m.message_id == "msg-v6-queue")
+        .expect("v6 queue present");
+    let expected_q_binding = MlsTranscriptBinding {
+        space_uri: expected_space_uri.clone(),
+        mls_group_id: group_id.clone(),
+        mls_epoch: 2,
+        sender_did: alice.to_owned(),
+        sender_leaf_ed25519: alice_signer.public_key(),
+        sequencer_receipt_hash: sequencer_receipt_hash(&v6_q_archived.signed),
+    };
+    assert_eq!(msg_v6_queue.mls_binding.as_ref(), Some(&expected_q_binding));
+
+    // 6. Restore-side verifier rejects mismatched expected group_id, space_uri, or leaf Ed25519 key.
+    assert!(crate::client::verify_loaded_message_mls_binding(
+        msg_v6_direct,
+        Some(&[0x99u8; 32]),
+        Some(&expected_space_uri),
+        Some(&[alice_signer.public_key()]),
+    )
+    .is_err());
+    assert!(crate::client::verify_loaded_message_mls_binding(
+        msg_v6_direct,
+        Some(&group_id),
+        Some("at:space/did:web:evil.example/blue.catbird.partridge.conversation/x-0"),
+        Some(&[alice_signer.public_key()]),
+    )
+    .is_err());
+    assert!(crate::client::verify_loaded_message_mls_binding(
+        msg_v6_direct,
+        Some(&group_id),
+        Some(&expected_space_uri),
+        Some(&[[0xeeu8; 32]]),
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn workstream_d_stale_mailbox_keys_rollback_refuses_mek_wrapping() {
+    use crate::client::partridge_leaf_ext::{
+        enforce_partridge_mailbox_key_floor_with_genesis, PartridgeEpochFloorExt,
+    };
+
+    let alice = "did:plc:wd1aalice0000000000000000";
+    let bob = "did:plc:wd1abob000000000000000000";
+    let ds_did = "did:web:mls.catbird.blue";
+    let conv_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    // Bob enables Epoch 0 and rotates to Epoch 1.
+    let bob_deps = build_deps(
+        bob,
+        "bob-dev-1",
+        81,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let mut bob_s = bob_deps.clone().enable().await.expect("bob enable");
+    let bob_epoch0_ds = ds_state.lock().unwrap().heads[bob].clone();
+    let bob_genesis_id = bob_s
+        .resolve_own_genesis_id()
+        .await
+        .expect("bob genesis_id");
+    bob_s.rotate_epoch().await.expect("bob rotate to epoch 1");
+    let bob_epoch1_ext = bob_s
+        .own_partridge_epoch_floor_ext(bob_genesis_id)
+        .expect("bob epoch 1 0xFF02 ext");
+    assert_eq!(bob_epoch1_ext.epoch_floor, 1);
+
+    // Authority on Alice's device holding Bob's MLS 0xFF02 leaf extension from the ratchet tree.
+    struct FloorAuthority {
+        peer_did: String,
+        mls_floor: Mutex<Option<PartridgeEpochFloorExt>>,
+        witness_floor: Mutex<Option<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LocalConversationAuthority for FloorAuthority {
+        async fn current_group_snapshot(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> OrchResult<Option<LocalGroupSnapshot>> {
+            Ok(None)
+        }
+
+        async fn verify_peer_mailbox_key_floor(
+            &self,
+            did: &str,
+            fetched: &labyrinth::mailbox::EpochPublic,
+            fetched_genesis_id: Option<[u8; 16]>,
+        ) -> labyrinth::Result<()> {
+            if did != self.peer_did {
+                return Ok(());
+            }
+            let ext = *self.mls_floor.lock().unwrap();
+            let witness = *self.witness_floor.lock().unwrap();
+            enforce_partridge_mailbox_key_floor_with_genesis(
+                did,
+                fetched,
+                fetched_genesis_id.as_ref(),
+                ext.as_ref(),
+                witness,
+                None,
+            )
+            .map_err(|e| e.to_labyrinth_error())
+        }
+    }
+
+    let authority = Arc::new(FloorAuthority {
+        peer_did: bob.to_owned(),
+        mls_floor: Mutex::new(Some(bob_epoch1_ext)),
+        witness_floor: Mutex::new(None),
+    });
+
+    let alice_deps = build_deps(
+        alice,
+        "alice-dev-1",
+        82,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        Some(authority.clone()),
+    );
+    let mut alice_s = alice_deps.clone().enable().await.expect("alice enable");
+    let members = vec![alice.to_owned(), bob.to_owned()];
+
+    // Attack 1: Malicious PDS + DS rolls Bob back to stale Epoch 0.
+    let saved_epoch1_ds = ds_state.lock().unwrap().heads[bob].clone();
+    let epoch0_pub = bob_epoch0_ds[0].to_public().expect("epoch0 pub");
+    let epoch1_pub = saved_epoch1_ds
+        .last()
+        .expect("epoch1 def")
+        .to_public()
+        .expect("epoch1 pub");
+    let epoch0_record = labyrinth::records::MailboxKeysRecord::from_public(
+        &epoch0_pub,
+        Some("space"),
+        "2026-12-15T00:00:00.000Z".into(),
+    );
+    let epoch1_record = labyrinth::records::MailboxKeysRecord::from_public(
+        &epoch1_pub,
+        Some("space"),
+        "2026-12-15T00:01:00.000Z".into(),
+    );
+    pds_host.force_overwrite(bob, "self", &epoch0_record);
+    ds_state
+        .lock()
+        .unwrap()
+        .heads
+        .insert(bob.to_owned(), bob_epoch0_ds);
+
+    let excluded = alice_s
+        .archive_conversation(
+            conv_id,
+            &members,
+            &[("secret-1".into(), 100, b"do-not-wrap-to-epoch0".to_vec())],
+        )
+        .await
+        .expect("archive_conversation call")
+        .expect("roster report");
+    assert_eq!(
+        excluded.len(),
+        1,
+        "Bob must be excluded on Epoch 0 rollback"
+    );
+    assert_eq!(excluded[0].did, bob);
+    assert!(matches!(
+        excluded[0].error,
+        labyrinth::Error::EpochRollback {
+            pinned: 1,
+            offered: 0
+        }
+    ));
+    // Verify Alice did NOT wrap a MEK for Bob's rolled-back Epoch 0.
+    let bob_view = bob_s
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert!(
+        bob_view.messages.is_empty(),
+        "Bob must not have received a MEK wrapped to rolled-back Epoch 0"
+    );
+
+    // Attack 2: Malicious PDS/DS serves Epoch 1 with a substituted `epoch_pk_hash` at floor 1.
+    ds_state
+        .lock()
+        .unwrap()
+        .heads
+        .insert(bob.to_owned(), saved_epoch1_ds);
+    pds_host.force_overwrite(bob, "self", &epoch1_record);
+    {
+        let mut wrong_pk_ext = bob_epoch1_ext;
+        wrong_pk_ext.epoch_pk_hash[0] ^= 0xff;
+        *authority.mls_floor.lock().unwrap() = Some(wrong_pk_ext);
+    }
+    let excluded_pk = alice_s
+        .archive_conversation(
+            conv_id,
+            &members,
+            &[("secret-2".into(), 200, b"do-not-wrap-wrong-pk".to_vec())],
+        )
+        .await
+        .expect("archive_conversation pk mismatch")
+        .expect("roster report");
+    assert_eq!(excluded_pk.len(), 1);
+    assert!(matches!(
+        excluded_pk[0].error,
+        labyrinth::Error::EpochRollback {
+            pinned: 1,
+            offered: 1
+        }
+    ));
+
+    // Honest case: MLS 0xFF02 matches Epoch 1 -> Alice wraps MEK and Bob decrypts cleanly!
+    *authority.mls_floor.lock().unwrap() = Some(bob_epoch1_ext);
+    let excluded_ok = alice_s
+        .archive_conversation(
+            conv_id,
+            &members,
+            &[("secret-ok".into(), 300, b"legit-epoch1-payload".to_vec())],
+        )
+        .await
+        .expect("archive_conversation ok")
+        .expect("roster report");
+    assert!(excluded_ok.is_empty(), "honest Epoch 1 must be accepted");
+    let bob_ok = bob_s
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history ok");
+    assert_eq!(bob_ok.messages.len(), 1);
+    assert_eq!(bob_ok.messages[0].message_id, "secret-ok");
+    assert_eq!(bob_ok.messages[0].frame, b"legit-epoch1-payload");
+}
+
+#[tokio::test]
+async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table() {
+    use labyrinth::store::MailboxStore as _;
+    use labyrinth::vault_key_table::{GgmBucket, VaultKeyTable};
+
+    let alice = "did:plc:wd2alice00000000000000000";
+    let conv_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState::default()));
+
+    let alice_deps = build_deps(
+        alice,
+        "alice-dev-1",
+        91,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let mut alice_s = alice_deps.clone().enable().await.expect("alice enable");
+    let old_code = alice_s
+        .create_recovery_code()
+        .await
+        .expect("create V3 recovery code");
+
+    // Create a GGM bucket and archive two owner messages: slot 0 (survives) and slot 1 (shredded).
+    let mut table = VaultKeyTable::new();
+    table.insert_bucket(conv_id.to_owned(), 0, GgmBucket::new([0x5a; 32]));
+    alice_s
+        .archive_owner_ggm(
+            conv_id,
+            "keep-slot-0",
+            1_791_500_001_000,
+            b"keep-this-msg",
+            0,
+            0,
+            &table,
+        )
+        .await
+        .expect("archive keep-slot-0");
+    alice_s
+        .archive_owner_ggm(
+            conv_id,
+            "shred-slot-1",
+            1_791_500_002_000,
+            b"shred-this-secret",
+            0,
+            1,
+            &table,
+        )
+        .await
+        .expect("archive shred-slot-1");
+
+    // Puncture slot 1 in the VaultKeyTable before executing the explicit user-triggered Hard Shred.
+    assert!(
+        super::session::LabyrinthSession::puncture_vault_message_key(&mut table, conv_id, 0, 1)
+            .expect("puncture slot 1")
+    );
+    assert!(
+        table.derive_slot_mek(conv_id, 0, 1).is_none(),
+        "punctured slot 1 key must be uncomputable"
+    );
+    assert!(
+        table.derive_slot_mek(conv_id, 0, 0).is_some(),
+        "surviving slot 0 key must remain computable"
+    );
+
+    let report = alice_s
+        .hard_shred_partridge_vault(&table)
+        .await
+        .expect("explicit hard_shred_partridge_vault");
+    assert_eq!(report.new_epoch, 1);
+    let new_code = report
+        .rekeyed_recovery_code
+        .clone()
+        .expect("V3 recovery code re-targeted on Hard Shred");
+    assert_ne!(new_code, old_code);
+
+    // Inspect Epoch 1 record in the personal Space: compaction_cut = true, encrypted_prev_root = None.
+    let space_mailbox = labyrinth::store::space::SpaceMailboxStore::new(
+        space_host.client(alice),
+        labyrinth::store::space::SpaceRef::mailbox(alice),
+        alice.to_owned(),
+    );
+    let ep1 = space_mailbox
+        .get_epoch(1)
+        .await
+        .expect("get epoch 1")
+        .expect("epoch 1 exists")
+        .value
+        .to_record()
+        .expect("decode epoch 1");
+    assert!(ep1.compaction_cut, "epoch 1 must be marked compaction_cut");
+    assert!(
+        ep1.encrypted_prev_root.is_none(),
+        "Hard Shred Compaction Cut MUST sever encrypted_prev_root"
+    );
+    assert!(
+        ep1.compacted_key_table.is_some(),
+        "epoch 1 must carry sealed compactedKeyTable"
+    );
+
+    // Authenticate and reload VaultKeyTable via session.
+    let reloaded_table = alice_s
+        .load_vault_key_table()
+        .await
+        .expect("load_vault_key_table")
+        .expect("table present");
+    assert!(reloaded_table.derive_slot_mek(conv_id, 0, 0).is_some());
+    assert!(reloaded_table.derive_slot_mek(conv_id, 0, 1).is_none());
+
+    // Fresh device recovers via the re-targeted V3 recovery code into Epoch 1:
+    // - Cannot recover Epoch 0 root (severed chain)
+    // - Decrypts surviving slot 0 message via sealed VaultKeyTable
+    // - Cannot decrypt punctured slot 1 message even though the hostile Space host kept its ciphertext!
+    let fresh_deps = build_deps(
+        alice,
+        "alice-dev-2",
+        92,
+        ds_state,
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let mut fresh_s = fresh_deps
+        .restore_with_recovery_code(&new_code)
+        .await
+        .expect("fresh device recovers into Epoch 1");
+    assert!(!fresh_s.has_epoch_root(0));
+    let loaded_on_fresh = fresh_s
+        .load_vault_key_table()
+        .await
+        .expect("fresh load_vault_key_table")
+        .expect("fresh has VaultKeyTable");
+    assert!(loaded_on_fresh.derive_slot_mek(conv_id, 0, 0).is_some());
+    assert!(loaded_on_fresh.derive_slot_mek(conv_id, 0, 1).is_none());
+
+    let owner_history = fresh_s
+        .load_owner_history_page(conv_id)
+        .await
+        .expect("fresh load_owner_history_page");
+    assert_eq!(owner_history.messages.len(), 1);
+    assert_eq!(owner_history.messages[0].message_id, "keep-slot-0");
+    assert_eq!(owner_history.messages[0].frame, b"keep-this-msg");
+    assert_eq!(owner_history.undecryptable, 0);
+    assert!(
+        owner_history.not_recipient >= 1,
+        "punctured slot 1 ciphertext must remain permanently uncomputable (NotRecipient)"
+    );
+}

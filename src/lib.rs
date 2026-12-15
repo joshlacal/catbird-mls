@@ -75,14 +75,25 @@ pub mod atproto_bytes;
 
 pub mod atproto;
 pub use client::{
-    resolve_sequencer_precedence, ArchivedThreadList, ArchivedThreadSummary,
-    CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport, LabyrinthFlushReport,
-    LabyrinthFlushState, LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedPairing,
-    OtcInitiatedSession, OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo,
-    PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
-    PlatformHttpResponse, PlatformKeyStore, PlatformTransport, RegisteredDeviceInfo,
-    ResetSequencerMigration, SequencerCandidate, SequencerEquivocationAlert,
-    SequencerPrecedenceDecision, UploadedConversationAttachment,
+    clean_chat_capabilities, derive_partridge_epoch_pk_hash, derive_partridge_genesis_id,
+    extract_leaf_partridge_epoch_floor, extract_peer_mls_tree_epoch_floor,
+    extract_peer_mls_tree_epoch_floor_across_groups, leaf_node_parameters_for_partridge,
+    merge_peer_partridge_epoch_floors, partridge_epoch_floor_extension,
+    partridge_epoch_floor_extension_type, partridge_leaf_extensions, resolve_sequencer_precedence,
+    ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, CircleOwnerStateDto,
+    DeviceRevocationReport, LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome,
+    PartridgeEpochFloorExt, PartridgeFloorRollbackError, PartridgeLocalAnchor,
+    PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
+    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
+    PlatformTransport, RegisteredDeviceInfo, ResetSequencerMigration, SequencerCandidate,
+    SequencerEquivocationAlert, SequencerPrecedenceDecision, UploadedConversationAttachment,
+    PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+};
+#[cfg(feature = "labyrinth")]
+pub use client::{
+    enforce_partridge_mailbox_key_floor, enforce_partridge_mailbox_key_floor_with_genesis,
+    verify_loaded_message_mls_binding, PartridgeHardShredReport,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{CatbirdMlsClient, GeneratedRecoveryCode};

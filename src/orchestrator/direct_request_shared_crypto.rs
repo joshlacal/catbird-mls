@@ -292,6 +292,18 @@ pub fn build_request_key_publication<P: OpenMlsProvider>(
     input: &DirectRequestKeyPublicationInput,
     now: i64,
 ) -> Result<(Vec<u8>, Vec<(Vec<u8>, KeyPackageBundle)>), MLSError> {
+    build_request_key_publication_with_partridge_ext(provider, signer, input, now, None)
+}
+
+/// Like [`build_request_key_publication`], optionally attaching the device's `0xFF02`
+/// `partridge_epoch_floor` LeafNode extension (`Workstream D §1a`).
+pub fn build_request_key_publication_with_partridge_ext<P: OpenMlsProvider>(
+    provider: &P,
+    signer: &SignatureKeyPair,
+    input: &DirectRequestKeyPublicationInput,
+    now: i64,
+    partridge_ext: Option<&crate::client::PartridgeEpochFloorExt>,
+) -> Result<(Vec<u8>, Vec<(Vec<u8>, KeyPackageBundle)>), MLSError> {
     crate::chat_v2::ids::BareDid::parse(&input.actor_did).map_err(error)?;
     crate::chat_v2::ids::CanonicalUuid::parse(&input.actor_device_id).map_err(error)?;
     if input.count > 64
@@ -313,13 +325,6 @@ pub fn build_request_key_publication<P: OpenMlsProvider>(
     let expiry = date(now + 28 * 86400)?;
     let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
     let suite = crate::CLEAN_CHAT_CIPHERSUITE;
-    let capabilities = Capabilities::new(
-        Some(&[ProtocolVersion::Mls10]),
-        Some(&[suite]),
-        Some(&[]),
-        Some(&[]),
-        Some(&[CredentialType::Basic]),
-    );
     let sign = |kind, body: Value| -> Result<Value, MLSError> {
         let raw = serde_json::to_vec(&body).map_err(error)?;
         let message = transcript::direct_request_signing_bytes(kind, &raw).map_err(error)?;
@@ -329,25 +334,23 @@ pub fn build_request_key_publication<P: OpenMlsProvider>(
     let mut entries = Vec::new();
     let mut bundles = Vec::new();
     for _ in 0..input.count {
-        let bundle = KeyPackage::builder()
-            .key_package_lifetime(Lifetime::init(
+        let bundle = crate::client::apply_partridge_leaf_ext_to_kp_builder(
+            KeyPackage::builder().key_package_lifetime(Lifetime::init(
                 now.saturating_sub(60) as u64,
                 (now + 29 * 86400) as u64,
-            ))
-            .leaf_node_capabilities(capabilities.clone())
-            .build(
-                suite,
-                provider,
-                signer,
-                CredentialWithKey {
-                    credential: Credential::new(
-                        CredentialType::Basic,
-                        identity.as_bytes().to_vec(),
-                    ),
-                    signature_key: signer.public().into(),
-                },
-            )
-            .map_err(error)?;
+            )),
+            partridge_ext,
+        )?
+        .build(
+            suite,
+            provider,
+            signer,
+            CredentialWithKey {
+                credential: Credential::new(CredentialType::Basic, identity.as_bytes().to_vec()),
+                signature_key: signer.public().into(),
+            },
+        )
+        .map_err(error)?;
         let package = bundle.key_package();
         let encoded = MlsMessageOut::from(package.clone())
             .tls_serialize_detached()

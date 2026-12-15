@@ -367,6 +367,12 @@ where
         const MAX_IMPORTED_MESSAGE_ID_LEN: usize = 128;
 
         let user_did = self.require_user_did().await?;
+        let expected_group_id = self
+            .storage()
+            .get_conversation(&user_did, conversation_id)
+            .await?
+            .and_then(|v| hex::decode(&v.group_id).ok())
+            .filter(|g| !g.is_empty());
         let receiver_root =
             crate::orchestrator::credential_binding::credential_root_did(&user_did).to_owned();
         let mut report = ImportReport::default();
@@ -406,6 +412,18 @@ where
                     report.skipped_unattributed += 1;
                     continue;
                 };
+                if m.mls_binding.is_some()
+                    && crate::client::verify_loaded_message_mls_binding(
+                        &m,
+                        expected_group_id.as_deref(),
+                        None,
+                        None,
+                    )
+                    .is_err()
+                {
+                    report.undecryptable = report.undecryptable.saturating_add(1);
+                    continue;
+                }
                 if m.message_id.is_empty()
                     || m.message_id.len() > MAX_IMPORTED_MESSAGE_ID_LEN
                     || m.message_id.chars().any(char::is_control)
@@ -695,6 +713,36 @@ where
         self.labyrinth_archive().flushed(n);
         self.labyrinth_start_archive_worker(&deps)?;
         Ok(n)
+    }
+
+    pub async fn labyrinth_archive_sent_mls_bound(
+        &self,
+        conversation_id: &str,
+        members: &[String],
+        message_id: &str,
+        timestamp_ms: u64,
+        frame_nonce: &[u8; 32],
+        payload_bytes: &[u8],
+        receipt: &labyrinth::message::ArchivedReceipt,
+        binding: &labyrinth::message::MlsTranscriptBinding,
+    ) -> Result<()> {
+        let deps = self.labyrinth_deps().await?;
+        let mut guard = self.labyrinth_slot().lock().await;
+        let session = Self::ensure_opened_in_slot(&mut guard, deps)
+            .await?
+            .ok_or_else(not_enabled)?;
+        session
+            .archive_sent_mls_bound(
+                conversation_id,
+                members,
+                message_id,
+                timestamp_ms,
+                frame_nonce,
+                payload_bytes,
+                receipt,
+                binding,
+            )
+            .await
     }
 
     pub(crate) async fn labyrinth_archive_sent(

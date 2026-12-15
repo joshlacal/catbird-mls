@@ -1991,23 +1991,18 @@ impl CatbirdMlsClient {
                 credential: BasicCredential::new(scoped_id.into_bytes()).into(),
                 signature_key: signer.public().into(),
             };
-            let caps = Capabilities::new(
-                Some(&[ProtocolVersion::Mls10]),
-                Some(&[CIPHERSUITE]),
-                Some(&[]),
-                Some(&[]),
-                Some(&[CredentialType::Basic]),
-            );
+            let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
             let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(2);
             for _ in 0..2 {
-                let kp_bundle = KeyPackage::builder()
-                    .key_package_lifetime(Lifetime::init(
+                let kp_bundle = super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
+                    KeyPackage::builder().key_package_lifetime(Lifetime::init(
                         now_secs.saturating_sub(60),
                         now_secs + ORDINARY_KP_LIFETIME_SECS,
-                    ))
-                    .leaf_node_capabilities(caps.clone())
-                    .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
-                    .map_err(|e| MLSError::Cryptography(format!("build enroll KP: {e:?}")))?;
+                    )),
+                    own_partridge_ext.as_ref(),
+                )?
+                .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
+                .map_err(|e| MLSError::Cryptography(format!("build enroll KP: {e:?}")))?;
                 let kp_bytes = MlsMessageOut::from(kp_bundle.key_package().clone())
                     .tls_serialize_detached()
                     .map_err(|e| MLSError::Internal(format!("serialize enroll KP: {e:?}")))?;
@@ -3065,23 +3060,18 @@ impl CatbirdMlsClient {
                 credential: BasicCredential::new(scoped_id.into_bytes()).into(),
                 signature_key: signer.public().into(),
             };
-            let caps = Capabilities::new(
-                Some(&[ProtocolVersion::Mls10]),
-                Some(&[CIPHERSUITE]),
-                Some(&[]),
-                Some(&[]),
-                Some(&[CredentialType::Basic]),
-            );
+            let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
             let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(clamped as usize);
             for _ in 0..clamped {
-                let bundle = KeyPackage::builder()
-                    .key_package_lifetime(Lifetime::init(
+                let bundle = super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
+                    KeyPackage::builder().key_package_lifetime(Lifetime::init(
                         now_secs.saturating_sub(60),
                         now_secs + ORDINARY_KP_LIFETIME_SECS,
-                    ))
-                    .leaf_node_capabilities(caps.clone())
-                    .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
-                    .map_err(|e| MLSError::Cryptography(format!("build replenish KP: {e:?}")))?;
+                    )),
+                    own_partridge_ext.as_ref(),
+                )?
+                .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
+                .map_err(|e| MLSError::Cryptography(format!("build replenish KP: {e:?}")))?;
                 let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
                     .tls_serialize_detached()
                     .map_err(|e| MLSError::Internal(format!("serialize replenish KP: {e:?}")))?;
@@ -4304,27 +4294,24 @@ impl CatbirdMlsClient {
                 .map_err(|e| MLSError::Internal(format!("store group signer: {e:?}")))?;
 
             let scoped_id = format!("{}#{}", self.normalized_did, canonical_dev_id);
-            let caps = Capabilities::new(
-                Some(&[ProtocolVersion::Mls10]),
-                Some(&[CIPHERSUITE]),
-                Some(&[]),
-                Some(&[]),
-                Some(&[CredentialType::Basic]),
-            );
-            let create_cfg = MlsGroupCreateConfig::builder()
-                .ciphersuite(CIPHERSUITE)
-                .capabilities(caps)
-                .lifetime(Lifetime::init(
-                    now_secs.saturating_sub(60),
-                    now_secs + 29 * 86_400,
-                ))
-                .use_ratchet_tree_extension(true)
-                .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-                .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
-                .max_past_epochs(5)
-                .sender_ratchet_configuration(
-                    crate::types::GroupConfig::default().sender_ratchet_configuration(),
-                )
+            let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+            let create_cfg =
+                super::partridge_leaf_ext::apply_partridge_leaf_ext_to_group_config_builder(
+                    MlsGroupCreateConfig::builder()
+                        .ciphersuite(CIPHERSUITE)
+                        .lifetime(Lifetime::init(
+                            now_secs.saturating_sub(60),
+                            now_secs + 29 * 86_400,
+                        ))
+                        .use_ratchet_tree_extension(true)
+                        .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                        .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
+                        .max_past_epochs(5)
+                        .sender_ratchet_configuration(
+                            crate::types::GroupConfig::default().sender_ratchet_configuration(),
+                        ),
+                    own_partridge_ext.as_ref(),
+                )?
                 .build();
 
             let mut group = MlsGroup::new_with_group_id(
@@ -7126,20 +7113,35 @@ impl CatbirdMlsClient {
                             MLSError::Cryptography(format!("canonical_commit_aad_bytes: {e}"))
                         })?;
                     group.set_aad(commit_aad_bytes);
-                    let commit_bytes = match op {
+                    let (commit_bytes, emitted_partridge_floor) = match op {
                         GenericCommitOp::RemoveLeaves { .. }
-                        | GenericCommitOp::RemoveSpecificDevice { .. } => group
-                            .remove_members(&provider, &signer, &target_leaves)
-                            .map_err(|e| MLSError::Cryptography(format!("remove_members: {e:?}")))?
-                            .0
-                            .tls_serialize_detached(),
-                        GenericCommitOp::SelfUpdate => group
-                            .self_update(&provider, &signer, LeafNodeParameters::builder().build())
-                            .map_err(|e| MLSError::Cryptography(format!("self_update: {e:?}")))?
-                            .commit()
-                            .tls_serialize_detached(),
-                    }
-                    .map_err(|e| MLSError::Internal(format!("serialize commit: {e:?}")))?;
+                        | GenericCommitOp::RemoveSpecificDevice { .. } => (
+                            group
+                                .remove_members(&provider, &signer, &target_leaves)
+                                .map_err(|e| {
+                                    MLSError::Cryptography(format!("remove_members: {e:?}"))
+                                })?
+                                .0
+                                .tls_serialize_detached()
+                                .map_err(|e| {
+                                    MLSError::Internal(format!("serialize commit: {e:?}"))
+                                })?,
+                            None,
+                        ),
+                        GenericCommitOp::SelfUpdate => {
+                            let (leaf_params, emitted_floor) =
+                                self.own_partridge_leaf_node_parameters(tx)?;
+                            let bytes = group
+                                .self_update(&provider, &signer, leaf_params)
+                                .map_err(|e| MLSError::Cryptography(format!("self_update: {e:?}")))?
+                                .commit()
+                                .tls_serialize_detached()
+                                .map_err(|e| {
+                                    MLSError::Internal(format!("serialize commit: {e:?}"))
+                                })?;
+                            (bytes, emitted_floor)
+                        }
+                    };
                     let staged_pending_batch = overlay.clone_batch();
                     group.merge_pending_commit(&provider).map_err(|e| {
                         MLSError::Cryptography(format!("merge_pending_commit: {e:?}"))
@@ -7171,6 +7173,7 @@ impl CatbirdMlsClient {
                         next_ctag,
                         carried_snap,
                         staged_pending_batch,
+                        emitted_partridge_floor,
                     )
                 };
                 Ok(Some((built, overlay.into_batch())))
@@ -7188,6 +7191,7 @@ impl CatbirdMlsClient {
                     next_ctag,
                     carried_snap,
                     staged_pending_batch,
+                    emitted_partridge_floor,
                 ),
                 kv_batch,
             )) = maybe_commit
@@ -7354,6 +7358,19 @@ impl CatbirdMlsClient {
                     next_epoch as i64,
                     false,
                 )?;
+                if matches!(op, GenericCommitOp::SelfUpdate) {
+                    let refresh_key = super::partridge_leaf_ext::partridge_leaf_refresh_needed_key(
+                        conversation_id,
+                    );
+                    if let Some(target_floor) = tx
+                        .get_account_meta(&refresh_key)?
+                        .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    {
+                        if emitted_partridge_floor.is_some_and(|emitted| emitted >= target_floor) {
+                            tx.delete_account_meta(&refresh_key)?;
+                        }
+                    }
+                }
                 Ok(false)
             })?;
             if needs_gap_sync {
@@ -7361,6 +7378,25 @@ impl CatbirdMlsClient {
                     self.db.read_tx(|tx| tx.get_conversation(conversation_id))?
                 {
                     self.sync_conversation_entries(canonical_dev_id, &signer, &convo_now)?;
+                }
+                if matches!(op, GenericCommitOp::SelfUpdate) {
+                    if let Some(emitted) = emitted_partridge_floor {
+                        let refresh_key =
+                            super::partridge_leaf_ext::partridge_leaf_refresh_needed_key(
+                                conversation_id,
+                            );
+                        let _ = self.db.write_tx(|tx| {
+                            if let Some(target_floor) = tx
+                                .get_account_meta(&refresh_key)?
+                                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                            {
+                                if emitted >= target_floor {
+                                    tx.delete_account_meta(&refresh_key)?;
+                                }
+                            }
+                            Ok(())
+                        });
+                    }
                 }
             }
             return Ok(true);

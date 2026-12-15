@@ -5891,20 +5891,35 @@ impl CatbirdMlsClient {
     }
 
     /// Advance PCS after a deterministic age or durable-message threshold in one active group
-    /// epoch. A missing epoch marker is initialized without treating pre-install wall time as age.
+    /// epoch, or consume a pending `partridge_leaf_refresh_needed:{cid}` marker (`Workstream D §1a`)
+    /// so rotated Partridge epoch floors propagate onto active MLS LeafNodes. A missing epoch
+    /// marker is initialized without treating pre-install wall time as age.
     fn maybe_auto_self_update(&self, cid: &str) -> Result<(), MLSError> {
-        if self.hooks.pcs_max_age_ms == 0 && self.hooks.pcs_max_messages == 0 {
-            return Ok(());
-        }
         let Some(convo) = self.db.read_tx(|tx| tx.get_conversation(cid))? else {
             return Ok(());
         };
+        if self.is_retired(&convo)? || self.is_conversation_closed(cid)? {
+            return Ok(());
+        }
+        let refresh_needed = self.partridge_leaf_ext_emission_enabled()
+            && self.db.read_tx(|tx| {
+                let key = super::partridge_leaf_ext::partridge_leaf_refresh_needed_key(cid);
+                Ok(tx.get_account_meta(&key)?.is_some()
+                    && tx.get_account_meta("enrolled_signer_json")?.is_some())
+            })?;
+        if refresh_needed && self.canonical_uuid_v4_device_id().is_some() {
+            self.self_update(cid)?;
+            return Ok(());
+        }
+        if self.hooks.pcs_max_age_ms == 0 && self.hooks.pcs_max_messages == 0 {
+            return Ok(());
+        }
         let is_group = self.db.read_tx(|tx| {
             Ok(tx
                 .get_account_meta(&format!("conversation_kind:{cid}"))?
                 .is_some_and(|kind| kind == "group"))
         })?;
-        if !is_group || self.is_retired(&convo)? || self.is_conversation_closed(cid)? {
+        if !is_group {
             return Ok(());
         }
         let now_ms = self.hooks.now_ms();

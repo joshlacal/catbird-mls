@@ -212,6 +212,18 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
     input: &DirectRequestBootstrapInput,
     now: u64,
 ) -> Result<(MlsGroup, DirectRequestBootstrap), MLSError> {
+    prepare_with_provider_and_partridge_ext(provider, signer, input, now, None)
+}
+
+/// Like [`prepare_with_provider`], optionally attaching the creator's `0xFF02`
+/// `partridge_epoch_floor` LeafNode extension (`Workstream D §1a`).
+pub fn prepare_with_provider_and_partridge_ext<P: OpenMlsProvider>(
+    provider: &P,
+    signer: &SignatureKeyPair,
+    input: &DirectRequestBootstrapInput,
+    now: u64,
+    partridge_ext: Option<&crate::client::PartridgeEpochFloorExt>,
+) -> Result<(MlsGroup, DirectRequestBootstrap), MLSError> {
     let (ctx, context_hash) = context(&input.context_json)?;
     if uuid::Uuid::parse_str(&input.draft_id).is_err()
         || input.group_id.len() != 32
@@ -282,25 +294,20 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
     }) {
         return Err(invalid("Request has no recipient device"));
     }
-    let capabilities = Capabilities::new(
-        Some(&[ProtocolVersion::Mls10]),
-        Some(&[crate::CLEAN_CHAT_CIPHERSUITE]),
-        Some(&[]),
-        Some(&[]),
-        Some(&[CredentialType::Basic]),
-    );
-    let config = MlsGroupCreateConfig::builder()
-        .ciphersuite(crate::CLEAN_CHAT_CIPHERSUITE)
-        .capabilities(capabilities)
-        .lifetime(Lifetime::init(now.saturating_sub(60), now + 29 * 86400))
-        .use_ratchet_tree_extension(true)
-        .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-        .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
-        .max_past_epochs(5)
-        .sender_ratchet_configuration(
-            crate::types::GroupConfig::default().sender_ratchet_configuration(),
-        )
-        .build();
+    let config = crate::client::apply_partridge_leaf_ext_to_group_config_builder(
+        MlsGroupCreateConfig::builder()
+            .ciphersuite(crate::CLEAN_CHAT_CIPHERSUITE)
+            .lifetime(Lifetime::init(now.saturating_sub(60), now + 29 * 86400))
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
+            .max_past_epochs(5)
+            .sender_ratchet_configuration(
+                crate::types::GroupConfig::default().sender_ratchet_configuration(),
+            ),
+        partridge_ext,
+    )?
+    .build();
     let mut group = MlsGroup::new_with_group_id(
         provider,
         signer,

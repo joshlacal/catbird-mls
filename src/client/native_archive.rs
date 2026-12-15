@@ -1385,6 +1385,71 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
     async fn is_pds_repo_tombstoned(&self, did: &str) -> crate::orchestrator::error::Result<bool> {
         Ok(self.is_pds_repo_tombstoned_sync(did))
     }
+
+    async fn verify_peer_mailbox_key_floor(
+        &self,
+        did: &str,
+        fetched: &labyrinth::mailbox::EpochPublic,
+        fetched_genesis_id: Option<[u8; 16]>,
+    ) -> std::result::Result<(), labyrinth::Error> {
+        let is_self = did == self.account_did;
+        let (mls_tree_floor, witness_floor, local_anchor) = self
+            .db
+            .read_tx(|tx| {
+                let witness_floor =
+                    super::partridge_leaf_ext::load_partridge_witness_epoch_floor(tx, did)?;
+                let local_anchor =
+                    super::partridge_leaf_ext::load_partridge_local_anchor(tx, did)?;
+                let mls_tree_floor = if is_self {
+                    None
+                } else {
+                    let convos = tx.list_conversations(None, 10_000)?;
+                    let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                    let provider = self.hooks.openmls_provider(storage);
+                    let mut entries = Vec::new();
+                    for convo in convos {
+                        let cid = &convo.conversation_id;
+                        if tx
+                            .get_account_meta(&format!("retired_conversation:{cid}"))?
+                            .is_some()
+                            || tx
+                                .get_account_meta(&format!("conversation_closed:{cid}"))?
+                                .is_some()
+                        {
+                            continue;
+                        }
+                        let Ok(Some(group)) = MlsGroup::load(
+                            provider.storage(),
+                            &GroupId::from_slice(&convo.group_id),
+                        ) else {
+                            continue;
+                        };
+                        if let Some(ext) =
+                            super::partridge_leaf_ext::extract_peer_mls_tree_epoch_floor(
+                                &group, did,
+                            )?
+                        {
+                            entries.push(ext);
+                        }
+                    }
+                    super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(did, entries)?
+                };
+                Ok((mls_tree_floor, witness_floor, local_anchor))
+            })
+            .map_err(|err| match err {
+                MLSError::InvalidState(_) => labyrinth::Error::BadPublicKey,
+                other => labyrinth::Error::Backend(format!("partridge floor lookup: {other}")),
+            })?;
+        super::partridge_leaf_ext::enforce_partridge_mailbox_key_floor_with_genesis(
+            did,
+            fetched,
+            fetched_genesis_id.as_ref(),
+            mls_tree_floor.as_ref(),
+            if is_self { None } else { witness_floor },
+            local_anchor.as_ref(),
+        )
+        .map_err(|err| err.to_labyrinth_error())
+    }
 }
 
 #[cfg(feature = "labyrinth")]
@@ -1556,6 +1621,14 @@ fn native_restore_copies(
             return Err(MLSError::Cryptography(
                 "archive coordinates/attribution conflict".into(),
             ));
+        }
+        if message.mls_binding.is_some() {
+            super::partridge_leaf_ext::verify_loaded_message_mls_binding(
+                &message,
+                Some(receipt.group_id.as_slice()),
+                None,
+                Some(&[archived.original_sender_attestation.sender_transport_public_key]),
+            )?;
         }
         crate::orchestrator::MLSMessagePayload::decode(&message.frame)
             .map_err(|e| MLSError::Cryptography(format!("invalid canonical archive frame: {e}")))?;
@@ -2206,6 +2279,7 @@ impl CatbirdMlsClient {
                 self.hooks.now_ms(),
             )?;
             if let Ok(own_pub) = session.latest_public() {
+                let now_ms = self.hooks.now_ms();
                 let anchor_key = chat_wire::partridge_epoch_anchor_key(&self.normalized_did);
                 let existing = tx
                     .get_account_meta(&anchor_key)?
@@ -2214,8 +2288,43 @@ impl CatbirdMlsClient {
                     tx.put_account_meta(
                         &anchor_key,
                         &chat_wire::encode_partridge_epoch_anchor(own_pub.seq, &own_pub.head),
-                        self.hooks.now_ms(),
+                        now_ms,
                     )?;
+                }
+                let genesis_id = if own_pub.is_genesis() {
+                    Some(super::partridge_leaf_ext::derive_partridge_genesis_id(
+                        &own_pub.head,
+                    ))
+                } else {
+                    super::partridge_leaf_ext::load_partridge_genesis_id(
+                        tx,
+                        &self.normalized_did,
+                    )?
+                };
+                if let Some(genesis_id) = genesis_id {
+                    let ext = super::partridge_leaf_ext::PartridgeEpochFloorExt {
+                        genesis_id,
+                        epoch_floor: own_pub.seq,
+                        epoch_pk_hash:
+                            super::partridge_leaf_ext::derive_partridge_epoch_pk_hash(
+                                &own_pub.keys.enc.to_bytes(),
+                            ),
+                    };
+                    if super::partridge_leaf_ext::persist_own_partridge_epoch_floor_ext_tx(
+                        tx,
+                        &self.normalized_did,
+                        &ext,
+                        now_ms,
+                    )
+                    .unwrap_or(false)
+                    {
+                        let _ =
+                            super::partridge_leaf_ext::mark_active_conversations_for_leaf_refresh_tx(
+                                tx,
+                                ext.epoch_floor,
+                                now_ms,
+                            );
+                    }
                 }
             }
             for key in [MISSING_ATPROTO_KEM_STATE, RECOVERY_REQUIRED_BACKOFF_STATE] {
@@ -2586,6 +2695,10 @@ impl CatbirdMlsClient {
                             .map_err(|e| MLSError::Internal(e.to_string()))?,
                         now_ms,
                     )?;
+                    super::partridge_leaf_ext::clear_own_partridge_leaf_ext_for_start_fresh_tx(
+                        tx,
+                        &self.normalized_did,
+                    )?;
                     Ok(())
                 })
                 .map_err(crate::orchestrator::OrchestratorError::Mls)?;
@@ -2636,6 +2749,34 @@ impl CatbirdMlsClient {
                 &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
                 now_ms,
             )?;
+            if let Ok(own_pub) = session.latest_public() {
+                let anchor_key = chat_wire::partridge_epoch_anchor_key(&self.normalized_did);
+                tx.put_account_meta(
+                    &anchor_key,
+                    &chat_wire::encode_partridge_epoch_anchor(own_pub.seq, &own_pub.head),
+                    now_ms,
+                )?;
+                let ext = super::partridge_leaf_ext::PartridgeEpochFloorExt {
+                    genesis_id: super::partridge_leaf_ext::derive_partridge_genesis_id(
+                        &own_pub.head,
+                    ),
+                    epoch_floor: own_pub.seq,
+                    epoch_pk_hash: super::partridge_leaf_ext::derive_partridge_epoch_pk_hash(
+                        &own_pub.keys.enc.to_bytes(),
+                    ),
+                };
+                let _ = super::partridge_leaf_ext::persist_own_partridge_epoch_floor_ext_tx(
+                    tx,
+                    &self.normalized_did,
+                    &ext,
+                    now_ms,
+                );
+                let _ = super::partridge_leaf_ext::mark_active_conversations_for_leaf_refresh_tx(
+                    tx,
+                    ext.epoch_floor,
+                    now_ms,
+                );
+            }
             for key in [MISSING_ATPROTO_KEM_STATE, RECOVERY_REQUIRED_BACKOFF_STATE] {
                 let _ = tx
                     .conn()
@@ -5650,6 +5791,7 @@ impl CatbirdMlsClient {
             ))
         })?;
         let (mut history, rejected, redacted, deleted_for_me) = restored;
+        self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         if rejected > 0 {
             tracing::warn!(
@@ -5794,6 +5936,363 @@ impl CatbirdMlsClient {
             });
         }
         Ok(count)
+    }
+
+    fn verify_restored_v6_bindings_against_local_conversation(
+        &self,
+        conversation_id: &str,
+        messages: &[labyrinth::client::LoadedMessage],
+    ) -> Result<(), MLSError> {
+        if !messages.iter().any(|m| m.mls_binding.is_some()) {
+            return Ok(());
+        }
+        let convo = self.db.read_tx(|tx| tx.get_conversation(conversation_id))?;
+        let Some(convo) = convo else {
+            return Ok(());
+        };
+        let convo_gen = u64::try_from(convo.generation).ok();
+        let canonical_space = convo
+            .space_uri
+            .as_deref()
+            .and_then(|raw| labyrinth::store::space::SpaceRef::parse(raw).ok())
+            .map(|r| r.to_string());
+        for msg in messages {
+            if msg.mls_binding.is_none() {
+                continue;
+            }
+            let same_gen = convo_gen.is_some_and(|g| {
+                msg.archived_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.generation == g)
+            });
+            let expected_gid = same_gen.then_some(convo.group_id.as_slice());
+            let expected_space = same_gen.then_some(canonical_space.as_deref()).flatten();
+            super::partridge_leaf_ext::verify_loaded_message_mls_binding(
+                msg,
+                expected_gid,
+                expected_space,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// **Explicit user-triggered Hard Shred Compaction Cut** (`Workstream D §2`).
+    ///
+    /// Strictly user-triggered — never run on background timers or automatic eviction schedules.
+    /// 1. Runs `labyrinth::Labyrinth::hard_shred_compaction_cut_with_report`, cutting Epoch
+    ///    `k + 1` with `encrypted_prev_root = None`, sealing the surviving punctured `table`,
+    ///    and re-targeting active virtual recovery devices / shares.
+    /// 2. Zeroizes and evicts all pre-cut epoch roots from SQLCipher / `StateVault`.
+    /// 3. Updates local `partridge_epoch_anchor:{own_did}` and `0xFF02`
+    ///    `PartridgeEpochFloorExt` to Epoch `k + 1`, and marks all active MLS conversations
+    ///    with `partridge_leaf_refresh_needed:{cid}` for a lightweight `self_update` refresh.
+    pub fn hard_shred_partridge_vault(
+        &self,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+    ) -> Result<PartridgeHardShredReport, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        self.ensure_recovery_share_home_service_pin()?;
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.evict_native_session();
+        let existing_genesis = self.db.read_tx(|tx| {
+            super::partridge_leaf_ext::load_partridge_genesis_id(tx, &self.normalized_did)
+        })?;
+        let (session, report, resolved_genesis, own_pub) = self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            let genesis_id = match existing_genesis {
+                Some(g) => Some(g),
+                None => session.resolve_own_genesis_id().await.ok(),
+            };
+            let report = session
+                .hard_shred_partridge_vault(table)
+                .await
+                .map_err(native_archive_error)?;
+            let own_pub = session.latest_public().ok();
+            Ok::<_, MLSError>((session, report, genesis_id, own_pub))
+        })?;
+        let now_ms = self.hooks.now_ms();
+        let (evicted_pre_cut_root_count, marked_conversations_for_leaf_refresh, new_leaf_ext) =
+            self.db.write_tx(|tx| {
+                // 1. Zeroize & delete every pre-cut cached `owner_epoch_root:<seq>` row in SQLCipher.
+                let pre_cut_keys: Vec<String> = {
+                    let mut stmt = tx
+                        .conn()
+                        .prepare(
+                            "SELECT state_key FROM labyrinth_state WHERE state_key LIKE 'owner_epoch_root:%'",
+                        )
+                        .map_err(|e| {
+                            MLSError::Internal(format!("scan pre-cut owner_epoch_root keys: {e}"))
+                        })?;
+                    let rows = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(|e| {
+                            MLSError::Internal(format!("query pre-cut owner_epoch_root keys: {e}"))
+                        })?;
+                    let mut keys = Vec::new();
+                    for row in rows {
+                        let k = row.map_err(|e| {
+                            MLSError::Internal(format!("read owner_epoch_root key: {e}"))
+                        })?;
+                        if let Some(seq_str) = k.strip_prefix("owner_epoch_root:") {
+                            if let Ok(seq) = seq_str.parse::<u64>() {
+                                if seq < report.new_epoch {
+                                    keys.push(k);
+                                }
+                            }
+                        }
+                    }
+                    keys
+                };
+                for key in &pre_cut_keys {
+                    tx.conn()
+                        .execute(
+                            "UPDATE labyrinth_state SET value_bytes = zeroblob(length(value_bytes)) WHERE state_key = ?1",
+                            [key],
+                        )
+                        .map_err(|e| {
+                            MLSError::Internal(format!("zeroize pre-cut root {key}: {e}"))
+                        })?;
+                    tx.conn()
+                        .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [key])
+                        .map_err(|e| {
+                            MLSError::Internal(format!("evict pre-cut root {key}: {e}"))
+                        })?;
+                }
+
+                // 2. Update status_json + monotonic anchor + 0xFF02 leaf ext snapshot to Epoch k + 1.
+                if let Some(raw) = tx.get_labyrinth_state("status_json")? {
+                    if let Ok(mut st) = serde_json::from_slice::<LabyrinthBackupStatus>(&raw) {
+                        st.archive_established = true;
+                        st.epoch_seq = report.new_epoch;
+                        st.pending_directory_epoch = session.pending_directory_epoch();
+                        if session.directory_publish_attempted() {
+                            st.directory_publication_retry_count =
+                                st.directory_publication_retry_count.saturating_add(1);
+                        }
+                        st.directory_publication_error =
+                            session.directory_publish_error().map(str::to_owned);
+                        st.directory_publication_stalled = st.pending_directory_epoch.is_some()
+                            && st.directory_publication_error.is_some();
+                        if report.rekeyed_recovery_code.is_some() {
+                            st.has_recovery_code = true;
+                            st.recovery_needs_attention = true;
+                        }
+                        if !report.rekeyed_passkeys.is_empty() {
+                            st.has_passkey_prf = false;
+                        }
+                        tx.put_labyrinth_state(
+                            "status_json",
+                            &serde_json::to_vec(&st)
+                                .map_err(|e| MLSError::Internal(e.to_string()))?,
+                            now_ms,
+                        )?;
+                    }
+                }
+                let mut new_leaf_ext = None;
+                if let Some(ref own_pub) = own_pub {
+                    let anchor_key = chat_wire::partridge_epoch_anchor_key(&self.normalized_did);
+                    tx.put_account_meta(
+                        &anchor_key,
+                        &chat_wire::encode_partridge_epoch_anchor(own_pub.seq, &own_pub.head),
+                        now_ms,
+                    )?;
+                    if let Some(genesis_id) = resolved_genesis {
+                        let ext = super::partridge_leaf_ext::PartridgeEpochFloorExt {
+                            genesis_id,
+                            epoch_floor: own_pub.seq,
+                            epoch_pk_hash:
+                                super::partridge_leaf_ext::derive_partridge_epoch_pk_hash(
+                                    &own_pub.keys.enc.to_bytes(),
+                                ),
+                        };
+                        let _ =
+                            super::partridge_leaf_ext::persist_own_partridge_epoch_floor_ext_tx(
+                                tx,
+                                &self.normalized_did,
+                                &ext,
+                                now_ms,
+                            )?;
+                        new_leaf_ext = Some(ext);
+                    }
+                }
+
+                // 3. Mark all active MLS conversations for a lightweight 0xFF02 self_update refresh.
+                let marked =
+                    super::partridge_leaf_ext::mark_active_conversations_for_leaf_refresh_tx(
+                        tx,
+                        report.new_epoch,
+                        now_ms,
+                    )?;
+                Ok((pre_cut_keys.len(), marked, new_leaf_ext))
+            })?;
+        self.evict_native_session();
+        self.notify(PlatformChangeEvent::LabyrinthStatusChanged {
+            epoch_seq: report.new_epoch,
+        });
+        Ok(PartridgeHardShredReport {
+            new_epoch: report.new_epoch,
+            evicted_pre_cut_root_count,
+            marked_conversations_for_leaf_refresh,
+            new_leaf_ext,
+            rekeyed_recovery_code: report.rekeyed_recovery_code,
+            rekeyed_passkeys: report
+                .rekeyed_passkeys
+                .into_iter()
+                .map(|id| id.to_vec())
+                .collect(),
+            exclusions: report
+                .exclusions
+                .into_iter()
+                .map(|excluded| LabyrinthRotationExclusion {
+                    device_key_hex: excluded.device_key.map(hex::encode),
+                    reason: excluded.reason,
+                    recovery_method: excluded
+                        .recovery_method
+                        .map(|method| method.as_str().to_owned()),
+                })
+                .collect(),
+        })
+    }
+
+    /// Load and authenticate the active [`labyrinth::vault_key_table::VaultKeyTable`] from the
+    /// most recent Hard Shred Compaction Cut epoch (`Workstream D §2`), if any.
+    pub fn load_vault_key_table(
+        &self,
+    ) -> Result<Option<labyrinth::vault_key_table::VaultKeyTable>, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .open()
+                .await
+                .map_err(native_archive_error)?
+                .ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))?;
+            session
+                .load_vault_key_table()
+                .await
+                .map_err(native_archive_error)
+        })
+    }
+
+    /// Archive an owner-mode message under a GGM puncturable slot `(conversation_id, bucket_id,
+    /// slot_index)` in `table` (`Workstream D §2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn archive_owner_ggm(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        timestamp_ms: u64,
+        frame: &[u8],
+        bucket_id: u32,
+        slot_index: u16,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+    ) -> Result<(), MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            session
+                .archive_owner_ggm(
+                    conversation_id,
+                    message_id,
+                    timestamp_ms,
+                    frame,
+                    bucket_id,
+                    slot_index,
+                    table,
+                )
+                .await
+                .map_err(native_archive_error)
+        })
+    }
+
+    /// Archive an `I13` receipt-committed owner-mode message under a GGM puncturable slot
+    /// `(conversation_id, bucket_id, slot_index)` in `table` (`Workstream D §2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn archive_owner_ggm_committed(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        timestamp_ms: u64,
+        frame_nonce: &[u8; 32],
+        frame: &[u8],
+        receipt: &labyrinth::message::ArchivedReceipt,
+        bucket_id: u32,
+        slot_index: u16,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+    ) -> Result<(), MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            session
+                .archive_owner_ggm_committed(
+                    conversation_id,
+                    message_id,
+                    timestamp_ms,
+                    frame_nonce,
+                    frame,
+                    receipt,
+                    bucket_id,
+                    slot_index,
+                    table,
+                )
+                .await
+                .map_err(native_archive_error)
+        })
+    }
+
+    /// Permanently puncture `(conversation_id, bucket_id, slot_index)` in `table` so that slot's
+    /// derived message key becomes cryptographically uncomputable after the next explicit
+    /// [`Self::hard_shred_partridge_vault`] compaction cut (`Workstream D §2`).
+    pub fn puncture_vault_message_key(
+        &self,
+        table: &mut labyrinth::vault_key_table::VaultKeyTable,
+        conversation_id: &str,
+        bucket_id: u32,
+        slot_index: u16,
+    ) -> Result<bool, MLSError> {
+        crate::labyrinth::LabyrinthSession::puncture_vault_message_key(
+            table,
+            conversation_id,
+            bucket_id,
+            slot_index,
+        )
+        .map_err(native_archive_error)
     }
 
     fn rotate_native_archive(
@@ -6798,6 +7297,7 @@ impl CatbirdMlsClient {
             Ok::<_, MLSError>((page.messages, page.redacted, page.deleted_for_me))
         })?;
         let (mut history, redacted, deleted_for_me) = history;
+        self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         let tombstoned_dids =
             self.apply_listed_account_deletions(conversation_id, &history, prefetched_state)?;
