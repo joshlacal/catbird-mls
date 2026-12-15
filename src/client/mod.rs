@@ -26,6 +26,7 @@ mod live_plane;
 mod live_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod message_erase;
+pub mod partridge_leaf_ext;
 pub mod qr_rendezvous;
 pub mod send_counter;
 pub mod sequencer_migration;
@@ -44,6 +45,25 @@ pub use config::wipe_pre_cutover_local_artifacts;
 pub use config::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClientConfig,
     PreCutoverWipeReport,
+};
+pub use partridge_leaf_ext::{
+    apply_partridge_leaf_ext_to_group_config_builder, apply_partridge_leaf_ext_to_kp_builder,
+    clean_chat_capabilities, decode_partridge_genesis_id, decode_partridge_leaf_ext_snapshot,
+    derive_partridge_epoch_pk_hash, derive_partridge_genesis_id, encode_partridge_genesis_id,
+    encode_partridge_leaf_ext_snapshot, enforce_partridge_mailbox_key_floor_fields,
+    extract_leaf_partridge_epoch_floor, extract_peer_mls_tree_epoch_floor,
+    extract_peer_mls_tree_epoch_floor_across_groups, leaf_node_parameters_for_partridge,
+    max_witness_epoch_floor, merge_peer_partridge_epoch_floors, partridge_epoch_floor_extension,
+    partridge_epoch_floor_extension_type, partridge_genesis_id_key,
+    partridge_leaf_ext_snapshot_key, partridge_leaf_extensions, partridge_leaf_refresh_needed_key,
+    partridge_witness_epoch_floor_key, PartridgeEpochFloorExt, PartridgeFloorRollbackError,
+    PartridgeLocalAnchor, MAX_EPOCH_FLOOR, PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN,
+    PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE, PARTRIDGE_EPOCH_FLOOR_EXTENSION_VERSION,
+};
+#[cfg(feature = "labyrinth")]
+pub use partridge_leaf_ext::{
+    enforce_partridge_mailbox_key_floor, enforce_partridge_mailbox_key_floor_with_genesis,
+    verify_loaded_message_mls_binding,
 };
 pub use qr_rendezvous::{
     classify_and_validate_channel_url, compute_offer_digest, PartridgeAppHandoff,
@@ -688,6 +708,28 @@ pub struct PasskeyBundleView {
     pub last_used_at: Option<String>,
 }
 
+/// Summary of an explicit user-triggered Partridge Hard Shred Compaction Cut (`Workstream D §2`).
+///
+/// Rust-only (non-UniFFI) report returned by [`CatbirdMlsClient::hard_shred_partridge_vault`].
+#[cfg(feature = "labyrinth")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartridgeHardShredReport {
+    /// New compaction-cut epoch `k + 1` (`encrypted_prev_root = None`).
+    pub new_epoch: u64,
+    /// Number of pre-cut local epoch root rows zeroized and deleted from SQLCipher.
+    pub evicted_pre_cut_root_count: usize,
+    /// Number of active local MLS conversations marked with `partridge_leaf_refresh_needed:{cid}`.
+    pub marked_conversations_for_leaf_refresh: usize,
+    /// Updated `0xFF02` `PartridgeEpochFloorExt` persisted for Epoch `k + 1` (if genesis ID known).
+    pub new_leaf_ext: Option<PartridgeEpochFloorExt>,
+    /// Fresh recovery code minted in `new_epoch` when active recovery methods were re-targeted.
+    pub rekeyed_recovery_code: Option<String>,
+    /// Virtual device IDs of passkey recovery methods invalidated/re-keyed by the cut.
+    pub rekeyed_passkeys: Vec<Vec<u8>>,
+    /// Members dropped during the compaction-cut epoch rotation.
+    pub exclusions: Vec<LabyrinthRotationExclusion>,
+}
+
 /// Canonical personal mailbox Space URI for an account (`Spec §6.4`, `D4`).
 pub fn personal_mailbox_space_uri(account_did: &str) -> String {
     atproto_spaces::SpaceUri::new(account_did, "blue.catbird.partridge.mailbox", "self")
@@ -806,7 +848,7 @@ pub(crate) mod native_client {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use crate::sync_primitives::{AtomicU64, StdMutex as Mutex};
+    use crate::sync_primitives::{AtomicBool, AtomicU64, Ordering, StdMutex as Mutex};
 
     use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
     use base64::Engine as _;
@@ -837,8 +879,6 @@ pub(crate) mod native_client {
     };
     use crate::sync::reconcile::persist_entries_then_acknowledge_sync;
 
-    #[cfg(feature = "labyrinth")]
-    use super::ArchivedThreadSummary;
     use super::{
         account_db_path, account_did_hash_hex, normalize_account_did, personal_mailbox_space_uri,
         wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClientConfig,
@@ -853,6 +893,8 @@ pub(crate) mod native_client {
         RegisteredDeviceInfo, SignedPushGatewayRegistration, SpacesEligibilityStatus,
         UploadedConversationAttachment,
     };
+    #[cfg(feature = "labyrinth")]
+    use super::{ArchivedThreadSummary, PartridgeHardShredReport};
 
     const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
     /// How long a PDS that answered the `getSpace` probe as Spaces-capable stays cached.
@@ -1038,6 +1080,10 @@ pub(crate) mod native_client {
         pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
         #[cfg(feature = "labyrinth")]
         pub(super) space_auth_cache: Arc<NativeSpaceAuthCache>,
+        /// Rollout gate for emitting the `0xFF02` `partridge_epoch_floor` `LeafNode` extension
+        /// (`Workstream D §1a`). Enabled by default whenever a local `PartridgeEpochFloorExt`
+        /// snapshot is present; can be disabled for pre-`0xFF02` server rollouts.
+        emit_partridge_leaf_ext: AtomicBool,
         wipe_report: PreCutoverWipeReport,
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         offline_archive_for_test: bool,
@@ -1275,6 +1321,7 @@ pub(crate) mod native_client {
                 pending_otc_initiator: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
                 space_auth_cache,
+                emit_partridge_leaf_ext: AtomicBool::new(true),
                 wipe_report,
                 #[cfg(any(test, feature = "test-utils", feature = "sim"))]
                 offline_archive_for_test,
@@ -1354,6 +1401,19 @@ pub(crate) mod native_client {
             };
             let report =
                 super::witness::cross_check_devices_against_witness(did, pds_devices, &snapshot);
+            if let Some(witness_floor) =
+                super::partridge_leaf_ext::max_witness_epoch_floor(&snapshot)
+            {
+                let _ = self.db.write_tx(|tx| {
+                    super::partridge_leaf_ext::persist_partridge_witness_epoch_floor_monotonic(
+                        tx,
+                        did,
+                        witness_floor,
+                        self.hooks.now_ms(),
+                    )?;
+                    Ok(())
+                });
+            }
             if report.anomalies_detected {
                 if let Ok(summary_json) = serde_json::to_string(&report) {
                     let _ = self.db.write_tx(|tx| {
@@ -1366,6 +1426,178 @@ pub(crate) mod native_client {
                 }
             }
             Ok(report)
+        }
+
+        /// Toggle emission of the `0xFF02` `partridge_epoch_floor` MLS `LeafNode` extension
+        /// (`Workstream D §1a`). Defaults to `true` (emitted whenever a local Partridge snapshot
+        /// exists); set to `false` when talking to pre-`0xFF02` delivery services.
+        pub fn set_partridge_leaf_ext_emission(&self, enabled: bool) {
+            self.emit_partridge_leaf_ext
+                .store(enabled, Ordering::Release);
+        }
+
+        /// Whether `0xFF02` `partridge_epoch_floor` `LeafNode` extension emission is enabled.
+        pub fn partridge_leaf_ext_emission_enabled(&self) -> bool {
+            self.emit_partridge_leaf_ext.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn own_partridge_leaf_ext_for_emission(
+            &self,
+            tx: &crate::storage::SqlReadTx<'_>,
+        ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
+            if !self.partridge_leaf_ext_emission_enabled() {
+                return Ok(None);
+            }
+            super::partridge_leaf_ext::load_partridge_leaf_ext_snapshot(tx, &self.normalized_did)
+        }
+
+        pub(crate) fn own_partridge_leaf_node_parameters(
+            &self,
+            tx: &crate::storage::SqlReadTx<'_>,
+        ) -> Result<(LeafNodeParameters, Option<u64>), MLSError> {
+            let ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+            let floor = ext.as_ref().map(|e| e.epoch_floor);
+            let params =
+                super::partridge_leaf_ext::leaf_node_parameters_for_partridge(ext.as_ref())?;
+            Ok((params, floor))
+        }
+
+        /// Read this account's currently persisted `0xFF02` [`PartridgeEpochFloorExt`] snapshot.
+        pub fn own_partridge_epoch_floor_ext(
+            &self,
+        ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
+            self.db.read_tx(|tx| {
+                super::partridge_leaf_ext::load_partridge_leaf_ext_snapshot(
+                    tx,
+                    &self.normalized_did,
+                )
+            })
+        }
+
+        /// Persist this account's monotonic `0xFF02` [`PartridgeEpochFloorExt`] snapshot in
+        /// `account_meta` (`partridge_genesis_id:{did}` + `partridge_leaf_ext_snapshot:{did}`).
+        ///
+        /// If `ext.epoch_floor` strictly advances over the prior snapshot, marks every active
+        /// local MLS conversation with `partridge_leaf_refresh_needed:{cid}` and returns the
+        /// number of conversations marked.
+        pub fn set_own_partridge_epoch_floor_ext(
+            &self,
+            ext: &super::partridge_leaf_ext::PartridgeEpochFloorExt,
+        ) -> Result<usize, MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                let bumped = super::partridge_leaf_ext::persist_own_partridge_epoch_floor_ext_tx(
+                    tx,
+                    &self.normalized_did,
+                    ext,
+                    now_ms,
+                )?;
+                if bumped {
+                    super::partridge_leaf_ext::mark_active_conversations_for_leaf_refresh_tx(
+                        tx,
+                        ext.epoch_floor,
+                        now_ms,
+                    )
+                } else {
+                    Ok(0)
+                }
+            })
+        }
+
+        /// Mark every active (non-retired, non-closed) local MLS conversation as needing a
+        /// lightweight `self_update` LeafNode refresh at `epoch_floor`.
+        pub fn mark_active_conversations_for_partridge_leaf_refresh(
+            &self,
+            epoch_floor: u64,
+        ) -> Result<usize, MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                super::partridge_leaf_ext::mark_active_conversations_for_leaf_refresh_tx(
+                    tx,
+                    epoch_floor,
+                    now_ms,
+                )
+            })
+        }
+
+        /// List active conversation IDs currently marked with `partridge_leaf_refresh_needed:{cid}`.
+        pub fn pending_partridge_leaf_refresh_conversations(
+            &self,
+        ) -> Result<Vec<String>, MLSError> {
+            self.db.read_tx(|tx| {
+                let convos = tx.list_conversations(None, 10_000)?;
+                let mut out = Vec::new();
+                for convo in convos {
+                    let key = super::partridge_leaf_ext::partridge_leaf_refresh_needed_key(
+                        &convo.conversation_id,
+                    );
+                    if tx.get_account_meta(&key)?.is_some() {
+                        out.push(convo.conversation_id);
+                    }
+                }
+                Ok(out)
+            })
+        }
+
+        /// Extract `peer_did`'s highest verified `0xFF02` `PartridgeEpochFloorExt` from the active
+        /// MLS group of `conversation_id`, failing closed on malformed or conflicting leaves.
+        pub fn extract_peer_mls_tree_epoch_floor_for_conversation(
+            &self,
+            conversation_id: &str,
+            peer_did: &str,
+        ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
+            self.db.read_tx(|tx| {
+                let Some(convo) = tx.get_conversation(conversation_id)? else {
+                    return Ok(None);
+                };
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                let provider = self.hooks.openmls_provider(storage);
+                let Some(group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                else {
+                    return Ok(None);
+                };
+                super::partridge_leaf_ext::extract_peer_mls_tree_epoch_floor(&group, peer_did)
+            })
+        }
+
+        /// Extract `peer_did`'s highest verified `0xFF02` `PartridgeEpochFloorExt` merged across
+        /// all active (non-retired, non-closed) local MLS groups, failing closed on malformed or
+        /// conflicting leaves.
+        pub fn extract_peer_mls_tree_epoch_floor_across_groups(
+            &self,
+            peer_did: &str,
+        ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
+            self.db.read_tx(|tx| {
+                let convos = tx.list_conversations(None, 10_000)?;
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                let provider = self.hooks.openmls_provider(storage);
+                let mut entries = Vec::new();
+                for convo in convos {
+                    let cid = &convo.conversation_id;
+                    if tx
+                        .get_account_meta(&format!("retired_conversation:{cid}"))?
+                        .is_some()
+                        || tx
+                            .get_account_meta(&format!("conversation_closed:{cid}"))?
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    let Ok(Some(group)) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                    else {
+                        continue;
+                    };
+                    if let Some(ext) = super::partridge_leaf_ext::extract_peer_mls_tree_epoch_floor(
+                        &group, peer_did,
+                    )? {
+                        entries.push(ext);
+                    }
+                }
+                super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(peer_did, entries)
+            })
         }
 
         pub(crate) fn cache_title_if_present(&self, conversation_id: &str, title: &Option<String>) {
@@ -1673,33 +1905,28 @@ pub(crate) mod native_client {
                         signature_key: signer.public().into(),
                     };
 
-                    let direct_kp = KeyPackage::builder()
-                        .key_package_lifetime(Lifetime::init(
-                            now_secs.saturating_sub(60),
-                            direct_not_after,
-                        ))
-                        .leaf_node_capabilities(
-                            Capabilities::builder()
-                                .ciphersuites(vec![CIPHERSUITE])
-                                .credentials(vec![openmls::prelude::CredentialType::Basic])
-                                .build(),
-                        )
+                    let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+                    let direct_kp =
+                        super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
+                            KeyPackage::builder().key_package_lifetime(Lifetime::init(
+                                now_secs.saturating_sub(60),
+                                direct_not_after,
+                            )),
+                            own_partridge_ext.as_ref(),
+                        )?
                         .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
                         .map_err(|e| {
                             MLSError::Cryptography(format!("build C33 KeyPackage: {e:?}"))
                         })?;
 
-                    let recovery_kp = KeyPackage::builder()
-                        .key_package_lifetime(Lifetime::init(
-                            now_secs.saturating_sub(60),
-                            recovery_not_after,
-                        ))
-                        .leaf_node_capabilities(
-                            Capabilities::builder()
-                                .ciphersuites(vec![CIPHERSUITE])
-                                .credentials(vec![openmls::prelude::CredentialType::Basic])
-                                .build(),
-                        )
+                    let recovery_kp =
+                        super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
+                            KeyPackage::builder().key_package_lifetime(Lifetime::init(
+                                now_secs.saturating_sub(60),
+                                recovery_not_after,
+                            )),
+                            own_partridge_ext.as_ref(),
+                        )?
                         .build(CIPHERSUITE, &provider, &signer, cred_with_key)
                         .map_err(|e| {
                             MLSError::Cryptography(format!("build recovery KeyPackage: {e:?}"))
@@ -2194,19 +2421,24 @@ pub(crate) mod native_client {
                     credential: BasicCredential::new(scoped_id.into_bytes()).into(),
                     signature_key: signer.public().into(),
                 };
-                let create_cfg = MlsGroupCreateConfig::builder()
-                    .ciphersuite(CIPHERSUITE)
-                    .lifetime(Lifetime::init(
-                        now_secs.saturating_sub(60),
-                        now_secs + 29 * 86_400,
-                    ))
-                    .use_ratchet_tree_extension(true)
-                    .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-                    .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
-                    .max_past_epochs(5)
-                    .sender_ratchet_configuration(
-                        crate::types::GroupConfig::default().sender_ratchet_configuration(),
-                    )
+                let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+                let create_cfg =
+                    super::partridge_leaf_ext::apply_partridge_leaf_ext_to_group_config_builder(
+                        MlsGroupCreateConfig::builder()
+                            .ciphersuite(CIPHERSUITE)
+                            .lifetime(Lifetime::init(
+                                now_secs.saturating_sub(60),
+                                now_secs + 29 * 86_400,
+                            ))
+                            .use_ratchet_tree_extension(true)
+                            .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                            .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
+                            .max_past_epochs(5)
+                            .sender_ratchet_configuration(
+                                crate::types::GroupConfig::default().sender_ratchet_configuration(),
+                            ),
+                        own_partridge_ext.as_ref(),
+                    )?
                     .build();
 
                 self.clear_cached_groups();

@@ -243,6 +243,19 @@ pub trait LocalConversationAuthority: MaybeSend + MaybeSync {
         let _ = did;
         Ok(false)
     }
+
+    /// Enforce Workstream D §1a `0xFF02` `partridge_epoch_floor` + witness + local-anchor
+    /// rollback defense against a fetched `EpochPublic` before it can be used for Hawk-HPKE MEK
+    /// wrapping. Default implementation is a no-op for legacy/non-native authorities.
+    async fn verify_peer_mailbox_key_floor(
+        &self,
+        did: &str,
+        fetched: &labyrinth::mailbox::EpochPublic,
+        fetched_genesis_id: Option<[u8; 16]>,
+    ) -> std::result::Result<(), labyrinth::Error> {
+        let _ = (did, fetched, fetched_genesis_id);
+        Ok(())
+    }
 }
 
 /// `mls-ds` reports which devices are conversation members; this device's MLS
@@ -265,14 +278,32 @@ impl MailboxDirectory for LocallyCheckedDirectory {
         &self,
         did: &str,
     ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
-        self.inner.latest(did).await
+        let fetched = self.inner.latest(did).await?;
+        if let Some(ref epoch) = fetched {
+            let fetched_genesis_id = epoch.is_genesis().then(|| {
+                labyrinth_protocol::leaf_extension::derive_partridge_genesis_id(&epoch.head)
+            });
+            self.authority
+                .verify_peer_mailbox_key_floor(did, epoch, fetched_genesis_id)
+                .await?;
+        }
+        Ok(fetched)
     }
 
     async fn latest_two_source(
         &self,
         did: &str,
     ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
-        self.inner.latest_two_source(did).await
+        let fetched = self.inner.latest_two_source(did).await?;
+        if let Some(ref epoch) = fetched {
+            let fetched_genesis_id = epoch.is_genesis().then(|| {
+                labyrinth_protocol::leaf_extension::derive_partridge_genesis_id(&epoch.head)
+            });
+            self.authority
+                .verify_peer_mailbox_key_floor(did, epoch, fetched_genesis_id)
+                .await?;
+        }
+        Ok(fetched)
     }
 
     async fn epoch(
@@ -2125,6 +2156,214 @@ impl LabyrinthSession {
         self.lab.latest_public().map_err(map_error)
     }
 
+    /// Resolve this account's deterministic 16-byte `partridge_genesis_id`
+    /// (`SHA-256("partridge.genesis-id.v1\0" || genesis_epoch_head)[..16]`) from the current
+    /// epoch chain (`Workstream D §1a`).
+    pub async fn resolve_own_genesis_id(&self) -> Result<[u8; 16]> {
+        let own_pub = self.latest_public()?;
+        if own_pub.is_genesis() {
+            return Ok(
+                labyrinth_protocol::leaf_extension::derive_partridge_genesis_id(&own_pub.head),
+            );
+        }
+        let mut cursor = own_pub.seq;
+        while cursor > 0 {
+            cursor -= 1;
+            if let Some(ep) = self
+                .directory
+                .epoch(&self.did, cursor)
+                .await
+                .map_err(map_error)?
+            {
+                if ep.is_genesis() {
+                    return Ok(
+                        labyrinth_protocol::leaf_extension::derive_partridge_genesis_id(&ep.head),
+                    );
+                }
+            }
+        }
+        Err(OrchestratorError::Api(
+            "labyrinth: could not resolve genesis epoch for partridge_genesis_id".into(),
+        ))
+    }
+
+    /// Build this account's current `0xFF02` `PartridgeEpochFloorExt` given its resolved
+    /// `genesis_id` (`Workstream D §1a`).
+    pub fn own_partridge_epoch_floor_ext(
+        &self,
+        genesis_id: [u8; 16],
+    ) -> Result<labyrinth_protocol::leaf_extension::PartridgeEpochFloorExt> {
+        let own_pub = self.latest_public()?;
+        Ok(labyrinth_protocol::leaf_extension::PartridgeEpochFloorExt {
+            genesis_id,
+            epoch_floor: own_pub.seq,
+            epoch_pk_hash: labyrinth_protocol::leaf_extension::derive_partridge_epoch_pk_hash(
+                &own_pub.keys.enc.to_bytes(),
+            ),
+        })
+    }
+
+    /// Load and authenticate the active [`labyrinth::vault_key_table::VaultKeyTable`] from the
+    /// most recent Hard Shred Compaction Cut epoch (`Workstream D §2`), if any.
+    pub async fn load_vault_key_table(
+        &mut self,
+    ) -> Result<Option<labyrinth::vault_key_table::VaultKeyTable>> {
+        let out = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab.load_vault_key_table().await
+        }
+        .await;
+        self.finish(out)
+    }
+
+    /// Attach or replace the in-memory [`labyrinth::vault_key_table::VaultKeyTable`] (e.g. while
+    /// archiving GGM-keyed owner items before an explicit Hard Shred Compaction Cut).
+    pub fn set_vault_key_table(&mut self, table: labyrinth::vault_key_table::VaultKeyTable) {
+        self.lab.set_vault_key_table(table);
+    }
+
+    /// Currently loaded [`labyrinth::vault_key_table::VaultKeyTable`], if any.
+    pub fn vault_key_table(&self) -> Option<&labyrinth::vault_key_table::VaultKeyTable> {
+        self.lab.vault_key_table()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lab_mut(&mut self) -> &mut Labyrinth {
+        &mut self.lab
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_epoch_root(&self, seq: u64) -> bool {
+        self.lab.has_epoch_root(seq)
+    }
+
+    /// Permanently puncture `(conversation_id, bucket_id, slot_index)` in `table`, zeroizing
+    /// every split GGM parent node along the path so that slot's MEK becomes uncomputable
+    /// (`Workstream D §2`).
+    pub fn puncture_vault_message_key(
+        table: &mut labyrinth::vault_key_table::VaultKeyTable,
+        conversation_id: &str,
+        bucket_id: u32,
+        slot_index: u16,
+    ) -> Result<bool> {
+        table
+            .puncture_slot(conversation_id, bucket_id, slot_index)
+            .map_err(map_error)
+    }
+
+    /// Zeroize and permanently remove a 12-byte Conversation Space MEK from `table`
+    /// (`Workstream D §2`).
+    pub fn shred_vault_conversation_mek(
+        table: &mut labyrinth::vault_key_table::VaultKeyTable,
+        mek_id: &[u8; 12],
+    ) -> bool {
+        table.shred_conversation_mek(mek_id)
+    }
+
+    /// Archive an owner-mode message keyed by `(conversation_id, bucket_id, slot_index)` inside
+    /// `table` (`Workstream D §2`) so surviving items remain decryptable across Hard Shred cuts.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_owner_ggm(
+        &mut self,
+        conversation_id: &str,
+        message_id: &str,
+        timestamp_ms: u64,
+        frame: &[u8],
+        bucket_id: u32,
+        slot_index: u16,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+    ) -> Result<()> {
+        let out = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab
+                .archive_owner_ggm(
+                    conversation_id,
+                    message_id,
+                    timestamp_ms,
+                    frame,
+                    bucket_id,
+                    slot_index,
+                    table,
+                )
+                .await?;
+            self.lab.flush_owner(conversation_id).await.map(|_| ())
+        }
+        .await;
+        if out.is_err() {
+            self.lab.discard_pending(conversation_id);
+        }
+        self.finish(out)
+    }
+
+    /// Archive an `I13` receipt-committed owner-mode message keyed by
+    /// `(conversation_id, bucket_id, slot_index)` inside `table` (`Workstream D §2`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_owner_ggm_committed(
+        &mut self,
+        conversation_id: &str,
+        message_id: &str,
+        timestamp_ms: u64,
+        frame_nonce: &[u8; 32],
+        frame: &[u8],
+        receipt: &labyrinth::message::ArchivedReceipt,
+        bucket_id: u32,
+        slot_index: u16,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+    ) -> Result<()> {
+        let out = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab
+                .archive_owner_ggm_committed(
+                    conversation_id,
+                    message_id,
+                    timestamp_ms,
+                    frame_nonce,
+                    frame,
+                    receipt,
+                    bucket_id,
+                    slot_index,
+                    table,
+                )
+                .await?;
+            self.lab.flush_owner(conversation_id).await.map(|_| ())
+        }
+        .await;
+        if out.is_err() {
+            self.lab.discard_pending(conversation_id);
+        }
+        self.finish(out)
+    }
+
+    /// **Explicit user-triggered Hard Shred Compaction Cut** (`Workstream D §2`).
+    ///
+    /// Never triggered automatically. Cuts Epoch `k + 1` with `encrypted_prev_root = None`, seals
+    /// the surviving punctured `table` under Epoch `k + 1`, re-targets active virtual recovery
+    /// methods/shares, and overwrites `StateVault` so zero pre-cut epoch roots remain persisted.
+    pub async fn hard_shred_partridge_vault(
+        &mut self,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+    ) -> Result<SessionRotationReport> {
+        let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
+        let out = match self.lab.hard_shred_compaction_cut_with_report(table).await {
+            Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
+                if self.try_heal_squat(seq).await {
+                    self.lab.hard_shred_compaction_cut_with_report(table).await
+                } else {
+                    Err(labyrinth::Error::EpochSquatted { seq, reason })
+                }
+            }
+            other => other,
+        };
+        match out {
+            Ok((report, None)) => self.finish(Ok(rotation_report(report, &recovery_methods))),
+            Ok((report, Some(pub_err))) => {
+                self.note_directory_publication(&Err(pub_err));
+                self.finish(Ok(rotation_report(report, &recovery_methods)))
+            }
+            Err(err) => self.finish(Err(err)),
+        }
+    }
+
     /// `(seq, head, keys)` for up to `max_epochs` most recent OwnerMailbox epochs.
     ///
     /// The keys are secret: use them only inside the process, never log,
@@ -2656,6 +2895,176 @@ impl LabyrinthSession {
         .await
     }
 
+    /// Archive one outgoing `I13` receipt-committed MLS application frame using version-6
+    /// MLS-transcript-bound `AES-256-DNDK-GCM` AAD (`CIPHER_VERSION_SENDER_MLS_BOUND = 6`,
+    /// `Workstream D §1b`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_sent_mls_bound(
+        &mut self,
+        conversation_id: &str,
+        members: &[String],
+        message_id: &str,
+        timestamp_ms: u64,
+        frame_nonce: &[u8; 32],
+        payload_bytes: &[u8],
+        receipt: &labyrinth::message::ArchivedReceipt,
+        binding: &labyrinth::message::MlsTranscriptBinding,
+    ) -> Result<()> {
+        let out = async {
+            self.sync_epochs_healing_squats().await?;
+            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let roster = self.lab.resolve_roster(&members).await?;
+            self.lab
+                .send_mls_bound(
+                    conversation_id,
+                    &roster,
+                    message_id,
+                    timestamp_ms,
+                    frame_nonce,
+                    payload_bytes,
+                    receipt,
+                    binding,
+                )
+                .await?;
+            self.lab.flush_thread(conversation_id).await.map(|_| ())
+        }
+        .await;
+        if out.is_err() {
+            self.lab.discard_pending(conversation_id);
+        }
+        self.finish(out)
+    }
+
+    fn load_pinned_thread_placement(
+        &self,
+        conversation_id: &str,
+    ) -> labyrinth::Result<Option<ThreadPlacement>> {
+        let key = thread_placement_key(&self.did);
+        let Some(raw) = self
+            .placements
+            .load(&key)
+            .map_err(|e| labyrinth::Error::Backend(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let map: std::collections::BTreeMap<String, ThreadPlacement> = serde_json::from_slice(&raw)
+            .map_err(|_| labyrinth::Error::Malformed("saved conversation placements"))?;
+        Ok(map.get(conversation_id).cloned())
+    }
+
+    async fn resolve_space_uri_for_v6_binding(
+        &self,
+        conversation_id: &str,
+        explicit_item_space: Option<&str>,
+    ) -> labyrinth::Result<Option<String>> {
+        let item_space = match explicit_item_space.filter(|s| !s.trim().is_empty()) {
+            Some(raw) => Some(SpaceRef::parse(raw)?.to_string()),
+            None => None,
+        };
+        let pinned_space = self
+            .load_pinned_thread_placement(conversation_id)?
+            .and_then(|pin| pin.space);
+        if let (Some(ref item_uri), Some(ref pin_uri)) = (&item_space, &pinned_space) {
+            if item_uri != pin_uri {
+                return Err(labyrinth::Error::ReceiptCommitmentMismatch);
+            }
+        }
+        if let Some(uri) = pinned_space.or(item_space) {
+            return Ok(Some(uri));
+        }
+        if self.space.is_none() {
+            return Ok(None);
+        }
+        let body = match self
+            .transport
+            .query(
+                "blue.catbird.chat.getConversationState",
+                &[("conversationId", conversation_id.to_owned())],
+            )
+            .await
+        {
+            Ok(b) => b,
+            Err(_) => return Ok(None),
+        };
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return Ok(None);
+        };
+        let generation = parsed["state"]["coordinates"]["generation"]
+            .as_u64()
+            .unwrap_or(0);
+        let raw_ds = parsed["state"]["sequencerDid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split('#').next().unwrap_or(s).trim_end_matches('/'));
+        let space_ref = if let Some(explicit_uri) = parsed["state"]["conversationSpace"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            SpaceRef::parse(explicit_uri)?
+        } else if let Some(authority) = raw_ds {
+            SpaceRef::conversation(authority, &format!("{conversation_id}-{generation}"))
+        } else {
+            return Ok(None);
+        };
+        let uri = space_ref.to_string();
+        let key = thread_placement_key(&self.did);
+        if let Ok(current) = self.placements.load(&key) {
+            let mut map: std::collections::BTreeMap<String, ThreadPlacement> = current
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or_default();
+            map.entry(conversation_id.to_owned())
+                .or_insert_with(|| ThreadPlacement {
+                    space: Some(uri.clone()),
+                    generation,
+                    group_id: None,
+                    sequencer_did: raw_ds.map(str::to_owned),
+                });
+            if let Ok(encoded) = serde_json::to_vec(&map) {
+                let _ = self
+                    .placements
+                    .compare_exchange(&key, current.as_deref(), &encoded);
+            }
+        }
+        Ok(Some(uri))
+    }
+
+    fn verify_loaded_history_mls_bindings(
+        &self,
+        conversation_id: &str,
+        messages: &[LoadedMessage],
+    ) -> Result<()> {
+        let pin = self
+            .load_pinned_thread_placement(conversation_id)
+            .map_err(map_error)?;
+        let expected_space_uri = pin.as_ref().and_then(|p| p.space.as_deref());
+        let pinned_group = pin.as_ref().and_then(|p| {
+            p.group_id
+                .as_deref()
+                .and_then(|h| hex::decode(h).ok())
+                .map(|gid| (p.generation, gid))
+        });
+        for msg in messages {
+            if msg.mls_binding.is_none() {
+                continue;
+            }
+            let expected_group_id = pinned_group.as_ref().and_then(|(gen, gid)| {
+                msg.archived_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.generation == *gen)
+                    .then_some(gid.as_slice())
+            });
+            crate::client::verify_loaded_message_mls_binding(
+                msg,
+                expected_group_id,
+                expected_space_uri,
+                None,
+            )
+            .map_err(|e| OrchestratorError::Api(format!("labyrinth: {e}")))?;
+        }
+        Ok(())
+    }
+
     pub async fn archive_many(&mut self, batches: &[ArchiveBatch]) -> Result<()> {
         let out = async {
             self.sync_epochs_healing_squats().await?;
@@ -2852,17 +3261,54 @@ impl LabyrinthSession {
                         let archived = receipt
                             .to_labyrinth_archived()
                             .map_err(|e| labyrinth::Error::Backend(e.to_string()))?;
-                        self.lab
-                            .archive_outgoing_committed(
+                        if !item.group_id_hex.is_empty() {
+                            let expected_gid = hex::decode(&item.group_id_hex).map_err(|_| {
+                                labyrinth::Error::Malformed("archive group_id_hex")
+                            })?;
+                            if expected_gid != archived.signed.payload.group_id {
+                                return Err(labyrinth::Error::ReceiptCommitmentMismatch);
+                            }
+                        }
+                        if item.epoch >= 0
+                            && (item.epoch as u64) != archived.signed.payload.epoch
+                        {
+                            return Err(labyrinth::Error::ReceiptCommitmentMismatch);
+                        }
+                        let space_uri = self
+                            .resolve_space_uri_for_v6_binding(
                                 conversation_id,
-                                &roster,
-                                &item.message_id,
-                                item.created_at_ms.max(0) as u64,
-                                &nonce,
-                                item.labyrinth_frame_json.as_bytes(),
-                                &archived,
+                                item.space_uri.as_deref(),
                             )
-                            .await
+                            .await?;
+                        if let Some(space_uri) = space_uri {
+                            let binding = labyrinth::message::MlsTranscriptBinding::from_receipt(
+                                space_uri, &archived,
+                            )?;
+                            self.lab
+                                .archive_outgoing_mls_bound(
+                                    conversation_id,
+                                    &roster,
+                                    &item.message_id,
+                                    item.created_at_ms.max(0) as u64,
+                                    &nonce,
+                                    item.labyrinth_frame_json.as_bytes(),
+                                    &archived,
+                                    &binding,
+                                )
+                                .await
+                        } else {
+                            self.lab
+                                .archive_outgoing_committed(
+                                    conversation_id,
+                                    &roster,
+                                    &item.message_id,
+                                    item.created_at_ms.max(0) as u64,
+                                    &nonce,
+                                    item.labyrinth_frame_json.as_bytes(),
+                                    &archived,
+                                )
+                                .await
+                        }
                     }
                     _ => return Err(labyrinth::Error::ReceiptCommitmentMismatch),
                 };
@@ -3082,7 +3528,8 @@ impl LabyrinthSession {
         }
         .await;
         let history = self.finish(raw)?;
-        if !history.undecryptable.is_empty() {
+        let (undecryptable, not_recipient) = history_error_counts(&history.undecryptable);
+        if undecryptable > 0 {
             return Err(OrchestratorError::Api(
                 "labyrinth: owner archive contains undecryptable messages".into(),
             ));
@@ -3096,8 +3543,8 @@ impl LabyrinthSession {
             );
         }
         Ok(HistoryPage {
-            undecryptable: 0,
-            not_recipient: 0,
+            undecryptable,
+            not_recipient,
             rejected: history.rejected.len(),
             space_readable: history.space_readable,
             messages: history.messages,
@@ -3136,6 +3583,7 @@ impl LabyrinthSession {
         }
         .await;
         let h = self.finish(raw)?;
+        self.verify_loaded_history_mls_bindings(conversation_id, &h.messages)?;
         let (undecryptable, not_recipient) = history_error_counts(&h.undecryptable);
         if !h.missing_receipt_seqs.is_empty() {
             tracing::warn!(
@@ -3174,6 +3622,7 @@ impl LabyrinthSession {
         }
         .await;
         let p = self.finish(raw)?;
+        self.verify_loaded_history_mls_bindings(conversation_id, &p.history.messages)?;
         let (undecryptable, not_recipient) = history_error_counts(&p.history.undecryptable);
         if !p.history.missing_receipt_seqs.is_empty() {
             tracing::warn!(

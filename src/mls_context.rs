@@ -4030,14 +4030,25 @@ impl MLSContext {
         &mut self,
         group_id: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), MLSError> {
+        self.propose_self_update_internal_with_partridge_ext(group_id, None)
+    }
+
+    /// Create a self-update proposal optionally updating the `0xFF02` `partridge_epoch_floor`
+    /// LeafNode extension (`Workstream D §1a`).
+    pub fn propose_self_update_internal_with_partridge_ext(
+        &mut self,
+        group_id: &[u8],
+        partridge_ext: Option<&crate::client::PartridgeEpochFloorExt>,
+    ) -> Result<(Vec<u8>, Vec<u8>), MLSError> {
         let gid = GroupId::from_slice(group_id);
+        let leaf_params = crate::client::leaf_node_parameters_for_partridge(partridge_ext)?;
 
         self.with_group(&gid, |group, provider, signer| {
             crate::debug_log!("[MLS-CONTEXT] Creating self-update proposal");
 
-            // Create proposal via OpenMLS using default leaf node parameters
+            // Create proposal via OpenMLS using requested leaf node parameters
             let (msg_out, proposal_ref) = group
-                .propose_self_update(provider, signer, LeafNodeParameters::builder().build())
+                .propose_self_update(provider, signer, leaf_params)
                 .map_err(|e| {
                     crate::error_log!("[MLS-CONTEXT] propose_self_update failed: {:?}", e);
                     MLSError::OpenMLSError

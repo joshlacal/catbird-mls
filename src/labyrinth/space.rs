@@ -932,6 +932,25 @@ impl labyrinth::store::ThreadStore for ResolvingSpaceThreadStore {
         self.inner.author()
     }
 
+    fn thread_space_uri(&self, thread_id: &str) -> Option<String> {
+        if self
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(thread_id)
+        {
+            if let Some(uri) = self.inner.thread_space_uri(thread_id) {
+                return Some(uri);
+            }
+        }
+        if let Ok(pins) = self.load_pins() {
+            if let Some(uri) = pins.get(thread_id).and_then(|pin| pin.space.clone()) {
+                return Some(uri);
+            }
+        }
+        self.inner.thread_space_uri(thread_id)
+    }
+
     async fn create_mek(&self, mek: &labyrinth::records::MekDistribution) -> labyrinth::Result<()> {
         self.ensure_thread_space(&mek.thread_id).await?;
         self.inner.create_mek(mek).await

@@ -474,6 +474,9 @@ impl CatbirdMlsClient {
                 opened_by: me_secrets.public().device_key_pub,
                 revocations: Vec::new(),
                 revocations_sig: None,
+                compaction_cut: false,
+                compacted_key_table: None,
+                compacted_key_table_cid: None,
             };
             let member_rec = labyrinth::epoch::add_device_mac(&cur_secret, me_secrets.public())
                 .map_err(|e| MLSError::Cryptography(format!("add_device_mac({seq}): {e}")))?;
