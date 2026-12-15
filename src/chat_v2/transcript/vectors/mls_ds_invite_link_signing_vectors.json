@@ -466,10 +466,10 @@
   ],
   "keyId": "KQLZhgER2qO_IONmgFTzed9UBVZAelmChZDKQ-_gagQ",
   "provenance": {
-    "sourceCorpusRevision": "bdbe34c163884a471d43107b5f59c331bd55ca1b",
+    "sourceCorpusRevision": "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df",
     "sourceLexicon": "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json",
     "sourceLexiconMirror": "lexicon/blue/catbird/chat/blue.catbird.chat.defs.json",
-    "sourceLexiconRevision": "7b1cdaf2f385c71bab01b29a7942d2e10faeef7d",
+    "sourceLexiconRevision": "51143a7354ce59a831a36bddab5e0fc56e2bcb23",
     "sourceLexiconSha256": "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b"
   },
   "publicKeyHex": "ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd3",
