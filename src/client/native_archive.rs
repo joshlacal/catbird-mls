@@ -1413,6 +1413,43 @@ fn block_on_sync<F: Future>(future: F) -> F::Output {
     }
 }
 
+/// `pending_ops.op_kind` for verified non-application control-entry sequence markers (`P2-6`).
+#[cfg(feature = "labyrinth")]
+pub(crate) const NATIVE_CONTROL_MARKER_OP: &str = "labyrinth_control_marker";
+
+#[cfg(feature = "labyrinth")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingControlSeqMarker {
+    pub(crate) conversation_id: String,
+    pub(crate) seq: u64,
+    pub(crate) entry_kind: String,
+    pub(crate) generation: u64,
+    pub(crate) epoch: u64,
+    pub(crate) expected_member_dids: Vec<String>,
+    pub(crate) sequencer_receipt: super::chat_wire::StoredArchivedReceipt,
+}
+
+#[cfg(feature = "labyrinth")]
+impl PendingControlSeqMarker {
+    fn op_key(conversation_id: &str, seq: u64) -> String {
+        format!("{conversation_id}:{seq}")
+    }
+
+    fn archived_state_key(conversation_id: &str, seq: u64) -> String {
+        format!("native.ctrl-archived:{conversation_id}:{seq}")
+    }
+
+    fn to_labyrinth_marker(&self) -> Result<labyrinth::message::ControlSeqMarker, MLSError> {
+        Ok(labyrinth::message::ControlSeqMarker {
+            seq: self.seq,
+            entry_kind: self.entry_kind.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+            sequencer_receipt: self.sequencer_receipt.to_labyrinth_signed_receipt()?,
+        })
+    }
+}
+
 #[cfg(feature = "labyrinth")]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NativeArchiveEvidence {
@@ -3605,6 +3642,9 @@ impl CatbirdMlsClient {
             .read_tx(|tx| tx.list_labyrinth_queue_conversations())?;
         // Delete-for-me tombstones whose publish failed earlier ride the next flush.
         let pending_deletes = self.pending_deletes_for_me()?;
+        // Verified non-application control-entry markers (Commit, Reset, Policy, etc.)
+        // ride the archive flush so Space / owner restore sees gap-free I13 seq continuity.
+        let mut pending_control_markers = self.pending_control_markers()?;
         if !has_missing_kem_marker
             && conversations.is_empty()
             && pending_deletes.is_empty()
@@ -3625,6 +3665,7 @@ impl CatbirdMlsClient {
         if !has_missing_kem_marker
             && conversations.is_empty()
             && pending_deletes.is_empty()
+            && pending_control_markers.is_empty()
             && (self.idle_archive_refresh_is_fresh()?
                 || self.idle_archive_refresh_backoff_active()?)
         {
@@ -3821,6 +3862,29 @@ impl CatbirdMlsClient {
                         })?;
                         committed += queued.len() as u32;
                     }
+                    if let Some(markers) = pending_control_markers.remove(&cid) {
+                        if let Err(error) = self
+                            .flush_conversation_control_markers(
+                                &mut session,
+                                &gateway,
+                                &cid,
+                                owner_only,
+                                local_has_self,
+                                &markers,
+                            )
+                            .await
+                        {
+                            if matches!(error, MLSError::ContextClosed) {
+                                return Err(error);
+                            }
+                            tracing::warn!(
+                                conversation_id = %cid,
+                                marker_count = markers.len(),
+                                %error,
+                                "labyrinth: best-effort control-seq marker flush deferred"
+                            );
+                        }
+                    }
                     Ok(committed)
                 }
                 .await;
@@ -3836,6 +3900,62 @@ impl CatbirdMlsClient {
                             first_error = Some(error);
                         }
                     }
+                }
+            }
+            for (cid, markers) in pending_control_markers {
+                let ctrl_result: Result<usize, MLSError> = async {
+                    self.pin_native_conversation(&cid)?;
+                    let local_members = match self.list_members(&cid) {
+                        Ok(members) => members,
+                        Err(MLSError::GroupNotFound { .. }) => Vec::new(),
+                        Err(error) => return Err(error),
+                    };
+                    let local_has_self =
+                        local_members.iter().any(|did| did == &self.normalized_did);
+                    let owner_only = match deps
+                        .transport
+                        .query(
+                            "blue.catbird.chat.getConversationState",
+                            &[("conversationId", cid.clone())],
+                        )
+                        .await
+                    {
+                        Ok(_) => !local_has_self,
+                        Err(error) => match crate::labyrinth::transport::map_xrpc_error(error) {
+                            labyrinth::Error::Forbidden if !local_has_self => true,
+                            labyrinth::Error::Forbidden => {
+                                gateway.verify_conversation_space_removal(&cid).unwrap_or(false)
+                            }
+                            labyrinth::Error::NotFound("conversation") if !local_has_self => true,
+                            error => {
+                                return Err(MLSError::Cryptography(format!(
+                                    "control marker conversation state: {error}"
+                                )));
+                            }
+                        },
+                    };
+                    self.flush_conversation_control_markers(
+                        &mut session,
+                        &gateway,
+                        &cid,
+                        owner_only,
+                        local_has_self,
+                        &markers,
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = ctrl_result {
+                    session.discard_pending(&cid);
+                    if matches!(error, MLSError::ContextClosed) {
+                        return Err(MLSError::ContextClosed);
+                    }
+                    tracing::warn!(
+                        conversation_id = %cid,
+                        marker_count = markers.len(),
+                        %error,
+                        "labyrinth: best-effort control-seq marker flush deferred"
+                    );
                 }
             }
             if !pending_deletes.is_empty() {
@@ -4085,6 +4205,243 @@ impl CatbirdMlsClient {
             }
         }
         Ok(())
+    }
+
+    /// Best-effort durable enqueue of a verified `I13` non-application control-entry
+    /// sequence marker inside the caller's existing `write_tx` (`P2-6`).
+    ///
+    /// Never fails live sync: if backup policy is disabled, `#atproto_kem` is missing,
+    /// the marker was already archived, or no active roster is available, this is a no-op.
+    pub(super) fn enqueue_control_marker_in_tx(
+        &self,
+        tx: &crate::storage::SqlTx<'_>,
+        conversation_id: &str,
+        verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
+        now_ms: i64,
+    ) {
+        let Some(verified) = verified else {
+            return;
+        };
+        if !labyrinth::message::is_valid_control_entry_kind(&verified.entry_kind) {
+            return;
+        }
+        if tx
+            .get_labyrinth_state(MISSING_ATPROTO_KEM_STATE)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return;
+        }
+        let seq_i64 = i64::try_from(verified.seq).unwrap_or(i64::MAX);
+        if !super::archive_policy::enabled_at_seq(tx, conversation_id, seq_i64).unwrap_or(false) {
+            return;
+        }
+        let archived_key = PendingControlSeqMarker::archived_state_key(conversation_id, verified.seq);
+        if tx.get_labyrinth_state(&archived_key).ok().flatten().is_some() {
+            return;
+        }
+        let mut member_dids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Ok(Some(convo)) = tx.get_conversation(conversation_id) {
+            let storage = crate::storage::OpenMlsKvStorage::new(
+                crate::storage::RusqliteKvBackend(tx.conn()),
+            );
+            let provider = self.hooks.openmls_provider(storage);
+            if let Ok(Some(group)) = openmls::group::MlsGroup::load(
+                provider.storage(),
+                &openmls::group::GroupId::from_slice(&convo.group_id),
+            ) {
+                for member in group.members() {
+                    if let Ok((did, _)) = crate::push::root_did_from_credential_bytes(
+                        member.credential.serialized_content(),
+                    ) {
+                        member_dids.insert(did);
+                    }
+                }
+            }
+        }
+        if member_dids.is_empty() {
+            if let Ok(Some(raw_roster)) =
+                tx.get_account_meta(&format!("verified_roster:{conversation_id}"))
+            {
+                if let Ok(roster_val) = serde_json::from_str::<serde_json::Value>(&raw_roster) {
+                    if let Some(map) = roster_val.as_object() {
+                        for (did, row) in map {
+                            if row.get("status").and_then(serde_json::Value::as_str)
+                                == Some("active")
+                            {
+                                member_dids.insert(did.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if member_dids.is_empty() {
+            member_dids.insert(self.normalized_did.clone());
+        }
+        let pending = PendingControlSeqMarker {
+            conversation_id: conversation_id.to_owned(),
+            seq: verified.seq,
+            entry_kind: verified.entry_kind.clone(),
+            generation: verified.generation,
+            epoch: verified.epoch,
+            expected_member_dids: member_dids.into_iter().collect(),
+            sequencer_receipt: verified.stored_receipt.clone(),
+        };
+        if let Ok(payload_json) = serde_json::to_string(&pending) {
+            let op_key = PendingControlSeqMarker::op_key(conversation_id, verified.seq);
+            if let Err(error) =
+                tx.put_pending_op(NATIVE_CONTROL_MARKER_OP, &op_key, &payload_json, now_ms)
+            {
+                tracing::debug!(
+                    conversation_id,
+                    seq = verified.seq,
+                    %error,
+                    "labyrinth: best-effort control-seq marker enqueue skipped"
+                );
+            }
+        }
+    }
+
+    /// Standalone best-effort enqueue for own control-entry paths outside an open `write_tx`.
+    pub(super) fn enqueue_control_marker_standalone(
+        &self,
+        conversation_id: &str,
+        verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
+    ) {
+        let Some(verified) = verified else {
+            return;
+        };
+        let now_ms = self.hooks.now_ms();
+        if let Err(error) = self.db.write_tx(|tx| {
+            self.enqueue_control_marker_in_tx(tx, conversation_id, Some(verified), now_ms);
+            Ok(())
+        }) {
+            tracing::debug!(
+                conversation_id,
+                seq = verified.seq,
+                %error,
+                "labyrinth: standalone control-seq marker enqueue skipped"
+            );
+        }
+    }
+
+    /// Pending control-seq markers grouped by `conversation_id`, ordered by `seq`.
+    fn pending_control_markers(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<PendingControlSeqMarker>>, MLSError> {
+        self.db.read_tx(|tx| {
+            let rows = tx.list_pending_ops_by_kind(NATIVE_CONTROL_MARKER_OP)?;
+            let mut grouped: std::collections::BTreeMap<String, Vec<PendingControlSeqMarker>> =
+                std::collections::BTreeMap::new();
+            for (_op_key, raw) in rows {
+                if let Ok(item) = serde_json::from_str::<PendingControlSeqMarker>(&raw) {
+                    grouped
+                        .entry(item.conversation_id.clone())
+                        .or_default()
+                        .push(item);
+                }
+            }
+            for items in grouped.values_mut() {
+                items.sort_by_key(|m| m.seq);
+            }
+            Ok(grouped)
+        })
+    }
+
+    /// Flush verified control-seq markers for one conversation into its ConversationSpace
+    /// (falling back to personal mailbox `ownerBatch` on established `owner_only` / Space
+    /// removal), then dequeue and record `native.ctrl-archived:{cid}:{seq}`.
+    async fn flush_conversation_control_markers(
+        &self,
+        session: &mut crate::labyrinth::LabyrinthSession,
+        gateway: &NativeArchiveGateway,
+        conversation_id: &str,
+        owner_only: bool,
+        local_has_self: bool,
+        markers: &[PendingControlSeqMarker],
+    ) -> Result<usize, MLSError> {
+        if markers.is_empty() {
+            return Ok(0);
+        }
+        let mut flushed = Vec::with_capacity(markers.len());
+        let mut start = 0;
+        while start < markers.len() {
+            let first = &markers[start];
+            let mut end = start + 1;
+            while end < markers.len()
+                && markers[end].expected_member_dids == first.expected_member_dids
+            {
+                end += 1;
+            }
+            let chunk = &markers[start..end];
+            let lab_markers: Vec<labyrinth::message::ControlSeqMarker> = chunk
+                .iter()
+                .map(PendingControlSeqMarker::to_labyrinth_marker)
+                .collect::<Result<_, _>>()?;
+            let roster: Vec<String> = self.db.read_tx(|tx| {
+                let mut kept = Vec::new();
+                for did in &first.expected_member_dids {
+                    if tx
+                        .get_labyrinth_state(&super::chat_wire::account_deletion_key(
+                            conversation_id,
+                            did,
+                        ))?
+                        .is_none()
+                    {
+                        kept.push(did.clone());
+                    }
+                }
+                Ok(kept)
+            })?;
+            let denied = if owner_only {
+                true
+            } else {
+                match session
+                    .archive_native_control_markers(conversation_id, &roster, &lab_markers)
+                    .await
+                    .map_err(native_archive_error)?
+                {
+                    Ok(false) => false,
+                    Ok(true) if !local_has_self => true,
+                    Ok(true) => match gateway.verify_conversation_space_removal(conversation_id) {
+                        Ok(true) => true,
+                        _ => {
+                            return Err(MLSError::InvalidState(
+                                "ArchiveFlushDenialUnverified".into(),
+                            ));
+                        }
+                    },
+                    Err(error) => {
+                        return Err(MLSError::Cryptography(format!(
+                            "control marker archive prerequisite: {error}"
+                        )));
+                    }
+                }
+            };
+            if denied {
+                session
+                    .archive_owner_control_markers(conversation_id, &lab_markers)
+                    .await
+                    .map_err(native_archive_error)?
+                    .map_err(owner_archive_error)?;
+            }
+            flushed.extend(chunk.iter().map(|m| m.seq));
+            start = end;
+        }
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            for seq in &flushed {
+                let op_key = PendingControlSeqMarker::op_key(conversation_id, *seq);
+                let archived_key =
+                    PendingControlSeqMarker::archived_state_key(conversation_id, *seq);
+                tx.put_labyrinth_state(&archived_key, b"1", now_ms)?;
+                tx.delete_pending_op(NATIVE_CONTROL_MARKER_OP, &op_key)?;
+            }
+            Ok(())
+        })?;
+        Ok(flushed.len())
     }
 
     /// Queued owner tombstones not yet in the personal mailbox.
@@ -5230,7 +5587,17 @@ impl CatbirdMlsClient {
                 return session
                     .load_owner_history_page(conversation_id)
                     .await
-                    .map(|page| (page.messages, 0, page.redacted, page.deleted_for_me))
+                    .map(|page| {
+                        if !page.missing_receipt_seqs.is_empty() {
+                            tracing::warn!(
+                                conversation_id,
+                                missing_count = page.missing_receipt_seqs.len(),
+                                missing_receipt_seqs = ?page.missing_receipt_seqs,
+                                "labyrinth restore (owner-only): missing I13 receipt sequence gaps detected"
+                            );
+                        }
+                        (page.messages, 0, page.redacted, page.deleted_for_me)
+                    })
                     .map_err(native_archive_error);
             }
             if let Some(conversation_unknown) = denial_lead {
@@ -5266,6 +5633,14 @@ impl CatbirdMlsClient {
             if history.not_recipient != 0 {
                 tracing::debug!(conversation_id, skipped = history.not_recipient,
                     "labyrinth restore: skipped authenticated records outside this account's recipient interval");
+            }
+            if !history.missing_receipt_seqs.is_empty() {
+                tracing::warn!(
+                    conversation_id,
+                    missing_count = history.missing_receipt_seqs.len(),
+                    missing_receipt_seqs = ?history.missing_receipt_seqs,
+                    "labyrinth restore: missing I13 receipt sequence gaps detected"
+                );
             }
             Ok((
                 history.messages,
@@ -6348,6 +6723,42 @@ impl CatbirdMlsClient {
         }
     }
 
+    /// Loads the decrypted Labyrinth archive history page for `conversation_id`,
+    /// preserving `missing_receipt_seqs` (`P2-6`) alongside messages and erasure metadata.
+    pub fn load_labyrinth_history_page(
+        &self,
+        conversation_id: &str,
+    ) -> Result<crate::labyrinth::session::HistoryPage, MLSError> {
+        let _guard = self
+            .outbox_flush_lock
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.pin_native_conversation(conversation_id)?;
+        let (_prefetched_state, preverified_deletions) =
+            self.preverify_conversation_deletions(conversation_id)?;
+        self.native_archive_run(async {
+            let deps = self.native_archive_deps_preverified(preverified_deletions)?;
+            let mut session = deps
+                .open()
+                .await
+                .map_err(native_archive_error)?
+                .ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))?;
+            let page = session
+                .load_history(conversation_id, labyrinth::store::TimeRange::ALL)
+                .await
+                .map_err(native_archive_error)?;
+            if !page.missing_receipt_seqs.is_empty() {
+                tracing::warn!(
+                    conversation_id,
+                    missing_count = page.missing_receipt_seqs.len(),
+                    missing_receipt_seqs = ?page.missing_receipt_seqs,
+                    "labyrinth history load: missing I13 receipt sequence gaps detected"
+                );
+            }
+            Ok::<_, MLSError>(page)
+        })
+    }
+
     /// Re-verifies local history rows for `conversation_id` against authenticated Space and
     /// `OwnerMailbox` records carrying ES256 sequencer receipts (`I13`), purging any local
     /// unverified history rows that lack or contradict verified archive evidence and importing
@@ -6375,6 +6786,14 @@ impl CatbirdMlsClient {
                 return Err(MLSError::Cryptography(
                     "conversation archive contains corrupt or unverified frames".into(),
                 ));
+            }
+            if !page.missing_receipt_seqs.is_empty() {
+                tracing::warn!(
+                    conversation_id,
+                    missing_count = page.missing_receipt_seqs.len(),
+                    missing_receipt_seqs = ?page.missing_receipt_seqs,
+                    "labyrinth reindex: missing I13 receipt sequence gaps detected"
+                );
             }
             Ok::<_, MLSError>((page.messages, page.redacted, page.deleted_for_me))
         })?;
@@ -8424,6 +8843,25 @@ impl CatbirdMlsClient {
         )?;
 
         Ok((head_vec, storage_device_key))
+    }
+}
+
+#[cfg(not(feature = "labyrinth"))]
+impl CatbirdMlsClient {
+    pub(super) fn enqueue_control_marker_in_tx(
+        &self,
+        _tx: &crate::storage::SqlTx<'_>,
+        _conversation_id: &str,
+        _verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
+        _now_ms: i64,
+    ) {
+    }
+
+    pub(super) fn enqueue_control_marker_standalone(
+        &self,
+        _conversation_id: &str,
+        _verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
+    ) {
     }
 }
 

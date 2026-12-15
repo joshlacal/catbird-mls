@@ -2495,7 +2495,8 @@ impl CatbirdMlsClient {
                 )?;
                 Ok(Some((Some(sender.to_string()), frame)))
             }
-            labyrinth::message::OwnerContent::Tombstone { .. } => Ok(None),
+            labyrinth::message::OwnerContent::Tombstone { .. }
+            | labyrinth::message::OwnerContent::ControlMarker(_) => Ok(None),
         }
     }
 

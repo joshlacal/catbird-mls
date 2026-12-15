@@ -75,12 +75,14 @@ pub mod atproto_bytes;
 
 pub mod atproto;
 pub use client::{
-    ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, CircleOwnerStateDto,
-    DeviceRevocationReport, LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome,
-    PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
-    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-    PlatformTransport, RegisteredDeviceInfo, UploadedConversationAttachment,
+    resolve_sequencer_precedence, ArchivedThreadList, ArchivedThreadSummary,
+    CatbirdMlsClientConfig, CircleOwnerStateDto, DeviceRevocationReport, LabyrinthFlushReport,
+    LabyrinthFlushState, LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedPairing,
+    OtcInitiatedSession, OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo,
+    PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
+    PlatformHttpResponse, PlatformKeyStore, PlatformTransport, RegisteredDeviceInfo,
+    ResetSequencerMigration, SequencerCandidate, SequencerEquivocationAlert,
+    SequencerPrecedenceDecision, UploadedConversationAttachment,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{CatbirdMlsClient, GeneratedRecoveryCode};

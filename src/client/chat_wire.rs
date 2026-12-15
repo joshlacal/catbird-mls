@@ -352,7 +352,13 @@ pub fn verify_signed_mutation_body_and_digest(
         .map_err(|e| MLSError::Cryptography(format!("project signed transition: {e}")))?;
     let verified = VerifiedMutation::verify(projected, wrapper.signature, public_key)
         .map_err(|e| MLSError::Cryptography(format!("verify signed transition: {e}")))?;
-    Ok((normalized["body"].take(), *verified.request_digest()))
+    let body = normalized["body"].take();
+    if kind == SignedMutationKind::ResetActivation {
+        let _ = super::sequencer_migration::extract_reset_activation_migration(&body)?;
+    } else if kind == SignedMutationKind::ResetRequest {
+        let _ = super::sequencer_migration::extract_reset_request_new_sequencer_did(&body)?;
+    }
+    Ok((body, *verified.request_digest()))
 }
 
 /// Verify an outer signed transition or application send under `public_key` and return its
@@ -3556,9 +3562,59 @@ pub fn current_sequencer_receipt_key(
     decode_p256_sec1_from_did_doc(did_doc_bytes, sequencer_did, &kid)
 }
 
-/// Verify the sequencer's receipt for a signed control entry before any transition effect.
+/// Verified `I13` non-application control entry receipt ready to be queued as
+/// an encrypted Partridge `ControlSeqMarker` (`P2-6`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedControlSeqReceipt {
+    pub seq: u64,
+    pub entry_kind: String,
+    pub generation: u64,
+    pub epoch: u64,
+    pub stored_receipt: StoredArchivedReceipt,
+}
+
+/// Resolve the canonical non-application `blue.catbird.chat.defs#*Entry` kind
+/// for a verified control entry. Never returns `APPLICATION_ENTRY_KIND`.
+pub fn canonical_control_entry_kind(entry: &Value, verified_body: &Value) -> Option<&'static str> {
+    if let Some(body_type) = verified_body.get("$type").and_then(Value::as_str) {
+        if let Some(kind) = SignedMutationKind::from_type_id(body_type) {
+            if kind != SignedMutationKind::ApplicationSend {
+                return entry_kind_of(kind);
+            }
+            return None;
+        }
+        match body_type {
+            "blue.catbird.chat.defs#directRequestBody" => {
+                return Some("blue.catbird.chat.defs#directRequestEntry");
+            }
+            "blue.catbird.chat.defs#directRequestAcceptanceBody" => {
+                return Some("blue.catbird.chat.defs#directRequestAcceptanceEntry");
+            }
+            _ => {}
+        }
+    }
+    match entry.get("$type").and_then(Value::as_str) {
+        Some("blue.catbird.chat.defs#directRequestEntry") => {
+            Some("blue.catbird.chat.defs#directRequestEntry")
+        }
+        Some("blue.catbird.chat.defs#directRequestAcceptanceEntry") => {
+            Some("blue.catbird.chat.defs#directRequestAcceptanceEntry")
+        }
+        Some(other) if other != crate::chat_v2::wire::APPLICATION_ENTRY_KIND => {
+            crate::chat_v2::wire::ENTRY_KINDS
+                .iter()
+                .copied()
+                .find(|kind| *kind == other)
+        }
+        _ => None,
+    }
+}
+
+/// Verify the sequencer's receipt for a signed control entry before any transition effect,
+/// returning the verified [`StoredArchivedReceipt`] so callers can archive an encrypted
+/// control-seq marker (`P2-6`).
 #[allow(clippy::too_many_arguments)]
-pub fn verify_control_sequencer_receipt(
+pub fn verify_control_sequencer_receipt_stored(
     receipt: &Value,
     sec1_pubkey: &[u8],
     sequencer_did: &str,
@@ -3569,7 +3625,7 @@ pub fn verify_control_sequencer_receipt(
     actor_device_id: &str,
     coordinate: &Value,
     request_digest: &[u8; 32],
-) -> Result<(), MLSError> {
+) -> Result<StoredArchivedReceipt, MLSError> {
     let coordinate = canonicalize_wire_coordinate(coordinate, Some(conversation_id))?;
     let generation = coordinate["generation"]
         .as_u64()
@@ -3578,7 +3634,7 @@ pub fn verify_control_sequencer_receipt(
         .as_u64()
         .ok_or_else(|| MLSError::Cryptography("control receipt coordinate epoch".into()))?;
     let group_id = json_bytes(&coordinate["groupId"])?;
-    let (receipt_seq, receipt_generation, _) = parse_and_verify_i13_sequencer_receipt(
+    let (receipt_seq, receipt_generation, archived_json) = parse_and_verify_i13_sequencer_receipt(
         receipt,
         sec1_pubkey,
         sequencer_did,
@@ -3599,6 +3655,36 @@ pub fn verify_control_sequencer_receipt(
             "I13 control sequencerReceipt entry, coordinate, or actor mismatch".into(),
         ));
     }
+    serde_json::from_str::<StoredArchivedReceipt>(&archived_json)
+        .map_err(|e| MLSError::Internal(format!("deserialize StoredArchivedReceipt: {e}")))
+}
+
+/// Verify the sequencer's receipt for a signed control entry before any transition effect.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_control_sequencer_receipt(
+    receipt: &Value,
+    sec1_pubkey: &[u8],
+    sequencer_did: &str,
+    conversation_id: &str,
+    entry_id: &str,
+    entry_seq: i64,
+    actor_did: &str,
+    actor_device_id: &str,
+    coordinate: &Value,
+    request_digest: &[u8; 32],
+) -> Result<(), MLSError> {
+    let _ = verify_control_sequencer_receipt_stored(
+        receipt,
+        sec1_pubkey,
+        sequencer_did,
+        conversation_id,
+        entry_id,
+        entry_seq,
+        actor_did,
+        actor_device_id,
+        coordinate,
+        request_digest,
+    )?;
     Ok(())
 }
 
@@ -3799,7 +3885,9 @@ pub fn unavailable_placeholder_matches_restore_copy(
 
 impl StoredArchivedReceipt {
     #[cfg(feature = "labyrinth")]
-    pub fn to_labyrinth_archived(&self) -> Result<labyrinth::message::ArchivedReceipt, MLSError> {
+    pub fn to_labyrinth_signed_receipt(
+        &self,
+    ) -> Result<labyrinth_protocol::receipt::SignedSequencerReceipt, MLSError> {
         let archive_commitment: [u8; 32] =
             self.archive_commitment.as_slice().try_into().map_err(|_| {
                 MLSError::Internal("invalid stored archive_commitment length".into())
@@ -3809,22 +3897,27 @@ impl StoredArchivedReceipt {
             .as_slice()
             .try_into()
             .map_err(|_| MLSError::Internal("invalid stored signature length".into()))?;
-        Ok(labyrinth::message::ArchivedReceipt {
-            signed: labyrinth_protocol::receipt::SignedSequencerReceipt {
-                payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
-                    sequencer_did: self.sequencer_did.clone(),
-                    conversation_id: self.conversation_id.clone(),
-                    group_id: self.group_id.clone(),
-                    epoch: self.epoch,
-                    sender_device_did_url: self.sender_device_did_url.clone(),
-                    entry_id: self.entry_id.clone(),
-                    archive_commitment,
-                    seq: self.seq,
-                    issued_at_ms: self.issued_at_ms,
-                },
-                key_id: self.key_id.clone(),
-                signature,
+        Ok(labyrinth_protocol::receipt::SignedSequencerReceipt {
+            payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+                sequencer_did: self.sequencer_did.clone(),
+                conversation_id: self.conversation_id.clone(),
+                group_id: self.group_id.clone(),
+                epoch: self.epoch,
+                sender_device_did_url: self.sender_device_did_url.clone(),
+                entry_id: self.entry_id.clone(),
+                archive_commitment,
+                seq: self.seq,
+                issued_at_ms: self.issued_at_ms,
             },
+            key_id: self.key_id.clone(),
+            signature,
+        })
+    }
+
+    #[cfg(feature = "labyrinth")]
+    pub fn to_labyrinth_archived(&self) -> Result<labyrinth::message::ArchivedReceipt, MLSError> {
+        Ok(labyrinth::message::ArchivedReceipt {
+            signed: self.to_labyrinth_signed_receipt()?,
             generation: self.generation,
             original_sender_attestation: self
                 .original_sender_attestation
@@ -3835,6 +3928,21 @@ impl StoredArchivedReceipt {
                     )
                 })?
                 .to_labyrinth()?,
+        })
+    }
+}
+
+#[cfg(feature = "labyrinth")]
+impl VerifiedControlSeqReceipt {
+    pub fn to_labyrinth_control_marker(
+        &self,
+    ) -> Result<labyrinth::message::ControlSeqMarker, MLSError> {
+        Ok(labyrinth::message::ControlSeqMarker {
+            seq: self.seq,
+            entry_kind: self.entry_kind.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+            sequencer_receipt: self.stored_receipt.to_labyrinth_signed_receipt()?,
         })
     }
 }
@@ -4377,6 +4485,7 @@ pub fn collect_dids_from_json(val: &Value, out: &mut BTreeMap<String, ()>) {
                     k.as_str(),
                     "sequencerReceipt"
                         | "sequencerDid"
+                        | "newSequencerDid"
                         | "authorityDid"
                         | "serviceDid"
                         | "coordinatorDid"

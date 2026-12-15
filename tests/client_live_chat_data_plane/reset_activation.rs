@@ -695,3 +695,200 @@ fn reset_retired_device_rejoins_through_its_signed_request_and_verified_welcome(
     );
     assert_eq!(reset_state(bob, cid), before);
 }
+
+fn wipe_local_conversation_state(client: &CatbirdMlsClient, cid: &str) {
+    client
+        .db()
+        .write_tx(|tx| {
+            tx.conn()
+                .execute("DELETE FROM messages WHERE conversation_id = ?1", [cid])
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            tx.conn()
+                .execute(
+                    "DELETE FROM conversations WHERE conversation_id = ?1",
+                    [cid],
+                )
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            tx.conn()
+                .execute(
+                    "DELETE FROM group_metadata_cache WHERE conversation_id = ?1",
+                    [cid],
+                )
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            tx.conn()
+                .execute(
+                    "DELETE FROM openmls_kv WHERE scope != 'SignatureKeyPair'",
+                    [],
+                )
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            for key in [
+                format!("conversation_coords:{cid}"),
+                chat_wire::conversation_roster_key(cid),
+                chat_wire::verified_reset_request_key(cid),
+                format!("conversation_kind:{cid}"),
+                format!("pair_coordinator_pin:{cid}:0"),
+            ] {
+                tx.delete_account_meta(&key)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// P1-3: A wiped / zero-leaf active admin with no local conversation row, coordinates, roster, or
+/// OpenMLS group can invoke `reset_conversation` cleanly using authoritative `getConversationState`
+/// coordinates/roster/admin status and activate a fresh epoch-0 successor generation (ZERO External
+/// Commits).
+#[test]
+fn wiped_zero_leaf_admin_resets_conversation_without_local_group_state() {
+    let f = send_order_fixture(false);
+    let (ds, cid, alice, bob) = (&f.ds, f.cid.as_str(), &f.alice, &f.bob);
+    alice.send_message(cid, &new_id(), "pre-wipe").unwrap();
+    bob.sync().expect("bob syncs pre-wipe");
+    let before_gen = conversation(alice, cid).generation;
+
+    // Simulate a wiped/reinstalled phone on Alice: no local conversation row, coords, roster, or
+    // OpenMLS group state, while Alice's account/device enrollment remains intact.
+    wipe_local_conversation_state(alice, cid);
+    assert!(alice
+        .db()
+        .read_tx(|tx| tx.get_conversation(cid))
+        .unwrap()
+        .is_none());
+    assert!(alice.list_members(cid).is_err());
+
+    let reset = alice
+        .reset_conversation(cid)
+        .expect("wiped zero-leaf active admin must be able to reset_conversation");
+    let (reset_seq, transition_id, successor) = last_activation(ds, cid);
+    assert_eq!(reset.generation, before_gen + 1);
+    assert_eq!(reset.epoch, 0);
+    assert_eq!(reset.last_seq, reset_seq);
+    assert_eq!(
+        reset.group_id,
+        chat_wire::json_bytes(&successor["groupId"]).unwrap()
+    );
+    assert_eq!(stored_coordinates(alice, cid), Some(successor.to_string()));
+    assert_eq!(
+        alice.list_members(cid).unwrap(),
+        vec![ALICE_DID.to_string()]
+    );
+    assert!(!journaled(alice, &transition_id));
+    assert!(roster(alice, cid).is_some());
+
+    // Successor generation works end-to-end: Alice sends, Bob retires/rejoins via Welcome, both chat.
+    ds.inner
+        .lock()
+        .unwrap()
+        .readable_until
+        .insert(f.bob_dev.clone(), reset_seq);
+    alice
+        .send_message(cid, &new_id(), "after zero-leaf admin reset")
+        .unwrap();
+    bob.sync().expect("bob retires and requests add");
+    alice.sync().expect("alice fulfills bob add");
+    ds.inner.lock().unwrap().readable_until.remove(&f.bob_dev);
+    bob.sync().expect("bob joins successor Welcome");
+    assert_eq!(
+        alice.list_members(cid).unwrap(),
+        vec![ALICE_DID.to_string(), BOB_DID.to_string()]
+    );
+    let reply_id = new_id();
+    bob.send_message(cid, &reply_id, "bob rejoined after zero-leaf reset")
+        .unwrap();
+    alice.sync().expect("alice receives bob's post-reset reply");
+    assert!(alice
+        .list_messages(cid, None, 100)
+        .unwrap()
+        .iter()
+        .any(|m| m.message_id == reply_id));
+}
+
+/// P1-3: In a 1:1 direct conversation both peers are active admins; a wiped/zero-leaf peer can
+/// recover from simultaneous 1:1 amnesia by calling `reset_conversation` cleanly.
+#[test]
+fn wiped_zero_leaf_direct_peer_resets_1to1_conversation() {
+    let f = send_order_fixture(false);
+    let (ds, cid, bob) = (&f.ds, f.cid.as_str(), &f.bob);
+    bob.sync().expect("bob catches up");
+    let before_gen = conversation(bob, cid).generation;
+    {
+        let mut g = ds.inner.lock().unwrap();
+        let convo = g.conversations.get_mut(cid).unwrap();
+        convo["conversationKind"] = json!("direct");
+        for participant in convo["participants"].as_array_mut().unwrap() {
+            participant["role"] = json!("admin");
+            participant["status"] = json!("active");
+        }
+    }
+
+    wipe_local_conversation_state(bob, cid);
+    assert!(bob
+        .db()
+        .read_tx(|tx| tx.get_conversation(cid))
+        .unwrap()
+        .is_none());
+
+    let reset = bob
+        .reset_conversation(cid)
+        .expect("wiped 1:1 peer (active admin) must be able to reset direct conversation");
+    let (reset_seq, _, successor) = last_activation(ds, cid);
+    assert_eq!(reset.generation, before_gen + 1);
+    assert_eq!(reset.epoch, 0);
+    assert_eq!(reset.last_seq, reset_seq);
+    assert_eq!(stored_coordinates(bob, cid), Some(successor.to_string()));
+    assert_eq!(bob.list_members(cid).unwrap(), vec![BOB_DID.to_string()]);
+    assert_eq!(
+        bob.db()
+            .read_tx(|tx| tx.get_account_meta(&format!("conversation_kind:{cid}")))
+            .unwrap()
+            .as_deref(),
+        Some("direct")
+    );
+    bob.send_message(cid, &new_id(), "first message in recovered 1:1 generation")
+        .expect("bob can send in recovered 1:1 generation");
+}
+
+/// P1-3: A wiped/zero-leaf non-admin member is still rejected with `InsufficientPermissions` before
+/// any `requestReset` or `activateReset` submission.
+#[test]
+fn wiped_zero_leaf_non_admin_member_is_refused() {
+    let f = send_order_fixture(false);
+    let (ds, cid, bob) = (&f.ds, f.cid.as_str(), &f.bob);
+    bob.sync().expect("bob catches up");
+    wipe_local_conversation_state(bob, cid);
+    let req_resets_before = ds
+        .inner
+        .lock()
+        .unwrap()
+        .http_log
+        .iter()
+        .filter(|(_, url, _)| {
+            url.contains("blue.catbird.chat.requestReset")
+                || url.contains("blue.catbird.chat.activateReset")
+        })
+        .count();
+
+    let err = bob
+        .reset_conversation(cid)
+        .expect_err("wiped non-admin member must not reset conversation");
+    assert!(
+        matches!(err, MLSError::InsufficientPermissions { .. }),
+        "expected InsufficientPermissions, got {err:?}"
+    );
+    let req_resets_after = ds
+        .inner
+        .lock()
+        .unwrap()
+        .http_log
+        .iter()
+        .filter(|(_, url, _)| {
+            url.contains("blue.catbird.chat.requestReset")
+                || url.contains("blue.catbird.chat.activateReset")
+        })
+        .count();
+    assert_eq!(
+        req_resets_after, req_resets_before,
+        "non-admin must be rejected before requestReset or activateReset"
+    );
+}

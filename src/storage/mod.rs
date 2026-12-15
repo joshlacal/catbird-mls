@@ -35,7 +35,7 @@ pub use openmls_kv::{
 };
 pub use queries::{
     ConversationRow, GroupMetadataRow, LabyrinthQueueRow, MessageRow, MutationJournalRow,
-    RequestRow, RoutingCacheRow,
+    PairCoordinatorPin, RequestRow, RoutingCacheRow,
 };
 pub use schema::{
     CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, KV_CODEC_KEY, KV_CODEC_VERSION,

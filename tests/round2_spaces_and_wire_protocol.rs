@@ -2918,3 +2918,167 @@ fn background_key_package_replenish_failure_is_non_fatal_and_debounced() {
         "subsequent sync within failure cooldown must not spam replenishKeyPackages"
     );
 }
+
+#[cfg(feature = "labyrinth")]
+#[test]
+fn p2_6_live_sync_control_markers_eliminate_false_gaps_and_surface_censorship() {
+    let (_tmp, ds, alice, bob, cid) = setup_two_party_room();
+    let space_uri = alice
+        .db()
+        .read_tx(|tx| tx.get_conversation(cid))
+        .expect("get convo")
+        .expect("convo exists")
+        .space_uri
+        .expect("space_uri set");
+
+    let batch_collection = "blue.catbird.partridge.batch";
+
+    // 1. Send message 1 BEFORE a real OpenMLS Commit epoch bump, then flush.
+    let m1_id = "99999999-9999-4999-8999-999999999901";
+    alice
+        .send_message(cid, m1_id, "before real MLS commit")
+        .expect("alice send m1");
+    assert_eq!(bob.sync_conversation(cid).expect("bob sync m1"), 1);
+    assert_eq!(alice.flush_labyrinth_queue().expect("alice flush m1"), 1);
+    bob.flush_labyrinth_queue().expect("bob flush m1");
+
+    // 2. Real OpenMLS epoch-bumping Commit (`self_update`) — consumes a shared `seq`!
+    alice.self_update(cid).expect("alice self_update commit");
+    assert_eq!(bob.sync_conversation(cid).expect("bob sync commit"), 1);
+    // Flush control markers from both Alice (creator of commit) and Bob (sync peer)
+    // to prove both paths enqueue & flush verified control markers and dedupe cleanly.
+    alice
+        .flush_labyrinth_queue()
+        .expect("alice flush commit control marker");
+    bob.flush_labyrinth_queue()
+        .expect("bob flush commit control marker");
+
+    // Record existing Space senderBatch rkeys before m2 so we can identify m2's exact batch(es).
+    let alice_rkeys_before_m2: std::collections::BTreeSet<String> = ds
+        .archive_auth
+        .space_record_rkeys(&space_uri, ALICE_DID, batch_collection)
+        .into_iter()
+        .collect();
+    let bob_rkeys_before_m2: std::collections::BTreeSet<String> = ds
+        .archive_auth
+        .space_record_rkeys(&space_uri, BOB_DID, batch_collection)
+        .into_iter()
+        .collect();
+
+    // 3. Send message 2 RIGHT AFTER the Commit (adjacent to the epoch boundary) and flush.
+    let m2_id = "99999999-9999-4999-8999-999999999902";
+    alice
+        .send_message(cid, m2_id, "adjacent to epoch boundary")
+        .expect("alice send m2");
+    let m2_seq = alice
+        .list_messages(cid, None, 20)
+        .expect("list messages")
+        .into_iter()
+        .find(|m| m.message_id == m2_id)
+        .expect("m2 persisted")
+        .seq as u64;
+    assert_eq!(bob.sync_conversation(cid).expect("bob sync m2"), 1);
+    assert_eq!(alice.flush_labyrinth_queue().expect("alice flush m2"), 1);
+    bob.flush_labyrinth_queue().expect("bob flush m2");
+
+    let m2_alice_rkeys: Vec<String> = ds
+        .archive_auth
+        .space_record_rkeys(&space_uri, ALICE_DID, batch_collection)
+        .into_iter()
+        .filter(|k| !alice_rkeys_before_m2.contains(k))
+        .collect();
+    let m2_bob_rkeys: Vec<String> = ds
+        .archive_auth
+        .space_record_rkeys(&space_uri, BOB_DID, batch_collection)
+        .into_iter()
+        .filter(|k| !bob_rkeys_before_m2.contains(k))
+        .collect();
+    assert!(
+        !m2_alice_rkeys.is_empty(),
+        "m2 must have produced at least one senderBatch record"
+    );
+
+    // 4. Send message 3 so m2 sits strictly between the Commit marker and m3.
+    let m3_id = "99999999-9999-4999-8999-999999999903";
+    alice
+        .send_message(cid, m3_id, "after m2")
+        .expect("alice send m3");
+    assert_eq!(bob.sync_conversation(cid).expect("bob sync m3"), 1);
+    assert_eq!(alice.flush_labyrinth_queue().expect("alice flush m3"), 1);
+    bob.flush_labyrinth_queue().expect("bob flush m3");
+
+    // Clean check: real epoch-bumping Commit MUST NOT cause any false-positive gap, and
+    // encrypted control-seq markers MUST NEVER leak into displayable `messages`.
+    let clean_alice = alice
+        .load_labyrinth_history_page(cid)
+        .expect("alice load clean history page");
+    assert_eq!(clean_alice.undecryptable, 0);
+    assert_eq!(
+        clean_alice.messages.len(),
+        3,
+        "only the 3 application messages should appear; control markers must stay hidden"
+    );
+    assert!(
+        clean_alice.missing_receipt_seqs.is_empty(),
+        "verified Commit control-seq marker must eliminate false-positive receipt gap; got {:?}",
+        clean_alice.missing_receipt_seqs
+    );
+
+    let clean_bob = bob
+        .load_labyrinth_history_page(cid)
+        .expect("bob load clean history page");
+    assert_eq!(clean_bob.undecryptable, 0);
+    assert_eq!(clean_bob.messages.len(), 3);
+    assert!(
+        clean_bob.missing_receipt_seqs.is_empty(),
+        "bob restore must also see zero false-positive gaps; got {:?}",
+        clean_bob.missing_receipt_seqs
+    );
+
+    // 5. Simulate a hostile Space host censoring m2 right next to the Commit epoch boundary!
+    for (repo, rkeys) in [(ALICE_DID, &m2_alice_rkeys), (BOB_DID, &m2_bob_rkeys)] {
+        if rkeys.is_empty() {
+            continue;
+        }
+        let writes: Vec<Value> = rkeys
+            .iter()
+            .map(|rkey| {
+                json!({
+                    "$type": "com.atproto.space.applyWrites#delete",
+                    "collection": batch_collection,
+                    "rkey": rkey,
+                })
+            })
+            .collect();
+        let resp = ds
+            .archive_auth
+            .replay_apply(
+                repo,
+                &json!({
+                    "space": space_uri,
+                    "repo": repo,
+                    "writes": writes,
+                }),
+            )
+            .expect("hostile space delete");
+        assert_eq!(resp.status, 200);
+    }
+
+    let censored_alice = alice
+        .load_labyrinth_history_page(cid)
+        .expect("alice load censored history page");
+    assert_eq!(censored_alice.undecryptable, 0);
+    assert_eq!(censored_alice.messages.len(), 2);
+    assert_eq!(
+        censored_alice.missing_receipt_seqs,
+        vec![m2_seq],
+        "hostile omission of m2 adjacent to Commit must surface exact missing seq"
+    );
+
+    let censored_bob = bob
+        .load_labyrinth_history_page(cid)
+        .expect("bob load censored history page");
+    assert_eq!(censored_bob.undecryptable, 0);
+    assert_eq!(censored_bob.messages.len(), 2);
+    assert_eq!(censored_bob.missing_receipt_seqs, vec![m2_seq]);
+}

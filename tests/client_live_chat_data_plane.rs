@@ -14320,7 +14320,7 @@ fn fetched_nse_entry(entry: &Value) -> FetchedPushEntry {
 }
 
 #[test]
-fn nse_applies_receipted_peer_commit_and_foreground_does_not_apply_it_twice() {
+fn nse_defers_receipted_peer_commit_and_foreground_applies_it_once() {
     let fixture = NseReceiptFixture::new();
     let before = fixture.state();
     fixture
@@ -14340,24 +14340,18 @@ fn nse_applies_receipted_peer_commit_and_foreground_does_not_apply_it_twice() {
         .find(|entry| entry.entry_kind.ends_with("#commitEntry"))
         .unwrap()
         .seq;
-    fixture
-        .bob
-        .db()
-        .write_tx(|tx| {
-            tx.put_pending_op(
-                "nse_deferred_control",
-                &fixture.cid,
-                &commit_seq.to_string(),
-                1,
-            )
-        })
-        .unwrap();
     let ack_before = fixture.ds.inner.lock().unwrap().acked_watermarks.clone();
 
     let (preview, transport) = fixture.process(bundle);
-    assert_eq!(preview.body, "receipt-verified NSE preview");
-    assert!(!preview.fallback_generic);
-    assert_eq!(fixture.state(), (before.0 + 1, target_seq, before.2 + 1));
+    assert!(
+        preview.fallback_generic,
+        "P0-1: NSE must unconditionally defer receipted peer Commits"
+    );
+    assert_eq!(
+        fixture.state(),
+        before,
+        "NSE must not merge peer Commits or advance epoch/seq"
+    );
     assert_eq!(
         fixture.ds.inner.lock().unwrap().acked_watermarks,
         ack_before,
@@ -14370,17 +14364,27 @@ fn nse_applies_receipted_peer_commit_and_foreground_does_not_apply_it_twice() {
             .bob
             .db()
             .read_tx(|tx| tx.get_pending_op("nse_deferred_control", &fixture.cid))
-            .unwrap(),
-        None,
-        "a verified-and-applied Commit clears its deferral marker"
+            .unwrap()
+            .as_deref(),
+        Some(commit_seq.to_string().as_str()),
+        "NSE records the deferred Commit seq for foreground sync"
     );
 
-    let after_nse = fixture.state();
     fixture
         .bob
         .sync()
-        .expect("foreground completes the retained application receipt");
-    assert_eq!(fixture.state(), after_nse);
+        .expect("foreground applies the deferred Commit and decrypts post-Commit application");
+    let after_sync = fixture.state();
+    assert_eq!(after_sync, (before.0 + 1, target_seq, before.2 + 1));
+    assert_eq!(
+        fixture
+            .bob
+            .db()
+            .read_tx(|tx| tx.get_pending_op("nse_deferred_control", &fixture.cid))
+            .unwrap(),
+        None,
+        "foreground sync clears the deferral marker after applying the Commit"
+    );
     assert_eq!(
         fixture
             .bob
@@ -14391,6 +14395,129 @@ fn nse_applies_receipted_peer_commit_and_foreground_does_not_apply_it_twice() {
             .count(),
         1
     );
+
+    fixture
+        .bob
+        .sync()
+        .expect("second foreground sync is idempotent");
+    assert_eq!(fixture.state(), after_sync);
+    assert_eq!(
+        fixture
+            .bob
+            .list_messages(&fixture.cid, None, 100)
+            .unwrap()
+            .iter()
+            .filter(|message| message.message_id == message_id)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn nse_decrypts_same_epoch_application_message_and_defers_subsequent_commit() {
+    let fixture = NseReceiptFixture::new();
+    let before = fixture.state();
+
+    // Part 1: pure same-epoch application message decrypts cleanly in NSE.
+    let same_epoch_id = new_id();
+    fixture
+        .alice
+        .send_message(&fixture.cid, &same_epoch_id, "same-epoch NSE preview")
+        .expect("sequence same-epoch application");
+    let bundle1 = fixture.bundle_after_bob_cursor();
+    let same_epoch_seq = bundle1.entries.last().unwrap().seq;
+    let (preview1, _) = fixture.process(bundle1);
+    assert!(!preview1.fallback_generic);
+    assert!(preview1.receipt_verified);
+    assert_eq!(preview1.body, "same-epoch NSE preview");
+    assert_eq!(
+        fixture.state(),
+        (before.0, same_epoch_seq, before.2 + 1),
+        "same-epoch application message persists in NSE without epoch advance"
+    );
+    assert_eq!(
+        fixture
+            .bob
+            .db()
+            .read_tx(|tx| tx.get_pending_op("nse_deferred_control", &fixture.cid))
+            .unwrap(),
+        None
+    );
+
+    // Part 2: bundle containing [same-epoch app, verified Commit, next-epoch app] decrypts the
+    // same-epoch application entry, unconditionally defers the Commit, and leaves the next-epoch
+    // application entry for foreground sync.
+    let pre_commit_id = new_id();
+    fixture
+        .alice
+        .send_message(&fixture.cid, &pre_commit_id, "before commit")
+        .expect("sequence pre-Commit application");
+    fixture
+        .alice
+        .self_update(&fixture.cid)
+        .expect("sequence peer Commit");
+    let post_commit_id = new_id();
+    fixture
+        .alice
+        .send_message(&fixture.cid, &post_commit_id, "after commit")
+        .expect("sequence post-Commit application");
+    let bundle2 = fixture.bundle_after_bob_cursor();
+    let pre_commit_seq = bundle2.entries[0].seq;
+    let commit_seq = bundle2
+        .entries
+        .iter()
+        .find(|entry| entry.entry_kind.ends_with("#commitEntry"))
+        .unwrap()
+        .seq;
+    let post_commit_seq = bundle2.entries.last().unwrap().seq;
+
+    let (_preview2, _) = fixture.process(bundle2);
+    assert_eq!(
+        fixture.state(),
+        (before.0, pre_commit_seq, before.2 + 2),
+        "NSE decrypts same-epoch entries up to the Commit and stops before mutating the ratchet tree"
+    );
+    assert_eq!(
+        fixture
+            .bob
+            .db()
+            .read_tx(|tx| tx.get_pending_op("nse_deferred_control", &fixture.cid))
+            .unwrap()
+            .as_deref(),
+        Some(commit_seq.to_string().as_str())
+    );
+    assert!(
+        fixture
+            .bob
+            .list_messages(&fixture.cid, None, 100)
+            .unwrap()
+            .iter()
+            .all(|m| m.message_id != post_commit_id),
+        "post-Commit message must wait for foreground sync"
+    );
+
+    fixture
+        .bob
+        .sync()
+        .expect("foreground applies deferred Commit and decrypts post-Commit message");
+    assert_eq!(
+        fixture.state(),
+        (before.0 + 1, post_commit_seq, before.2 + 3)
+    );
+    assert_eq!(
+        fixture
+            .bob
+            .db()
+            .read_tx(|tx| tx.get_pending_op("nse_deferred_control", &fixture.cid))
+            .unwrap(),
+        None
+    );
+    assert!(fixture
+        .bob
+        .list_messages(&fixture.cid, None, 100)
+        .unwrap()
+        .iter()
+        .any(|m| m.message_id == post_commit_id));
 }
 
 #[test]
@@ -14512,7 +14639,7 @@ fn nse_missing_local_sequencer_key_defers_without_extra_network_request() {
 }
 
 #[test]
-fn nse_applies_receipted_own_pending_commit_before_preview() {
+fn nse_defers_receipted_own_pending_commit_for_foreground() {
     let fixture = NseReceiptFixture::new();
     let before = fixture.state();
     fixture.ds.inner.lock().unwrap().lose_next_commit_response = true;
@@ -14530,27 +14657,66 @@ fn nse_applies_receipted_own_pending_commit_before_preview() {
         .send_message(&fixture.cid, &message_id, "after own pending Commit")
         .expect("peer sends after own pending Commit");
     let bundle = fixture.bundle_after_bob_cursor();
+    let commit_seq = bundle
+        .entries
+        .iter()
+        .find(|entry| entry.entry_kind.ends_with("#commitEntry"))
+        .unwrap()
+        .seq;
     let target_seq = bundle.entries.last().unwrap().seq;
     let ack_before = fixture.ds.inner.lock().unwrap().acked_watermarks.clone();
 
     let (preview, _) = fixture.process(bundle);
+    assert!(
+        preview.fallback_generic,
+        "P0-1: NSE must unconditionally defer own pending Commits even when receipted"
+    );
+    assert_eq!(fixture.state(), before);
     assert_eq!(
-        preview.body,
-        "after own pending Commit",
-        "state={:?}, deferred={:?}",
-        fixture.state(),
+        fixture.ds.inner.lock().unwrap().acked_watermarks,
+        ack_before,
+        "the NSE never acknowledges entries"
+    );
+    assert_eq!(
         fixture
             .bob
             .db()
             .read_tx(|tx| tx.get_pending_op("nse_deferred_control", &fixture.cid))
             .unwrap()
+            .as_deref(),
+        Some(commit_seq.to_string().as_str())
     );
-    assert!(!preview.fallback_generic);
+    fixture
+        .bob
+        .db()
+        .read_tx(|tx| {
+            let pending: i64 = tx
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_ops WHERE op_kind = 'commit_transition'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| MLSError::Internal(error.to_string()))?;
+            assert_eq!(
+                pending, 1,
+                "NSE must leave own pending commit_transition untouched for foreground sync"
+            );
+            Ok(())
+        })
+        .unwrap();
+    fixture
+        .bob
+        .sync()
+        .expect("foreground applies the deferred own Commit and decrypts peer message");
     assert_eq!(fixture.state(), (before.0 + 1, target_seq, before.2 + 1));
     assert_eq!(
-        fixture.ds.inner.lock().unwrap().acked_watermarks,
-        ack_before,
-        "the NSE never acknowledges entries"
+        fixture
+            .bob
+            .db()
+            .read_tx(|tx| tx.get_pending_op("nse_deferred_control", &fixture.cid))
+            .unwrap(),
+        None
     );
     fixture
         .bob
@@ -14568,12 +14734,6 @@ fn nse_applies_receipted_own_pending_commit_before_preview() {
             Ok(())
         })
         .unwrap();
-    let after_nse = fixture.state();
-    fixture
-        .bob
-        .sync()
-        .expect("foreground completes the retained application receipt");
-    assert_eq!(fixture.state(), after_nse);
     assert_eq!(
         fixture
             .bob

@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     state_json TEXT,
     needs_rejoin INTEGER NOT NULL DEFAULT 0,
     sequencer_did TEXT NOT NULL DEFAULT '',
+    peer_home_ds_did TEXT,
     space_uri TEXT,
     title TEXT,
     description TEXT,

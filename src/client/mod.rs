@@ -28,6 +28,7 @@ mod live_sync;
 pub(crate) mod message_erase;
 pub mod qr_rendezvous;
 pub mod send_counter;
+pub mod sequencer_migration;
 pub mod spaces_gate;
 pub mod traits;
 pub mod witness;
@@ -49,6 +50,13 @@ pub use qr_rendezvous::{
     QrRendezvousChannelKind, QrRendezvousHandoffFrame, QrRendezvousInitiator,
     QrRendezvousKemAccept, QrRendezvousOffer, QrRendezvousQrPayload, QrRendezvousResponder,
     RendezvousChannelCreated, RendezvousHandoffBundle, RendezvousPollResult,
+};
+pub use sequencer_migration::{
+    canonical_sequencer_did, extract_reset_activation_migration,
+    extract_reset_request_new_sequencer_did, resolve_sequencer_precedence,
+    sequencer_equivocation_key, sequencer_migration_prior_key, sequencer_term_key,
+    ResetSequencerMigration, SequencerCandidate, SequencerEquivocationAlert,
+    SequencerPrecedenceDecision,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use spaces_gate::probe_and_check_spaces_eligibility;
@@ -1020,6 +1028,11 @@ pub(crate) mod native_client {
         // reactive `KeyPackageUnavailable` recovery detects concurrent uploads without clock races.
         pub(super) kp_replenish_epoch: AtomicU64,
         outbox_flush_lock: Mutex<()>,
+        /// Per-conversation send mutexes serializing `send_message_live` across encrypt + HTTP
+        /// submit + finish so concurrent sends/retries never invert per-sender ratchet generations
+        /// relative to server `seq` (`P1-4a`).
+        pub(super) conversation_send_locks:
+            Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
         pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
@@ -1256,6 +1269,7 @@ pub(crate) mod native_client {
                 kp_replenish_lock: Mutex::new(()),
                 kp_replenish_epoch: AtomicU64::new(0),
                 outbox_flush_lock: Mutex::new(()),
+                conversation_send_locks: Mutex::new(std::collections::HashMap::new()),
                 pending_otc_offer_digits: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
                 pending_otc_initiator: Mutex::new(None),
@@ -1276,6 +1290,21 @@ pub(crate) mod native_client {
 
         pub(crate) fn notify_change(&self, event: PlatformChangeEvent) {
             self.notify(event);
+        }
+
+        pub(super) fn conversation_send_lock(
+            &self,
+            conversation_id: &str,
+        ) -> Result<Arc<Mutex<()>>, MLSError> {
+            let mut locks = self
+                .conversation_send_locks
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("CatbirdMlsClient.conversation_send_locks"))?;
+            Ok(Arc::clone(
+                locks
+                    .entry(conversation_id.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            ))
         }
 
         /// Configure or clear the optional read-only `catbird-firehose` witness endpoint
@@ -1857,19 +1886,33 @@ pub(crate) mod native_client {
                 .as_ref()
                 .is_none_or(|ct| crate::push::should_inline_push_ciphertext(ct));
             if hash_matches && inline_ok {
-                if let (Ok(Some(convo)), Some(canonical_dev_id), Ok((signer, _))) = (
-                    self.db.read_tx(|tx| tx.get_conversation(&conv_id)),
+                if let (
+                    Ok(Some((convo, pinned_seq_did))),
+                    Some(canonical_dev_id),
+                    Ok((signer, _)),
+                ) = (
+                    self.db.read_tx(|tx| {
+                        let Some(convo) = tx.get_conversation(&conv_id)? else {
+                            return Ok(None);
+                        };
+                        let seq_did = tx.effective_conversation_sequencer(
+                            &conv_id,
+                            convo.generation,
+                            &convo.sequencer_did,
+                        )?;
+                        Ok(Some((convo, seq_did)))
+                    }),
                     self.canonical_uuid_v4_device_id(),
                     self.load_enrolled_signer_and_auth_gen(),
                 ) {
                     if super::did_resolution::fresh_cached_did_document(
                         &self.db,
-                        &convo.sequencer_did,
+                        &pinned_seq_did,
                         self.hooks.now_ms(),
                     )?
                     .is_none()
                     {
-                        let _ = self.resolve_did_document(&convo.sequencer_did);
+                        let _ = self.resolve_did_document(&pinned_seq_did);
                     }
                     let after_seq_str = convo.last_seq.to_string();
                     if let Ok(entries_val) = self.query_signed_chat_ds(
@@ -4044,8 +4087,8 @@ pub(crate) mod native_client {
     include!("offline_archive.rs");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use live_sync::{apply_verified_roster_effects, verify_control_entry_receipt_with_key};
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub(crate) use live_sync::verify_control_entry_receipt_with_key;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_client::CatbirdMlsClient;
 

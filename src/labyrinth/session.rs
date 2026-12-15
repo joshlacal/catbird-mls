@@ -505,6 +505,9 @@ pub struct HistoryPage {
     pub redacted: Vec<RedactedMessage>,
     /// Message ids this account deleted for itself (owner tombstones in its own mailbox).
     pub deleted_for_me: Vec<String>,
+    /// Missing `I13` receipt sequence numbers detected as gaps between verified
+    /// application message receipts and verified control-seq markers (`P2-6`).
+    pub missing_receipt_seqs: Vec<u64>,
 }
 
 fn history_error_counts(items: &[labyrinth::client::Undecryptable]) -> (usize, usize) {
@@ -527,6 +530,8 @@ pub struct ImportReport {
     /// Frames that are not a displayable `MLSMessagePayload`.
     pub skipped_undecodable: usize,
     pub undecryptable: usize,
+    /// Missing `I13` receipt sequence numbers observed across imported history pages (`P2-6`).
+    pub missing_receipt_seqs: Vec<u64>,
 }
 
 fn surface(fault: &SignerFault) -> Result<()> {
@@ -2945,6 +2950,119 @@ impl LabyrinthSession {
         out
     }
 
+    /// Archive encrypted `I13` control-seq markers (`P2-6`) into `conversation_id`'s
+    /// sender Space batches under `members`'s resolved MEK roster.
+    pub async fn archive_control_markers(
+        &mut self,
+        conversation_id: &str,
+        members: &[String],
+        markers: &[labyrinth::message::ControlSeqMarker],
+    ) -> Result<labyrinth::Result<Vec<RosterExclusion>>> {
+        if markers.is_empty() {
+            return Ok(Ok(Vec::new()));
+        }
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let r = self.lab.resolve_roster_report(&members).await?;
+            for marker in markers {
+                self.lab
+                    .archive_control_marker(conversation_id, &r.roster, marker)
+                    .await?;
+            }
+            self.lab.flush_thread(conversation_id).await?;
+            Ok(r.excluded)
+        }
+        .await;
+        let out = self.try_finish(raw);
+        if !matches!(out, Ok(Ok(_))) {
+            self.lab.discard_pending(conversation_id);
+        }
+        out
+    }
+
+    /// Native sender-batch writer for encrypted `I13` control-seq markers (`P2-6`).
+    ///
+    /// Returns `Ok(true)` strictly on an established Conversation Space `Forbidden`
+    /// write denial so callers can fall back to [`Self::archive_owner_control_markers`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn archive_native_control_markers(
+        &mut self,
+        conversation_id: &str,
+        members: &[String],
+        markers: &[labyrinth::message::ControlSeqMarker],
+    ) -> Result<labyrinth::Result<bool>> {
+        if markers.is_empty() {
+            return Ok(Ok(false));
+        }
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let resolved = self.lab.resolve_roster_report(&members).await?;
+            for excluded in &resolved.excluded {
+                tracing::warn!(
+                    conversation_id,
+                    did = %excluded.did,
+                    error = %excluded.error,
+                    "labyrinth: member excluded from control-marker archive roster"
+                );
+            }
+            let roster = resolved.roster;
+            for marker in markers {
+                match self
+                    .lab
+                    .archive_control_marker(conversation_id, &roster, marker)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(labyrinth::Error::Forbidden) => return Ok(true),
+                    Err(error) => return Err(error),
+                }
+            }
+            match self.lab.flush_thread(conversation_id).await {
+                Ok(_) => Ok(false),
+                Err(labyrinth::Error::Forbidden) => Ok(true),
+                Err(error) => Err(error),
+            }
+        }
+        .await;
+        let out = self.try_finish(raw);
+        if !matches!(out, Ok(Ok(false))) {
+            self.lab.discard_pending(conversation_id);
+        }
+        out
+    }
+
+    /// Archive encrypted `I13` control-seq markers (`P2-6`) into this account's
+    /// personal mailbox (`ownerBatch`, v5 `KIND_CONTROL_MARKER = 0x04`).
+    pub async fn archive_owner_control_markers(
+        &mut self,
+        conversation_id: &str,
+        markers: &[labyrinth::message::ControlSeqMarker],
+    ) -> Result<labyrinth::Result<usize>> {
+        if markers.is_empty() {
+            return Ok(Ok(0));
+        }
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            let mut count = 0usize;
+            for marker in markers {
+                self.lab
+                    .archive_owner_control_marker(conversation_id, marker)
+                    .await?;
+                count += 1;
+            }
+            self.lab.flush_owner(conversation_id).await?;
+            Ok(count)
+        }
+        .await;
+        let out = self.try_finish(raw);
+        if !matches!(out, Ok(Ok(_))) {
+            self.lab.discard_pending(conversation_id);
+        }
+        out
+    }
+
     pub async fn load_owner_history(
         &mut self,
         conversation_id: &str,
@@ -2969,6 +3087,14 @@ impl LabyrinthSession {
                 "labyrinth: owner archive contains undecryptable messages".into(),
             ));
         }
+        if !history.missing_receipt_seqs.is_empty() {
+            tracing::warn!(
+                conversation_id,
+                missing_count = history.missing_receipt_seqs.len(),
+                missing_receipt_seqs = ?history.missing_receipt_seqs,
+                "labyrinth: detected missing I13 receipt sequence gaps in owner history"
+            );
+        }
         Ok(HistoryPage {
             undecryptable: 0,
             not_recipient: 0,
@@ -2977,6 +3103,7 @@ impl LabyrinthSession {
             messages: history.messages,
             redacted: history.redacted,
             deleted_for_me: history.deleted_for_me,
+            missing_receipt_seqs: history.missing_receipt_seqs,
         })
     }
 
@@ -3010,6 +3137,14 @@ impl LabyrinthSession {
         .await;
         let h = self.finish(raw)?;
         let (undecryptable, not_recipient) = history_error_counts(&h.undecryptable);
+        if !h.missing_receipt_seqs.is_empty() {
+            tracing::warn!(
+                conversation_id,
+                missing_count = h.missing_receipt_seqs.len(),
+                missing_receipt_seqs = ?h.missing_receipt_seqs,
+                "labyrinth: detected missing I13 receipt sequence gaps in conversation history"
+            );
+        }
         Ok(HistoryPage {
             undecryptable,
             not_recipient,
@@ -3018,6 +3153,7 @@ impl LabyrinthSession {
             messages: h.messages,
             redacted: h.redacted,
             deleted_for_me: h.deleted_for_me,
+            missing_receipt_seqs: h.missing_receipt_seqs,
         })
     }
 
@@ -3039,6 +3175,14 @@ impl LabyrinthSession {
         .await;
         let p = self.finish(raw)?;
         let (undecryptable, not_recipient) = history_error_counts(&p.history.undecryptable);
+        if !p.history.missing_receipt_seqs.is_empty() {
+            tracing::warn!(
+                conversation_id,
+                missing_count = p.history.missing_receipt_seqs.len(),
+                missing_receipt_seqs = ?p.history.missing_receipt_seqs,
+                "labyrinth: detected missing I13 receipt sequence gaps in conversation history page"
+            );
+        }
         Ok((
             HistoryPage {
                 undecryptable,
@@ -3048,6 +3192,7 @@ impl LabyrinthSession {
                 messages: p.history.messages,
                 redacted: p.history.redacted,
                 deleted_for_me: p.history.deleted_for_me,
+                missing_receipt_seqs: p.history.missing_receipt_seqs,
             },
             p.next,
         ))

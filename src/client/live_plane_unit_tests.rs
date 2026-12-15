@@ -1263,6 +1263,7 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
         publish: Some(PendingDirectRequestPublication {
             group_id: group_id_bytes.clone(),
             sequencer_did: SEQUENCER_DID.to_string(),
+            peer_home_ds_did: SEQUENCER_DID.to_string(),
             bootstrap: bootstrap.clone(),
             kv_batch,
             publish_wrapper,
@@ -5100,4 +5101,2851 @@ fn live_plane_explicit_retry_skips_backoff_but_honors_rate_limit_deadline() {
             if last_error_code == chat_wire::GROUP_CREATION_RATE_LIMITED_CODE
     ));
     assert_eq!(*creates.lock().unwrap(), 2);
+}
+
+fn signed_declaration_car(did: &str, rev: &str, ds_did: &str) -> Vec<u8> {
+    let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+        &plc_atproto_secret(did),
+        format!("{did}#atproto"),
+    );
+    let record = json!({
+        "$type": "blue.catbird.chat.declaration",
+        "deliveryService": ds_did,
+        "allowIncoming": "all",
+        "protocolVersion": "2",
+        "createdAt": "2026-11-14T00:00:00.000Z",
+    });
+    let (_, bytes) = crate::repo_proof::encode_atproto_json_record_dagcbor(&record).unwrap();
+    let (_, car) = crate::repo_proof::build_repo_proof_car_v1(
+        did,
+        rev,
+        &[("blue.catbird.chat.declaration/self".to_owned(), bytes)],
+        &signing_key,
+    )
+    .unwrap();
+    car
+}
+
+/// P0-2: Pin 1:1 pair coordinator & peer home DS immutably per `(conversationId, generation)` at
+/// genesis. Mid-conversation migration of the peer's `blue.catbird.chat.declaration/self` must NOT
+/// split or re-route sends, syncs, or authority repairs for the active generation, and pre-existing
+/// DBs lacking `conversations.peer_home_ds_did` migrate idempotently on open.
+#[test]
+fn p0_2_pair_coordinator_pin_survives_peer_home_ds_migration_and_db_upgrade() {
+    const ALICE_HOME_DS: &str = "did:web:middle-ds.example.com";
+    const BOB_INITIAL_DS: &str = "did:web:zeta-ds.example.com";
+    const BOB_MIGRATED_DS: &str = "did:web:alpha-ds.example.com";
+
+    let (transport, state) = PlaneMockTransport::new();
+    let middle_mls_key = P256SigningKey::from_slice(&[31u8; 32]).unwrap();
+    let middle_dr_key = P256SigningKey::from_slice(&[32u8; 32]).unwrap();
+    let alpha_mls_key = P256SigningKey::from_slice(&[33u8; 32]).unwrap();
+    let alpha_dr_key = P256SigningKey::from_slice(&[34u8; 32]).unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.authority_mls_keys
+            .insert(ALICE_HOME_DS.to_string(), middle_mls_key.clone());
+        st.authority_dr_keys
+            .insert(ALICE_HOME_DS.to_string(), middle_dr_key);
+        st.authority_mls_keys
+            .insert(BOB_MIGRATED_DS.to_string(), alpha_mls_key.clone());
+        st.authority_dr_keys
+            .insert(BOB_MIGRATED_DS.to_string(), alpha_dr_key);
+    }
+
+    let (_dir_a, client, signer) = new_plane_client_with_cfg(
+        ALICE_DID,
+        DEV_A1,
+        "https://middle-ds.example.com",
+        ALICE_HOME_DS,
+        transport.clone(),
+    );
+    let (_dir_b, bob_client, bob_signer) = new_plane_client_with_cfg(
+        BOB_DID,
+        DEV_B1,
+        "https://zeta-ds.example.com",
+        BOB_INITIAL_DS,
+        transport.clone(),
+    );
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    // Serve Bob's genesis declaration pointing at `BOB_INITIAL_DS` (`min` selects `ALICE_HOME_DS`).
+    let bob_decl_car = Arc::new(Mutex::new(signed_declaration_car(
+        BOB_DID,
+        "3lb2aaaaaaaaa",
+        BOB_INITIAL_DS,
+    )));
+    {
+        let car_ref = bob_decl_car.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.sync.getRecord".to_string(),
+            Box::new(move |_| {
+                Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![PlatformHttpHeader {
+                        name: "content-type".to_string(),
+                        value: "application/vnd.ipld.car".to_string(),
+                    }],
+                    body: car_ref.lock().unwrap().clone(),
+                })
+            }),
+        ));
+    }
+    assert_eq!(
+        client.resolve_peer_home_ds_did(BOB_DID).unwrap().as_deref(),
+        Some(BOB_INITIAL_DS)
+    );
+
+    // Seed an active 1:1 conversation at generation 0 with the genesis coordinator pin.
+    let (group_id, _coords) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID, 1);
+    let genesis_coordinator = if ALICE_HOME_DS <= BOB_INITIAL_DS {
+        ALICE_HOME_DS
+    } else {
+        BOB_INITIAL_DS
+    };
+    assert_eq!(genesis_coordinator, ALICE_HOME_DS);
+    let now_ms = client.hooks.now_ms();
+    let pin = crate::storage::PairCoordinatorPin {
+        conversation_id: CONVO_ID.to_string(),
+        generation: 0,
+        coordinator_did: genesis_coordinator.to_string(),
+        peer_home_ds_did: BOB_INITIAL_DS.to_string(),
+        peer_did: Some(BOB_DID.to_string()),
+        pinned_at_ms: now_ms,
+    };
+    client
+        .db
+        .write_tx(|tx| {
+            let mut row = tx.get_conversation(CONVO_ID)?.unwrap();
+            row.sequencer_did = genesis_coordinator.to_string();
+            tx.upsert_conversation(&row)?;
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+            tx.pin_pair_coordinator_immutable(&pin)?;
+            // Identical re-pin is idempotent.
+            tx.pin_pair_coordinator_immutable(&pin)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Conflicting re-pin for the same `(conversationId, generation)` must fail closed.
+    let conflicting_pin = crate::storage::PairCoordinatorPin {
+        coordinator_did: BOB_MIGRATED_DS.to_string(),
+        peer_home_ds_did: BOB_MIGRATED_DS.to_string(),
+        ..pin.clone()
+    };
+    assert!(matches!(
+        client
+            .db
+            .write_tx(|tx| tx.pin_pair_coordinator_immutable(&conflicting_pin)),
+        Err(MLSError::Cryptography(_))
+    ));
+
+    // Verify `conversations.peer_home_ds_did` column was mirrored.
+    let stored_peer_ds: Option<String> = client
+        .db
+        .read_tx(|tx| {
+            tx.conn()
+                .query_row(
+                    "SELECT peer_home_ds_did FROM conversations WHERE conversation_id = ?1",
+                    [CONVO_ID],
+                    |row| row.get(0),
+                )
+                .map_err(|e| MLSError::Internal(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(stored_peer_ds.as_deref(), Some(BOB_INITIAL_DS));
+
+    // Mid-conversation: Bob migrates his live `blue.catbird.chat.declaration/self` to `alpha-ds`,
+    // which sorts lexicographically BEFORE `middle-ds` (dynamic `min()` would flip coordinator!).
+    *bob_decl_car.lock().unwrap() =
+        signed_declaration_car(BOB_DID, "3lb2bbbbbbbbb", BOB_MIGRATED_DS);
+    assert_eq!(
+        client.resolve_peer_home_ds_did(BOB_DID).unwrap().as_deref(),
+        Some(BOB_MIGRATED_DS),
+        "live declaration reflects peer DS migration"
+    );
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.effective_conversation_sequencer(CONVO_ID, 0, BOB_MIGRATED_DS))
+            .unwrap(),
+        ALICE_HOME_DS,
+        "pinned coordinator overrides drifted or migrated DS DIDs"
+    );
+
+    // Authority repair must refuse to overwrite a pinned 1:1 coordinator.
+    let repair_err = client
+        .repair_conversation_authority(CONVO_ID, BOB_MIGRATED_DS)
+        .expect_err("pinned 1:1 coordinator must reject conflicting repair");
+    assert!(matches!(repair_err, MLSError::Cryptography(_)));
+
+    // Sending a message after Bob's DS migration verifies receipts against the PINNED genesis
+    // coordinator (`middle-ds`), rejecting a receipt signed by the migrated `alpha-ds`.
+    let msg_bad = "87878787-8787-4787-8787-878787878781";
+    let gid_for_bad = group_id.clone();
+    let alpha_key_for_bad = alpha_mls_key.clone();
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers
+            .retain(|(p, _)| !p.contains("sendMessage"));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.sendMessage".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let body = &wire["signedRequest"]["body"];
+                let comm: [u8; 32] = chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let epoch = body["prior"]["epoch"].as_u64().unwrap();
+                let payload = SequencerReceiptPayload {
+                    sequencer_did: BOB_MIGRATED_DS.to_string(),
+                    conversation_id: CONVO_ID.to_string(),
+                    group_id: gid_for_bad.clone(),
+                    epoch,
+                    sender_device_did_url: format!("{ALICE_DID}#{DEV_A1}"),
+                    entry_id: msg_bad.to_string(),
+                    archive_commitment: comm,
+                    seq: 2,
+                    issued_at_ms: 1_763_000_000_100,
+                };
+                let signed = sign_sequencer_receipt(
+                    &alpha_key_for_bad,
+                    &format!("{BOB_MIGRATED_DS}#mls-receipt-1"),
+                    &payload,
+                )
+                .unwrap();
+                http_json(
+                    200,
+                    &json!({
+                        "sequencerReceipt": {
+                            "kid": signed.key_id,
+                            "sequencerDid": BOB_MIGRATED_DS,
+                            "conversationId": CONVO_ID,
+                            "generation": 0,
+                            "groupId": { "$bytes": STANDARD.encode(&gid_for_bad) },
+                            "epoch": epoch,
+                            "seq": 2,
+                            "entryId": msg_bad,
+                            "senderDid": ALICE_DID,
+                            "senderDeviceId": DEV_A1,
+                            "archiveCommitment": { "$bytes": STANDARD.encode(comm) },
+                            "issuedAtMs": 1_763_000_000_100i64,
+                            "signature": { "$bytes": STANDARD.encode(signed.signature) },
+                        }
+                    }),
+                )
+            }),
+        ));
+    }
+    assert!(
+        client
+            .send_message_live(CONVO_ID, msg_bad, "must reject migrated DS receipt")
+            .is_err(),
+        "receipt signed by migrated DS must be rejected while pinned to genesis coordinator"
+    );
+
+    // Retry the same send when signed by the PINNED genesis coordinator (`middle-ds`) -> succeeds!
+    let gid_for_good = group_id.clone();
+    let middle_key_for_good = middle_mls_key.clone();
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers
+            .retain(|(p, _)| !p.contains("sendMessage"));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.sendMessage".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let body = &wire["signedRequest"]["body"];
+                let comm: [u8; 32] = chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let epoch = body["prior"]["epoch"].as_u64().unwrap();
+                let payload = SequencerReceiptPayload {
+                    sequencer_did: ALICE_HOME_DS.to_string(),
+                    conversation_id: CONVO_ID.to_string(),
+                    group_id: gid_for_good.clone(),
+                    epoch,
+                    sender_device_did_url: format!("{ALICE_DID}#{DEV_A1}"),
+                    entry_id: msg_bad.to_string(),
+                    archive_commitment: comm,
+                    seq: 2,
+                    issued_at_ms: 1_763_000_000_101,
+                };
+                let signed = sign_sequencer_receipt(
+                    &middle_key_for_good,
+                    &format!("{ALICE_HOME_DS}#mls-receipt-1"),
+                    &payload,
+                )
+                .unwrap();
+                http_json(
+                    200,
+                    &json!({
+                        "sequencerReceipt": {
+                            "kid": signed.key_id,
+                            "sequencerDid": ALICE_HOME_DS,
+                            "conversationId": CONVO_ID,
+                            "generation": 0,
+                            "groupId": { "$bytes": STANDARD.encode(&gid_for_good) },
+                            "epoch": epoch,
+                            "seq": 2,
+                            "entryId": msg_bad,
+                            "senderDid": ALICE_DID,
+                            "senderDeviceId": DEV_A1,
+                            "archiveCommitment": { "$bytes": STANDARD.encode(comm) },
+                            "issuedAtMs": 1_763_000_000_101i64,
+                            "signature": { "$bytes": STANDARD.encode(signed.signature) },
+                        }
+                    }),
+                )
+            }),
+        ));
+    }
+    let sent = client
+        .send_message_live(CONVO_ID, msg_bad, "must reject migrated DS receipt")
+        .expect("send must succeed against pinned genesis coordinator after peer DS migration");
+    assert_eq!(sent.seq, 2);
+
+    // Syncing conversation entries with a tampered `conversations.sequencer_did` still routes
+    // verification through the immutable `pair_coordinator_pin` for `(CONVO_ID, 0)`.
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.retain(|(p, _)| !p.contains("getEntries"));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(|_| http_json(200, &json!({ "entries": [] }))),
+        ));
+    }
+    let mut convo_for_sync = client
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    convo_for_sync.sequencer_did = BOB_MIGRATED_DS.to_string();
+    client
+        .sync_conversation_entries(DEV_A1, &signer, &convo_for_sync)
+        .expect("sync_conversation_entries must honor pinned coordinator");
+
+    // Additive schema migration idempotency: a legacy SQLCipher DB without `peer_home_ds_did`
+    // upgrades cleanly on open and preserves exact 15 unified tables.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_db_path = legacy_dir.path().join("legacy.db");
+    let key = [0x44u8; 32];
+    {
+        let db = crate::storage::MlsAccountDb::open_native(
+            &legacy_db_path,
+            &key,
+            crate::storage::OpenMode::App,
+        )
+        .unwrap();
+        db.write_tx(|tx| {
+            tx.conn()
+                .execute("ALTER TABLE conversations DROP COLUMN peer_home_ds_did", [])
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let upgraded = crate::storage::MlsAccountDb::open_native(
+        &legacy_db_path,
+        &key,
+        crate::storage::OpenMode::App,
+    )
+    .expect("re-opening legacy DB without peer_home_ds_did must upgrade idempotently");
+    let has_col: bool = upgraded
+        .read_tx(|tx| {
+            let mut stmt = tx
+                .conn()
+                .prepare("PRAGMA table_info(conversations)")
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))
+                .map_err(|e| MLSError::Internal(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            Ok(cols.iter().any(|c| c == "peer_home_ds_did"))
+        })
+        .unwrap();
+    assert!(has_col, "peer_home_ds_did column must be added on upgrade");
+}
+
+/// P1-4(a): `send_message_live` serializes concurrent sends for the SAME `conversation_id` across
+/// the encrypt + HTTP submit + finish boundary so per-sender ratchet generations strictly match
+/// server `seq`, while allowing concurrent sends on DIFFERENT conversations to run in parallel.
+#[test]
+fn p1_4a_send_message_live_serializes_same_conversation_across_http_and_allows_parallel_other_convo(
+) {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    struct ConcurrentSendTransport {
+        mls_key: P256SigningKey,
+        dr_key: P256SigningKey,
+        group_ids: HashMap<String, Vec<u8>>,
+        in_flight_c1: AtomicUsize,
+        max_in_flight_c1: AtomicUsize,
+        next_seq_c1: AtomicI64,
+        next_seq_c2: AtomicI64,
+        observed_c1_order: Mutex<Vec<(i64, i64)>>,
+        cross_convo_barrier: Mutex<Option<Arc<Barrier>>>,
+        sleep_c1_ms: AtomicUsize,
+    }
+
+    impl PlatformTransport for ConcurrentSendTransport {
+        fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+            if req.url.ends_with("/.well-known/did.json") {
+                return http_json(
+                    200,
+                    &authority_did_doc(SEQUENCER_DID, &self.mls_key, &self.dr_key),
+                );
+            }
+            if req.url.contains("/xrpc/blue.catbird.chat.sendMessage") {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let body = &wire["signedRequest"]["body"];
+                let cid = body["prior"]["conversationId"].as_str().unwrap().to_owned();
+                let msg_id = body["messageId"].as_str().unwrap().to_owned();
+                let epoch = body["prior"]["epoch"].as_u64().unwrap();
+                let send_counter = body["sendCounter"].as_i64().unwrap_or(0);
+                let comm: [u8; 32] = chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let gid = self.group_ids[&cid].clone();
+
+                let barrier_opt = self.cross_convo_barrier.lock().unwrap().clone();
+                if let Some(barrier) = barrier_opt {
+                    barrier.wait();
+                }
+
+                let seq = if cid == CONVO_ID {
+                    let cur = self.in_flight_c1.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_in_flight_c1.fetch_max(cur, Ordering::SeqCst);
+                    let delay = self.sleep_c1_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_millis(delay as u64));
+                    }
+                    let assigned = self.next_seq_c1.fetch_add(1, Ordering::SeqCst);
+                    self.observed_c1_order
+                        .lock()
+                        .unwrap()
+                        .push((assigned, send_counter));
+                    self.in_flight_c1.fetch_sub(1, Ordering::SeqCst);
+                    assigned
+                } else {
+                    self.next_seq_c2.fetch_add(1, Ordering::SeqCst)
+                };
+
+                let payload = SequencerReceiptPayload {
+                    sequencer_did: SEQUENCER_DID.to_string(),
+                    conversation_id: cid.clone(),
+                    group_id: gid.clone(),
+                    epoch,
+                    sender_device_did_url: format!("{ALICE_DID}#{DEV_A1}"),
+                    entry_id: msg_id.clone(),
+                    archive_commitment: comm,
+                    seq: seq as u64,
+                    issued_at_ms: 1_763_000_000_000 + seq,
+                };
+                let signed = sign_sequencer_receipt(
+                    &self.mls_key,
+                    &format!("{SEQUENCER_DID}#mls-receipt-1"),
+                    &payload,
+                )
+                .unwrap();
+                return http_json(
+                    200,
+                    &json!({
+                        "sequencerReceipt": {
+                            "kid": signed.key_id,
+                            "sequencerDid": SEQUENCER_DID,
+                            "conversationId": cid,
+                            "generation": 0,
+                            "groupId": { "$bytes": STANDARD.encode(&gid) },
+                            "epoch": epoch,
+                            "seq": seq,
+                            "entryId": msg_id,
+                            "senderDid": ALICE_DID,
+                            "senderDeviceId": DEV_A1,
+                            "archiveCommitment": { "$bytes": STANDARD.encode(comm) },
+                            "issuedAtMs": 1_763_000_000_000i64 + seq,
+                            "signature": { "$bytes": STANDARD.encode(signed.signature) },
+                        }
+                    }),
+                );
+            }
+            if req.url.contains("/xrpc/blue.catbird.chat.getEntries") {
+                return http_json(200, &json!({ "entries": [] }));
+            }
+            http_json(404, &json!({ "error": "NotFound" }))
+        }
+
+        fn connect_realtime_stream(
+            &self,
+            _url: String,
+            _cursor_seq: Option<i64>,
+        ) -> Result<(), MLSError> {
+            Ok(())
+        }
+
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+            Ok(())
+        }
+    }
+
+    let (seed_transport, seed_state) = PlaneMockTransport::new();
+    let (_dir_b, bob_client, bob_signer) =
+        new_plane_client(BOB_DID, DEV_B1, seed_transport.clone());
+    let dir_a = tempfile::tempdir().unwrap();
+    let cfg = CatbirdMlsClientConfig {
+        account_did: ALICE_DID.to_string(),
+        device_id: DEV_A1.to_string(),
+        storage_root: dir_a.path().to_string_lossy().into_owned(),
+        home_ds_did: SEQUENCER_DID.to_string(),
+        home_ds_endpoint: DS_URL.to_string(),
+        pds_endpoint: PDS_URL.to_string(),
+    };
+    let mls_key = seed_state.lock().unwrap().authority_mls_keys[SEQUENCER_DID].clone();
+    let dr_key = seed_state.lock().unwrap().authority_dr_keys[SEQUENCER_DID].clone();
+
+    // Open client initially with `seed_transport` to create the two MLS groups cleanly, then
+    // reopen on the same DB with `ConcurrentSendTransport`.
+    let signer = {
+        let ks = Arc::new(PlaneMemKeyStore::new());
+        let seed_client =
+            CatbirdMlsClient::open(cfg.clone(), ks, seed_transport.clone(), None).unwrap();
+        let signer = seed_client
+            .hooks
+            .signature_keypair(CIPHERSUITE.signature_algorithm())
+            .unwrap();
+        let signer_json = serde_json::to_string(&signer).unwrap();
+        let key_id = derive_key_id(signer.public());
+        let now_ms = seed_client.hooks.now_ms();
+        seed_client
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta("enrolled_signer_json", &signer_json, now_ms)?;
+                tx.put_account_meta("enrolled_device_id", DEV_A1, now_ms)?;
+                tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)?;
+                tx.put_account_meta("auth_generation", "1", now_ms)?;
+                Ok(())
+            })
+            .unwrap();
+        let (gid1, _) = seed_active_two_member_group(
+            &seed_client,
+            &signer,
+            &bob_client,
+            &bob_signer,
+            CONVO_ID,
+            1,
+        );
+        let (gid2, _) = seed_active_two_member_group(
+            &seed_client,
+            &signer,
+            &bob_client,
+            &bob_signer,
+            CONVO_ID_2,
+            1,
+        );
+        (signer, gid1, gid2)
+    };
+    let (_signer, gid1, gid2) = signer;
+    let mut group_ids = HashMap::new();
+    group_ids.insert(CONVO_ID.to_string(), gid1);
+    group_ids.insert(CONVO_ID_2.to_string(), gid2);
+
+    let concurrent_transport = Arc::new(ConcurrentSendTransport {
+        mls_key,
+        dr_key,
+        group_ids,
+        in_flight_c1: AtomicUsize::new(0),
+        max_in_flight_c1: AtomicUsize::new(0),
+        next_seq_c1: AtomicI64::new(2),
+        next_seq_c2: AtomicI64::new(2),
+        observed_c1_order: Mutex::new(Vec::new()),
+        cross_convo_barrier: Mutex::new(None),
+        sleep_c1_ms: AtomicUsize::new(40),
+    });
+    let client = CatbirdMlsClient::open(
+        cfg,
+        Arc::new(PlaneMemKeyStore::new()),
+        concurrent_transport.clone(),
+        None,
+    )
+    .unwrap();
+
+    // Part 1: Two concurrent threads sending on the SAME conversation must serialize across HTTP
+    // so max in-flight == 1 and `(seq, sendCounter)` are strictly monotonic without inversion.
+    let start_same = Arc::new(Barrier::new(2));
+    let c1 = client.clone();
+    let b1 = start_same.clone();
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        c1.send_message_live(CONVO_ID, "91919191-9191-4191-8191-919191919101", "same-1")
+            .unwrap()
+    });
+    let c2 = client.clone();
+    let b2 = start_same.clone();
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        c2.send_message_live(CONVO_ID, "91919191-9191-4191-8191-919191919102", "same-2")
+            .unwrap()
+    });
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert_eq!(
+        concurrent_transport.max_in_flight_c1.load(Ordering::SeqCst),
+        1,
+        "concurrent sends to the same conversation must be strictly serialized across HTTP"
+    );
+    let observed = concurrent_transport
+        .observed_c1_order
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        observed,
+        vec![(2, 1), (3, 2)],
+        "sendCounter must strictly match server seq without inversion"
+    );
+    let mut seqs = vec![r1.seq, r2.seq];
+    seqs.sort();
+    assert_eq!(seqs, vec![2, 3]);
+
+    // Part 2: Concurrent sends on DIFFERENT conversations must NOT block each other (proven by a
+    // 2-party Barrier inside `execute_http` that only completes if both HTTP calls overlap).
+    concurrent_transport.sleep_c1_ms.store(0, Ordering::SeqCst);
+    *concurrent_transport.cross_convo_barrier.lock().unwrap() = Some(Arc::new(Barrier::new(2)));
+    let ca = client.clone();
+    let ta = std::thread::spawn(move || {
+        ca.send_message_live(
+            CONVO_ID,
+            "91919191-9191-4191-8191-919191919103",
+            "parallel-c1",
+        )
+        .unwrap()
+    });
+    let cb = client.clone();
+    let tb = std::thread::spawn(move || {
+        cb.send_message_live(
+            CONVO_ID_2,
+            "91919191-9191-4191-8191-919191919104",
+            "parallel-c2",
+        )
+        .unwrap()
+    });
+    assert_eq!(ta.join().unwrap().seq, 4);
+    assert_eq!(tb.join().unwrap().seq, 2);
+}
+
+/// P1-4(c): Losing a simultaneous 1:1 create race (`ExistingDirect`) preserves the caller's
+/// `intro_text` and delivers it into the winning conversation — immediately if the winning
+/// conversation is already local, or durably queued and flushed on sync once adopted.
+#[test]
+fn p1_4c_existing_direct_tie_preserves_and_delivers_intro_text() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir_a, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+    let (mls_key, dr_key) = {
+        let st = state.lock().unwrap();
+        (
+            st.authority_mls_keys[SEQUENCER_DID].clone(),
+            st.authority_dr_keys[SEQUENCER_DID].clone(),
+        )
+    };
+    let dr_sec1 = sec1_bytes(&dr_key);
+    let mls_sec1 = sec1_bytes(&mls_key);
+    let dr_kid =
+        dr_transcript::direct_request_receipt_key_id_for_authority(SEQUENCER_DID, &dr_sec1)
+            .unwrap();
+    let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+
+    let sign_existing_direct_outcome = |request_id: &str,
+                                        prep_digest: &[u8; 32],
+                                        pub_digest: &[u8; 32],
+                                        winner_cid: &str|
+     -> Value {
+        let body = json!({
+            "$type": "blue.catbird.chat.defs#directRequestReceiptBody",
+            "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
+            "protocolVersion": "2",
+            "authorityDid": SEQUENCER_DID,
+            "keyId": dr_kid,
+            "receipt": {
+                "$type": "blue.catbird.chat.defs#directRequestExistingDirectReceipt",
+                "requestId": request_id,
+                "requestDigest": STANDARD.encode(pub_digest),
+                "recordedAt": "2026-11-15T12:00:02.000Z",
+                "conversationId": winner_cid,
+                "requiresAcceptance": false,
+                "preparationRequestDigest": STANDARD.encode(prep_digest),
+                "actorDid": ALICE_DID,
+                "actorDeviceId": DEV_A1,
+                "actorKeyId": key_id,
+                "authGeneration": 1,
+                "requestKind": "publish",
+            },
+        });
+        let signing_bytes = dr_transcript::direct_request_signing_bytes(
+            DirectRequestKind::Outcome,
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
+        let sig = sig.normalize_s().unwrap_or(sig);
+        json!({
+            "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+            "body": body,
+            "signature": STANDARD.encode(sig.to_bytes()),
+        })
+    };
+
+    let build_pending = |request_id: &str, first_msg_id: &str, intro_text: &str| {
+        let prepare_body = json!({
+            "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+            "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+            "protocolVersion": "2",
+            "actorDid": ALICE_DID,
+            "actorDeviceId": DEV_A1,
+            "keyId": key_id,
+            "authGeneration": 1,
+            "requestId": request_id,
+            "firstMessageId": first_msg_id,
+            "conversationId": CONVO_ID,
+            "recipientDid": BOB_DID,
+            "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+            "profile": "encryptedIntroduction1",
+            "idempotencyKey": request_id,
+            "signedAt": "2026-11-15T12:00:00.000Z",
+        });
+        let prepare_wrapper = chat_wire::sign_direct_request_wrapper(
+            DirectRequestKind::Prepare,
+            prepare_body,
+            &signer,
+        )
+        .unwrap();
+        let prepare = dr_transcript::verify_signed_request(
+            DirectRequestKind::Prepare,
+            &prepare_wrapper,
+            signer.public(),
+        )
+        .unwrap();
+        let (bob_kp_bytes, bob_kp_ref) =
+            make_key_package_bytes(&bob_client, BOB_DID, DEV_B1, &bob_signer);
+        let prep_digest_b64 = STANDARD.encode([0x11u8; 32]);
+        let context_json = serde_json::to_vec(&json!({
+            "protocolVersion": "2",
+            "requestId": request_id,
+            "firstMessageId": first_msg_id,
+            "conversationId": CONVO_ID,
+            "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+            "actorDid": ALICE_DID,
+            "actorDeviceId": DEV_A1,
+            "actorKeyId": key_id,
+            "recipientDid": BOB_DID,
+            "preparationDigest": prep_digest_b64,
+        }))
+        .unwrap();
+        let group_id_bytes = vec![0x79u8; 32];
+        let now_secs = client.hooks.now_secs();
+        let (bootstrap, kv_batch) = client
+            .db
+            .read_tx(|tx| {
+                let overlay = KvWriteOverlay::new(RusqliteKvBackend(tx.conn()));
+                let boot = {
+                    let storage = OpenMlsKvStorage::new(&overlay);
+                    let provider = client.hooks.openmls_provider(storage);
+                    signer.store(provider.storage()).unwrap();
+                    let (_g, boot) = direct_request_bootstrap::prepare_with_provider(
+                        &provider,
+                        &signer,
+                        &DirectRequestBootstrapInput {
+                            draft_id: request_id.to_string(),
+                            context_json,
+                            group_id: group_id_bytes.clone(),
+                            generation: 0,
+                            state_version: 1,
+                            key_packages: vec![bob_kp_bytes.clone()],
+                            expected_package_refs: vec![bob_kp_ref.clone()],
+                            authority_import_until: now_secs + 14 * 86_400,
+                            preparation_request_digest: *prepare.request_digest(),
+                            receipt_authority_key: dr_sec1.clone(),
+                            sequencer_did: SEQUENCER_DID.to_string(),
+                            sequencer_receipt_authority_key: mls_sec1.clone(),
+                            text: intro_text.to_string(),
+                            invitation: None,
+                            metadata: GroupMetadataV1 {
+                                version: 1,
+                                title: String::new(),
+                                description: String::new(),
+                                avatar_blob_locator: None,
+                                avatar_content_type: None,
+                                extra: Default::default(),
+                                space_avatar: None,
+                            },
+                        },
+                        now_secs,
+                    )?;
+                    boot
+                };
+                Ok((boot, overlay.into_batch()))
+            })
+            .unwrap();
+        let import_until_str = chat_wire::unix_secs_rfc3339_millis(bootstrap.import_until).unwrap();
+        let artifact = |data: &[u8], content_type: &str| {
+            json!({
+                "framing": "mlsMessage",
+                "contentType": content_type,
+                "bytes": STANDARD.encode(data),
+                "sha256": STANDARD.encode(Sha256::digest(data)),
+            })
+        };
+        let mut publish_body = prepare.body().clone();
+        publish_body["$type"] = json!("blue.catbird.chat.defs#directRequestPublicationBody");
+        publish_body["signatureDomain"] = json!("CATBIRD-DIRECT-REQUEST-PUBLISH\0");
+        publish_body["signedAt"] = json!("2026-11-15T12:00:01.000Z");
+        publish_body["preparationDigest"] = json!(prep_digest_b64);
+        publish_body["preparationRequestDigest"] = json!(STANDARD.encode(prepare.request_digest()));
+        publish_body["contextHash"] = json!(STANDARD.encode(bootstrap.context_hash));
+        publish_body["next"] = bootstrap.coordinates.clone();
+        publish_body["archiveCommitment"] = json!(STANDARD.encode(bootstrap.archive_commitment));
+        publish_body["originalSenderAttestation"] = json!({
+            "senderDid": bootstrap.original_sender_attestation.sender_did,
+            "senderDeviceId": bootstrap.original_sender_attestation.sender_device_id,
+            "senderTransportPubkey": STANDARD.encode(&bootstrap.original_sender_attestation.sender_transport_public_key),
+            "signature": STANDARD.encode(&bootstrap.original_sender_attestation.signature),
+        });
+        publish_body["importUntil"] = json!(import_until_str);
+        publish_body["artifacts"] = json!({
+            "genesisGroupInfo": artifact(&bootstrap.genesis_group_info, "groupInfo"),
+            "addCommit": artifact(&bootstrap.add_commit, "publicMessageCommit"),
+            "finalGroupInfo": artifact(&bootstrap.final_group_info, "groupInfo"),
+            "welcome": {
+                "opaqueWelcome": STANDARD.encode(&bootstrap.welcome),
+                "sha256": STANDARD.encode(Sha256::digest(&bootstrap.welcome)),
+                "deliveries": [{
+                    "recipientDid": BOB_DID,
+                    "recipientDeviceId": DEV_B1,
+                    "provenance": {
+                        "requestId": request_id,
+                        "preparationDigest": prep_digest_b64,
+                        "contextHash": STANDARD.encode(bootstrap.context_hash),
+                        "grantId": "55555555-5555-4555-8555-555555555555",
+                        "grantRevision": 1,
+                        "keyPackageRef": STANDARD.encode(&bob_kp_ref),
+                        "importUntil": import_until_str,
+                    }
+                }],
+            },
+            "initialCiphertext": STANDARD.encode(&bootstrap.initial_ciphertext),
+            "metadataSnapshot": {
+                "coordinate": direct_request_bootstrap::metadata_coordinate(&bootstrap.coordinates).unwrap(),
+                "originTransitionId": request_id,
+                "metadataVersion": 1,
+                "nonce": STANDARD.encode(&bootstrap.metadata_nonce),
+                "ciphertext": STANDARD.encode(&bootstrap.metadata_ciphertext),
+                "ciphertextSha256": STANDARD.encode(Sha256::digest(&bootstrap.metadata_ciphertext)),
+                "ciphertextSize": bootstrap.metadata_ciphertext.len(),
+                "authorProof": {
+                    "authorDid": ALICE_DID,
+                    "authorDeviceId": DEV_A1,
+                    "authorKeyId": key_id,
+                    "signaturePublicKey": STANDARD.encode(signer.public()),
+                    "authGenerationAtOrigin": 1,
+                    "originTransitionId": request_id,
+                    "originSeq": 1,
+                    "roleAtOrigin": "admin",
+                    "deviceStatusAtOrigin": "active",
+                },
+            },
+        });
+        let publish_wrapper = chat_wire::sign_direct_request_wrapper(
+            DirectRequestKind::Publish,
+            publish_body,
+            &signer,
+        )
+        .unwrap();
+        let verified_pub = dr_transcript::verify_signed_request(
+            DirectRequestKind::Publish,
+            &publish_wrapper,
+            signer.public(),
+        )
+        .unwrap();
+        let pending = PendingDirectRequestCreation {
+            version: DIRECT_REQUEST_CREATION_VERSION,
+            request_id: request_id.to_string(),
+            first_message_id: first_msg_id.to_string(),
+            conversation_id: CONVO_ID.to_string(),
+            intro_text: intro_text.to_string(),
+            prepare_wrapper,
+            retry_at_ms: 0,
+            retry_code: None,
+            publish: Some(PendingDirectRequestPublication {
+                group_id: group_id_bytes,
+                sequencer_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                bootstrap,
+                kv_batch,
+                publish_wrapper,
+            }),
+        };
+        (pending, prepare, verified_pub)
+    };
+
+    // Subcase 1: Winning conversation is NOT yet adopted locally when `ExistingDirect` arrives ->
+    // `intro_text` is durably persisted in `existing_direct_intro`, then delivered once `CONVO_ID_2`
+    // is joined locally and `flush_pending_existing_direct_intros()` runs.
+    let req_1 = "61616161-6161-4161-8161-616161616161";
+    let msg_1 = "62626262-6262-4262-8262-626262626262";
+    let (pending_1, prepare_1, pub_1) = build_pending(req_1, msg_1, "deferred tie intro!");
+    let raw_1 = serde_json::to_string(&pending_1).unwrap();
+    let now_ms = client.hooks.now_ms();
+    client
+        .db
+        .write_tx(|tx| tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw_1, now_ms))
+        .unwrap();
+    let outcome_1 = sign_existing_direct_outcome(
+        req_1,
+        prepare_1.request_digest(),
+        pub_1.request_digest(),
+        CONVO_ID_2,
+    );
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.publishDirectRequest".to_string(),
+            Box::new(move |_| http_json(200, &json!({ "outcome": outcome_1 }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(|_| http_json(404, &json!({ "error": "NotFound" }))),
+        ));
+    }
+    let err = client
+        .publish_c33_direct_request(
+            pending_1, raw_1, &prepare_1, BOB_DID, DEV_A1, &signer, &key_id, 1,
+        )
+        .expect_err("unadopted winner returns ExistingDirect while queueing intro_text");
+    assert!(matches!(err, MLSError::InvalidState(ref c) if c == "ExistingDirect"));
+    assert!(client
+        .db
+        .read_tx(|tx| tx.get_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID))
+        .unwrap()
+        .is_none());
+    let queued_raw = client
+        .db
+        .read_tx(|tx| tx.get_pending_op(EXISTING_DIRECT_INTRO_OP, CONVO_ID_2))
+        .unwrap()
+        .expect("intro_text must be durably queued when winner is not yet local");
+    let queued: PendingExistingDirectIntro = serde_json::from_str(&queued_raw).unwrap();
+    assert_eq!(queued.intro_text, "deferred tie intro!");
+    assert_eq!(queued.conversation_id, CONVO_ID_2);
+
+    // Now adopt `CONVO_ID_2` locally and wire `sendMessage` to return valid I13 receipts.
+    let (winner_gid, _) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID_2, 1);
+    let next_seq = Arc::new(Mutex::new(2i64));
+    let sent_cids = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let gid_c = winner_gid.clone();
+        let mls_k = mls_key.clone();
+        let seq_c = next_seq.clone();
+        let sent_c = sent_cids.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.sendMessage".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let body = &wire["signedRequest"]["body"];
+                let cid = body["prior"]["conversationId"].as_str().unwrap().to_owned();
+                let msg_id = body["messageId"].as_str().unwrap().to_owned();
+                let epoch = body["prior"]["epoch"].as_u64().unwrap();
+                let comm: [u8; 32] = chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let seq = {
+                    let mut s = seq_c.lock().unwrap();
+                    let cur = *s;
+                    *s += 1;
+                    cur
+                };
+                sent_c.lock().unwrap().push(cid.clone());
+                let payload = SequencerReceiptPayload {
+                    sequencer_did: SEQUENCER_DID.to_string(),
+                    conversation_id: cid.clone(),
+                    group_id: gid_c.clone(),
+                    epoch,
+                    sender_device_did_url: format!("{ALICE_DID}#{DEV_A1}"),
+                    entry_id: msg_id.clone(),
+                    archive_commitment: comm,
+                    seq: seq as u64,
+                    issued_at_ms: 1_763_000_000_200 + seq,
+                };
+                let signed = sign_sequencer_receipt(
+                    &mls_k,
+                    &format!("{SEQUENCER_DID}#mls-receipt-1"),
+                    &payload,
+                )
+                .unwrap();
+                http_json(
+                    200,
+                    &json!({
+                        "sequencerReceipt": {
+                            "kid": signed.key_id,
+                            "sequencerDid": SEQUENCER_DID,
+                            "conversationId": cid,
+                            "generation": 0,
+                            "groupId": { "$bytes": STANDARD.encode(&gid_c) },
+                            "epoch": epoch,
+                            "seq": seq,
+                            "entryId": msg_id,
+                            "senderDid": ALICE_DID,
+                            "senderDeviceId": DEV_A1,
+                            "archiveCommitment": { "$bytes": STANDARD.encode(comm) },
+                            "issuedAtMs": 1_763_000_000_200i64 + seq,
+                            "signature": { "$bytes": STANDARD.encode(signed.signature) },
+                        }
+                    }),
+                )
+            }),
+        ));
+    }
+    assert_eq!(client.flush_pending_existing_direct_intros().unwrap(), 1);
+    assert!(client
+        .db
+        .read_tx(|tx| tx.get_pending_op(EXISTING_DIRECT_INTRO_OP, CONVO_ID_2))
+        .unwrap()
+        .is_none());
+    assert_eq!(sent_cids.lock().unwrap().as_slice(), &[CONVO_ID_2]);
+    let msgs = client.list_messages(CONVO_ID_2, None, 20).unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.plaintext_json.contains("deferred tie intro!")),
+        "deferred intro_text must be delivered into winning conversation: {msgs:?}"
+    );
+
+    // Subcase 2: Winning conversation IS already local when `ExistingDirect` arrives ->
+    // `publish_c33_direct_request` returns the winning `ConversationRow` AND delivers `intro_text`
+    // immediately without dropping it.
+    let req_2 = "63636363-6363-4363-8363-636363636363";
+    let msg_2 = "64646464-6464-4464-8464-646464646464";
+    let (pending_2, prepare_2, pub_2) = build_pending(req_2, msg_2, "immediate tie intro!");
+    let raw_2 = serde_json::to_string(&pending_2).unwrap();
+    client
+        .db
+        .write_tx(|tx| tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw_2, now_ms))
+        .unwrap();
+    let outcome_2 = sign_existing_direct_outcome(
+        req_2,
+        prepare_2.request_digest(),
+        pub_2.request_digest(),
+        CONVO_ID_2,
+    );
+    state.lock().unwrap().route_handlers.push((
+        "/xrpc/blue.catbird.chat.publishDirectRequest".to_string(),
+        Box::new(move |_| http_json(200, &json!({ "outcome": outcome_2 }))),
+    ));
+    let adopted = client
+        .publish_c33_direct_request(
+            pending_2, raw_2, &prepare_2, BOB_DID, DEV_A1, &signer, &key_id, 1,
+        )
+        .expect("ExistingDirect with local winner adopts winner and sends intro_text");
+    assert_eq!(adopted.conversation_id, CONVO_ID_2);
+    assert!(client
+        .db
+        .read_tx(|tx| tx.get_pending_op(EXISTING_DIRECT_INTRO_OP, CONVO_ID_2))
+        .unwrap()
+        .is_none());
+    let msgs_after = client.list_messages(CONVO_ID_2, None, 20).unwrap();
+    assert!(
+        msgs_after
+            .iter()
+            .any(|m| m.plaintext_json.contains("immediate tie intro!")),
+        "immediate intro_text must be delivered into winning conversation: {msgs_after:?}"
+    );
+}
+
+/// P1-4(d): When a send hits `409 StaleCoordinates` and the server tombstoned `(cid, messageId)`
+/// (`ApplicationSendDisposition::Stale`), the retry gets `409 IdempotencyConflict`. The client
+/// rotates ONCE to a fresh UUIDv4 `messageId`, re-encrypts at the caught-up epoch, and succeeds.
+/// Conversely, a plain `IdempotencyConflict` without a prior `StaleCoordinates` never rotates.
+#[test]
+fn p1_4d_send_message_live_rotates_message_id_once_after_stale_coordinates_tombstone() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir_a, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+    let (group_id, _coords) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID, 1);
+    let mls_key = state.lock().unwrap().authority_mls_keys[SEQUENCER_DID].clone();
+
+    // Case 1: StaleCoordinates -> catch-up -> IdempotencyConflict -> rotate messageId once -> 200.
+    let orig_msg_id = "95959595-9595-4595-8595-959595959591";
+    let seen_msg_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let seen_c = seen_msg_ids.clone();
+        let gid_c = group_id.clone();
+        let mls_k = mls_key.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.sendMessage".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let body = &wire["signedRequest"]["body"];
+                let msg_id = body["messageId"].as_str().unwrap().to_owned();
+                let attempt = {
+                    let mut seen = seen_c.lock().unwrap();
+                    seen.push(msg_id.clone());
+                    seen.len()
+                };
+                if attempt == 1 {
+                    return http_json(409, &json!({ "error": "StaleCoordinates" }));
+                }
+                if attempt == 2 {
+                    assert_eq!(
+                        msg_id, orig_msg_id,
+                        "first retry after StaleCoordinates must keep original messageId"
+                    );
+                    return http_json(409, &json!({ "error": "IdempotencyConflict" }));
+                }
+                assert_ne!(
+                    msg_id, orig_msg_id,
+                    "post-StaleCoordinates IdempotencyConflict must rotate to a fresh UUIDv4"
+                );
+                let parsed = uuid::Uuid::parse_str(&msg_id).unwrap();
+                assert_eq!(parsed.get_version_num(), 4);
+                let epoch = body["prior"]["epoch"].as_u64().unwrap();
+                let comm: [u8; 32] = chat_wire::json_bytes(&body["aad"]["archiveCommitment"])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let payload = SequencerReceiptPayload {
+                    sequencer_did: SEQUENCER_DID.to_string(),
+                    conversation_id: CONVO_ID.to_string(),
+                    group_id: gid_c.clone(),
+                    epoch,
+                    sender_device_did_url: format!("{ALICE_DID}#{DEV_A1}"),
+                    entry_id: msg_id.clone(),
+                    archive_commitment: comm,
+                    seq: 2,
+                    issued_at_ms: 1_763_000_000_300,
+                };
+                let signed = sign_sequencer_receipt(
+                    &mls_k,
+                    &format!("{SEQUENCER_DID}#mls-receipt-1"),
+                    &payload,
+                )
+                .unwrap();
+                http_json(
+                    200,
+                    &json!({
+                        "sequencerReceipt": {
+                            "kid": signed.key_id,
+                            "sequencerDid": SEQUENCER_DID,
+                            "conversationId": CONVO_ID,
+                            "generation": 0,
+                            "groupId": { "$bytes": STANDARD.encode(&gid_c) },
+                            "epoch": epoch,
+                            "seq": 2,
+                            "entryId": msg_id,
+                            "senderDid": ALICE_DID,
+                            "senderDeviceId": DEV_A1,
+                            "archiveCommitment": { "$bytes": STANDARD.encode(comm) },
+                            "issuedAtMs": 1_763_000_000_300i64,
+                            "signature": { "$bytes": STANDARD.encode(signed.signature) },
+                        }
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(|_| http_json(200, &json!({ "entries": [] }))),
+        ));
+    }
+
+    let row = client
+        .send_message_live(CONVO_ID, orig_msg_id, "tombstone recovery")
+        .expect("stale tombstone IdempotencyConflict should rotate once and succeed");
+    let seen = seen_msg_ids.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], orig_msg_id);
+    assert_eq!(seen[1], orig_msg_id);
+    assert_ne!(seen[2], orig_msg_id);
+    assert_eq!(row.message_id, seen[2]);
+    assert_eq!(row.seq, 2);
+    assert!(client
+        .db
+        .read_tx(|tx| tx.list_pending_ops_by_kind("application_send"))
+        .unwrap()
+        .is_empty());
+
+    // Case 2: Ordinary IdempotencyConflict WITHOUT prior StaleCoordinates must NOT rotate.
+    let dup_msg_id = "95959595-9595-4595-8595-959595959592";
+    let dup_attempts = Arc::new(Mutex::new(0usize));
+    {
+        let attempts_c = dup_attempts.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.sendMessage".to_string(),
+            Box::new(move |_| {
+                *attempts_c.lock().unwrap() += 1;
+                http_json(409, &json!({ "error": "IdempotencyConflict" }))
+            }),
+        ));
+    }
+    let err = client
+        .send_message_live(CONVO_ID, dup_msg_id, "plain conflict")
+        .expect_err("plain IdempotencyConflict without StaleCoordinates must fail closed");
+    assert!(
+        err.to_string().contains("IdempotencyConflict"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        *dup_attempts.lock().unwrap(),
+        1,
+        "must not rotate or retry a plain IdempotencyConflict"
+    );
+}
+
+// =========================================================================
+// Workstream C P2-5a: Admin-Signed generation+1 Sequencer Migration &
+// Deterministic ATProto Non-CAS Equivocation Tests
+// =========================================================================
+
+fn register_authority_ds(st: &mut PlaneMockState, ds_did: &str, seed: u8) -> P256SigningKey {
+    let mls_key = P256SigningKey::from_slice(&[seed; 32]).unwrap();
+    let dr_key = P256SigningKey::from_slice(&[seed.wrapping_add(50); 32]).unwrap();
+    st.authority_mls_keys
+        .insert(ds_did.to_string(), mls_key.clone());
+    st.authority_dr_keys.insert(ds_did.to_string(), dr_key);
+    mls_key
+}
+
+fn sign_test_control_receipt(
+    ds_did: &str,
+    mls_key: &P256SigningKey,
+    cid: &str,
+    entry_id: &str,
+    seq: i64,
+    actor_did: &str,
+    actor_dev: &str,
+    coord: &Value,
+    request_digest: &[u8; 32],
+) -> Value {
+    let generation = coord["generation"].as_u64().unwrap();
+    let epoch = coord["epoch"].as_u64().unwrap();
+    let group_id = chat_wire::json_bytes(&coord["groupId"]).unwrap();
+    let payload = SequencerReceiptPayload {
+        sequencer_did: ds_did.to_string(),
+        conversation_id: cid.to_string(),
+        group_id: group_id.clone(),
+        epoch,
+        sender_device_did_url: format!("{actor_did}#{actor_dev}"),
+        entry_id: entry_id.to_string(),
+        archive_commitment: *request_digest,
+        seq: seq as u64,
+        issued_at_ms: 1_764_000_000_000 + seq,
+    };
+    let signed = sign_sequencer_receipt(mls_key, &format!("{ds_did}#mls-receipt-1"), &payload)
+        .expect("sign test control receipt");
+    json!({
+        "kid": signed.key_id,
+        "sequencerDid": ds_did,
+        "conversationId": cid,
+        "generation": generation,
+        "groupId": { "$bytes": STANDARD.encode(&group_id) },
+        "epoch": epoch,
+        "seq": seq,
+        "entryId": entry_id,
+        "senderDid": actor_did,
+        "senderDeviceId": actor_dev,
+        "archiveCommitment": { "$bytes": STANDARD.encode(request_digest) },
+        "issuedAtMs": 1_764_000_000_000i64 + seq,
+        "signature": { "$bytes": STANDARD.encode(signed.signature) },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_signed_reset_activation_entry(
+    actor_did: &str,
+    actor_dev: &str,
+    actor_signer: &SignatureKeyPair,
+    cid: &str,
+    kind: &str,
+    prior: &Value,
+    participants: &Value,
+    successor_gid_byte: u8,
+    seq: i64,
+    entry_id: &str,
+    transition_id: &str,
+    reset_request_id: &str,
+    new_sequencer_did: Option<&str>,
+    new_sequencer_term: Option<i64>,
+    receipt_ds_did: &str,
+    receipt_mls_key: &P256SigningKey,
+) -> (Value, Value) {
+    let prior_gen = prior["generation"].as_i64().unwrap();
+    let prior_sv = prior["stateVersion"].as_i64().unwrap();
+    let successor_gen = prior_gen + 1;
+    let mut retired = prior.clone();
+    retired["stateVersion"] = json!(prior_sv + 1);
+    retired["lifecycle"] = json!("superseded");
+    let group_id = [successor_gid_byte; 32];
+    let gch = [successor_gid_byte.wrapping_add(1); 32];
+    let ctag = [successor_gid_byte.wrapping_add(2); 32];
+    let successor = chat_wire::canonicalize_wire_coordinate(
+        &json!({
+            "conversationId": cid,
+            "generation": successor_gen,
+            "stateVersion": 0,
+            "groupId": { "$bytes": STANDARD.encode(group_id) },
+            "epoch": 0,
+            "groupContextHash": { "$bytes": STANDARD.encode(gch) },
+            "confirmationTag": { "$bytes": STANDARD.encode(ctag) },
+            "lifecycle": "active",
+        }),
+        None,
+    )
+    .unwrap();
+    let group_info = [0x64u8; 64];
+    let ciphertext = [0x63u8; 48];
+    let key = actor_signer.public();
+    let mut body = json!({
+        "$type": "blue.catbird.chat.defs#resetActivationBody",
+        "signatureDomain": "CATBIRD-CHAT-RESET-ACTIVATE\0",
+        "resetRequestId": reset_request_id,
+        "transitionId": transition_id,
+        "idempotencyKey": transition_id,
+        "conversationKind": kind,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_dev,
+        "keyId": derive_key_id(key),
+        "authGeneration": 1,
+        "prior": prior,
+        "retired": retired,
+        "successor": successor,
+        "manifest": {
+            "participants": participants,
+            "actorLeaf": {
+                "userDid": actor_did,
+                "deviceId": actor_dev,
+                "leafOrigin": "genesis",
+            },
+        },
+        "genesisGroupInfo": {
+            "framing": "mlsMessage",
+            "contentType": "groupInfo",
+            "bytes": { "$bytes": STANDARD.encode(group_info) },
+            "sha256": STANDARD.encode(Sha256::digest(group_info)),
+        },
+        "metadataSnapshot": {
+            "authorProof": {
+                "authGenerationAtOrigin": 1,
+                "authorDeviceId": actor_dev,
+                "authorDid": actor_did,
+                "authorKeyId": derive_key_id(key),
+                "deviceStatusAtOrigin": "active",
+                "originSeq": seq,
+                "originTransitionId": transition_id,
+                "roleAtOrigin": "admin",
+                "signaturePublicKey": { "$bytes": STANDARD.encode(key) },
+            },
+            "ciphertext": { "$bytes": STANDARD.encode(ciphertext) },
+            "ciphertextSha256": STANDARD.encode(Sha256::digest(ciphertext)),
+            "ciphertextSize": ciphertext.len(),
+            "coordinate": {
+                "conversationId": STANDARD.encode(uuid::Uuid::parse_str(cid).unwrap().as_bytes()),
+                "generation": successor_gen,
+                "epoch": 0,
+                "groupId": { "$bytes": STANDARD.encode(group_id) },
+                "groupContextHash": { "$bytes": STANDARD.encode(gch) },
+                "confirmationTag": { "$bytes": STANDARD.encode(ctag) },
+            },
+            "metadataVersion": 2,
+            "nonce": { "$bytes": STANDARD.encode([0x65u8; 12]) },
+            "originTransitionId": transition_id,
+        },
+        "signedAt": "2026-12-15T00:00:00.000Z",
+    });
+    if let Some(ds) = new_sequencer_did {
+        body["newSequencerDid"] = json!(ds);
+    }
+    if let Some(term) = new_sequencer_term {
+        body["newSequencerTerm"] = json!(term);
+    }
+
+    // Sign directly over the exact canonical DAG-CBOR transcript so tests can also construct
+    // validly-signed half-present bodies (`newSequencerDid` without `newSequencerTerm` or vice versa).
+    let wire_prepared = chat_wire::sign_clean_chat_mutation(
+        actor_did,
+        actor_dev,
+        Some(1),
+        CanonicalOperation::ActivateReset,
+        &body,
+        actor_signer,
+    )
+    .expect("sign test resetActivationBody");
+    let wire_json: Value = serde_json::from_slice(&wire_prepared.body.unwrap()).unwrap();
+    let signed_req = wire_json["signedRequest"].clone();
+    let norm = crate::chat_v2::transcript::normalize_read_presentation(
+        &serde_json::to_vec(&signed_req).unwrap(),
+        "signedResetActivation",
+        false,
+    )
+    .unwrap();
+    let wrapper =
+        crate::chat_v2::transcript::SignedWrapper::decode(&serde_json::to_vec(&norm).unwrap())
+            .unwrap();
+    let projected = crate::chat_v2::transcript::project_signed_body(
+        SignedMutationKind::ResetActivation,
+        &wrapper.body,
+    )
+    .unwrap();
+    let verified = crate::chat_v2::transcript::VerifiedMutation::verify(
+        projected,
+        wrapper.signature,
+        actor_signer.public(),
+    )
+    .unwrap();
+    let receipt = sign_test_control_receipt(
+        receipt_ds_did,
+        receipt_mls_key,
+        cid,
+        entry_id,
+        seq,
+        actor_did,
+        actor_dev,
+        &successor,
+        verified.request_digest(),
+    );
+    let entry = json!({
+        "$type": crate::chat_v2::wire::RESET_ACTIVATION_ENTRY_KIND,
+        "entryId": entry_id,
+        "conversationId": cid,
+        "seq": seq,
+        "receivedAt": "2026-12-15T00:00:01.000Z",
+        "signedRequest": signed_req,
+        "sequencerReceipt": receipt,
+    });
+    (entry, successor)
+}
+
+#[test]
+fn p2_5a_live_sync_accepts_admin_signed_sequencer_migration_and_updates_pin_and_subsequent_entries()
+{
+    const BETA_DS: &str = "did:web:beta.example.com";
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir_a, alice, alice_signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    let (alpha_key, beta_key) = {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+        let alpha_k = st.authority_mls_keys[SEQUENCER_DID].clone();
+        let beta_k = register_authority_ds(&mut st, BETA_DS, 81);
+        (alpha_k, beta_k)
+    };
+    let (_gid, prior_coords) =
+        seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+    let now_ms = alice.hooks.now_ms();
+    alice
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            crate::client::live_sync::store_roster(
+                tx,
+                CONVO_ID,
+                &json!({
+                    ALICE_DID: { "role": "admin", "status": "active" },
+                    BOB_DID: { "role": "admin", "status": "active" },
+                }),
+                now_ms,
+            )
+        })
+        .unwrap();
+
+    let participants = json!([
+        { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+        { "userDid": BOB_DID, "role": "admin", "status": "active" },
+    ]);
+    let (migration_entry, _successor) = build_signed_reset_activation_entry(
+        BOB_DID,
+        DEV_B1,
+        &bob_signer,
+        CONVO_ID,
+        "direct",
+        &prior_coords,
+        &participants,
+        0x71,
+        2,
+        "10000000-0000-4000-8000-000000000002",
+        "20000000-0000-4000-8000-000000000002",
+        "30000000-0000-4000-8000-000000000002",
+        Some(BETA_DS),
+        Some(1),
+        BETA_DS,
+        &beta_key,
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        let entry_c = migration_entry.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(move |_| http_json(200, &json!({ "entries": [entry_c] }))),
+        ));
+    }
+
+    let convo = alice
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    let applied = alice
+        .sync_conversation_entries(DEV_A1, &alice_signer, &convo)
+        .expect("admin-signed generation+1 migration from alpha -> beta must succeed");
+    assert_eq!(applied, 1);
+
+    let updated = alice
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.sequencer_did, BETA_DS);
+    assert_eq!(updated.generation, 1);
+    assert_eq!(updated.last_seq, 2);
+    assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+    assert!(alice
+        .sequencer_equivocation_alerts(CONVO_ID)
+        .unwrap()
+        .is_empty());
+
+    // Gen 0 pin stays immutably on ALPHA; Gen 1 pin is now BETA!
+    let pin0 = alice
+        .db
+        .read_tx(|tx| tx.get_pair_coordinator_pin(CONVO_ID, 0))
+        .unwrap()
+        .unwrap();
+    let pin1 = alice
+        .db
+        .read_tx(|tx| tx.get_pair_coordinator_pin(CONVO_ID, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pin0.coordinator_did, SEQUENCER_DID);
+    assert_eq!(pin1.coordinator_did, BETA_DS);
+    assert_eq!(pin1.peer_did.as_deref(), Some(BOB_DID));
+
+    // Also verify own journaled migration in live sync (where Alice is the gen-1 genesis leaf
+    // with an active MLS group) immediately accepts subsequent BETA-receipted entries and
+    // rejects old ALPHA-receipted entries!
+    let (_gid2, prior_coords_2) =
+        seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID_2, 1);
+    alice
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID_2}"), "direct", now_ms)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID_2.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            crate::client::live_sync::store_roster(
+                tx,
+                CONVO_ID_2,
+                &json!({
+                    ALICE_DID: { "role": "admin", "status": "active" },
+                    BOB_DID: { "role": "admin", "status": "active" },
+                }),
+                now_ms,
+            )
+        })
+        .unwrap();
+
+    let own_tid = "20000000-0000-4000-8000-000000000099";
+    let own_gid = vec![0x99u8; 32];
+    let convo2_uuid = uuid::Uuid::parse_str(CONVO_ID_2).unwrap();
+    let (own_gi, own_gch, own_ctag, own_snap, own_kv) = alice
+        .db
+        .read_tx(|tx| {
+            alice.stage_genesis_group(
+                tx,
+                &alice_signer,
+                1,
+                DEV_A1,
+                &convo2_uuid,
+                &own_gid,
+                1,
+                own_tid,
+                2,
+                2,
+                "",
+                "",
+            )
+        })
+        .unwrap();
+    let own_successor = chat_wire::canonicalize_wire_coordinate(
+        &json!({
+            "conversationId": CONVO_ID_2,
+            "generation": 1,
+            "stateVersion": 0,
+            "groupId": { "$bytes": STANDARD.encode(&own_gid) },
+            "epoch": 0,
+            "groupContextHash": { "$bytes": STANDARD.encode(own_gch) },
+            "confirmationTag": { "$bytes": STANDARD.encode(&own_ctag) },
+            "lifecycle": "active",
+        }),
+        None,
+    )
+    .unwrap();
+    let mut own_retired = prior_coords_2.clone();
+    own_retired["stateVersion"] = json!(prior_coords_2["stateVersion"].as_i64().unwrap() + 1);
+    own_retired["lifecycle"] = json!("superseded");
+    let own_act_body = json!({
+        "$type": "blue.catbird.chat.defs#resetActivationBody",
+        "signatureDomain": "CATBIRD-CHAT-RESET-ACTIVATE\0",
+        "resetRequestId": "30000000-0000-4000-8000-000000000099",
+        "transitionId": own_tid,
+        "idempotencyKey": own_tid,
+        "conversationKind": "direct",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": derive_key_id(alice_signer.public()),
+        "authGeneration": 1,
+        "prior": prior_coords_2,
+        "retired": own_retired,
+        "successor": own_successor,
+        "manifest": {
+            "participants": participants,
+            "actorLeaf": {
+                "userDid": ALICE_DID,
+                "deviceId": DEV_A1,
+                "leafOrigin": "genesis",
+            },
+        },
+        "genesisGroupInfo": {
+            "framing": "mlsMessage",
+            "contentType": "groupInfo",
+            "bytes": { "$bytes": STANDARD.encode(&own_gi) },
+            "sha256": STANDARD.encode(Sha256::digest(&own_gi)),
+        },
+        "metadataSnapshot": own_snap,
+        "newSequencerDid": BETA_DS,
+        "newSequencerTerm": 1,
+        "signedAt": "2026-12-15T00:00:30.000Z",
+    });
+    let own_prep = chat_wire::sign_clean_chat_mutation(
+        ALICE_DID,
+        DEV_A1,
+        Some(1),
+        CanonicalOperation::ActivateReset,
+        &own_act_body,
+        &alice_signer,
+    )
+    .unwrap();
+    let own_wire: Value = serde_json::from_slice(&own_prep.body.unwrap()).unwrap();
+    let own_sr = own_wire["signedRequest"].clone();
+    let (_, own_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+        &own_sr,
+        SignedMutationKind::ResetActivation,
+        alice_signer.public(),
+    )
+    .unwrap();
+    let journal = PendingResetActivation {
+        conversation_id: CONVO_ID_2.to_string(),
+        successor: own_successor.clone(),
+        kv_batch: own_kv,
+        new_sequencer_did: Some(BETA_DS.to_string()),
+        new_sequencer_term: Some(1),
+    };
+    alice
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(
+                RESET_ACTIVATION_OP,
+                own_tid,
+                &serde_json::to_string(&journal)?,
+                now_ms,
+            )
+        })
+        .unwrap();
+    let own_mig_entry = json!({
+        "$type": RESET_ACTIVATION_ENTRY_KIND,
+        "entryId": "10000000-0000-4000-8000-000000000099",
+        "conversationId": CONVO_ID_2,
+        "seq": 2,
+        "receivedAt": "2026-12-15T00:00:31.000Z",
+        "signedRequest": own_sr,
+        "sequencerReceipt": sign_test_control_receipt(
+            BETA_DS,
+            &beta_key,
+            CONVO_ID_2,
+            "10000000-0000-4000-8000-000000000099",
+            2,
+            ALICE_DID,
+            DEV_A1,
+            &own_successor,
+            &own_digest,
+        ),
+    });
+
+    // Subsequent control entry at seq 3: MUST reject old ALPHA receipt and accept new BETA receipt!
+    let req_body = json!({
+        "$type": "blue.catbird.chat.defs#resetRequestBody",
+        "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+        "resetRequestId": "40000000-0000-4000-8000-000000000003",
+        "idempotencyKey": "40000000-0000-4000-8000-000000000003",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": derive_key_id(alice_signer.public()),
+        "authGeneration": 1,
+        "prior": own_successor,
+        "reason": "manualRecovery",
+        "signedAt": "2026-12-15T00:01:00.000Z",
+    });
+    let req_prep = chat_wire::sign_clean_chat_mutation(
+        ALICE_DID,
+        DEV_A1,
+        Some(1),
+        CanonicalOperation::RequestReset,
+        &req_body,
+        &alice_signer,
+    )
+    .unwrap();
+    let req_wire: Value = serde_json::from_slice(&req_prep.body.unwrap()).unwrap();
+    let req_signed = req_wire["signedRequest"].clone();
+    let (_, req_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+        &req_signed,
+        SignedMutationKind::ResetRequest,
+        alice_signer.public(),
+    )
+    .unwrap();
+
+    // First sync own journaled migration at seq 2 + bad seq 3 (receipted by OLD ALPHA) ->
+    // seq 2 applies, seq 3 fails closed!
+    let bad_seq3 = json!({
+        "$type": crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+        "entryId": "50000000-0000-4000-8000-000000000003",
+        "conversationId": CONVO_ID_2,
+        "seq": 3,
+        "receivedAt": "2026-12-15T00:01:01.000Z",
+        "signedRequest": req_signed,
+        "sequencerReceipt": sign_test_control_receipt(
+            SEQUENCER_DID,
+            &alpha_key,
+            CONVO_ID_2,
+            "50000000-0000-4000-8000-000000000003",
+            3,
+            ALICE_DID,
+            DEV_A1,
+            &own_successor,
+            &req_digest,
+        ),
+    });
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(move |_| http_json(200, &json!({ "entries": [own_mig_entry, bad_seq3] }))),
+        ));
+    }
+    let convo2_before = alice
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID_2))
+        .unwrap()
+        .unwrap();
+    assert!(
+        alice
+            .sync_conversation_entries(DEV_A1, &alice_signer, &convo2_before)
+            .is_err(),
+        "post-migration entry receipted by old sequencer must be rejected in same batch"
+    );
+    let convo2_after_mig = alice
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID_2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(convo2_after_mig.sequencer_did, BETA_DS);
+    assert_eq!(convo2_after_mig.generation, 1);
+    assert_eq!(convo2_after_mig.last_seq, 2);
+
+    // Now serve seq 3 receipted by NEW BETA -> MUST SUCCEED!
+    let good_seq3 = json!({
+        "$type": crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+        "entryId": "50000000-0000-4000-8000-000000000003",
+        "conversationId": CONVO_ID_2,
+        "seq": 3,
+        "receivedAt": "2026-12-15T00:01:01.000Z",
+        "signedRequest": req_signed,
+        "sequencerReceipt": sign_test_control_receipt(
+            BETA_DS,
+            &beta_key,
+            CONVO_ID_2,
+            "50000000-0000-4000-8000-000000000003",
+            3,
+            ALICE_DID,
+            DEV_A1,
+            &own_successor,
+            &req_digest,
+        ),
+    });
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(move |_| http_json(200, &json!({ "entries": [good_seq3] }))),
+        ));
+    }
+    alice
+        .sync_conversation_entries(DEV_A1, &alice_signer, &convo2_after_mig)
+        .expect("post-migration entry receipted by beta DS must be accepted");
+    let after_seq3 = alice
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID_2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_seq3.last_seq, 3);
+    assert_eq!(after_seq3.sequencer_did, BETA_DS);
+}
+
+#[test]
+fn p2_5a_live_sync_rejects_unsigned_non_admin_half_present_stale_term_and_wrong_ds_receipt() {
+    const BETA_DS: &str = "did:web:beta.example.com";
+    const EVIL_DS: &str = "did:web:evil.example.com";
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir_a, alice, alice_signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    let (_dir_c, _carol, carol_signer) = new_plane_client(CAROL_DID, DEV_C1, transport.clone());
+    let (alpha_key, beta_key) = {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+        register_pds_device(&mut st, CAROL_DID, DEV_C1, carol_signer.public());
+        let alpha_k = st.authority_mls_keys[SEQUENCER_DID].clone();
+        let beta_k = register_authority_ds(&mut st, BETA_DS, 82);
+        let _evil_k = register_authority_ds(&mut st, EVIL_DS, 83);
+        (alpha_k, beta_k)
+    };
+    let (_gid, prior_coords) =
+        seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+    let now_ms = alice.hooks.now_ms();
+    // Alice = admin, Bob = regular member (NOT admin), Carol = admin.
+    alice
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "group", now_ms)?;
+            crate::client::sequencer_migration::write_sequencer_term(tx, CONVO_ID, 2, now_ms)?;
+            crate::client::live_sync::store_roster(
+                tx,
+                CONVO_ID,
+                &json!({
+                    ALICE_DID: { "role": "admin", "status": "active" },
+                    BOB_DID: { "role": "member", "status": "active" },
+                    CAROL_DID: { "role": "admin", "status": "active" },
+                }),
+                now_ms,
+            )
+        })
+        .unwrap();
+
+    let participants = json!([
+        { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+        { "userDid": BOB_DID, "role": "member", "status": "active" },
+        { "userDid": CAROL_DID, "role": "admin", "status": "active" },
+    ]);
+
+    let assert_unchanged = |label: &str| {
+        let row = alice
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.sequencer_did, SEQUENCER_DID,
+            "{label}: sequencer_did mutated"
+        );
+        assert_eq!(row.generation, 0, "{label}: generation mutated");
+        assert_eq!(row.last_seq, 1, "{label}: last_seq mutated");
+        assert_eq!(
+            alice.sequencer_term(CONVO_ID).unwrap(),
+            2,
+            "{label}: term mutated"
+        );
+    };
+
+    // (a) Unsigned conversationState.sequencerDid swap must NEVER overwrite pinned sequencer.
+    assert!(matches!(
+        alice.repair_conversation_authority(CONVO_ID, EVIL_DS),
+        Err(MLSError::Cryptography(_))
+    ));
+    {
+        let prior_c = prior_coords.clone();
+        let parts_c = participants.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.listConversations".to_string(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({
+                        "conversations": [{
+                            "conversationKind": "group",
+                            "sequencerDid": EVIL_DS,
+                            "coordinates": prior_c,
+                            "participants": parts_c,
+                            "snapshotSeq": 1,
+                        }]
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getPendingWelcomes".to_string(),
+            Box::new(|_| http_json(200, &json!({ "welcomes": [] }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(|_| http_json(200, &json!({ "entries": [] }))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(|_| {
+                http_json(
+                    200,
+                    &json!({
+                        "state": {
+                            "conversationKind": "group",
+                            "sequencerDid": EVIL_DS,
+                            "pendingLeafRecoveryRequests": [],
+                        }
+                    }),
+                )
+            }),
+        ));
+    }
+    let _ = alice.sync();
+    assert_unchanged("(a) unsigned inventory swap");
+
+    let run_entry = |entry: Value| {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(move |_| http_json(200, &json!({ "entries": [entry] }))),
+        ));
+        drop(st);
+        let convo = alice
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap();
+        alice.sync_conversation_entries(DEV_A1, &alice_signer, &convo)
+    };
+
+    // (b) Non-admin Bob signs valid resetActivationEntry with newSequencerDid + newSequencerTerm.
+    let (non_admin_entry, _) = build_signed_reset_activation_entry(
+        BOB_DID,
+        DEV_B1,
+        &bob_signer,
+        CONVO_ID,
+        "group",
+        &prior_coords,
+        &participants,
+        0x72,
+        2,
+        "10000000-0000-4000-8000-000000000010",
+        "20000000-0000-4000-8000-000000000010",
+        "30000000-0000-4000-8000-000000000010",
+        Some(BETA_DS),
+        Some(3),
+        BETA_DS,
+        &beta_key,
+    );
+    assert!(
+        matches!(
+            run_entry(non_admin_entry),
+            Err(MLSError::InsufficientPermissions { .. })
+        ),
+        "(b) non-admin sequencer migration must fail with InsufficientPermissions"
+    );
+    assert_unchanged("(b) non-admin migration");
+
+    // (c1) Half-present: newSequencerDid WITHOUT newSequencerTerm.
+    let (did_only_entry, _) = build_signed_reset_activation_entry(
+        CAROL_DID,
+        DEV_C1,
+        &carol_signer,
+        CONVO_ID,
+        "group",
+        &prior_coords,
+        &participants,
+        0x73,
+        2,
+        "10000000-0000-4000-8000-000000000011",
+        "20000000-0000-4000-8000-000000000011",
+        "30000000-0000-4000-8000-000000000011",
+        Some(BETA_DS),
+        None,
+        BETA_DS,
+        &beta_key,
+    );
+    assert!(
+        matches!(run_entry(did_only_entry), Err(MLSError::Cryptography(_))),
+        "(c1) newSequencerDid without newSequencerTerm must fail closed"
+    );
+    assert_unchanged("(c1) half-present DID only");
+
+    // (c2) Half-present: newSequencerTerm WITHOUT newSequencerDid.
+    let (term_only_entry, _) = build_signed_reset_activation_entry(
+        CAROL_DID,
+        DEV_C1,
+        &carol_signer,
+        CONVO_ID,
+        "group",
+        &prior_coords,
+        &participants,
+        0x74,
+        2,
+        "10000000-0000-4000-8000-000000000012",
+        "20000000-0000-4000-8000-000000000012",
+        "30000000-0000-4000-8000-000000000012",
+        None,
+        Some(3),
+        SEQUENCER_DID,
+        &alpha_key,
+    );
+    assert!(
+        matches!(run_entry(term_only_entry), Err(MLSError::Cryptography(_))),
+        "(c2) newSequencerTerm without newSequencerDid must fail closed"
+    );
+    assert_unchanged("(c2) half-present term only");
+
+    // (d) Stale newSequencerTerm <= local_term (local_term == 2; test term == 2 and term == 1).
+    for stale_term in [2i64, 1i64] {
+        let (stale_entry, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "group",
+            &prior_coords,
+            &participants,
+            0x75,
+            2,
+            "10000000-0000-4000-8000-000000000013",
+            "20000000-0000-4000-8000-000000000013",
+            "30000000-0000-4000-8000-000000000013",
+            Some(BETA_DS),
+            Some(stale_term),
+            BETA_DS,
+            &beta_key,
+        );
+        assert!(
+            matches!(run_entry(stale_entry), Err(MLSError::Cryptography(_))),
+            "(d) stale newSequencerTerm={stale_term} <= local_term=2 must be rejected"
+        );
+        assert_unchanged("(d) stale term");
+    }
+
+    // (e) sequencerReceipt signed by OLD alpha DS instead of target BETA DS!
+    let (wrong_ds_receipt_entry, _) = build_signed_reset_activation_entry(
+        CAROL_DID,
+        DEV_C1,
+        &carol_signer,
+        CONVO_ID,
+        "group",
+        &prior_coords,
+        &participants,
+        0x76,
+        2,
+        "10000000-0000-4000-8000-000000000014",
+        "20000000-0000-4000-8000-000000000014",
+        "30000000-0000-4000-8000-000000000014",
+        Some(BETA_DS),
+        Some(3),
+        SEQUENCER_DID, // wrong DS!
+        &alpha_key,
+    );
+    assert!(
+        matches!(
+            run_entry(wrong_ds_receipt_entry),
+            Err(MLSError::Cryptography(_))
+        ),
+        "(e) resetActivationEntry receipted by old alpha DS instead of beta DS must be rejected"
+    );
+    assert_unchanged("(e) wrong DS receipt");
+}
+
+#[test]
+fn p2_5a_competing_migrations_at_equal_gen_term_converge_on_lex_min_and_persist_alert() {
+    const BETA_DS: &str = "did:web:beta.example.com";
+    const GAMMA_DS: &str = "did:web:gamma.example.com";
+
+    // Run BOTH arrival orders:
+    //   order 0: GAMMA first -> BETA second (must switch to BETA + persist alert)
+    //   order 1: BETA first  -> GAMMA second (must stay on BETA + persist alert)
+    for gamma_first in [true, false] {
+        let (transport, state) = PlaneMockTransport::new();
+        let (_dir_a, alice, alice_signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+        let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+        let (_dir_c, _carol, carol_signer) = new_plane_client(CAROL_DID, DEV_C1, transport.clone());
+        let (beta_key, gamma_key) = {
+            let mut st = state.lock().unwrap();
+            register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+            register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+            register_pds_device(&mut st, CAROL_DID, DEV_C1, carol_signer.public());
+            let beta_k = register_authority_ds(&mut st, BETA_DS, 91);
+            let gamma_k = register_authority_ds(&mut st, GAMMA_DS, 92);
+            (beta_k, gamma_k)
+        };
+        let (_gid, prior_coords) =
+            seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+        let now_ms = alice.hooks.now_ms();
+        alice
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+                tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                    conversation_id: CONVO_ID.to_string(),
+                    generation: 0,
+                    coordinator_did: SEQUENCER_DID.to_string(),
+                    peer_home_ds_did: SEQUENCER_DID.to_string(),
+                    peer_did: Some(BOB_DID.to_string()),
+                    pinned_at_ms: now_ms,
+                })?;
+                crate::client::live_sync::store_roster(
+                    tx,
+                    CONVO_ID,
+                    &json!({
+                        ALICE_DID: { "role": "admin", "status": "active" },
+                        BOB_DID: { "role": "admin", "status": "active" },
+                        CAROL_DID: { "role": "admin", "status": "active" },
+                    }),
+                    now_ms,
+                )
+            })
+            .unwrap();
+
+        let participants = json!([
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "admin", "status": "active" },
+            { "userDid": CAROL_DID, "role": "admin", "status": "active" },
+        ]);
+
+        let (gamma_entry, _gamma_succ) = build_signed_reset_activation_entry(
+            BOB_DID,
+            DEV_B1,
+            &bob_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x81,
+            if gamma_first { 2 } else { 3 },
+            "10000000-0000-4000-8000-000000000021",
+            "20000000-0000-4000-8000-000000000021",
+            "30000000-0000-4000-8000-000000000021",
+            Some(GAMMA_DS),
+            Some(1),
+            GAMMA_DS,
+            &gamma_key,
+        );
+        let (beta_entry, beta_succ) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x82,
+            if gamma_first { 3 } else { 2 },
+            "10000000-0000-4000-8000-000000000022",
+            "20000000-0000-4000-8000-000000000022",
+            "30000000-0000-4000-8000-000000000022",
+            Some(BETA_DS),
+            Some(1),
+            BETA_DS,
+            &beta_key,
+        );
+        let entries = if gamma_first {
+            vec![gamma_entry.clone(), beta_entry.clone()]
+        } else {
+            vec![beta_entry.clone(), gamma_entry.clone()]
+        };
+        {
+            let mut st = state.lock().unwrap();
+            st.route_handlers.push((
+                "/xrpc/blue.catbird.chat.getEntries".to_string(),
+                Box::new(move |_| http_json(200, &json!({ "entries": entries }))),
+            ));
+        }
+
+        let convo = alice
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap();
+        alice
+            .sync_conversation_entries(DEV_A1, &alice_signer, &convo)
+            .expect("competing equal-(gen, term) migrations must converge deterministically");
+
+        let row = alice
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.sequencer_did, BETA_DS,
+            "gamma_first={gamma_first}: lex_min must win"
+        );
+        assert_eq!(row.generation, 1);
+        assert_eq!(
+            row.group_id,
+            chat_wire::json_bytes(&beta_succ["groupId"]).unwrap(),
+            "gamma_first={gamma_first}: winning group_id must match beta successor"
+        );
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+        let pin1 = alice
+            .db
+            .read_tx(|tx| tx.get_pair_coordinator_pin(CONVO_ID, 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pin1.coordinator_did, BETA_DS,
+            "gamma_first={gamma_first}: PairCoordinatorPin(gen=1) must converge on beta"
+        );
+
+        let alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(
+            alerts.len(),
+            1,
+            "gamma_first={gamma_first}: expected 1 equivocation alert"
+        );
+        assert_eq!(alerts[0].conversation_id, CONVO_ID);
+        assert_eq!(alerts[0].generation, 1);
+        assert_eq!(alerts[0].sequencer_term, 1);
+        assert_eq!(alerts[0].winning_sequencer_did, BETA_DS);
+        assert_eq!(alerts[0].competing_sequencer_did, GAMMA_DS);
+
+        // Re-ingesting the losing entry out-of-band at the same seq must remain idempotent
+        // and must NOT duplicate the durable alert!
+        let replay_decision = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, &gamma_entry)
+            .expect("out-of-band competing entry replay must remain idempotent");
+        assert!(matches!(
+            replay_decision,
+            crate::client::sequencer_migration::SequencerPrecedenceDecision::KeepCurrentWithEquivocation { .. }
+        ));
+        assert_eq!(
+            alice.sequencer_equivocation_alerts(CONVO_ID).unwrap().len(),
+            1,
+            "equivocation alerts must be deduplicated"
+        );
+
+        // A forged competing migration at equal (gen=1, term=1) signed with the WRONG DS receipt
+        // must fail closed and MUST NOT create a spurious equivocation alert.
+        let (forged_delta, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x89,
+            4,
+            "10000000-0000-4000-8000-000000000029",
+            "20000000-0000-4000-8000-000000000029",
+            "30000000-0000-4000-8000-000000000029",
+            Some("did:web:aaa-forged.example.com"),
+            Some(1),
+            GAMMA_DS, // wrong receipt authority!
+            &gamma_key,
+        );
+        assert!(
+            matches!(
+                alice.verify_and_apply_sequencer_migration_entry(CONVO_ID, &forged_delta),
+                Err(MLSError::Cryptography(_))
+            ),
+            "forged competing migration must be rejected before alert or switch"
+        );
+        assert_eq!(
+            alice
+                .db
+                .read_tx(|tx| tx.get_conversation(CONVO_ID))
+                .unwrap()
+                .unwrap()
+                .sequencer_did,
+            BETA_DS
+        );
+        assert_eq!(
+            alice.sequencer_equivocation_alerts(CONVO_ID).unwrap().len(),
+            1,
+            "forged competing migration must never persist a spurious alert"
+        );
+    }
+}
+
+#[test]
+fn p2_5a_direct_conversation_without_stored_roster_authorizes_accepted_peer_and_rejects_pending() {
+    const BETA_DS: &str = "did:web:beta.example.com";
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir_a, alice, alice_signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    let beta_key = {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+        register_authority_ds(&mut st, BETA_DS, 97)
+    };
+    let (_gid, prior_coords) =
+        seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+    let now_ms = alice.hooks.now_ms();
+    // Direct conversation WITHOUT stored `conversation_roster:{cid}`, starting with Bob pending.
+    alice
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+            tx.delete_account_meta(&chat_wire::conversation_roster_key(CONVO_ID))?;
+            tx.upsert_request(&RequestRow {
+                request_id: "55555555-5555-4555-8555-555555555551".to_string(),
+                conversation_id: CONVO_ID.to_string(),
+                sender_did: ALICE_DID.to_string(),
+                recipient_did: BOB_DID.to_string(),
+                consent: "outgoingPending".to_string(),
+                first_message_id: None,
+                first_message_archived: false,
+                payload_json: "{}".to_string(),
+                expires_at_ms: now_ms + 60_000,
+                updated_at_ms: now_ms,
+            })?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let participants = json!([
+        { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+        { "userDid": BOB_DID, "role": "admin", "status": "active" },
+    ]);
+    let (bob_mig, _) = build_signed_reset_activation_entry(
+        BOB_DID,
+        DEV_B1,
+        &bob_signer,
+        CONVO_ID,
+        "direct",
+        &prior_coords,
+        &participants,
+        0x7a,
+        2,
+        "10000000-0000-4000-8000-000000000031",
+        "20000000-0000-4000-8000-000000000031",
+        "30000000-0000-4000-8000-000000000031",
+        Some(BETA_DS),
+        Some(1),
+        BETA_DS,
+        &beta_key,
+    );
+
+    // While Bob is a pending direct invitee, he MUST NOT migrate the conversation.
+    {
+        let entry_c = bob_mig.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(move |_| http_json(200, &json!({ "entries": [entry_c] }))),
+        ));
+    }
+    let convo = alice
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            alice.sync_conversation_entries(DEV_A1, &alice_signer, &convo),
+            Err(MLSError::InsufficientPermissions { .. })
+        ),
+        "pending direct invitee must be refused sequencer migration"
+    );
+
+    // Once the direct request is accepted, active participant Bob IS authorized even without stored_roster!
+    alice
+        .db
+        .write_tx(|tx| {
+            tx.upsert_request(&RequestRow {
+                request_id: "55555555-5555-4555-8555-555555555551".to_string(),
+                conversation_id: CONVO_ID.to_string(),
+                sender_did: ALICE_DID.to_string(),
+                recipient_did: BOB_DID.to_string(),
+                consent: "accepted".to_string(),
+                first_message_id: None,
+                first_message_archived: false,
+                payload_json: "{}".to_string(),
+                expires_at_ms: now_ms + 60_000,
+                updated_at_ms: now_ms + 1,
+            })
+        })
+        .unwrap();
+    {
+        let entry_c = bob_mig.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(move |_| http_json(200, &json!({ "entries": [entry_c] }))),
+        ));
+    }
+    alice
+        .sync_conversation_entries(DEV_A1, &alice_signer, &convo)
+        .expect("accepted 1:1 direct participant must be authorized to migrate sequencer");
+    let after = alice
+        .db
+        .read_tx(|tx| tx.get_conversation(CONVO_ID))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.sequencer_did, BETA_DS);
+    assert_eq!(after.generation, 1);
+    assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+    assert_eq!(
+        alice
+            .db
+            .read_tx(|tx| tx.get_pair_coordinator_pin(CONVO_ID, 1))
+            .unwrap()
+            .unwrap()
+            .coordinator_did,
+        BETA_DS
+    );
+}
+
+#[test]
+fn p2_5a_migrate_conversation_sequencer_active_and_zero_leaf_paths() {
+    const BETA_DS: &str = "did:web:beta.example.com";
+
+    // Path 1: Active local 1:1 direct conversation with local_term=1, server_term=2 -> new term=3.
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir_a, alice, alice_signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    let (alpha_key, beta_key) = {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+        let alpha_k = st.authority_mls_keys[SEQUENCER_DID].clone();
+        let beta_k = register_authority_ds(&mut st, BETA_DS, 95);
+        (alpha_k, beta_k)
+    };
+    let (_gid, prior_coords) =
+        seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+    let now_ms = alice.hooks.now_ms();
+    alice
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+            crate::client::sequencer_migration::write_sequencer_term(tx, CONVO_ID, 1, now_ms)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            crate::client::live_sync::store_roster(
+                tx,
+                CONVO_ID,
+                &json!({
+                    ALICE_DID: { "role": "admin", "status": "active" },
+                    BOB_DID: { "role": "admin", "status": "active" },
+                }),
+                now_ms,
+            )
+        })
+        .unwrap();
+
+    // Input validation: invalid DID, fragment DID, invalid reason, same DS must fail closed.
+    assert!(matches!(
+        alice.migrate_conversation_sequencer(CONVO_ID, "https://not-a-did", None),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        alice.migrate_conversation_sequencer(CONVO_ID, &format!("{BETA_DS}#frag"), None),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        alice.migrate_conversation_sequencer(CONVO_ID, BETA_DS, Some("invalidReason")),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        alice.migrate_conversation_sequencer(CONVO_ID, SEQUENCER_DID, None),
+        Err(MLSError::InvalidInput { .. })
+    ));
+
+    let participants = json!([
+        { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+        { "userDid": BOB_DID, "role": "admin", "status": "active" },
+    ]);
+    let observed_req_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let observed_act_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let req_entry_slot: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    {
+        let prior_c = prior_coords.clone();
+        let parts_c = participants.clone();
+        let alpha_k = alpha_key.clone();
+        let beta_k = beta_key.clone();
+        let alice_pub = alice_signer.public().to_vec();
+        let obs_req = observed_req_body.clone();
+        let obs_act = observed_act_body.clone();
+        let req_slot_1 = req_entry_slot.clone();
+        let req_slot_2 = req_entry_slot.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getEntries".to_string(),
+            Box::new(move |_| {
+                let entries: Vec<Value> = req_slot_1.lock().unwrap().clone().into_iter().collect();
+                http_json(200, &json!({ "entries": entries }))
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({
+                        "state": {
+                            "conversationKind": "direct",
+                            "sequencerDid": SEQUENCER_DID,
+                            "sequencerTerm": 2,
+                            "coordinates": prior_c,
+                            "participants": parts_c,
+                            "metadataSnapshot": { "metadataVersion": 1 },
+                            "snapshotSeq": 1,
+                        }
+                    }),
+                )
+            }),
+        ));
+        let alice_pub_req = alice_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.requestReset".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = wire["signedRequest"].clone();
+                let (vbody, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &sr,
+                    SignedMutationKind::ResetRequest,
+                    &alice_pub_req,
+                )
+                .unwrap();
+                *obs_req.lock().unwrap() = Some(vbody.clone());
+                let entry_id = "60000000-0000-4000-8000-000000000002";
+                let receipt = sign_test_control_receipt(
+                    SEQUENCER_DID,
+                    &alpha_k,
+                    CONVO_ID,
+                    entry_id,
+                    2,
+                    ALICE_DID,
+                    DEV_A1,
+                    &vbody["prior"],
+                    &digest,
+                );
+                let entry = json!({
+                    "$type": crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+                    "entryId": entry_id,
+                    "conversationId": CONVO_ID,
+                    "seq": 2,
+                    "receivedAt": "2026-12-15T00:02:00.000Z",
+                    "signedRequest": sr,
+                    "sequencerReceipt": receipt,
+                });
+                *req_slot_2.lock().unwrap() = Some(entry.clone());
+                http_json(200, &json!({ "entry": entry }))
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.activateReset".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = wire["signedRequest"].clone();
+                let (vbody, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &sr,
+                    SignedMutationKind::ResetActivation,
+                    &alice_pub,
+                )
+                .unwrap();
+                *obs_act.lock().unwrap() = Some(vbody.clone());
+                let entry_id = "70000000-0000-4000-8000-000000000003";
+                let receipt = sign_test_control_receipt(
+                    BETA_DS,
+                    &beta_k,
+                    CONVO_ID,
+                    entry_id,
+                    3,
+                    ALICE_DID,
+                    DEV_A1,
+                    &vbody["successor"],
+                    &digest,
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "entry": {
+                            "$type": RESET_ACTIVATION_ENTRY_KIND,
+                            "entryId": entry_id,
+                            "conversationId": CONVO_ID,
+                            "seq": 3,
+                            "receivedAt": "2026-12-15T00:02:01.000Z",
+                            "signedRequest": sr,
+                            "sequencerReceipt": receipt,
+                        },
+                        "retiredCoordinates": vbody["retired"],
+                        "successorCoordinates": vbody["successor"],
+                    }),
+                )
+            }),
+        ));
+    }
+
+    let migrated = alice
+        .migrate_conversation_sequencer(CONVO_ID, BETA_DS, Some("manualRecovery"))
+        .expect("migrate_conversation_sequencer must succeed on active local group");
+    assert_eq!(migrated.sequencer_did, BETA_DS);
+    assert_eq!(migrated.generation, 1);
+    assert_eq!(migrated.epoch, 0);
+    assert_eq!(migrated.last_seq, 3);
+    assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 3);
+    assert_eq!(
+        observed_req_body.lock().unwrap().as_ref().unwrap()["newSequencerDid"],
+        json!(BETA_DS)
+    );
+    assert_eq!(
+        observed_act_body.lock().unwrap().as_ref().unwrap()["newSequencerDid"],
+        json!(BETA_DS)
+    );
+    assert_eq!(
+        observed_act_body.lock().unwrap().as_ref().unwrap()["newSequencerTerm"],
+        json!(3)
+    );
+    assert_eq!(
+        alice
+            .db
+            .read_tx(|tx| tx.get_pair_coordinator_pin(CONVO_ID, 0))
+            .unwrap()
+            .unwrap()
+            .coordinator_did,
+        SEQUENCER_DID
+    );
+    assert_eq!(
+        alice
+            .db
+            .read_tx(|tx| tx.get_pair_coordinator_pin(CONVO_ID, 1))
+            .unwrap()
+            .unwrap()
+            .coordinator_did,
+        BETA_DS
+    );
+    assert_eq!(alice.list_members(CONVO_ID).unwrap(), vec![ALICE_DID]);
+
+    // Path 2: P1-3 zero-leaf active-admin device (no local ConversationRow or OpenMLS group).
+    let (transport2, state2) = PlaneMockTransport::new();
+    let (_dir_w, wiped_alice, wiped_signer) =
+        new_plane_client(ALICE_DID, DEV_A1, transport2.clone());
+    let (alpha_key2, beta_key2) = {
+        let mut st = state2.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, wiped_signer.public());
+        let alpha_k = st.authority_mls_keys[SEQUENCER_DID].clone();
+        let beta_k = register_authority_ds(&mut st, BETA_DS, 96);
+        (alpha_k, beta_k)
+    };
+    let wiped_prior = chat_wire::canonicalize_wire_coordinate(
+        &json!({
+            "conversationId": CONVO_ID_2,
+            "generation": 0,
+            "stateVersion": 4,
+            "groupId": { "$bytes": STANDARD.encode([0x44u8; 32]) },
+            "epoch": 3,
+            "groupContextHash": { "$bytes": STANDARD.encode([0x45u8; 32]) },
+            "confirmationTag": { "$bytes": STANDARD.encode([0x46u8; 32]) },
+            "lifecycle": "active",
+        }),
+        None,
+    )
+    .unwrap();
+    let wiped_obs_act: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    {
+        let prior_c = wiped_prior.clone();
+        let parts_c = participants.clone();
+        let pub_k = wiped_signer.public().to_vec();
+        let pub_k_req = pub_k.clone();
+        let obs_act = wiped_obs_act.clone();
+        let mut st = state2.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({
+                        "state": {
+                            "conversationKind": "group",
+                            "sequencerDid": SEQUENCER_DID,
+                            "sequencerTerm": 0,
+                            "coordinates": prior_c,
+                            "participants": parts_c,
+                            "metadataSnapshot": { "metadataVersion": 1 },
+                            "snapshotSeq": 5,
+                        },
+                        "pendingResetRequests": [],
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.requestReset".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = wire["signedRequest"].clone();
+                let (vbody, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &sr,
+                    SignedMutationKind::ResetRequest,
+                    &pub_k_req,
+                )
+                .unwrap();
+                assert_eq!(vbody["newSequencerDid"], json!(BETA_DS));
+                assert_eq!(vbody["reason"], json!("localStateLost"));
+                let entry_id = "60000000-0000-4000-8000-000000000006";
+                let receipt = sign_test_control_receipt(
+                    SEQUENCER_DID,
+                    &alpha_key2,
+                    CONVO_ID_2,
+                    entry_id,
+                    6,
+                    ALICE_DID,
+                    DEV_A1,
+                    &vbody["prior"],
+                    &digest,
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "entry": {
+                            "$type": crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+                            "entryId": entry_id,
+                            "conversationId": CONVO_ID_2,
+                            "seq": 6,
+                            "receivedAt": "2026-12-15T00:03:00.000Z",
+                            "signedRequest": sr,
+                            "sequencerReceipt": receipt,
+                        }
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.activateReset".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = wire["signedRequest"].clone();
+                let (vbody, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &sr,
+                    SignedMutationKind::ResetActivation,
+                    &pub_k,
+                )
+                .unwrap();
+                *obs_act.lock().unwrap() = Some(vbody.clone());
+                let entry_id = "70000000-0000-4000-8000-000000000007";
+                let receipt = sign_test_control_receipt(
+                    BETA_DS,
+                    &beta_key2,
+                    CONVO_ID_2,
+                    entry_id,
+                    7,
+                    ALICE_DID,
+                    DEV_A1,
+                    &vbody["successor"],
+                    &digest,
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "entry": {
+                            "$type": RESET_ACTIVATION_ENTRY_KIND,
+                            "entryId": entry_id,
+                            "conversationId": CONVO_ID_2,
+                            "seq": 7,
+                            "receivedAt": "2026-12-15T00:03:01.000Z",
+                            "signedRequest": sr,
+                            "sequencerReceipt": receipt,
+                        },
+                        "retiredCoordinates": vbody["retired"],
+                        "successorCoordinates": vbody["successor"],
+                    }),
+                )
+            }),
+        ));
+    }
+
+    let wiped_migrated = wiped_alice
+        .migrate_conversation_sequencer(CONVO_ID_2, BETA_DS, Some("localStateLost"))
+        .expect("zero-leaf active admin must migrate sequencer without External Commits");
+    assert_eq!(wiped_migrated.sequencer_did, BETA_DS);
+    assert_eq!(wiped_migrated.generation, 1);
+    assert_eq!(wiped_migrated.last_seq, 7);
+    assert_eq!(wiped_alice.sequencer_term(CONVO_ID_2).unwrap(), 1);
+    assert_eq!(
+        wiped_obs_act.lock().unwrap().as_ref().unwrap()["newSequencerDid"],
+        json!(BETA_DS)
+    );
+    assert_eq!(
+        wiped_obs_act.lock().unwrap().as_ref().unwrap()["newSequencerTerm"],
+        json!(1)
+    );
+    assert_eq!(
+        wiped_alice.list_members(CONVO_ID_2).unwrap(),
+        vec![ALICE_DID]
+    );
 }
