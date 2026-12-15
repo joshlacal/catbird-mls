@@ -72,6 +72,16 @@ macro_rules! impl_zeroizing_uniffi_record {
             $(($field:ident : $fty:ty, $fdoc:expr)),* $(,)?
         ]
     ) => {
+        // SAFETY:
+        // Implements `uniffi::FfiConverter` for a local record struct `$ty` that cannot use
+        // `#[derive(uniffi::Record)]` due to `ZeroizeOnDrop`:
+        // - `ffi_converter_rust_buffer_lift_and_lower!` delegates raw `RustBuffer` allocation and
+        //   ownership transfer to UniFFI's own buffer machinery for `crate::UniFfiTag`.
+        // - `write` lowers each field sequentially in the exact order declared in `$const_ident`,
+        //   and `try_read` lifts each field in that identical order using each field type's
+        //   trusted `Lift`/`Lower` implementation.
+        // - `TYPE_ID_META` encodes `TYPE_RECORD` for `"catbird_mls"` + `stringify!($ty)`, matching
+        //   the exported `RECORD` metadata symbol `$static_ident`.
         #[automatically_derived]
         unsafe impl<UT> ::uniffi::FfiConverter<UT> for $ty {
             ::uniffi::ffi_converter_rust_buffer_lift_and_lower!(crate::UniFfiTag);
@@ -111,6 +121,9 @@ macro_rules! impl_zeroizing_uniffi_record {
                 )*
                 .concat_long_str($doc);
 
+        // SAFETY: Each `$static_ident` is prefixed with `UNIFFI_META_CATBIRD_MLS_RECORD_` and the
+        // unique crate-local type name, matching UniFFI's symbol-discovery convention without
+        // colliding with any other C or Rust symbol in the final linked artifact.
         #[no_mangle]
         #[doc(hidden)]
         pub static $static_ident: [u8; $const_ident.size] = $const_ident.into_array();

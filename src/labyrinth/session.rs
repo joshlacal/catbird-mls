@@ -598,10 +598,48 @@ impl KeyPublisher for OrderedTwoPhaseKeyPublisher {
         &self,
         record: &labyrinth::records::MailboxKeysRecord,
     ) -> labyrinth::Result<()> {
-        self.ds.publish(record).await?;
+        self.publish_with_promotion_sig(record, None).await
+    }
+
+    async fn publish_with_promotion_sig(
+        &self,
+        record: &labyrinth::records::MailboxKeysRecord,
+        promotion_sig: Option<&[u8; 64]>,
+    ) -> labyrinth::Result<()> {
+        self.ds
+            .publish_with_promotion_sig(record, promotion_sig)
+            .await?;
         if let Some(ref pds) = self.pds {
             pds.publish(record).await?;
         }
+        Ok(())
+    }
+
+    async fn retract(&self) -> labyrinth::Result<()> {
+        match &self.pds {
+            Some(pds) => pds.retract().await,
+            None => self.ds.retract().await,
+        }
+    }
+}
+
+/// Companion publisher attached to `SpaceMailboxStore` inside [`SessionDeps::backends`].
+/// Epoch head publication runs through [`OrderedTwoPhaseKeyPublisher`] in `Backends::publishers`
+/// so `Labyrinth::publish_keys` supplies `promotionSig` and enforces DS-before-PDS ordering on
+/// both genesis and chained rotations, while `SpaceMailboxStore::purge` still retracts public
+/// keys cleanly through `retract`.
+struct RetractOnlyMailboxKeyPublisher {
+    ds: DsDirectoryStore,
+    pds: Option<MailboxSpaceKeyPublisher>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl KeyPublisher for RetractOnlyMailboxKeyPublisher {
+    async fn publish(
+        &self,
+        _record: &labyrinth::records::MailboxKeysRecord,
+    ) -> labyrinth::Result<()> {
         Ok(())
     }
 
@@ -623,7 +661,7 @@ impl labyrinth::client::Clock for TransportClock {
 
 impl SessionDeps {
     fn recovery_shares(&self) -> RecoveryShares {
-        RecoveryShares::reader(Box::new(GatewayRecoveryShareStore::new(
+        RecoveryShares::read_write(Box::new(GatewayRecoveryShareStore::new(
             self.did.clone(),
             self.transport.clone(),
             self.placements.clone(),
@@ -705,6 +743,22 @@ impl SessionDeps {
         .map_err(map_error)
     }
 
+    /// List verified passkey virtual-device bundles filtered by WebAuthn `rpId` (`U3`).
+    pub async fn list_passkey_bundles_for_rp_id(
+        &self,
+        rp_id: &str,
+    ) -> Result<Vec<labyrinth::client::PasskeyBundleInfo>> {
+        let bundles = self
+            .space_store()
+            .ok_or_else(space_unreachable)?
+            .list_virtual_devices()
+            .await
+            .map_err(map_error)?;
+        Ok(labyrinth::client::list_passkey_bundles_for_rp_id(
+            &self.did, &bundles, rp_id,
+        ))
+    }
+
     pub(crate) fn ds_directory(&self) -> DsDirectoryStore {
         DsDirectoryStore::new(self.transport.clone(), self.sequencer_receipt_key.clone())
             .with_placements(self.did.clone(), self.placements.clone())
@@ -717,6 +771,23 @@ impl SessionDeps {
             .as_ref()
             .map(|pds| MailboxSpaceKeyPublisher(PdsPublisher::new(pds.clone(), &self.did)));
         let publisher: Box<dyn KeyPublisher> = Box::new(OrderedTwoPhaseKeyPublisher {
+            ds: self.ds_directory(),
+            pds,
+        });
+        let transport = self.transport.clone();
+        Some(
+            SpaceMailboxStore::for_owner(&self.did, space, publisher)
+                .with_clock(Arc::new(move || transport.now_ms())),
+        )
+    }
+
+    fn space_store_retract_only(&self) -> Option<SpaceMailboxStore> {
+        let space = self.space.as_ref()?.clone();
+        let pds = self
+            .pds
+            .as_ref()
+            .map(|pds| MailboxSpaceKeyPublisher(PdsPublisher::new(pds.clone(), &self.did)));
+        let publisher: Box<dyn KeyPublisher> = Box::new(RetractOnlyMailboxKeyPublisher {
             ds: self.ds_directory(),
             pds,
         });
@@ -748,11 +819,20 @@ impl SessionDeps {
 
     fn backends(&self, _placement: Placement) -> Result<Backends> {
         let space_rpc = self.space.clone().ok_or_else(space_unreachable)?;
-        let space_mb = self.space_store().ok_or_else(space_unreachable)?;
+        let space_mb = self
+            .space_store_retract_only()
+            .ok_or_else(space_unreachable)?;
         let ds_arc = Arc::new(self.ds_directory());
 
         let directory = self.directory();
-        let publishers: Vec<Box<dyn KeyPublisher>> = Vec::new();
+        let pds_pub = self
+            .pds
+            .as_ref()
+            .map(|pds| MailboxSpaceKeyPublisher(PdsPublisher::new(pds.clone(), &self.did)));
+        let publishers: Vec<Box<dyn KeyPublisher>> = vec![Box::new(OrderedTwoPhaseKeyPublisher {
+            ds: self.ds_directory(),
+            pds: pds_pub,
+        })];
 
         let persisted_floors = Self::load_writer_rev_floors(&*self.placements, &self.did);
         let mailbox: Box<dyn MailboxStore> = Box::new(SpaceMailbox::new(space_mb, Some(ds_arc)));
@@ -1087,7 +1167,7 @@ impl SessionDeps {
                 u == expected_mailbox
                     || atproto_spaces::SpaceUri::parse_hedged(u).is_ok_and(|parsed| {
                         parsed.authority == self.did
-                            && parsed.space_type == "blue.catbird.labyrinth.mailbox"
+                            && parsed.space_type == "blue.catbird.partridge.mailbox"
                             && parsed.rkey == "self"
                     })
             })
@@ -1141,10 +1221,10 @@ impl SessionDeps {
     }
 
     fn transport_signer(&self, fault: &SignerFault) -> Box<LatchedTransportSigner> {
-        Box::new(LatchedTransportSigner::new(
-            self.signer.clone(),
-            fault.clone(),
-        ))
+        Box::new(
+            LatchedTransportSigner::new(self.signer.clone(), fault.clone())
+                .with_device_id(self.transport.device_id().to_owned()),
+        )
     }
 
     fn session(
@@ -1384,7 +1464,7 @@ impl SessionDeps {
     ///    pending-device hold, one hour unless the operator extends it, with no awake active
     ///    sibling) and returns the monotonic `restartEpochNumber`.
     ///    If `mls-ds` refuses, neither the PDS Space nor local state is modified.
-    /// 2. Every public `blue.catbird.labyrinth.mailboxKeys` record in the account's PDS repo
+    /// 2. Every public `blue.catbird.partridge.mailboxKeys` record in the account's PDS repo
     ///    (`self` and each epoch snapshot) is deleted. The new chain restarts at an epoch number
     ///    the old chain may already have used, and a snapshot left there would refuse the new
     ///    one (`store conflict: record already exists`). If the PDS refuses or fails, Start fresh
@@ -2374,6 +2454,11 @@ impl LabyrinthSession {
         self.finish(out)
     }
 
+    /// Return `(seq, head)` of the currently pinned Partridge epoch for `did`, if any (`[CB-29]`).
+    pub fn peer_pin_anchor(&self, did: &str) -> Option<(u64, [u8; 32])> {
+        self.lab.peer_pin(did).map(|p| (p.seq, p.head))
+    }
+
     pub async fn list_threads(&mut self) -> Result<ThreadList> {
         let out = self.lab.list_threads_report().await;
         self.finish(out)
@@ -2506,11 +2591,21 @@ impl LabyrinthSession {
         prf_output: &[u8],
         credential_id: &[u8],
     ) -> Result<()> {
+        self.create_passkey_recovery_with_rp_id(prf_output, credential_id, None)
+            .await
+    }
+
+    pub async fn create_passkey_recovery_with_rp_id(
+        &mut self,
+        prf_output: &[u8],
+        credential_id: &[u8],
+        rp_id: Option<&str>,
+    ) -> Result<()> {
         let out = async {
             self.sync_epochs_healing_squats().await?;
             match self
                 .lab
-                .create_passkey_recovery(prf_output, credential_id)
+                .create_passkey_recovery_with_rp_id(prf_output, credential_id, rp_id)
                 .await
             {
                 Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2525,6 +2620,19 @@ impl LabyrinthSession {
         }
         .await;
         self.finish(out)
+    }
+
+    /// Sign a canonical `PARTRIDGE-PROMOTE-V1:` `promotionSig` for the latest
+    /// Partridge epoch, returning `(epoch_number, epoch_head, promotion_sig)`
+    /// suitable for embedding in `blue.catbird.chat.defs#recoveryChainProof`.
+    pub async fn sign_latest_recovery_chain_proof(&self) -> Result<(u64, [u8; 32], [u8; 64])> {
+        let epoch_number = self.lab.latest_epoch();
+        let (head, sig) = self
+            .lab
+            .sign_promotion_sig(self.transport.device_id())
+            .await
+            .map_err(map_error)?;
+        Ok((epoch_number, head, sig))
     }
 
     pub async fn archive_sent(
@@ -3176,7 +3284,7 @@ impl LabyrinthSession {
 
     // -----------------------------------------------------------------------
     // Admin invite-link secret storage in personal OwnerMailbox (`Spec §5.3`)
-    // Collection: `blue.catbird.labyrinth.inviteLinkSecret`, `rkey = inviteLinkId`
+    // Collection: `blue.catbird.partridge.inviteLinkSecret`, `rkey = inviteLinkId`
     // -----------------------------------------------------------------------
 
     fn invite_link_secret_key(
@@ -3198,7 +3306,7 @@ impl LabyrinthSession {
 
     fn invite_link_secret_aad(did: &str, rkey: &str, epoch_seq: u64) -> Vec<u8> {
         const PREFIX: &[u8] = b"catbird.labyrinth.invite_link_secret_aad.v1\0";
-        const COLLECTION: &str = "blue.catbird.labyrinth.inviteLinkSecret";
+        const COLLECTION: &str = "blue.catbird.partridge.inviteLinkSecret";
         let mut aad =
             Vec::with_capacity(PREFIX.len() + 12 + did.len() + COLLECTION.len() + rkey.len() + 8);
         aad.extend_from_slice(PREFIX);
@@ -3239,7 +3347,7 @@ impl LabyrinthSession {
         }
         use base64::Engine as _;
         Ok(serde_json::json!({
-            "$type": "blue.catbird.labyrinth.inviteLinkSecret",
+            "$type": "blue.catbird.partridge.inviteLinkSecret",
             "ciphertext": { "$bytes": base64::engine::general_purpose::STANDARD.encode(&ciphertext) },
             "epoch": epoch_seq,
             "updatedAt": updated_at,
@@ -3292,7 +3400,7 @@ impl LabyrinthSession {
         Ok(parsed)
     }
 
-    /// Persist an encrypted `blue.catbird.labyrinth.inviteLinkSecret` record into the admin's
+    /// Persist an encrypted `blue.catbird.partridge.inviteLinkSecret` record into the admin's
     /// personal `OwnerMailbox` Space (`Spec §5.3`).
     pub async fn put_invite_link_secret(
         &mut self,
@@ -3309,7 +3417,7 @@ impl LabyrinthSession {
                 "validate": false,
                 "writes": [{
                     "$type": write_type,
-                    "collection": "blue.catbird.labyrinth.inviteLinkSecret",
+                    "collection": "blue.catbird.partridge.inviteLinkSecret",
                     "rkey": record.invite_link_id,
                     "value": envelope,
                 }],
@@ -3345,7 +3453,7 @@ impl LabyrinthSession {
         }
     }
 
-    /// Fetch and decrypt one `blue.catbird.labyrinth.inviteLinkSecret` record by `inviteLinkId`.
+    /// Fetch and decrypt one `blue.catbird.partridge.inviteLinkSecret` record by `inviteLinkId`.
     pub async fn get_invite_link_secret(
         &mut self,
         invite_link_id: &str,
@@ -3360,7 +3468,7 @@ impl LabyrinthSession {
                     ("repo", self.did.clone()),
                     (
                         "collection",
-                        "blue.catbird.labyrinth.inviteLinkSecret".to_owned(),
+                        "blue.catbird.partridge.inviteLinkSecret".to_owned(),
                     ),
                     ("rkey", invite_link_id.to_owned()),
                 ],
@@ -3391,7 +3499,7 @@ impl LabyrinthSession {
             .map(Some)
     }
 
-    /// List and decrypt all `blue.catbird.labyrinth.inviteLinkSecret` records in `OwnerMailbox`.
+    /// List and decrypt all `blue.catbird.partridge.inviteLinkSecret` records in `OwnerMailbox`.
     pub async fn list_invite_link_secrets(
         &mut self,
     ) -> Result<Vec<crate::client::invite_link::AdminInviteLinkSecretRecord>> {
@@ -3405,7 +3513,7 @@ impl LabyrinthSession {
                 ("repo", self.did.clone()),
                 (
                     "collection",
-                    "blue.catbird.labyrinth.inviteLinkSecret".to_owned(),
+                    "blue.catbird.partridge.inviteLinkSecret".to_owned(),
                 ),
                 ("limit", "100".to_owned()),
             ];
@@ -3456,14 +3564,14 @@ impl LabyrinthSession {
         Ok(out)
     }
 
-    /// Delete one `blue.catbird.labyrinth.inviteLinkSecret` record from `OwnerMailbox` (idempotent).
+    /// Delete one `blue.catbird.partridge.inviteLinkSecret` record from `OwnerMailbox` (idempotent).
     pub async fn delete_invite_link_secret(&mut self, invite_link_id: &str) -> Result<()> {
         let space_rpc = self.space.clone().ok_or_else(space_unreachable)?;
         let space_uri = SpaceRef::mailbox(&self.did).to_string();
         let payload = serde_json::to_vec(&serde_json::json!({
             "space": space_uri,
             "repo": self.did,
-            "collection": "blue.catbird.labyrinth.inviteLinkSecret",
+            "collection": "blue.catbird.partridge.inviteLinkSecret",
             "rkey": invite_link_id,
         }))
         .map_err(|e| OrchestratorError::Storage(format!("encode deleteRecord: {e}")))?;
@@ -3714,6 +3822,8 @@ mod history_error_tests {
             last_used_at_ms: None,
             stale_at_ms: Some(2),
             revoked: false,
+            passkey_credential_id: None,
+            rp_id: None,
         }];
 
         let mapped = super::rotation_report(report, &methods);

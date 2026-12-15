@@ -51,6 +51,35 @@ use super::{
 
 pub(crate) const NATIVE_ARCHIVE_RECEIPT_OP: &str = "native_archive_receipt";
 
+/// Normalized classification of a [`PushWakePayload::kind`] value (`P0 S4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum PushWakeKind {
+    Application,
+    Commit,
+    Welcome,
+    Request,
+    DeviceAdded,
+    Other { raw: String },
+}
+
+impl PushWakeKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "deviceAdded" | "device_added" | "device-added" | "mls_device_added" => {
+                Self::DeviceAdded
+            }
+            "application" | "message" | "mls_message" => Self::Application,
+            "commit" => Self::Commit,
+            "welcome" => Self::Welcome,
+            "request" | "directRequest" | "mls_message_request" => Self::Request,
+            other => Self::Other {
+                raw: other.to_owned(),
+            },
+        }
+    }
+}
+
 /// Structured metadata-only push wake delivered via `nest` (`Spec §6.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
@@ -1018,6 +1047,31 @@ fn cached_push_preview(
     }))
 }
 
+fn build_device_added_preview(wake: &PushWakePayload) -> NotificationPreview {
+    let device_id = wake.conversation_id.trim();
+    let message_id = if wake.message_id.trim().is_empty() {
+        format!("device-added-{device_id}")
+    } else {
+        wake.message_id.clone()
+    };
+    NotificationPreview {
+        message_id,
+        conversation_id: wake.conversation_id.clone(),
+        sender_did: wake.sender_did.clone().unwrap_or_default(),
+        sender_display_name: None,
+        group_title: Some("New device on your account".to_string()),
+        body: "A device just signed in to your encrypted chats. If it isn't yours, open Catbird to remove it."
+            .to_string(),
+        epoch: 0,
+        seq: wake.entry_seq,
+        from_cache: false,
+        fallback_generic: false,
+        receipt_verified: false,
+        darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
+        is_own_sibling_sender: false,
+    }
+}
+
 fn build_generic_fallback_preview(
     wake: &PushWakePayload,
     group_title: Option<String>,
@@ -1077,6 +1131,12 @@ pub fn process_push_notification_with_hooks(
         return Err(MLSError::invalid_input(
             "wake.recipient_account_hash does not match target account_did_hash",
         ));
+    }
+
+    // P0 S4: handle `DeviceAdded` security wakes authoritatively across iOS NSE and Android FCM
+    // before touching any conversation lookup (`wake.conversation_id` carries the new `device_id`).
+    if matches!(PushWakeKind::parse(&wake.kind), PushWakeKind::DeviceAdded) {
+        return Ok(build_device_added_preview(wake));
     }
 
     // I12: enforce 2,200-byte inline push ciphertext cap strictly before touching crypto.
@@ -1551,10 +1611,10 @@ pub fn process_push_notification_with_hooks(
                             "push wake messageId differs from authenticated MLS AAD".into(),
                         ));
                     }
-                    let inner: crate::messaging::receive::PrivateMessagePlaintextEnvelope =
-                        serde_json::from_slice(&decrypted_bytes).map_err(|e| {
-                            MLSError::Cryptography(format!("missing authenticated push archive frame: {e}"))
-                        })?;
+                    let inner =
+                        crate::messaging::receive::PrivateMessagePlaintextEnvelope::from_padded_bytes(
+                            &decrypted_bytes,
+                        )?;
                     let frame = std::str::from_utf8(&inner.canonical_payload_bytes)
                         .map_err(|e| MLSError::Cryptography(format!("push archive frame UTF-8: {e}")))?;
                     serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(frame)

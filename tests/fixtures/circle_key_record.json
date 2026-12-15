@@ -3,7 +3,7 @@
   "circleId": "3kcircleid22a",
   "keyVersion": 2,
   "sender": {
-    "$type": "blue.catbird.labyrinth.mek#labyrinthSender",
+    "$type": "blue.catbird.partridge.mek#partridgeSender",
     "did": "did:plc:owner0000000000000000",
     "senderEpochHead": {
       "$bytes": "MXMMNgu4cKYbfZuVDp9+3xrocvvjUDUtGPp3Ru6yTTA"

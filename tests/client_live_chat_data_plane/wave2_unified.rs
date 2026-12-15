@@ -87,7 +87,7 @@ fn carv1_repo_proof_blocks_tampered_peer_keys_with_zero_mek_wraps_and_leaf_attes
     );
     ds.archive_auth.set_repo_proof_fault(None);
 
-    // 3. Tampered CARv1 repo proof on peer `blue.catbird.labyrinth.mailboxKeys` wraps zero MEKs to Carol.
+    // 3. Tampered CARv1 repo proof on peer `blue.catbird.partridge.mailboxKeys` wraps zero MEKs to Carol.
     let grp_cid = new_id();
     alice
         .create_group(
@@ -111,7 +111,7 @@ fn carv1_repo_proof_blocks_tampered_peer_keys_with_zero_mek_wraps_and_leaf_attes
     carol.sync().expect("carol syncs live MLS message");
     ds.archive_auth.set_repo_proof_fault(Some((
         CAROL_DID,
-        "blue.catbird.labyrinth.mailboxKeys",
+        "blue.catbird.partridge.mailboxKeys",
         "tampered_value",
     )));
     assert_eq!(
@@ -927,7 +927,7 @@ fn unified_revoke_device_retire_current_device_and_fail_closed_delete_account_da
         "carol published her mailbox keys before deleting: {carol_public_keys:?}"
     );
     ds.inner.lock().unwrap().xrpc_failures.push((
-        "/blue.catbird.labyrinth.deleteAccountData",
+        "/blue.catbird.partridge.deleteAccountData",
         500,
         "InternalServerError",
         None,
@@ -1337,7 +1337,7 @@ fn pds_revocation_proof_blocks_sibling_revoked_quarantines_unproven_and_hides_on
         .unwrap()
         .http_log
         .iter()
-        .filter(|(_, url, _)| url.contains("/xrpc/blue.catbird.labyrinth.deleteAccountData"))
+        .filter(|(_, url, _)| url.contains("/xrpc/blue.catbird.partridge.deleteAccountData"))
         .count();
     assert!(
         carol_d2.delete_account_data().is_err(),
@@ -1353,7 +1353,7 @@ fn pds_revocation_proof_blocks_sibling_revoked_quarantines_unproven_and_hides_on
         .unwrap()
         .http_log
         .iter()
-        .filter(|(_, url, _)| url.contains("/xrpc/blue.catbird.labyrinth.deleteAccountData"))
+        .filter(|(_, url, _)| url.contains("/xrpc/blue.catbird.partridge.deleteAccountData"))
         .count();
     assert_eq!(
         pre_ds_call_count, post_ds_call_count,
@@ -1585,7 +1585,7 @@ fn pds_revocation_proof_delete_retry_past_300s_refreshes_signed_at_and_keeps_pds
 
     // First delete_account_data attempt fails at DS with 500 after persisting PDS deviceRevocation.
     ds.inner.lock().unwrap().xrpc_failures.push((
-        "/blue.catbird.labyrinth.deleteAccountData",
+        "/blue.catbird.partridge.deleteAccountData",
         500,
         "InternalServerError",
         None,

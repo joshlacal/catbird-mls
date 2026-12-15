@@ -1,11 +1,11 @@
-//! Clean-slate Labyrinth XRPC transport and verifying `mls-ds` directory client.
+//! Clean-slate Partridge XRPC transport and verifying `mls-ds` directory client.
 //!
 //! `mls-ds` stores zero mailboxes, sender batches, MEKs, attachment references,
 //! or ORF state (`G6`, `I14`, `2A`). This module drives the 6 zero-content
-//! `blue.catbird.labyrinth.*` endpoints (`publishEpochHead`, `purgeMailbox`,
+//! `blue.catbird.partridge.*` endpoints (`publishEpochHead`, `purgeMailbox`,
 //! `deleteAccountData`, `getEpochHead`, `getChatDeviceKeys`, `getMemberDevices`)
 //! plus `blue.catbird.chat.getConversationState`, with device-signed write and
-//! read headers (`catbird-labyrinth-write*`, `catbird-labyrinth-read*`).
+//! read headers (`catbird-partridge-write*`, `catbird-partridge-read*`).
 
 use std::sync::Arc;
 
@@ -15,8 +15,8 @@ use labyrinth::mailbox::EpochPublic;
 use labyrinth::records::{ms_from_datetime, EpochPublicDef, MailboxKeysRecord};
 use labyrinth::store::pds::PublicRepoBackend;
 use labyrinth::store::{
-    ChatDeviceKey, KeyPublisher, MailboxDirectory, MaybeSend, MaybeSync, MemberDeviceKey,
-    SequencerReceiptKey,
+    ChatDeviceKey, ChatDeviceStatus, KeyPublisher, MailboxDirectory, MaybeSend, MaybeSync,
+    MemberDeviceKey, SequencerReceiptKey,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,9 +31,9 @@ use crate::orchestrator::canonical_transport::{
     encode_query, CanonicalOperation, GatewayResponse, PreparedRequest,
 };
 
-/// NSID prefix of every `mls-ds` Labyrinth endpoint.
-pub const NSID_PREFIX: &str = "blue.catbird.labyrinth.";
-const RECOVERY_SHARE_CAPABILITY_NSID: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
+/// NSID prefix of every `mls-ds` Partridge endpoint.
+pub const NSID_PREFIX: &str = "blue.catbird.partridge.";
+const RECOVERY_SHARE_CAPABILITY_NSID: &str = "blue.catbird.partridge.getRecoveryShareCapabilities";
 
 /// Transport-level error from a Labyrinth XRPC call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub fn map_xrpc_error(e: XrpcTransportError) -> labyrinth::Error {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait LabyrinthGateway: MaybeSend + MaybeSync {
-    /// A `blue.catbird.labyrinth.*` request.
+    /// A `blue.catbird.partridge.*` request.
     async fn submit_labyrinth(&self, request: LabyrinthRequest) -> Result<GatewayResponse, String>;
     /// A clean-chat query through the canonical route, carrying the signed
     /// Labyrinth read headers unchanged.
@@ -311,6 +311,10 @@ impl GatewayXrpcTransport {
         self.home_ds_did.as_deref()
     }
 
+    pub(crate) fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_ms()
     }
@@ -456,7 +460,7 @@ impl GatewayXrpcTransport {
             .await;
         let status = response.as_ref().ok().map(|r| r.status);
         let data = decode_response(response)?;
-        if nsid == "blue.catbird.labyrinth.deleteAccountData"
+        if nsid == "blue.catbird.partridge.deleteAccountData"
             && extra_headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("Catbird-Require-Erasure-Completion") && value == "1"
             })
@@ -579,6 +583,10 @@ struct ChatDeviceKeyItem {
     signing_public_key: WireBytesField,
     #[serde(default)]
     revoked_at: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    verification_tier: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -602,8 +610,17 @@ struct PageOut<T> {
 }
 
 #[derive(Serialize)]
+struct WireBytesOut {
+    #[serde(rename = "$bytes")]
+    bytes: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PublishEpochHeadIn<'a> {
     epoch: &'a EpochPublicDef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    promotion_sig: Option<WireBytesOut>,
 }
 
 pub(crate) fn deterministic_op_id(tag: &str, payload: &[u8]) -> [u8; 16] {
@@ -721,7 +738,7 @@ pub fn did_document_url(did: &str) -> Result<String, String> {
     crate::client::did_url::did_document_url(did)
 }
 
-/// Pre-built PDS evidence attached to `blue.catbird.labyrinth.deleteAccountData`
+/// Pre-built PDS evidence attached to `blue.catbird.partridge.deleteAccountData`
 /// so peers can verify self-deletion after the deleted account's PDS is gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedAccountDeletion {
@@ -951,11 +968,25 @@ impl DsDirectoryStore {
     }
 
     pub async fn publish_epoch_head_public(&self, epoch: &EpochPublicDef) -> labyrinth::Result<()> {
-        let payload = serde_json::to_vec(&PublishEpochHeadIn { epoch })
-            .map_err(|e| labyrinth::Error::Backend(format!("serialize publishEpochHead: {e}")))?;
+        self.publish_epoch_head_public_with_promotion_sig(epoch, None)
+            .await
+    }
+
+    pub async fn publish_epoch_head_public_with_promotion_sig(
+        &self,
+        epoch: &EpochPublicDef,
+        promotion_sig: Option<&[u8; 64]>,
+    ) -> labyrinth::Result<()> {
+        let payload = serde_json::to_vec(&PublishEpochHeadIn {
+            epoch,
+            promotion_sig: promotion_sig.map(|sig| WireBytesOut {
+                bytes: STANDARD.encode(sig),
+            }),
+        })
+        .map_err(|e| labyrinth::Error::Backend(format!("serialize publishEpochHead: {e}")))?;
         let op_id = deterministic_op_id("publishEpochHead", &payload);
         self.transport
-            .procedure("blue.catbird.labyrinth.publishEpochHead", &payload, op_id)
+            .procedure("blue.catbird.partridge.publishEpochHead", &payload, op_id)
             .await
             .map(|_| ())
             .map_err(map_xrpc_error)
@@ -972,7 +1003,7 @@ impl DsDirectoryStore {
         labyrinth::encoding::random(&mut op_id)?;
         let raw = self
             .transport
-            .procedure("blue.catbird.labyrinth.purgeMailbox", b"{}", op_id)
+            .procedure("blue.catbird.partridge.purgeMailbox", b"{}", op_id)
             .await
             .map_err(|e| {
                 if e.status == 401 || e.status == 403 {
@@ -1006,7 +1037,7 @@ impl DsDirectoryStore {
         let mut op_id = [0u8; 16];
         labyrinth::encoding::random(&mut op_id)?;
         self.transport
-            .procedure("blue.catbird.labyrinth.deleteAccountData", b"{}", op_id)
+            .procedure("blue.catbird.partridge.deleteAccountData", b"{}", op_id)
             .await
             .map(|_| ())
             .map_err(map_xrpc_error)
@@ -1041,7 +1072,7 @@ impl DsDirectoryStore {
         }
         self.transport
             .procedure_at_with_headers(
-                "blue.catbird.labyrinth.deleteAccountData",
+                "blue.catbird.partridge.deleteAccountData",
                 b"{}",
                 prepared.operation_id,
                 prepared.signed_at,
@@ -1062,7 +1093,7 @@ impl DsDirectoryStore {
         }
         match self
             .transport
-            .query("blue.catbird.labyrinth.getEpochHead", &params)
+            .query("blue.catbird.partridge.getEpochHead", &params)
             .await
             .map_err(map_xrpc_error)
         {
@@ -1131,7 +1162,7 @@ impl MailboxDirectory for DsDirectoryStore {
             }
             let body = self
                 .transport
-                .query("blue.catbird.labyrinth.getChatDeviceKeys", &params)
+                .query("blue.catbird.partridge.getChatDeviceKeys", &params)
                 .await
                 .map_err(map_xrpc_error)?;
             let page: PageOut<ChatDeviceKeyItem> = serde_json::from_slice(&body)
@@ -1143,10 +1174,26 @@ impl MailboxDirectory for DsDirectoryStore {
                     .as_deref()
                     .map(ms_from_datetime)
                     .transpose()?;
+                let status = match item.status.as_deref() {
+                    Some(raw_status) => {
+                        ChatDeviceStatus::from_wire(raw_status, item.verification_tier.as_deref())
+                            .ok_or(labyrinth::Error::Malformed("getChatDeviceKeys status"))?
+                    }
+                    None => {
+                        if removed_at.is_some() {
+                            ChatDeviceStatus::Revoked
+                        } else if item.verification_tier.as_deref() == Some("unattested") {
+                            ChatDeviceStatus::Unattested
+                        } else {
+                            ChatDeviceStatus::Active
+                        }
+                    }
+                };
                 all.push(ChatDeviceKey {
                     key,
                     removed_at,
                     device_id: item.device_id,
+                    status,
                 });
             }
             match page.cursor {
@@ -1168,6 +1215,7 @@ impl MailboxDirectory for DsDirectoryStore {
                                     key,
                                     removed_at: None,
                                     device_id: None,
+                                    status: ChatDeviceStatus::Active,
                                 });
                             }
                         }
@@ -1208,7 +1256,7 @@ impl MailboxDirectory for DsDirectoryStore {
             }
             let body = match self
                 .transport
-                .query("blue.catbird.labyrinth.getMemberDevices", &params)
+                .query("blue.catbird.partridge.getMemberDevices", &params)
                 .await
                 .map_err(map_xrpc_error)
             {
@@ -1361,6 +1409,15 @@ impl MailboxDirectory for DsDirectoryStore {
 impl KeyPublisher for DsDirectoryStore {
     async fn publish(&self, record: &MailboxKeysRecord) -> labyrinth::Result<()> {
         self.publish_epoch_head_public(&record.current).await
+    }
+
+    async fn publish_with_promotion_sig(
+        &self,
+        record: &MailboxKeysRecord,
+        promotion_sig: Option<&[u8; 64]>,
+    ) -> labyrinth::Result<()> {
+        self.publish_epoch_head_public_with_promotion_sig(&record.current, promotion_sig)
+            .await
     }
 
     async fn retract(&self) -> labyrinth::Result<()> {
@@ -1791,9 +1848,9 @@ mod tests {
         assert_eq!(requests.len(), 4);
         for (i, request) in requests.iter().enumerate() {
             let nsid = if i % 2 == 0 {
-                "blue.catbird.labyrinth.purgeMailbox"
+                "blue.catbird.partridge.purgeMailbox"
             } else {
-                "blue.catbird.labyrinth.deleteAccountData"
+                "blue.catbird.partridge.deleteAccountData"
             };
             assert_eq!(request.nsid, nsid);
             let header = request
@@ -1918,11 +1975,11 @@ mod tests {
         let space_transport = SpaceXrpcTransport::new(gw.clone());
 
         for bad_lab_nsid in [
-            "blue.catbird.labyrinth.foo/../bar",
-            "blue.catbird.labyrinth.foo?admin=1",
-            "blue.catbird.labyrinth.foo#frag",
-            "blue.catbird.labyrinth..bad",
-            "blue.catbird.labyrinth.-bad",
+            "blue.catbird.partridge.foo/../bar",
+            "blue.catbird.partridge.foo?admin=1",
+            "blue.catbird.partridge.foo#frag",
+            "blue.catbird.partridge..bad",
+            "blue.catbird.partridge.-bad",
             "blue.catbird",
             "",
         ] {
@@ -1995,7 +2052,7 @@ mod tests {
                 &self,
                 req: LabyrinthRequest,
             ) -> Result<GatewayResponse, String> {
-                assert_eq!(req.nsid, "blue.catbird.labyrinth.purgeMailbox");
+                assert_eq!(req.nsid, "blue.catbird.partridge.purgeMailbox");
                 Ok(GatewayResponse {
                     status: 200,
                     content_type: Some("application/json".into()),

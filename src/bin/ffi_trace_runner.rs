@@ -677,7 +677,11 @@ fn generate_push_fixture(trace_id: u64, rng: &mut StdRng) -> PushFixtureTrace {
                 &frame_nonce,
                 payload_json.as_bytes(),
             );
-            let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+            let sender_pk: [u8; 32] = bob_signer.public().try_into().unwrap();
+            let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                &sender_did,
+                &sender_device_id,
+                &sender_pk,
                 &conversation_id,
                 &message_id,
                 &commitment,
@@ -700,11 +704,12 @@ fn generate_push_fixture(trace_id: u64, rng: &mut StdRng) -> PushFixtureTrace {
                 "archiveCommitment": { "$bytes": STANDARD.encode(commitment) },
                 "originalSenderAttestation": attestation.to_aad_json(),
             });
-            let inner = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+            let inner = PrivateMessagePlaintextEnvelope {
                 frame_nonce,
                 canonical_payload_bytes: payload_json.into_bytes(),
                 original_sender_attestation: Some(attestation),
-            })
+            }
+            .to_padded_bytes()
             .unwrap();
             group.set_aad(
                 catbird_mls::canonical_transport::canonical_application_aad_bytes(&aad_json)

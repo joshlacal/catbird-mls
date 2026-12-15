@@ -10,20 +10,20 @@ use atproto_spaces::star::{
 use catbird_mls::atproto::types::value::Data;
 use libfuzzer_sys::fuzz_target;
 
-const EXPECTED_SPACE: &str = "at://did:plc:alice/blue.catbird.labyrinth.mailbox/self";
+const EXPECTED_SPACE: &str = "at://did:plc:alice/blue.catbird.partridge.mailbox/self";
 const EXPECTED_REPO: &str = "did:plc:alice";
 
 fn star_seed() -> &'static Vec<u8> {
     static SEED: OnceLock<Vec<u8>> = OnceLock::new();
     SEED.get_or_init(|| {
         let rec = serde_ipld_dagcbor::to_vec(&serde_json::json!({
-            "$type": "blue.catbird.labyrinth.epoch",
+            "$type": "blue.catbird.partridge.epoch",
             "epochNumber": 1,
             "createdAt": "2026-11-13T00:00:00.000Z"
         }))
         .expect("encode seed record");
         let entries = vec![StarRecordEntry {
-            path: "blue.catbird.labyrinth.epoch/1".to_string(),
+            path: "blue.catbird.partridge.epoch/1".to_string(),
             record_dagcbor: rec,
         }];
         write_star_repo(

@@ -5,8 +5,8 @@ use catbird_mls::storage::space_uri_rewrite::SPACE_URI_REWRITE_MARKER_KEY;
 use catbird_mls::storage::{ConversationRow, MlsAccountDb, OpenMode};
 use catbird_mls::MLSError;
 
-const OLD: &str = "at://did:web:ds.example/space/blue.catbird.labyrinth.conversation/c1-0";
-const NEW: &str = "at:space/did:web:ds.example/blue.catbird.labyrinth.conversation/c1-0";
+const OLD: &str = "at://did:web:ds.example/space/blue.catbird.partridge.conversation/c1-0";
+const NEW: &str = "at:space/did:web:ds.example/blue.catbird.partridge.conversation/c1-0";
 const PINS_KEY: &str = "native.placements:threads:did:plc:alice";
 const OTHER_KEY: &str = "native.message:c1:m1";
 const C33_KEY: &str = "c33_pending_opening:c1";

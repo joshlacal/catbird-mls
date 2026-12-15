@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 pub const DS_DID: &str = "did:web:ds.circles.test";
 pub const DS_URL: &str = "https://ds.circles.test";
 pub const PDS_URL: &str = "https://pds.circles.test";
-pub const MAILBOX_KEYS: &str = "blue.catbird.labyrinth.mailboxKeys";
+pub const MAILBOX_KEYS: &str = "blue.catbird.partridge.mailboxKeys";
 
 #[derive(Default)]
 pub struct LiveState {
@@ -35,8 +35,11 @@ pub struct LiveState {
     pub repo: BTreeMap<(String, String, String), (Value, String)>,
     /// mls-ds epoch heads (`EpochPublicDef` JSON) per DID, ascending.
     heads: HashMap<String, Vec<Value>>,
-    /// Enrolled chat device signing keys (`$bytes` objects) per DID.
-    chat_keys: HashMap<String, Vec<Value>>,
+    /// Enrolled chat device signing keys `(device_id, $bytes)` per DID.
+    chat_keys: HashMap<String, Vec<(String, Value)>>,
+    /// V3 erasable recovery shares keyed by `(did, vdevice_id)` -> `(share, fetch_verifier)`.
+    #[allow(clippy::type_complexity)]
+    recovery_shares: HashMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     /// `"<METHOD> <url>"` of every request, for diagnostics.
     pub log: Vec<String>,
     /// Refuse `com.atproto.identity.resolveDid` at the transport, as
@@ -88,6 +91,25 @@ impl LiveWorld {
         storage_root: &std::path::Path,
         hooks: catbird_mls::sim_hooks::SimClientHooks,
     ) -> Arc<CatbirdMlsClient> {
+        let decl_value = json!({
+            "$type": "blue.catbird.chat.declaration",
+            "deliveryService": DS_DID,
+            "allowIncoming": "all",
+            "protocolVersion": "2",
+            "createdAt": "2026-11-07T00:00:00.000Z",
+        });
+        if let Ok(decl_cid) = canonical_record_cid(&decl_value) {
+            self.state
+                .lock()
+                .unwrap()
+                .repo
+                .entry((
+                    did.to_owned(),
+                    "blue.catbird.chat.declaration".to_owned(),
+                    "self".to_owned(),
+                ))
+                .or_insert((decl_value, decl_cid));
+        }
         let transport = Arc::new(LiveTransport {
             did: did.to_owned(),
             archive_auth: self.archive_auth.clone(),
@@ -304,10 +326,10 @@ impl LiveTransport {
                 }
                 // The production gateway's `Y-6` / `B4` rule: only the `self` pointer of
                 // `mailboxKeys` may be overwritten; an epoch snapshot needs `createRecord`.
-                if key.1 == "blue.catbird.labyrinth.mailboxKeys" && key.2 != "self" {
+                if key.1 == "blue.catbird.partridge.mailboxKeys" && key.2 != "self" {
                     return reply(
                         403,
-                        json!({ "error": "Forbidden", "message": "Overwriting immutable blue.catbird.labyrinth.mailboxKeys epoch snapshots is forbidden" }),
+                        json!({ "error": "Forbidden", "message": "Overwriting immutable blue.catbird.partridge.mailboxKeys epoch snapshots is forbidden" }),
                     );
                 }
                 if let Some(swap) = body["swapRecord"].as_str() {
@@ -390,8 +412,8 @@ impl LiveTransport {
                     b["signaturePublicKey"].clone()
                 };
                 let keys = st.chat_keys.entry(self.did.clone()).or_default();
-                if !keys.contains(&pk) {
-                    keys.push(pk.clone());
+                if !keys.iter().any(|(d, k)| d == &dev && k == &pk) {
+                    keys.push((dev.clone(), pk.clone()));
                 }
                 ok(json!({
                     "device": {
@@ -409,7 +431,7 @@ impl LiveTransport {
             }
             "blue.catbird.chat.replenishKeyPackages" => ok(json!({ "acceptedCount": 4 })),
             "blue.catbird.chat.publishDirectRequestKeys" => ok(json!({ "published": true })),
-            "blue.catbird.labyrinth.publishEpochHead" => {
+            "blue.catbird.partridge.publishEpochHead" => {
                 let epoch = body["epoch"].clone();
                 let n = epoch["epochNumber"].as_u64();
                 let list = st.heads.entry(self.did.clone()).or_default();
@@ -418,7 +440,7 @@ impl LiveTransport {
                 list.sort_by_key(|e| e["epochNumber"].as_u64());
                 ok(json!({}))
             }
-            "blue.catbird.labyrinth.getEpochHead" => {
+            "blue.catbird.partridge.getEpochHead" => {
                 let did = q.get("did").cloned().unwrap_or_default();
                 let seq = q.get("epochNumber").and_then(|s| s.parse::<u64>().ok());
                 let list = st.heads.get(&did).cloned().unwrap_or_default();
@@ -451,7 +473,7 @@ impl LiveTransport {
                     None => reply(404, json!({ "error": "EpochNotFound", "message": "none" })),
                 }
             }
-            "blue.catbird.labyrinth.getMailboxKeysRecord" => {
+            "blue.catbird.partridge.getMailboxKeysRecord" => {
                 let did = q.get("did").cloned().unwrap_or_default();
                 let rkey = q.get("rkey").cloned().unwrap_or_default();
                 let key = (did.clone(), MAILBOX_KEYS.to_owned(), rkey.clone());
@@ -464,7 +486,7 @@ impl LiveTransport {
                     None => reply(404, json!({ "error": "RecordNotFound", "message": "none" })),
                 }
             }
-            "blue.catbird.labyrinth.purgeMailbox" => {
+            "blue.catbird.partridge.purgeMailbox" => {
                 // mls-ds drops the heads and raises the floor: the next
                 // genesis must start above every epoch it ever held.
                 let restart = st
@@ -477,13 +499,13 @@ impl LiveTransport {
                     .map_or(0, |n| n + 1);
                 ok(json!({ "restartEpochNumber": restart }))
             }
-            "blue.catbird.labyrinth.deleteAccountData" => {
+            "blue.catbird.partridge.deleteAccountData" => {
                 st.heads.remove(&self.did);
                 st.chat_keys.remove(&self.did);
                 ok(json!({}))
             }
-            "blue.catbird.labyrinth.getChatDeviceKeys"
-            | "blue.catbird.labyrinth.getMemberDevices" => {
+            "blue.catbird.partridge.getChatDeviceKeys"
+            | "blue.catbird.partridge.getMemberDevices" => {
                 let did = q.get("did").cloned().unwrap_or_default();
                 if st.fail_device_keys_for.contains(&did) {
                     return reply(
@@ -497,9 +519,124 @@ impl LiveTransport {
                     .cloned()
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|k| json!({ "signingPublicKey": k, "joinedSeq": 0 }))
+                    .map(|(device_id, k)| {
+                        json!({
+                            "deviceId": device_id,
+                            "signingPublicKey": k,
+                            "status": "active",
+                            "joinedSeq": 0,
+                        })
+                    })
                     .collect();
                 ok(json!({ "items": items }))
+            }
+            "blue.catbird.partridge.getRecoveryShareCapabilities" => ok(json!({
+                "supported": true,
+                "version": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                "hpkeSuite": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_PQ_SUITE,
+                "keyId": "live-world-kek-1",
+            })),
+            "blue.catbird.partridge.putRecoveryShare" => {
+                use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+                use base64::Engine as _;
+                let decode_b = |field: &str| -> Option<Vec<u8>> {
+                    let s = body.get(field)?.get("$bytes")?.as_str()?;
+                    STANDARD_NO_PAD
+                        .decode(s)
+                        .or_else(|_| STANDARD.decode(s))
+                        .ok()
+                };
+                let (Some(vid_v), Some(share_v), Some(ver_v)) = (
+                    decode_b("vdeviceId"),
+                    decode_b("share"),
+                    decode_b("fetchVerifier"),
+                ) else {
+                    return reply(400, json!({ "error": "InvalidRequest" }));
+                };
+                let (Ok(vid), Ok(share), Ok(ver)) = (
+                    <[u8; 16]>::try_from(vid_v.as_slice()),
+                    <[u8; 32]>::try_from(share_v.as_slice()),
+                    <[u8; 32]>::try_from(ver_v.as_slice()),
+                ) else {
+                    return reply(400, json!({ "error": "InvalidRequest" }));
+                };
+                st.recovery_shares
+                    .insert((self.did.clone(), vid), (share, ver));
+                ok(json!({ "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vid) } }))
+            }
+            "blue.catbird.partridge.getRecoveryShare" => {
+                use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+                use base64::Engine as _;
+                let decode_b = |field: &str| -> Option<Vec<u8>> {
+                    let s = body.get(field)?.get("$bytes")?.as_str()?;
+                    STANDARD_NO_PAD
+                        .decode(s)
+                        .or_else(|_| STANDARD.decode(s))
+                        .ok()
+                };
+                let (Some(vid_v), Some(tok_v), Some(rpk_v)) = (
+                    decode_b("vdeviceId"),
+                    decode_b("fetchToken"),
+                    decode_b("recipientPublicKey"),
+                ) else {
+                    return reply(400, json!({ "error": "InvalidRequest" }));
+                };
+                let (Ok(vid), Ok(tok), Ok(rpk)) = (
+                    <[u8; 16]>::try_from(vid_v.as_slice()),
+                    <[u8; 32]>::try_from(tok_v.as_slice()),
+                    <[u8; labyrinth_protocol::limits::RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN]>::try_from(
+                        rpk_v.as_slice(),
+                    ),
+                ) else {
+                    return reply(400, json!({ "error": "InvalidRequest" }));
+                };
+                let Some((share, verifier)) =
+                    st.recovery_shares.get(&(self.did.clone(), vid)).copied()
+                else {
+                    return reply(404, json!({ "error": "RecoveryShareNotFound" }));
+                };
+                let expected = labyrinth::recovery_share::fetch_verifier(&self.did, &vid, &tok);
+                if verifier != expected {
+                    return reply(404, json!({ "error": "RecoveryShareNotFound" }));
+                }
+                let (enc, sealed) = match labyrinth_protocol::recovery_transit::seal_recovery_share(
+                    &self.did, &vid, &rpk, &share,
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return reply(
+                            500,
+                            json!({ "error": "InternalServerError", "message": e.to_string() }),
+                        )
+                    }
+                };
+                ok(json!({
+                    "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vid) },
+                    "enc": { "$bytes": STANDARD_NO_PAD.encode(enc) },
+                    "sealedShare": { "$bytes": STANDARD_NO_PAD.encode(sealed) },
+                }))
+            }
+            "blue.catbird.partridge.deleteRecoveryShare" => {
+                use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+                use base64::Engine as _;
+                let Some(vid_v) = body
+                    .get("vdeviceId")
+                    .and_then(|v| v.get("$bytes"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| {
+                        STANDARD_NO_PAD
+                            .decode(s)
+                            .or_else(|_| STANDARD.decode(s))
+                            .ok()
+                    })
+                else {
+                    return reply(400, json!({ "error": "InvalidRequest" }));
+                };
+                let Ok(vid) = <[u8; 16]>::try_from(vid_v.as_slice()) else {
+                    return reply(400, json!({ "error": "InvalidRequest" }));
+                };
+                st.recovery_shares.remove(&(self.did.clone(), vid));
+                ok(json!({ "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vid) } }))
             }
             other => reply(501, json!({ "error": "Unmocked", "message": other })),
         }

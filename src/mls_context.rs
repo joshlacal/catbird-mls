@@ -115,6 +115,7 @@ fn clean_group_join_config() -> MlsGroupJoinConfig {
     let config = crate::types::GroupConfig::default();
     MlsGroupJoinConfig::builder()
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
         .max_past_epochs(config.max_past_epochs as usize)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(
             config.out_of_order_tolerance,
@@ -203,13 +204,23 @@ pub(crate) fn is_extension_process() -> bool {
 
 #[cfg(unix)]
 fn is_process_alive(pid: u32) -> bool {
-    if pid == 0 {
+    use std::ffi::c_int;
+    extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+    let Ok(pid) = c_int::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
         return false;
     }
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+    // SAFETY: POSIX `kill(pid, 0)` performs kernel process/permission existence checks without
+    // delivering a signal (`pid_t` is `c_int`/`i32` across all supported Unix targets). Checking
+    // `pid > 0` above guarantees we query a single process and never `0`, `-1`, or `-pgid`.
+    unsafe {
+        kill(pid, 0) == 0
+            || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
     }
-    unsafe { kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1) }
 }
 
 #[cfg(not(unix))]
@@ -221,7 +232,11 @@ fn is_replenish_journal_active(journal_str: &str) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(journal_str) else {
         return false;
     };
-    let owner_pid = val.get("owner_pid").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
+    let owner_pid = val
+        .get("owner_pid")
+        .and_then(|p| p.as_u64())
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or(0);
     let created_at = val.get("created_at").and_then(|c| c.as_i64()).unwrap_or(0);
     let now = unix_now_secs();
     let age = now.saturating_sub(created_at);
@@ -2631,6 +2646,7 @@ impl MLSContext {
                 config.maximum_forward_distance,
             ))
             .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
             .capabilities(capabilities) // Set required capabilities
             .lifetime(leaf_lifetime)
             .use_ratchet_tree_extension(true); // CRITICAL: Include ratchet tree in Welcome messages

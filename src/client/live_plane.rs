@@ -1142,11 +1142,18 @@ impl CatbirdMlsClient {
         )))
     }
 
-    /// Hook for identity observations made while resolving a DID document.
+    /// Hook for identity observations made while resolving a DID document (`P0 S4`).
     pub(crate) fn observe_did_document(
         &self,
-        _observation: &super::did_resolution::DidDocObservation,
+        observation: &super::did_resolution::DidDocObservation,
     ) -> Result<(), MLSError> {
+        if observation.previous_atproto_key.is_some()
+            && observation.previous_atproto_key != observation.current_atproto_key
+        {
+            self.notify_change(PlatformChangeEvent::PeerIdentityKeyChanged {
+                peer_did: observation.did.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -1198,6 +1205,38 @@ impl CatbirdMlsClient {
                 tx.delete_account_meta(&cache_key)?;
                 tx.delete_account_meta(&verified_device_directory_key(target_did))
             })?;
+        } else if let Ok(ref keys) = result {
+            // P0 S4: best-effort firehose witness cross-check during peer verification.
+            let pds_map: std::collections::BTreeMap<String, Vec<u8>> = keys
+                .iter()
+                .map(|k| (k.device_id.clone(), k.signature_public_key.clone()))
+                .collect();
+            if let Ok(report) = self.cross_check_witness_for_did(target_did, &pds_map) {
+                if report.anomalies_detected {
+                    if target_did == self.normalized_did {
+                        for dev in &report.missing_from_pds_devices {
+                            self.notify_change(
+                                PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                                    device_id: dev.clone(),
+                                    status: "witness_only".to_owned(),
+                                },
+                            );
+                        }
+                        for dev in &report.divergent_device_keys {
+                            self.notify_change(
+                                PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                                    device_id: dev.clone(),
+                                    status: "witness_divergent".to_owned(),
+                                },
+                            );
+                        }
+                    } else {
+                        self.notify_change(PlatformChangeEvent::PeerIdentityKeyChanged {
+                            peer_did: target_did.to_owned(),
+                        });
+                    }
+                }
+            }
         }
         result
     }
@@ -2405,14 +2444,132 @@ impl CatbirdMlsClient {
         )?;
         // The explicit approval is the only automatic recognition of another device. A
         // getOwnDevices read by itself never silently accepts a new or changed key.
+        // Also mint a canonical `#siblingLeafApproval` certificate (`P0 S2b`) so the approved
+        // sibling can attach it as `admissionProof` when requesting leaf recovery `add`.
+        let target_pk_arr: [u8; 32] = target_signature_public_key
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("target_signature_public_key must be 32 bytes"))?;
+        let sibling_proof = chat_wire::build_sibling_leaf_approval(
+            &signer,
+            &actor_dev_id,
+            &self.normalized_did,
+            &canonical_target,
+            &target_pk_arr,
+            target_auth_generation,
+            &self.hooks.now_rfc3339_millis(),
+        )?;
+        let sibling_proof_json = serde_json::to_string(&sibling_proof)
+            .map_err(|e| MLSError::Internal(format!("serialize siblingLeafApproval: {e}")))?;
+        let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
             tx.put_account_meta(
                 &format!("recognized_own_device:{canonical_target}"),
                 &hex::encode(target_signature_public_key),
-                self.hooks.now_ms(),
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                &chat_wire::sibling_approval_issued_key(&canonical_target),
+                &sibling_proof_json,
+                now_ms,
             )
         })?;
         Ok(())
+    }
+
+    /// Sign and return a canonical `blue.catbird.chat.defs#siblingLeafApproval` JSON
+    /// certificate (`P0 S2b`) for `target_device_id` (used in QR pairing handoffs and
+    /// out-of-band approval delivery).
+    pub fn sign_sibling_leaf_approval(
+        &self,
+        target_device_id: &str,
+        target_signature_public_key: &[u8],
+        target_auth_generation: i64,
+    ) -> Result<String, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let target_uuid = uuid_v4(target_device_id, "target_device_id")?;
+        let canonical_target = target_uuid.hyphenated().to_string();
+        let target_pk: [u8; 32] = target_signature_public_key.try_into().map_err(|_| {
+            MLSError::invalid_input("target_signature_public_key must be a 32-byte Ed25519 key")
+        })?;
+        let actor_dev_id = self.live_device_id()?;
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        let proof = chat_wire::build_sibling_leaf_approval(
+            &signer,
+            &actor_dev_id,
+            &self.normalized_did,
+            &canonical_target,
+            &target_pk,
+            target_auth_generation,
+            &self.hooks.now_rfc3339_millis(),
+        )?;
+        let encoded = serde_json::to_string(&proof)
+            .map_err(|e| MLSError::Internal(format!("serialize siblingLeafApproval: {e}")))?;
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            tx.put_account_meta(
+                &format!("recognized_own_device:{canonical_target}"),
+                &hex::encode(target_pk),
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                &chat_wire::sibling_approval_issued_key(&canonical_target),
+                &encoded,
+                now_ms,
+            )?;
+            Ok(())
+        })?;
+        Ok(encoded)
+    }
+
+    /// Read the most recently issued `#siblingLeafApproval` JSON certificate signed by this
+    /// device for `target_device_id` during [`Self::approve_device_with_key`] (`P0 S2b`).
+    pub fn issued_sibling_leaf_approval(
+        &self,
+        target_device_id: &str,
+    ) -> Result<Option<String>, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let canonical_target = uuid_v4(target_device_id, "target_device_id")?
+            .hyphenated()
+            .to_string();
+        self.db.read_tx(|tx| {
+            tx.get_account_meta(&chat_wire::sibling_approval_issued_key(&canonical_target))
+        })
+    }
+
+    /// Persist a `blue.catbird.chat.defs#siblingLeafApproval` or `#recoveryChainProof` JSON
+    /// certificate in SQLCipher so this device automatically attaches it as `admissionProof`
+    /// on outgoing `requestLeafRecovery` (`recoveryKind = "add"`) calls (`P0 S2b`).
+    pub fn store_own_admission_proof(&self, proof_json: &str) -> Result<(), MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let parsed: Value = serde_json::from_str(proof_json)
+            .map_err(|e| MLSError::invalid_input(format!("invalid admissionProof JSON: {e}")))?;
+        let ty = parsed.get("$type").and_then(Value::as_str);
+        if !matches!(
+            ty,
+            Some(
+                "blue.catbird.chat.defs#siblingLeafApproval"
+                    | "blue.catbird.chat.defs#recoveryChainProof"
+            )
+        ) {
+            return Err(MLSError::invalid_input(
+                "admissionProof $type must be siblingLeafApproval or recoveryChainProof",
+            ));
+        }
+        let canonical = serde_json::to_string(&parsed)
+            .map_err(|e| MLSError::Internal(format!("serialize admissionProof: {e}")))?;
+        self.db.write_tx(|tx| {
+            tx.put_account_meta(
+                chat_wire::OWN_ADMISSION_PROOF_META_KEY,
+                &canonical,
+                self.hooks.now_ms(),
+            )
+        })
     }
 
     /// Adopt the enrollment an earlier attempt left on `mls-ds`, or prove that `mls-ds` holds
@@ -3893,6 +4050,7 @@ impl CatbirdMlsClient {
                 ))
                 .use_ratchet_tree_extension(true)
                 .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
                 .max_past_epochs(5)
                 .sender_ratchet_configuration(
                     crate::types::GroupConfig::default().sender_ratchet_configuration(),
@@ -6075,8 +6233,14 @@ impl CatbirdMlsClient {
                 frame_json.as_bytes(),
             );
 
+            let sender_pk: [u8; 32] = signer.public().try_into().map_err(|_| {
+                MLSError::Cryptography("signer public key is not 32 bytes".to_string())
+            })?;
             let attestation_transcript =
-                labyrinth_protocol::transcripts::original_sender_archive_transcript(
+                labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                    &self.normalized_did,
+                    canonical_dev_id,
+                    &sender_pk,
                     &canonical_convo_id,
                     &canonical_msg_id,
                     &archive_commitment,
@@ -6091,16 +6255,12 @@ impl CatbirdMlsClient {
                     ))
                 })?,
             };
-            let inner_plaintext = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+            let inner_plaintext = PrivateMessagePlaintextEnvelope {
                 frame_nonce,
                 canonical_payload_bytes: frame_json.as_bytes().to_vec(),
                 original_sender_attestation: Some(original_sender_attestation.clone()),
-            })
-            .map_err(|error| {
-                MLSError::Internal(format!(
-                    "serialize PrivateMessagePlaintextEnvelope: {error}"
-                ))
-            })?;
+            }
+            .to_padded_bytes()?;
             let original_sender_attestation_json =
                 serde_json::to_string(&original_sender_attestation).map_err(|error| {
                     MLSError::Internal(format!(

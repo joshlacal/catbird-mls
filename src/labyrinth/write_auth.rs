@@ -6,23 +6,23 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// Header carrying `base64url(labyrinthWriteBody JSON)`.
-pub const WRITE_BODY_HEADER: &str = "catbird-labyrinth-write";
+/// Header carrying `base64url(partridgeWriteBody JSON)`.
+pub const WRITE_BODY_HEADER: &str = "catbird-partridge-write";
 /// Header carrying `base64url(signature over WRITE_DOMAIN || body bytes)`.
-pub const WRITE_SIGNATURE_HEADER: &str = "catbird-labyrinth-write-signature";
+pub const WRITE_SIGNATURE_HEADER: &str = "catbird-partridge-write-signature";
 /// Header carrying `base64url` encoded `blue.catbird.chat.device` key proof.
-pub const KEY_PROOF_HEADER: &str = "catbird-labyrinth-key-proof";
+pub const KEY_PROOF_HEADER: &str = "catbird-partridge-key-proof";
 /// Header carrying `base64url` encoded `blue.catbird.chat.deviceRevocation` CARv1 proof.
-pub const REVOCATION_PROOF_HEADER: &str = "catbird-labyrinth-revocation-proof";
-/// Signature domain of `labyrinthWriteBody`.
-pub const WRITE_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-WRITE\0";
+pub const REVOCATION_PROOF_HEADER: &str = "catbird-partridge-revocation-proof";
+/// Signature domain of `partridgeWriteBody`.
+pub const WRITE_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-WRITE\0";
 
 /// Header carrying `base64url(ReadClaim JSON)`.
-pub const READ_HEADER: &str = "catbird-labyrinth-read";
+pub const READ_HEADER: &str = "catbird-partridge-read";
 /// Header carrying `base64url(signature over READ_DOMAIN || claim bytes)`.
-pub const READ_SIGNATURE_HEADER: &str = "catbird-labyrinth-read-signature";
+pub const READ_SIGNATURE_HEADER: &str = "catbird-partridge-read-signature";
 /// Signature domain of `ReadClaim`.
-pub const READ_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-READ\0";
+pub const READ_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-READ\0";
 
 /// `labyrinthWriteBody`, field for field as `mls-ds` parses it
 /// (`deny_unknown_fields`, camelCase).

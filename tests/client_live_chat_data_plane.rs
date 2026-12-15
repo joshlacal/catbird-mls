@@ -295,6 +295,8 @@ struct MockDsState {
     invite_links: BTreeMap<String, Value>,
     join_requests: BTreeMap<String, Value>,
     pds_repo_status_for: BTreeMap<String, (u16, String)>,
+    #[allow(clippy::type_complexity)]
+    recovery_shares: BTreeMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     mock_clock_ms: Option<i64>,
 }
 
@@ -329,6 +331,7 @@ impl SharedMockDs {
                 fail_next_commit_status: None,
                 next_ack_error: None,
                 pds_records: BTreeMap::new(),
+                recovery_shares: BTreeMap::new(),
                 refuse_next_pds_directory_for: None,
                 transport_error_next_resolve_for: None,
                 transport_error_next_pds_directory_for: None,
@@ -856,27 +859,99 @@ impl SharedMockDs {
             return ok_json(json!({ "records": page }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getRecoveryShareCapabilities") {
+        if url.contains("/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities") {
             if let Err(message) = verify_read(
                 &g,
                 account,
                 &req,
-                "blue.catbird.labyrinth.getRecoveryShareCapabilities",
+                "blue.catbird.partridge.getRecoveryShareCapabilities",
                 false,
             ) {
                 return xrpc_error(401, "InvalidSignature", message);
             }
             return ok_json(json!({
                 "supported": true,
-                "version": 1,
-                "hpkeSuite": "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM",
+                "version": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                "hpkeSuite": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_PQ_SUITE,
                 "keyId": "mock-recovery-share-kek-1"
             }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.deleteRecoveryShare") {
+        if url.contains("/xrpc/blue.catbird.partridge.putRecoveryShare") {
+            let vid: [u8; 16] = match chat_wire::json_bytes(&body_json["vdeviceId"])
+                .ok()
+                .and_then(|v| v.try_into().ok())
+            {
+                Some(v) => v,
+                None => return xrpc_error(400, "InvalidRequest", "bad vdeviceId"),
+            };
+            let share: [u8; 32] = match chat_wire::json_bytes(&body_json["share"])
+                .ok()
+                .and_then(|v| v.try_into().ok())
+            {
+                Some(v) => v,
+                None => return xrpc_error(400, "InvalidRequest", "bad share"),
+            };
+            let verifier: [u8; 32] = match chat_wire::json_bytes(&body_json["fetchVerifier"])
+                .ok()
+                .and_then(|v| v.try_into().ok())
+            {
+                Some(v) => v,
+                None => return xrpc_error(400, "InvalidRequest", "bad fetchVerifier"),
+            };
+            g.recovery_shares
+                .insert((account.to_owned(), vid), (share, verifier));
+            return ok_json(json!({ "vdeviceId": body_json["vdeviceId"] }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.partridge.getRecoveryShare") {
+            let vid: [u8; 16] = match chat_wire::json_bytes(&body_json["vdeviceId"])
+                .ok()
+                .and_then(|v| v.try_into().ok())
+            {
+                Some(v) => v,
+                None => return xrpc_error(400, "InvalidRequest", "bad vdeviceId"),
+            };
+            let token: [u8; 32] = match chat_wire::json_bytes(&body_json["fetchToken"])
+                .ok()
+                .and_then(|v| v.try_into().ok())
+            {
+                Some(v) => v,
+                None => return xrpc_error(400, "InvalidRequest", "bad fetchToken"),
+            };
+            let pk: [u8; labyrinth_protocol::limits::RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN] =
+                match chat_wire::json_bytes(&body_json["recipientPublicKey"])
+                    .ok()
+                    .and_then(|v| v.try_into().ok())
+                {
+                    Some(v) => v,
+                    None => return xrpc_error(400, "InvalidRequest", "bad recipientPublicKey"),
+                };
+            let expected = labyrinth::recovery_share::fetch_verifier(account, &vid, &token);
+            let Some((share, verifier)) =
+                g.recovery_shares.get(&(account.to_owned(), vid)).copied()
+            else {
+                return xrpc_error(404, "RecoveryShareUnavailable", "share unavailable");
+            };
+            if verifier != expected {
+                return xrpc_error(404, "RecoveryShareUnavailable", "verifier mismatch");
+            }
+            let (enc, sealed) = match labyrinth_protocol::recovery_transit::seal_recovery_share(
+                account, &vid, &pk, &share,
+            ) {
+                Ok(out) => out,
+                Err(_) => return xrpc_error(400, "InvalidRequest", "seal failed"),
+            };
+            return ok_json(json!({
+                "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vid) },
+                "enc": { "$bytes": STANDARD_NO_PAD.encode(enc) },
+                "sealedShare": { "$bytes": STANDARD_NO_PAD.encode(sealed) },
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.partridge.deleteRecoveryShare") {
             use catbird_mls::labyrinth::write_auth::{WRITE_BODY_HEADER, WRITE_DOMAIN};
-            let nsid = "blue.catbird.labyrinth.deleteRecoveryShare";
+            let nsid = "blue.catbird.partridge.deleteRecoveryShare";
             let write = match device_signed_claim(
                 &g,
                 account,
@@ -890,7 +965,7 @@ impl SharedMockDs {
             };
             let payload_sha256 =
                 hex::encode(Sha256::digest(req.body.as_deref().unwrap_or_default()));
-            let valid_vid = body_json
+            let vid: Option<[u8; 16]> = body_json
                 .pointer("/vdeviceId/$bytes")
                 .and_then(Value::as_str)
                 .and_then(|value| {
@@ -899,10 +974,10 @@ impl SharedMockDs {
                         .or_else(|_| STANDARD.decode(value))
                         .ok()
                 })
-                .is_some_and(|value| value.len() == 16);
+                .and_then(|value| value.try_into().ok());
             if write["endpointNsid"] != nsid
                 || write["payloadSha256"] != payload_sha256
-                || !valid_vid
+                || vid.is_none()
             {
                 return xrpc_error(
                     400,
@@ -910,17 +985,21 @@ impl SharedMockDs {
                     "deleteRecoveryShare is not bound to one virtual device",
                 );
             }
-            // Candidate writes only version-2 recovery methods, so no remote
-            // share exists. The protocol's exact absent-share result is 404.
+            if g.recovery_shares
+                .remove(&(account.to_owned(), vid.unwrap()))
+                .is_some()
+            {
+                return ok_json(json!({ "vdeviceId": body_json["vdeviceId"] }));
+            }
             return xrpc_error(404, "RecoveryShareNotFound", "share does not exist");
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getMailboxKeysRecord") {
+        if url.contains("/xrpc/blue.catbird.partridge.getMailboxKeysRecord") {
             if let Err(message) = verify_read(
                 &g,
                 account,
                 &req,
-                "blue.catbird.labyrinth.getMailboxKeysRecord",
+                "blue.catbird.partridge.getMailboxKeysRecord",
                 false,
             ) {
                 return xrpc_error(401, "InvalidSignature", message);
@@ -967,11 +1046,11 @@ impl SharedMockDs {
             }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.publishEpochHead") {
+        if url.contains("/xrpc/blue.catbird.partridge.publishEpochHead") {
             // `mls-ds` `record_head`: a chat device of the session account signed this exact
             // body and attested a head that verifies and extends the account's chain by one.
             use catbird_mls::labyrinth::write_auth::{WRITE_BODY_HEADER, WRITE_DOMAIN};
-            let nsid = "blue.catbird.labyrinth.publishEpochHead";
+            let nsid = "blue.catbird.partridge.publishEpochHead";
             let (write, device_key) = match device_signed_claim(
                 &g,
                 account,
@@ -1058,11 +1137,11 @@ impl SharedMockDs {
             return ok_json(json!({}));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.deleteAccountData") {
+        if url.contains("/xrpc/blue.catbird.partridge.deleteAccountData") {
             use catbird_mls::labyrinth::write_auth::{
                 REVOCATION_PROOF_HEADER, WRITE_BODY_HEADER, WRITE_DOMAIN,
             };
-            let nsid = "blue.catbird.labyrinth.deleteAccountData";
+            let nsid = "blue.catbird.partridge.deleteAccountData";
             let (write, device_key) = match device_signed_claim(
                 &g,
                 account,
@@ -1176,12 +1255,12 @@ impl SharedMockDs {
             return ok_json(json!({}));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getEpochHead") {
+        if url.contains("/xrpc/blue.catbird.partridge.getEpochHead") {
             if let Err(message) = verify_read(
                 &g,
                 account,
                 &req,
-                "blue.catbird.labyrinth.getEpochHead",
+                "blue.catbird.partridge.getEpochHead",
                 true,
             ) {
                 return xrpc_error(401, "InvalidSignature", message);
@@ -1208,8 +1287,8 @@ impl SharedMockDs {
             }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getChatDeviceKeys") {
-            let nsid = "blue.catbird.labyrinth.getChatDeviceKeys";
+        if url.contains("/xrpc/blue.catbird.partridge.getChatDeviceKeys") {
+            let nsid = "blue.catbird.partridge.getChatDeviceKeys";
             if let Err(message) = verify_read(&g, account, &req, nsid, true) {
                 return xrpc_error(401, "InvalidSignature", message);
             }
@@ -1232,7 +1311,7 @@ impl SharedMockDs {
             return ok_json(json!({ "items": items }));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.getMemberDevices") {
+        if url.contains("/xrpc/blue.catbird.partridge.getMemberDevices") {
             // Every enrolled device of `did` has been a member since the conversation began.
             let did = q.get("did").cloned().unwrap_or_default();
             let keys: Vec<[u8; 32]> = match &g.member_devices_override {
@@ -1436,6 +1515,7 @@ impl SharedMockDs {
                         "signaturePublicKey": { "$bytes": STANDARD.encode(key) },
                         "authGeneration": 1,
                         "status": status,
+                        "verificationTier": "verified",
                         "createdAt": "2026-11-03T00:00:00.000Z",
                         "updatedAt": "2026-11-03T00:00:00.000Z",
                         "availablePackageCount": g.convo_kps.get(&(owner.clone(), dev.clone())).map_or(0, Vec::len),
@@ -3328,7 +3408,7 @@ fn deletion_actor_write(signer: &SignatureKeyPair, device_id: &str) -> Value {
     let body = serde_json::to_vec(&json!({
         "operationId": hex::encode(op),
         "actorDeviceId": device_id,
-        "endpointNsid": "blue.catbird.labyrinth.deleteAccountData",
+        "endpointNsid": "blue.catbird.partridge.deleteAccountData",
         "payloadSha256": hex::encode(Sha256::digest(b"{}")),
         "signedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     }))
@@ -5872,7 +5952,7 @@ fn c33_peer_quarantines_account_deletion_and_restore_reconciles_complete_invento
         let mut state = ds.inner.lock().unwrap();
         state.http_log.clear();
         state.xrpc_failures.push((
-            "/xrpc/blue.catbird.labyrinth.getMailboxKeysRecord",
+            "/xrpc/blue.catbird.partridge.getMailboxKeysRecord",
             403,
             "Forbidden",
             None,
@@ -5906,7 +5986,7 @@ fn c33_peer_quarantines_account_deletion_and_restore_reconciles_complete_invento
     assert!(
         urls.iter().any(|url| {
             url.starts_with(DS_URL)
-                && url.contains("/xrpc/blue.catbird.labyrinth.getMailboxKeysRecord")
+                && url.contains("/xrpc/blue.catbird.partridge.getMailboxKeysRecord")
         }),
         "peer mailboxKeys must route through the account's home"
     );
@@ -6306,7 +6386,7 @@ fn forgotten_conversation_state_holds_owner_history_after_space_denial() {
         .drain_apply_calls()
         .into_iter()
         .flat_map(|(_, call)| call["writes"].as_array().cloned().unwrap_or_default())
-        .find(|write| write["collection"] == "blue.catbird.labyrinth.ownerBatch")
+        .find(|write| write["collection"] == "blue.catbird.partridge.ownerBatch")
         .expect("rescue published an owner batch");
     let owner_batch_json = serde_json::to_vec(&owner_batch["value"]).unwrap();
 
@@ -6322,7 +6402,7 @@ fn forgotten_conversation_state_holds_owner_history_after_space_denial() {
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 format!(
-                    "at:space/{DS_DID}/blue.catbird.labyrinth.conversation/{cid}-{}",
+                    "at:space/{DS_DID}/blue.catbird.partridge.conversation/{cid}-{}",
                     conversation["coordinates"]["generation"].as_u64().unwrap()
                 )
             });
@@ -6450,7 +6530,7 @@ fn fresh_removed_restore_requires_owner_proof_and_authenticated_space_denial() {
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 format!(
-                    "at:space/{DS_DID}/blue.catbird.labyrinth.conversation/{cid}-{}",
+                    "at:space/{DS_DID}/blue.catbird.partridge.conversation/{cid}-{}",
                     conversation["coordinates"]["generation"].as_u64().unwrap()
                 )
             });
@@ -13345,6 +13425,13 @@ fn own_leaf_recovery_fails_closed_when_device_inventory_is_unavailable_or_missin
         ALICE_DID,
         &alice_second_id,
     );
+    let alice_second_proof = f
+        .alice
+        .sign_sibling_leaf_approval(&alice_second_id, enrolled_signer(&alice_second).public(), 1)
+        .expect("alice signs siblingLeafApproval for alice_second");
+    alice_second
+        .store_own_admission_proof(&alice_second_proof)
+        .expect("alice_second stores siblingLeafApproval");
     alice_second.sync().expect("second device requests a leaf");
     let has_second_leaf = || {
         f.ds.inner.lock().unwrap().conversations[&f.cid]["leaves"]
@@ -15515,6 +15602,13 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
     let (ds, cid) = (&f.ds, f.cid.as_str());
     let alice_d_device = new_id();
     let alice_d = enrolled(&f.tmp, ds, "alice-d", ALICE_DID, &alice_d_device);
+    let alice_d_proof = f
+        .alice
+        .sign_sibling_leaf_approval(&alice_d_device, enrolled_signer(&alice_d).public(), 1)
+        .expect("alice signs siblingLeafApproval for alice_d");
+    alice_d
+        .store_own_admission_proof(&alice_d_proof)
+        .expect("alice_d stores siblingLeafApproval");
     alice_d.sync().expect("Alice D requests recovery");
     f.alice.sync().expect("Alice admits her later device");
     alice_d
@@ -15625,6 +15719,13 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
     eve_second
         .enroll_device(&oauth_scopes())
         .expect("enroll Eve's second device");
+    let eve_second_proof = f
+        .eve
+        .sign_sibling_leaf_approval(&eve_second_device, enrolled_signer(&eve_second).public(), 1)
+        .expect("Eve signs siblingLeafApproval for eve_second");
+    eve_second
+        .store_own_admission_proof(&eve_second_proof)
+        .expect("eve_second stores siblingLeafApproval");
     eve_second
         .sync()
         .expect("Eve's second device requests recovery");
@@ -15649,6 +15750,17 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
         ALICE_DID,
         &alice_post_acceptance_device,
     );
+    let alice_post_proof = f
+        .alice
+        .sign_sibling_leaf_approval(
+            &alice_post_acceptance_device,
+            enrolled_signer(&alice_post_acceptance).public(),
+            1,
+        )
+        .expect("Alice signs siblingLeafApproval for alice_post_acceptance");
+    alice_post_acceptance
+        .store_own_admission_proof(&alice_post_proof)
+        .expect("alice_post_acceptance stores siblingLeafApproval");
     alice_post_acceptance
         .sync()
         .expect("post-acceptance device requests recovery");

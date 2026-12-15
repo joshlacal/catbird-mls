@@ -3010,7 +3010,7 @@ fn remove_read_routing_extensions(state: &mut serde_json::Value) -> Result<(), T
         for participant in participants {
             if let Some(head) = participant
                 .as_object_mut()
-                .and_then(|participant| participant.remove("labyrinthHead"))
+                .and_then(|participant| participant.remove("partridgeHead"))
             {
                 validate_labyrinth_head(&head)?;
             }
@@ -3019,12 +3019,12 @@ fn remove_read_routing_extensions(state: &mut serde_json::Value) -> Result<(), T
     Ok(())
 }
 
-/// `participantView.labyrinthHead` (PetrelCatbird 55e4eff4) is a read-only
-/// pointer into the mls-ds Labyrinth head directory. Like the sequencer
+/// `participantView.partridgeHead` is a read-only
+/// pointer into the mls-ds Partridge head directory. Like the sequencer
 /// routing hints it is server-attached display/routing data, not signed
-/// conversation state, so it is shape-checked against `#labyrinthHead` and
-/// then dropped before the closed canonical projection. Labyrinth consumers
-/// resolve heads through `blue.catbird.labyrinth.getEpochHead` instead.
+/// conversation state, so it is shape-checked against `#partridgeHead` and
+/// then dropped before the closed canonical projection. Partridge consumers
+/// resolve heads through `blue.catbird.partridge.getEpochHead` instead.
 fn validate_labyrinth_head(head: &serde_json::Value) -> Result<(), TransportError> {
     use base64::{
         engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
@@ -3034,7 +3034,7 @@ fn validate_labyrinth_head(head: &serde_json::Value) -> Result<(), TransportErro
     const MAX_ATTESTATION_KEY_ID_LEN: usize = 128;
     let invalid = || {
         TransportError::Serialization(
-            "labyrinthHead must be null or a valid #labyrinthHead object".into(),
+            "partridgeHead must be null or a valid #partridgeHead object".into(),
         )
     };
     let fields = match head {
@@ -5013,7 +5013,7 @@ mod read_routing_extension_tests {
     }
 
     fn labyrinth_head() -> serde_json::Value {
-        // Shape of blue.catbird.chat.defs#labyrinthHead (PetrelCatbird 55e4eff4).
+        // Shape of blue.catbird.chat.defs#partridgeHead.
         serde_json::json!({
             "epochNumber": 7,
             "epochHead": {"$bytes": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"},
@@ -5028,7 +5028,7 @@ mod read_routing_extension_tests {
         for head in [labyrinth_head(), serde_json::Value::Null] {
             let mut wire = state.clone();
             for participant in wire["participants"].as_array_mut().unwrap() {
-                participant["labyrinthHead"] = head.clone();
+                participant["partridgeHead"] = head.clone();
             }
             assert_eq!(
                 decode_conversation_state(&serde_json::to_vec(&wire).unwrap()).unwrap(),
@@ -5049,14 +5049,14 @@ mod read_routing_extension_tests {
         // A generated DTO carrying the head must re-encode through the same path.
         let mut generated = serde_json::to_value(&expected).unwrap();
         for participant in generated["participants"].as_array_mut().unwrap() {
-            participant["labyrinthHead"] = labyrinth_head();
+            participant["partridgeHead"] = labyrinth_head();
         }
         let generated: crate::atproto::chat::defs::ConversationState =
             serde_json::from_value(generated).unwrap();
         assert!(generated
             .participants
             .iter()
-            .all(|participant| participant.labyrinth_head.is_some()));
+            .all(|participant| participant.partridge_head.is_some()));
         assert_eq!(
             decode_conversation_state(&encode_conversation_state(&generated).unwrap()).unwrap(),
             expected
@@ -5084,15 +5084,15 @@ mod read_routing_extension_tests {
             wide_key_id,
         ] {
             let mut wire = state.clone();
-            wire["participants"][0]["labyrinthHead"] = head.clone();
+            wire["participants"][0]["partridgeHead"] = head.clone();
             assert!(
                 decode_conversation_state(&serde_json::to_vec(&wire).unwrap()).is_err(),
-                "accepted labyrinthHead {head}"
+                "accepted partridgeHead {head}"
             );
         }
         // Only participants carry the extension.
         let mut misplaced = state;
-        misplaced["labyrinthHead"] = labyrinth_head();
+        misplaced["partridgeHead"] = labyrinth_head();
         assert!(decode_conversation_state(&serde_json::to_vec(&misplaced).unwrap()).is_err());
     }
 }

@@ -1,9 +1,9 @@
 //! Clean-slate Spaces-only Labyrinth 1.1 encrypted chat history (`feature = "labyrinth"`).
 //!
 //! Personal mailboxes live strictly in each account's personal Space on its PDS
-//! (`at:space/{did}/blue.catbird.labyrinth.mailbox/self`), and conversation
+//! (`at:space/{did}/blue.catbird.partridge.mailbox/self`), and conversation
 //! history lives strictly in each conversation's Option A Space on the
-//! sequencing `mls-ds` (`at:space/{authorityDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`).
+//! sequencing `mls-ds` (`at:space/{authorityDid}/blue.catbird.partridge.conversation/{conversationId}-{generation}`).
 //! `mls-ds` stores zero mailboxes, sender batches, MEKs, attachment manifests,
 //! or ORF state (`G6`, `I14`, `2A`).
 
@@ -109,7 +109,7 @@ pub fn owner_history_pin<'a>(
     Ok(newest)
 }
 
-/// One `blue.catbird.labyrinth.*` XRPC request ready for the platform gateway.
+/// One `blue.catbird.partridge.*` XRPC request ready for the platform gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabyrinthRequest {
     /// The endpoint NSID; the gateway's service-auth `lxm`.
@@ -120,7 +120,7 @@ pub struct LabyrinthRequest {
     pub path: String,
     /// JSON body of a procedure.
     pub body: Option<Vec<u8>>,
-    /// Extra headers: signed `catbird-labyrinth-write*` or `catbird-labyrinth-read*`.
+    /// Extra headers: signed `catbird-partridge-write*` or `catbird-partridge-read*`.
     pub headers: Vec<(String, String)>,
 }
 

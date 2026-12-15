@@ -607,7 +607,7 @@ impl DeterministicMockTransport {
             ));
         }
 
-        if url.contains("/xrpc/blue.catbird.labyrinth.") {
+        if url.contains("/xrpc/blue.catbird.partridge.") {
             let mut q = std::collections::BTreeMap::new();
             if let Some((_, qs)) = url.split_once('?') {
                 for pair in qs.split('&').filter(|s| !s.is_empty()) {
@@ -617,7 +617,7 @@ impl DeterministicMockTransport {
                     }
                 }
             }
-            if url.contains("/xrpc/blue.catbird.labyrinth.publishEpochHead") {
+            if url.contains("/xrpc/blue.catbird.partridge.publishEpochHead") {
                 let body_json: serde_json::Value =
                     serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
                         .unwrap_or_default();
@@ -640,7 +640,7 @@ impl DeterministicMockTransport {
                 chain.sort_by_key(epoch_num);
                 return Ok(json_ok(serde_json::json!({})));
             }
-            if url.contains("/xrpc/blue.catbird.labyrinth.getEpochHead") {
+            if url.contains("/xrpc/blue.catbird.partridge.getEpochHead") {
                 let did = q.get("did").cloned().unwrap_or_default();
                 if let Some(chain) = self
                     .labyrinth_epochs
@@ -660,7 +660,7 @@ impl DeterministicMockTransport {
                     serde_json::json!({ "error": "EpochNotFound" }),
                 ));
             }
-            if url.contains("/xrpc/blue.catbird.labyrinth.getChatDeviceKeys") {
+            if url.contains("/xrpc/blue.catbird.partridge.getChatDeviceKeys") {
                 let did = q.get("did").cloned().unwrap_or_default();
                 let items = self
                     .chat_device_pubkeys
@@ -960,7 +960,7 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
             // The conversation Space is named in the canonical `at:space/{authority}/{type}/{skey}`
             // form: authority = the sequencer DID passed to `create_group`, skey = `{cid}-{generation}`.
             let conversation_space = format!(
-                "\"at:space/did:web:mls.catbird.test/blue.catbird.labyrinth.conversation/{convo_id}-0\""
+                "\"at:space/did:web:mls.catbird.test/blue.catbird.partridge.conversation/{convo_id}-0\""
             );
             assert!(calls.iter().any(|call| {
                 call.url.ends_with("/xrpc/com.atproto.space.applyWrites")

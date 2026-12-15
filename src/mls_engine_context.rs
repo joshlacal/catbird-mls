@@ -3891,6 +3891,7 @@ impl MLSContext {
                 group_config.maximum_forward_distance,
             ))
             .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
             .use_ratchet_tree_extension(true) // CRITICAL: Must match group creation config
             .build();
         crate::debug_log!(
@@ -9406,6 +9407,7 @@ impl MlsCryptoContext for MLSContext {
                 group_config.maximum_forward_distance,
             ))
             .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
             .use_ratchet_tree_extension(true)
             .build();
         let Ok(staged) =

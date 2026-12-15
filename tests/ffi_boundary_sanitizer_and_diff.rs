@@ -575,7 +575,11 @@ fn asan_ubsan_0x0010_push_and_circles_crdt_ffi() {
                 &frame_nonce,
                 payload_json.as_bytes(),
             );
-            let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+            let bob_pk: [u8; 32] = bob_signer.public().try_into().expect("32-byte Ed25519 pk");
+            let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                MEMBER_DID,
+                &bob_dev,
+                &bob_pk,
                 &cid,
                 &msg_id,
                 &commitment,
@@ -597,11 +601,12 @@ fn asan_ubsan_0x0010_push_and_circles_crdt_ffi() {
                 "archiveCommitment": { "$bytes": STANDARD.encode(commitment) },
                 "originalSenderAttestation": attestation.to_aad_json(),
             });
-            let inner = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+            let inner = PrivateMessagePlaintextEnvelope {
                 frame_nonce,
                 canonical_payload_bytes: payload_json.into_bytes(),
                 original_sender_attestation: Some(attestation),
-            })
+            }
+            .to_padded_bytes()
             .unwrap();
             let aad = catbird_mls::canonical_transport::canonical_application_aad_bytes(&aad_json)
                 .unwrap();

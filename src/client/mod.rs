@@ -26,9 +26,11 @@ mod live_plane;
 mod live_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod message_erase;
+pub mod qr_rendezvous;
 pub mod send_counter;
 pub mod spaces_gate;
 pub mod traits;
+pub mod witness;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +44,12 @@ pub use config::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClientConfig,
     PreCutoverWipeReport,
 };
+pub use qr_rendezvous::{
+    classify_and_validate_channel_url, compute_offer_digest, PartridgeAppHandoff,
+    QrRendezvousChannelKind, QrRendezvousHandoffFrame, QrRendezvousInitiator,
+    QrRendezvousKemAccept, QrRendezvousOffer, QrRendezvousQrPayload, QrRendezvousResponder,
+    RendezvousChannelCreated, RendezvousHandoffBundle, RendezvousPollResult,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use spaces_gate::probe_and_check_spaces_eligibility;
 pub use spaces_gate::{
@@ -51,6 +59,11 @@ pub use spaces_gate::{
 pub use traits::{
     PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
     PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+};
+pub use witness::{
+    build_witness_actor_url, cross_check_devices_against_witness, validate_witness_endpoint,
+    WitnessActorHead, WitnessActorSnapshot, WitnessAnomaly, WitnessChatDevice,
+    WitnessCrossCheckReport, WitnessMailboxHead,
 };
 
 /// Invite-link admission mode (`open` vs `approvalRequired`).
@@ -656,11 +669,22 @@ pub struct QueuedLabyrinthArchivePayload {
     pub created_at_ms: i64,
 }
 
+/// Verified metadata for a registered WebAuthn passkey virtual-device bundle (`U3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct PasskeyBundleView {
+    pub vdevice_id: Vec<u8>,
+    pub credential_id: Vec<u8>,
+    pub rp_id: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
 /// Canonical personal mailbox Space URI for an account (`Spec §6.4`, `D4`).
 pub fn personal_mailbox_space_uri(account_did: &str) -> String {
-    atproto_spaces::SpaceUri::new(account_did, "blue.catbird.labyrinth.mailbox", "self")
+    atproto_spaces::SpaceUri::new(account_did, "blue.catbird.partridge.mailbox", "self")
         .map(|u| u.to_string())
-        .unwrap_or_else(|_| format!("at:space/{account_did}/blue.catbird.labyrinth.mailbox/self"))
+        .unwrap_or_else(|_| format!("at:space/{account_did}/blue.catbird.partridge.mailbox/self"))
 }
 
 /// Generate a 40-character GF(32) Labyrinth recovery code and derive its 16-byte virtual device ID (`Spec §6.7`, `D4`).
@@ -788,6 +812,7 @@ pub(crate) mod native_client {
     use sha2::{Digest as _, Sha256};
     use zeroize::Zeroizing;
 
+    use super::{chat_wire, PasskeyBundleView};
     use crate::error::MLSError;
     use crate::groups::lifecycle::MemberRole;
     use crate::groups::metadata_v1::SpaceAvatarPointer;
@@ -926,6 +951,8 @@ pub(crate) mod native_client {
         /// Completion may be retried against that reply only: finishing against a second
         /// reply would give whoever controls the mailbox another guess at the code.
         pub finished_reply_digest: Option<[u8; 32]>,
+        /// Expiry timestamp (Unix ms) enforced across process restarts (`P1 A2`).
+        pub expires_at_ms: i64,
     }
 
     #[cfg(feature = "labyrinth")]
@@ -1249,6 +1276,67 @@ pub(crate) mod native_client {
 
         pub(crate) fn notify_change(&self, event: PlatformChangeEvent) {
             self.notify(event);
+        }
+
+        /// Configure or clear the optional read-only `catbird-firehose` witness endpoint
+        /// (`GET /witness/v1/actor?did=...`, `P0 S4`).
+        pub fn set_witness_endpoint(&self, endpoint: Option<String>) -> Result<(), MLSError> {
+            if self.is_handle_closed() {
+                return Err(MLSError::ContextClosed);
+            }
+            let now_ms = self.hooks.now_ms();
+            match endpoint {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let normalized = super::witness::validate_witness_endpoint(&raw)?;
+                    self.db.write_tx(|tx| {
+                        tx.put_account_meta(
+                            super::witness::WITNESS_ENDPOINT_META_KEY,
+                            &normalized,
+                            now_ms,
+                        )
+                    })
+                }
+                _ => self.db.write_tx(|tx| {
+                    tx.delete_account_meta(super::witness::WITNESS_ENDPOINT_META_KEY)
+                }),
+            }
+        }
+
+        /// Best-effort read-only witness cross-check for `did` against its verified PDS device
+        /// map. Returns `WitnessCrossCheckReport::default()` (`witness_available = false`) if no
+        /// witness endpoint is configured or the witness is unreachable.
+        pub fn cross_check_witness_for_did(
+            &self,
+            did: &str,
+            pds_devices: &std::collections::BTreeMap<String, Vec<u8>>,
+        ) -> Result<super::witness::WitnessCrossCheckReport, MLSError> {
+            let endpoint = self
+                .db
+                .read_tx(|tx| tx.get_account_meta(super::witness::WITNESS_ENDPOINT_META_KEY))?;
+            let Some(endpoint) = endpoint.filter(|s| !s.trim().is_empty()) else {
+                return Ok(super::witness::WitnessCrossCheckReport::default());
+            };
+            let Some(snapshot) = super::witness::query_witness_actor_best_effort(
+                &endpoint,
+                did,
+                self.transport.as_ref(),
+            ) else {
+                return Ok(super::witness::WitnessCrossCheckReport::default());
+            };
+            let report =
+                super::witness::cross_check_devices_against_witness(did, pds_devices, &snapshot);
+            if report.anomalies_detected {
+                if let Ok(summary_json) = serde_json::to_string(&report) {
+                    let _ = self.db.write_tx(|tx| {
+                        tx.put_account_meta(
+                            &super::witness::witness_anomaly_meta_key(did),
+                            &summary_json,
+                            self.hooks.now_ms(),
+                        )
+                    });
+                }
+            }
+            Ok(report)
         }
 
         pub(crate) fn cache_title_if_present(&self, conversation_id: &str, title: &Option<String>) {
@@ -2071,6 +2159,7 @@ pub(crate) mod native_client {
                     ))
                     .use_ratchet_tree_extension(true)
                     .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                    .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
                     .max_past_epochs(5)
                     .sender_ratchet_configuration(
                         crate::types::GroupConfig::default().sender_ratchet_configuration(),
@@ -3012,11 +3101,22 @@ pub(crate) mod native_client {
             })
         }
 
-        /// Bind a WebAuthn passkey PRF 32-byte output to the Labyrinth virtual device (`Spec §6.7`).
+        /// Bind a WebAuthn passkey PRF 32-byte output to the Partridge virtual device (`Spec §6.7`).
         pub fn register_passkey_prf(
             &self,
             credential_id: Vec<u8>,
             prf_output_32: Vec<u8>,
+        ) -> Result<LabyrinthBackupStatus, MLSError> {
+            self.register_passkey_prf_with_rp_id(credential_id, prf_output_32, None)
+        }
+
+        /// Bind a WebAuthn passkey PRF 32-byte output to a Partridge virtual device tagged
+        /// with WebAuthn `rpId` (e.g. `Some("passkey.catbird.blue")`, `U3`).
+        pub fn register_passkey_prf_with_rp_id(
+            &self,
+            credential_id: Vec<u8>,
+            prf_output_32: Vec<u8>,
+            rp_id: Option<String>,
         ) -> Result<LabyrinthBackupStatus, MLSError> {
             if credential_id.is_empty() || prf_output_32.len() != 32 {
                 return Err(MLSError::invalid_input(
@@ -3025,7 +3125,7 @@ pub(crate) mod native_client {
             }
             let prf_output_32 = Zeroizing::new(prf_output_32);
             #[cfg(feature = "labyrinth")]
-            self.persist_native_passkey_recovery(&credential_id, &prf_output_32)?;
+            self.persist_native_passkey_recovery(&credential_id, &prf_output_32, rp_id.as_deref())?;
             #[cfg(not(feature = "labyrinth"))]
             return Err(MLSError::InvalidState(
                 "Labyrinth feature is disabled".into(),
@@ -3042,6 +3142,9 @@ pub(crate) mod native_client {
                 st.rotation_exclusions
                     .retain(|exclusion| exclusion.recovery_method.as_deref() != Some("passkey"));
                 tx.put_labyrinth_state("passkey_credential_id", &credential_id, now_ms)?;
+                if let Some(ref rp) = rp_id {
+                    tx.put_labyrinth_state("passkey_rp_id", rp.as_bytes(), now_ms)?;
+                }
                 tx.put_labyrinth_state(
                     "status_json",
                     &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
@@ -3053,6 +3156,24 @@ pub(crate) mod native_client {
                 epoch_seq: status.epoch_seq,
             });
             Ok(status)
+        }
+
+        /// List verified passkey virtual-device bundles filtered by WebAuthn `rpId` (`U3`).
+        pub fn list_passkey_bundles_for_rp_id(
+            &self,
+            rp_id: String,
+        ) -> Result<Vec<PasskeyBundleView>, MLSError> {
+            #[cfg(feature = "labyrinth")]
+            {
+                self.list_native_passkey_bundles_for_rp_id(&rp_id)
+            }
+            #[cfg(not(feature = "labyrinth"))]
+            {
+                let _ = rp_id;
+                Err(MLSError::InvalidState(
+                    "Labyrinth feature is disabled".into(),
+                ))
+            }
         }
 
         /// Generate a 6-digit One-Time Code (`OTC`) on an enrolled device (`I16` hybrid `CPace + ML-KEM-768`).
@@ -3181,6 +3302,7 @@ pub(crate) mod native_client {
 
             #[cfg(feature = "labyrinth")]
             {
+                self.load_pending_otc_initiator_if_needed()?;
                 let has_pending_live = self
                     .pending_otc_initiator
                     .lock()

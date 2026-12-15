@@ -12,6 +12,8 @@
 ))]
 compile_error!("the XCTest fixture archive requires a macOS debug build");
 
+// SAFETY: `CATBIRD_MLS_XCTEST_FIXTURE_ONLY` is uniquely namespaced to `catbird_mls` and emitted
+// exclusively in macOS debug `catbird_mls_xctest_fixture` archives as a link-time sentinel.
 #[cfg(catbird_mls_xctest_fixture)]
 #[no_mangle]
 pub static CATBIRD_MLS_XCTEST_FIXTURE_ONLY: u8 = 1;
@@ -457,6 +459,24 @@ impl CatbirdMlsClient {
         self.register_passkey_prf(credential_id, prf_output_32)
     }
 
+    #[uniffi::method(name = "register_passkey_prf_with_rp_id")]
+    pub fn ffi_register_passkey_prf_with_rp_id(
+        &self,
+        credential_id: Vec<u8>,
+        prf_output_32: Vec<u8>,
+        rp_id: Option<String>,
+    ) -> Result<LabyrinthBackupStatus, MLSError> {
+        self.register_passkey_prf_with_rp_id(credential_id, prf_output_32, rp_id)
+    }
+
+    #[uniffi::method(name = "list_passkey_bundles_for_rp_id")]
+    pub fn ffi_list_passkey_bundles_for_rp_id(
+        &self,
+        rp_id: String,
+    ) -> Result<Vec<crate::client::PasskeyBundleView>, MLSError> {
+        self.list_passkey_bundles_for_rp_id(rp_id)
+    }
+
     #[uniffi::method(name = "initiate_otc_pairing")]
     pub fn ffi_initiate_otc_pairing(&self) -> Result<OtcPairingOffer, MLSError> {
         self.initiate_otc_pairing()
@@ -594,6 +614,33 @@ impl CatbirdMlsClient {
         )
     }
 
+    #[uniffi::method(name = "sign_sibling_leaf_approval")]
+    pub fn ffi_sign_sibling_leaf_approval(
+        &self,
+        target_device_id: String,
+        target_signature_public_key: Vec<u8>,
+        target_auth_generation: i64,
+    ) -> Result<String, MLSError> {
+        self.sign_sibling_leaf_approval(
+            &target_device_id,
+            &target_signature_public_key,
+            target_auth_generation,
+        )
+    }
+
+    #[uniffi::method(name = "issued_sibling_leaf_approval")]
+    pub fn ffi_issued_sibling_leaf_approval(
+        &self,
+        target_device_id: String,
+    ) -> Result<Option<String>, MLSError> {
+        self.issued_sibling_leaf_approval(&target_device_id)
+    }
+
+    #[uniffi::method(name = "store_own_admission_proof")]
+    pub fn ffi_store_own_admission_proof(&self, proof_json: String) -> Result<(), MLSError> {
+        self.store_own_admission_proof(&proof_json)
+    }
+
     #[uniffi::method(name = "list_devices")]
     pub fn ffi_list_devices(&self) -> Result<Vec<RegisteredDeviceInfo>, MLSError> {
         self.list_devices()
@@ -707,6 +754,11 @@ impl CatbirdMlsClient {
         confirmed_head: Vec<u8>,
     ) -> Result<(), MLSError> {
         self.repin_peer(&peer_did, confirmed_head)
+    }
+
+    #[uniffi::method(name = "set_witness_endpoint")]
+    pub fn ffi_set_witness_endpoint(&self, endpoint: Option<String>) -> Result<(), MLSError> {
+        self.set_witness_endpoint(endpoint)
     }
 
     #[uniffi::method(name = "leave_conversation")]
@@ -926,4 +978,161 @@ impl CatbirdMlsClient {
     ) -> Result<Vec<u8>, super::circles_ffi::CircleFfiError> {
         self.circle_post_key(circle_key, circle_id, post_uri)
     }
+}
+
+/// UniFFI handle for a New Device running P2 hybrid PQ (`ML-KEM-768 + X25519`) QR rendezvous.
+#[derive(uniffi::Object)]
+pub struct QrRendezvousInitiatorHandle {
+    inner: std::sync::Mutex<Option<crate::client::qr_rendezvous::QrRendezvousInitiator>>,
+}
+
+#[uniffi::export]
+impl QrRendezvousInitiatorHandle {
+    #[uniffi::constructor]
+    pub fn start(
+        jkt_new: String,
+        client_id: Option<String>,
+        device_label: Option<String>,
+    ) -> Result<Self, MLSError> {
+        let init = crate::client::qr_rendezvous::QrRendezvousInitiator::start(
+            &jkt_new,
+            client_id.as_deref(),
+            device_label.as_deref(),
+        )?;
+        Ok(Self {
+            inner: std::sync::Mutex::new(Some(init)),
+        })
+    }
+
+    pub fn offer_bytes(&self) -> Result<Vec<u8>, MLSError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
+        let init = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
+        Ok(init.offer_bytes.clone())
+    }
+
+    pub fn qr_payload_json(&self, channel_url: String) -> Result<String, MLSError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
+        let init = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
+        init.qr_payload(&channel_url)?.to_qr_json()
+    }
+
+    pub fn accept_kem_reply(&self, kem_accept_bytes: Vec<u8>) -> Result<String, MLSError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
+        let init = guard.as_mut().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
+        init.accept_kem_reply(&kem_accept_bytes)
+    }
+
+    pub fn finish_handoff(
+        &self,
+        handoff_frame_bytes: Vec<u8>,
+    ) -> Result<crate::client::qr_rendezvous::RendezvousHandoffBundle, MLSError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
+        let init = guard.take().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous initiator already consumed".into())
+        })?;
+        init.finish_handoff(&handoff_frame_bytes)
+    }
+}
+
+/// UniFFI handle for an Existing Device approving a New Device over P2 hybrid PQ QR rendezvous.
+#[derive(uniffi::Object)]
+pub struct QrRendezvousResponderHandle {
+    inner: std::sync::Mutex<Option<crate::client::qr_rendezvous::QrRendezvousResponder>>,
+}
+
+#[uniffi::export]
+impl QrRendezvousResponderHandle {
+    #[uniffi::constructor]
+    pub fn accept_offer(qr_json: String, offer_bytes: Vec<u8>) -> Result<Self, MLSError> {
+        let qr = crate::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json)?;
+        let resp =
+            crate::client::qr_rendezvous::QrRendezvousResponder::accept_offer(&qr, &offer_bytes)?;
+        Ok(Self {
+            inner: std::sync::Mutex::new(Some(resp)),
+        })
+    }
+
+    pub fn kem_accept_bytes(&self) -> Result<Vec<u8>, MLSError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
+        Ok(resp.kem_accept_bytes.clone())
+    }
+
+    pub fn check_code(&self) -> Result<String, MLSError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
+        Ok(resp.check_code().to_owned())
+    }
+
+    pub fn requested_jkt(&self) -> Result<String, MLSError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
+        Ok(resp.offer.jkt_new.clone())
+    }
+
+    pub fn device_label(&self) -> Result<Option<String>, MLSError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
+        let resp = guard.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
+        Ok(resp.offer.device_label.clone())
+    }
+
+    pub fn seal_confirmed_handoff(
+        &self,
+        entered_check_code: String,
+        bundle: crate::client::qr_rendezvous::RendezvousHandoffBundle,
+    ) -> Result<Vec<u8>, MLSError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
+        let resp = guard.take().ok_or_else(|| {
+            MLSError::InvalidState("QR rendezvous responder already consumed".into())
+        })?;
+        resp.seal_confirmed_handoff(&entered_check_code, &bundle)
+    }
+}
+
+#[uniffi::export]
+pub fn parse_qr_rendezvous_payload(
+    qr_json: String,
+) -> Result<crate::client::qr_rendezvous::QrRendezvousQrPayload, MLSError> {
+    crate::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json)
 }

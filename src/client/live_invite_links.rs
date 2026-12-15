@@ -398,7 +398,7 @@ impl CatbirdMlsClient {
     /// Generates a fresh 32-byte `inviteSecret` client-side, derives `pk_inv` and
     /// `invitePreviewKey`, encrypts the group preview under AES-256-GCM, commits only `pk_inv`,
     /// policy, and `previewSha256`/`previewNonce` onto the signed control log, persists the admin
-    /// secret in local SQLCipher and `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`),
+    /// secret in local SQLCipher and `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`),
     /// and returns the canonical `https://catbird.blue/join#...` URL.
     pub fn create_invite_link(
         &self,
@@ -909,7 +909,7 @@ impl CatbirdMlsClient {
     }
 
     /// List group invite links as an active admin, reconstructing shareable `invite_url` values
-    /// from local SQLCipher and `OwnerMailbox` (`blue.catbird.labyrinth.inviteLinkSecret`) for
+    /// from local SQLCipher and `OwnerMailbox` (`blue.catbird.partridge.inviteLinkSecret`) for
     /// links owned by this account (`Spec §5.3`).
     pub fn list_invite_links(
         &self,

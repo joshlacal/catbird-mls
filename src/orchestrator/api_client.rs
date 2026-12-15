@@ -120,7 +120,7 @@ pub trait MLSAPIClient: MLSAPIClientBounds {
         Ok(vec![])
     }
 
-    /// Submit one `blue.catbird.labyrinth.*` XRPC (feature `labyrinth`).
+    /// Submit one `blue.catbird.partridge.*` XRPC (feature `labyrinth`).
     ///
     /// The gateway attaches the account's service-auth JWT with `lxm` =
     /// `request.nsid`, exactly as for clean-chat requests, sends
@@ -138,14 +138,14 @@ pub trait MLSAPIClient: MLSAPIClientBounds {
         )))
     }
 
-    /// True when the gateway publishes and reads `blue.catbird.labyrinth.mailboxKeys`
+    /// True when the gateway publishes and reads `blue.catbird.partridge.mailboxKeys`
     /// records in atproto repos (the PDS half of the Labyrinth directory).
     #[cfg(feature = "labyrinth")]
     async fn labyrinth_pds_enabled(&self) -> bool {
         false
     }
 
-    /// `putRecord` `blue.catbird.labyrinth.mailboxKeys/{rkey}` (record JSON)
+    /// `putRecord` `blue.catbird.partridge.mailboxKeys/{rkey}` (record JSON)
     /// in the signed-in account's repo.
     #[cfg(feature = "labyrinth")]
     async fn put_labyrinth_mailbox_keys(&self, rkey: &str, record: &[u8]) -> Result<()> {
@@ -155,7 +155,7 @@ pub trait MLSAPIClient: MLSAPIClientBounds {
         ))
     }
 
-    /// `putRecord` `blue.catbird.labyrinth.mailboxKeys/{rkey}` with optional `swapRecord` CAS CID.
+    /// `putRecord` `blue.catbird.partridge.mailboxKeys/{rkey}` with optional `swapRecord` CAS CID.
     #[cfg(feature = "labyrinth")]
     async fn put_labyrinth_mailbox_keys_cas(
         &self,
@@ -170,7 +170,7 @@ pub trait MLSAPIClient: MLSAPIClientBounds {
         Ok(format!("bafyreie{}", hex::encode(&digest[..16])))
     }
 
-    /// `getRecord` `blue.catbird.labyrinth.mailboxKeys/{rkey}` from `did`'s
+    /// `getRecord` `blue.catbird.partridge.mailboxKeys/{rkey}` from `did`'s
     /// repo; `None` if absent.
     #[cfg(feature = "labyrinth")]
     async fn get_labyrinth_mailbox_keys(&self, did: &str, rkey: &str) -> Result<Option<Vec<u8>>> {
@@ -180,7 +180,7 @@ pub trait MLSAPIClient: MLSAPIClientBounds {
         ))
     }
 
-    /// `getRecord` `blue.catbird.labyrinth.mailboxKeys/{rkey}` returning `(record_bytes, cid)`.
+    /// `getRecord` `blue.catbird.partridge.mailboxKeys/{rkey}` returning `(record_bytes, cid)`.
     #[cfg(feature = "labyrinth")]
     async fn get_labyrinth_mailbox_keys_with_cid(
         &self,
@@ -196,7 +196,7 @@ pub trait MLSAPIClient: MLSAPIClientBounds {
         Ok(Some((bytes, cid)))
     }
 
-    /// Delete every `blue.catbird.labyrinth.mailboxKeys` record of the
+    /// Delete every `blue.catbird.partridge.mailboxKeys` record of the
     /// signed-in account.
     #[cfg(feature = "labyrinth")]
     async fn delete_labyrinth_mailbox_keys(&self) -> Result<()> {

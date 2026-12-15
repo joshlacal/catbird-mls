@@ -462,7 +462,7 @@ impl NativeArchiveGateway {
         did: &str,
         rkey: &str,
     ) -> labyrinth::Result<serde_json::Value> {
-        const NSID: &str = "blue.catbird.labyrinth.getMailboxKeysRecord";
+        const NSID: &str = "blue.catbird.partridge.getMailboxKeysRecord";
         let query = format!(
             "did={}&rkey={}",
             super::chat_wire::urlencode_form_component(did),
@@ -2168,6 +2168,19 @@ impl CatbirdMlsClient {
                 &serde_json::to_vec(&status).map_err(|e| MLSError::Internal(e.to_string()))?,
                 self.hooks.now_ms(),
             )?;
+            if let Ok(own_pub) = session.latest_public() {
+                let anchor_key = chat_wire::partridge_epoch_anchor_key(&self.normalized_did);
+                let existing = tx
+                    .get_account_meta(&anchor_key)?
+                    .and_then(|raw| chat_wire::decode_partridge_epoch_anchor(&raw));
+                if existing.is_none_or(|(seq, _)| own_pub.seq > seq) {
+                    tx.put_account_meta(
+                        &anchor_key,
+                        &chat_wire::encode_partridge_epoch_anchor(own_pub.seq, &own_pub.head),
+                        self.hooks.now_ms(),
+                    )?;
+                }
+            }
             for key in [MISSING_ATPROTO_KEM_STATE, RECOVERY_REQUIRED_BACKOFF_STATE] {
                 let _ = tx
                     .conn()
@@ -2487,6 +2500,7 @@ impl CatbirdMlsClient {
             if let Ok(mut pending) = self.pending_otc_initiator.lock() {
                 *pending = None;
             }
+            self.delete_pending_otc_initiator_from_db();
             if let Ok(mut digits) = self.pending_otc_offer_digits.lock() {
                 *digits = None;
             }
@@ -3027,10 +3041,11 @@ impl CatbirdMlsClient {
         Ok(status)
     }
 
-    fn persist_native_passkey_recovery(
+    pub(super) fn persist_native_passkey_recovery(
         &self,
         credential_id: &[u8],
         prf_output: &[u8],
+        rp_id: Option<&str>,
     ) -> Result<(), MLSError> {
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         if self.offline_archive_for_test {
@@ -3040,6 +3055,7 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.ensure_recovery_share_home_service_pin()?;
         self.native_archive_run(async {
             let mut session = self
                 .native_archive_deps()?
@@ -3047,7 +3063,7 @@ impl CatbirdMlsClient {
                 .await
                 .map_err(native_archive_error)?;
             session
-                .create_passkey_recovery(prf_output, credential_id)
+                .create_passkey_recovery_with_rp_id(prf_output, credential_id, rp_id)
                 .await
                 .map_err(native_archive_error)?;
             self.db.write_tx(|tx| {
@@ -3077,6 +3093,33 @@ impl CatbirdMlsClient {
         })
     }
 
+    pub(super) fn list_native_passkey_bundles_for_rp_id(
+        &self,
+        rp_id: &str,
+    ) -> Result<Vec<PasskeyBundleView>, MLSError> {
+        #[cfg(any(test, feature = "test-utils", feature = "sim"))]
+        if self.offline_archive_for_test {
+            return Ok(Vec::new());
+        }
+        self.native_archive_run(async {
+            let bundles = self
+                .native_archive_deps()?
+                .list_passkey_bundles_for_rp_id(rp_id)
+                .await
+                .map_err(native_archive_error)?;
+            Ok(bundles
+                .into_iter()
+                .map(|b| PasskeyBundleView {
+                    vdevice_id: b.vdevice_id.to_vec(),
+                    credential_id: b.credential_id,
+                    rp_id: b.rp_id,
+                    created_at: b.created_at,
+                    last_used_at: b.last_used_at,
+                })
+                .collect())
+        })
+    }
+
     pub fn setup_recovery_code(&self) -> Result<String, MLSError> {
         Ok(self.setup_recovery_code_with_receipt()?.code)
     }
@@ -3096,6 +3139,7 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.ensure_recovery_share_home_service_pin()?;
         self.native_archive_run(async {
             let mut session = self
                 .native_archive_deps()?
@@ -3159,6 +3203,38 @@ impl CatbirdMlsClient {
         }
     }
 
+    /// Sign and persist a canonical `blue.catbird.chat.defs#recoveryChainProof` (`P0 S2b`)
+    /// from an active/restored chained Partridge session (`epoch >= 1`) so outgoing
+    /// `requestLeafRecovery` (`recoveryKind = "add"`) mutations automatically attach it.
+    async fn persist_recovery_chain_proof_from_session(
+        &self,
+        session: &crate::labyrinth::LabyrinthSession,
+    ) {
+        if session.latest_epoch() == 0 {
+            return;
+        }
+        match session.sign_latest_recovery_chain_proof().await {
+            Ok((epoch_number, epoch_head, promotion_sig)) if epoch_number >= 1 => {
+                let proof = chat_wire::build_recovery_chain_proof(
+                    epoch_number,
+                    &epoch_head,
+                    &promotion_sig,
+                    None,
+                );
+                if let Ok(json) = serde_json::to_string(&proof) {
+                    let now_ms = self.hooks.now_ms();
+                    let _ = self.db.write_tx(|tx| {
+                        tx.put_account_meta(chat_wire::OWN_ADMISSION_PROOF_META_KEY, &json, now_ms)
+                    });
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "S2b: skipped recoveryChainProof minting");
+            }
+        }
+    }
+
     pub fn restore_with_recovery_code(
         &self,
         code: &str,
@@ -3201,6 +3277,8 @@ impl CatbirdMlsClient {
                     .restore_with_recovery_code(code)
                     .await
                     .map_err(native_archive_error)?;
+                self.persist_recovery_chain_proof_from_session(&session)
+                    .await;
                 if session.pending_directory_epoch().is_none()
                     && self.is_device_pending_approval()?
                 {
@@ -5484,6 +5562,8 @@ impl CatbirdMlsClient {
                     .restore_with_passkey_prf(&credential_id, &prf_output_32)
                     .await
                     .map_err(native_archive_error)?;
+                self.persist_recovery_chain_proof_from_session(&session)
+                    .await;
                 self.save_native_archive_status(&session, false)
             })?
         };
@@ -5582,20 +5662,24 @@ impl CatbirdMlsClient {
                     .await
                     .map_err(native_archive_error)
             })?;
-        let mut guard = self
-            .pending_otc_initiator
-            .lock()
-            .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-        *guard = Some(PendingOtcInitiator {
+        let expires_at_i64 = i64::try_from(expires_at_ms).unwrap_or(i64::MAX);
+        let pending_record = PendingOtcInitiator {
             session_id_hex: session_id_hex.clone(),
             initiator,
             initiator_mlkem768_ek_len: ek_len,
             code_digest,
             finished_reply_digest: None,
-        });
+            expires_at_ms: expires_at_i64,
+        };
+        self.save_pending_otc_initiator_to_db(&pending_record)?;
+        let mut guard = self
+            .pending_otc_initiator
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
+        *guard = Some(pending_record);
         Ok(OtcInitiatedSession {
             session_id_hex,
-            expires_at_ms: i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+            expires_at_ms: expires_at_i64,
             initiator_mlkem768_ek_len: ek_len,
         })
     }
@@ -5697,6 +5781,33 @@ impl CatbirdMlsClient {
             };
             let parsed = labyrinth::otc::OneTimeCode::parse(provided)
                 .map_err(|_| MLSError::invalid_input("invalid 6-digit OTC code"))?;
+            // P1 S6: persist reverse-flow 3-attempt counter per session in SQLCipher so
+            // repeated calls across restarts cannot exceed `labyrinth::otc::MAX_ATTEMPTS`.
+            let reverse_key = format!("otc_reverse_attempts:{session_id_hex}");
+            let mut reverse_attempts = 0u64;
+            if let Some(raw_rev) = tx.get_labyrinth_state(&reverse_key)? {
+                if let Ok(rev_val) = serde_json::from_slice::<serde_json::Value>(&raw_rev) {
+                    let rev_exp = rev_val["expires_at_ms"].as_i64().unwrap_or(0);
+                    if now_ms < rev_exp {
+                        reverse_attempts = rev_val["attempts"].as_u64().unwrap_or(0);
+                    }
+                }
+            }
+            if reverse_attempts >= u64::from(labyrinth::otc::MAX_ATTEMPTS) {
+                return Ok(Err(MLSError::insufficient_permissions(
+                    "OTC reverse-flow session exceeded maximum attempts",
+                )));
+            }
+            let next_rev = serde_json::json!({
+                "attempts": reverse_attempts.saturating_add(1),
+                "expires_at_ms": now_ms.saturating_add(10 * 60 * 1000),
+            });
+            tx.put_labyrinth_state(
+                &reverse_key,
+                &serde_json::to_vec(&next_rev)
+                    .map_err(|e| MLSError::Internal(e.to_string()))?,
+                now_ms,
+            )?;
             Ok(Ok(zeroize::Zeroizing::new(parsed.as_str().to_owned())))
         })?;
         let digits = match resolved_digits {
@@ -5744,9 +5855,10 @@ impl CatbirdMlsClient {
             Ok::<_, MLSError>(())
         })?;
         let _ = self.db.write_tx(|tx| {
+            let reverse_key = format!("otc_reverse_attempts:{session_id_hex}");
             let _ = tx.conn().execute(
-                "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits')",
-                [],
+                "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits', ?1)",
+                [reverse_key],
             );
             Ok(())
         });
@@ -5867,7 +5979,7 @@ impl CatbirdMlsClient {
                 .map_err(|_| MLSError::lock_poisoned("pending_otc_offer_digits"))? = None;
             self.db.write_tx(|tx| {
                 let _ = tx.conn().execute(
-                    "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits')",
+                    "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits', 'pending_otc_initiator')",
                     [],
                 );
                 Ok(())
@@ -5884,7 +5996,7 @@ impl CatbirdMlsClient {
             .map_err(|_| MLSError::lock_poisoned("pending_otc_offer_digits"))? = None;
         self.db.write_tx(|tx| {
             let _ = tx.conn().execute(
-                "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits')",
+                "DELETE FROM labyrinth_state WHERE state_key IN ('pending_otc_offer', 'pending_otc_digits', 'pending_otc_initiator')",
                 [],
             );
             Ok(())
@@ -5896,9 +6008,12 @@ impl CatbirdMlsClient {
         &self,
         six_digit_code: &str,
     ) -> Result<OtcPairingPollOutcome, MLSError> {
+        use subtle::ConstantTimeEq as _;
+        self.load_pending_otc_initiator_if_needed()?;
         let provided_digest: [u8; 32] = sha2::Sha256::digest(six_digit_code.as_bytes()).into();
+        let now_i64 = self.hooks.now_ms();
         let (session_id_hex, ek_len) = {
-            let guard = self
+            let mut guard = self
                 .pending_otc_initiator
                 .lock()
                 .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
@@ -5907,7 +6022,13 @@ impl CatbirdMlsClient {
                     "No pending live OTC initiator session".into(),
                 ));
             };
-            if pending.code_digest != provided_digest {
+            if now_i64 >= pending.expires_at_ms {
+                *guard = None;
+                drop(guard);
+                self.delete_pending_otc_initiator_from_db();
+                return Ok(OtcPairingPollOutcome::Expired);
+            }
+            if !bool::from(pending.code_digest.ct_eq(&provided_digest)) {
                 return Err(MLSError::insufficient_permissions(
                     "OTC code does not match initiated session",
                 ));
@@ -5936,16 +6057,7 @@ impl CatbirdMlsClient {
                     return Ok(OtcPairingPollOutcome::WaitingForApproval);
                 }
                 crate::labyrinth::OtcReplyPoll::Expired => {
-                    let mut guard = self
-                        .pending_otc_initiator
-                        .lock()
-                        .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-                    if guard
-                        .as_ref()
-                        .is_some_and(|pending| pending.session_id_hex == session_id_hex)
-                    {
-                        *guard = None;
-                    }
+                    self.clear_pending_otc_initiator(&session_id_hex)?;
                     return Ok(OtcPairingPollOutcome::Expired);
                 }
                 crate::labyrinth::OtcReplyPoll::Ready {
@@ -5964,21 +6076,27 @@ impl CatbirdMlsClient {
                     .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
                 let Some(pending) = guard.as_mut().filter(|pending| {
                     pending.session_id_hex == session_id_hex
-                        && pending.code_digest == provided_digest
+                        && bool::from(pending.code_digest.ct_eq(&provided_digest))
                 }) else {
                     return Err(MLSError::InvalidState(
                         "No pending live OTC initiator session".into(),
                     ));
                 };
                 match pending.finished_reply_digest {
-                    Some(tried) if tried != reply_digest => {
+                    Some(tried) if !bool::from(tried.ct_eq(&reply_digest)) => {
                         *guard = None;
+                        drop(guard);
+                        self.delete_pending_otc_initiator_from_db();
                         return Err(MLSError::InvalidState(
                             "OTC responder reply changed after it was first read; start pairing again"
                                 .into(),
                         ));
                     }
-                    _ => pending.finished_reply_digest = Some(reply_digest),
+                    None => {
+                        pending.finished_reply_digest = Some(reply_digest);
+                        let _ = self.save_pending_otc_initiator_to_db(pending);
+                    }
+                    Some(_) => {}
                 }
                 pending.initiator.clone()
             };
@@ -6002,6 +6120,8 @@ impl CatbirdMlsClient {
                         )
                     })?;
                 // The enrollment is committed on the server from here on.
+                self.persist_recovery_chain_proof_from_session(&session)
+                    .await;
                 let status = self
                     .save_native_archive_status(&session, false)
                     .map_err(|error| (error, false))?;
@@ -6068,17 +6188,149 @@ impl CatbirdMlsClient {
         })
     }
 
-    /// Drops the pending live OTC session if it is still `session_id_hex`.
-    fn clear_pending_otc_initiator(&self, session_id_hex: &str) -> Result<(), MLSError> {
+    /// Persist the active live OTC initiator inside SQLCipher (`P1 A2`) so cross-process
+    /// CLI workflows (`otc-start` → `otc-complete`) retain the ephemeral ML-KEM-768/CPace state
+    /// with TTL enforcement and zeroize-on-consume semantics.
+    fn save_pending_otc_initiator_to_db(
+        &self,
+        pending: &PendingOtcInitiator,
+    ) -> Result<(), MLSError> {
+        let secret_bytes = pending.initiator.to_secret_bytes();
+        let secret_b64 = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.encode(&*secret_bytes),
+        );
+        let payload = zeroize::Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({
+                "session_id_hex": pending.session_id_hex,
+                "initiator_secret_b64": secret_b64.as_str(),
+                "initiator_mlkem768_ek_len": pending.initiator_mlkem768_ek_len,
+                "code_digest_hex": hex::encode(pending.code_digest),
+                "finished_reply_digest_hex": pending.finished_reply_digest.map(hex::encode),
+                "expires_at_ms": pending.expires_at_ms,
+            }))
+            .map_err(|e| MLSError::Internal(format!("serialize pending_otc_initiator: {e}")))?,
+        );
+        self.db.write_tx(|tx| {
+            tx.put_labyrinth_state("pending_otc_initiator", &payload, self.hooks.now_ms())
+        })
+    }
+
+    pub(super) fn load_pending_otc_initiator_if_needed(&self) -> Result<(), MLSError> {
+        {
+            let guard = self
+                .pending_otc_initiator
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let Some(raw) = self
+            .db
+            .read_tx(|tx| tx.get_labyrinth_state("pending_otc_initiator"))?
+            .map(zeroize::Zeroizing::new)
+        else {
+            return Ok(());
+        };
+        let parsed: serde_json::Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                self.delete_pending_otc_initiator_from_db();
+                return Ok(());
+            }
+        };
+        let expires_at_ms = parsed["expires_at_ms"].as_i64().unwrap_or(0);
+        if self.hooks.now_ms() >= expires_at_ms {
+            self.delete_pending_otc_initiator_from_db();
+            return Ok(());
+        }
+        let (Some(session_id_hex), Some(secret_b64), Some(ek_len), Some(code_digest_hex)) = (
+            parsed["session_id_hex"].as_str(),
+            parsed["initiator_secret_b64"].as_str(),
+            parsed["initiator_mlkem768_ek_len"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok()),
+            parsed["code_digest_hex"].as_str(),
+        ) else {
+            self.delete_pending_otc_initiator_from_db();
+            return Ok(());
+        };
+        let secret_bytes = match base64::engine::general_purpose::STANDARD
+            .decode(secret_b64)
+            .map(zeroize::Zeroizing::new)
+        {
+            Ok(b) => b,
+            Err(_) => {
+                self.delete_pending_otc_initiator_from_db();
+                return Ok(());
+            }
+        };
+        let initiator = match labyrinth::otc::Initiator::from_secret_bytes(&secret_bytes) {
+            Ok(init) => init,
+            Err(_) => {
+                self.delete_pending_otc_initiator_from_db();
+                return Ok(());
+            }
+        };
+        let code_digest: [u8; 32] = match hex::decode(code_digest_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+        {
+            Some(d) => d,
+            None => {
+                self.delete_pending_otc_initiator_from_db();
+                return Ok(());
+            }
+        };
+        let finished_reply_digest = parsed["finished_reply_digest_hex"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b).ok());
         let mut guard = self
             .pending_otc_initiator
             .lock()
             .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
-        if guard
-            .as_ref()
-            .is_some_and(|pending| pending.session_id_hex == session_id_hex)
+        if guard.is_none() {
+            *guard = Some(PendingOtcInitiator {
+                session_id_hex: session_id_hex.to_owned(),
+                initiator,
+                initiator_mlkem768_ek_len: ek_len,
+                code_digest,
+                finished_reply_digest,
+                expires_at_ms,
+            });
+        }
+        Ok(())
+    }
+
+    fn delete_pending_otc_initiator_from_db(&self) {
+        let _ = self.db.write_tx(|tx| {
+            let _ = tx.conn().execute(
+                "DELETE FROM labyrinth_state WHERE state_key = 'pending_otc_initiator'",
+                [],
+            );
+            Ok(())
+        });
+    }
+
+    /// Drops the pending live OTC session if it is still `session_id_hex` (both RAM and SQLCipher).
+    fn clear_pending_otc_initiator(&self, session_id_hex: &str) -> Result<(), MLSError> {
+        let mut cleared = false;
         {
-            *guard = None;
+            let mut guard = self
+                .pending_otc_initiator
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("pending_otc_initiator"))?;
+            if guard
+                .as_ref()
+                .is_some_and(|pending| pending.session_id_hex == session_id_hex)
+            {
+                *guard = None;
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.delete_pending_otc_initiator_from_db();
         }
         Ok(())
     }
@@ -6388,7 +6640,15 @@ impl CatbirdMlsClient {
                 .repin_peer(&peer_did, head)
                 .await
                 .map_err(native_archive_error)?;
+            let updated_peer_anchor = session.peer_pin_anchor(&peer_did);
             self.save_native_archive_status(&session, false)?;
+            if let Some((seq, pinned_head)) = updated_peer_anchor {
+                let anchor_key = chat_wire::partridge_epoch_anchor_key(&peer_did);
+                let encoded = chat_wire::encode_partridge_epoch_anchor(seq, &pinned_head);
+                self.db.write_tx(|tx| {
+                    tx.put_account_meta(&anchor_key, &encoded, self.hooks.now_ms())
+                })?;
+            }
             Ok::<_, MLSError>(())
         })?;
         self.db.write_tx(|tx| {
@@ -7442,6 +7702,15 @@ impl CatbirdMlsClient {
             .into_iter()
             .map(|record| (record.device_id, record.signature_public_key))
             .collect();
+        // P0 S4: best-effort firehose witness cross-check on own account devices.
+        let witness_report = self
+            .cross_check_witness_for_did(&self.normalized_did, &pds_by_device)
+            .unwrap_or_default();
+        let witness_divergent: std::collections::BTreeSet<&str> = witness_report
+            .divergent_device_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
         let ds_resp = match self.query_signed_chat_ds(
             "blue.catbird.chat.getOwnDevices",
             &[("actorDeviceId", &own_device_id), ("limit", "100")],
@@ -7510,15 +7779,17 @@ impl CatbirdMlsClient {
                 .db
                 .read_tx(|tx| tx.get_account_meta(&format!("recognized_own_device:{device_id}")))?;
             let status = item["status"].as_str().unwrap_or("unknown").to_owned();
-            let unrecognized = if status == "revoked" {
-                // A still-authorized PDS record contradicts a revoked DS row.
-                pds_key.is_some()
-            } else {
-                pds_key.as_deref() != Some(pubkey_bytes.as_slice())
-                    || (is_current && pubkey_bytes.as_slice() != signer.public())
-                    || (!is_current
-                        && recognized_key.as_deref() != Some(hex::encode(&pubkey_bytes).as_str()))
-            };
+            let unrecognized = witness_divergent.contains(device_id.as_str())
+                || if status == "revoked" {
+                    // A still-authorized PDS record contradicts a revoked DS row.
+                    pds_key.is_some()
+                } else {
+                    pds_key.as_deref() != Some(pubkey_bytes.as_slice())
+                        || (is_current && pubkey_bytes.as_slice() != signer.public())
+                        || (!is_current
+                            && recognized_key.as_deref()
+                                != Some(hex::encode(&pubkey_bytes).as_str()))
+                };
             out.push(RegisteredDeviceInfo {
                 device_id,
                 device_name: item["deviceName"].as_str().map(str::to_owned),
@@ -7565,6 +7836,36 @@ impl CatbirdMlsClient {
                 labyrinth_device_key_hex: None,
                 unrecognized: ds_resp.is_some() || unrecognized,
             });
+        }
+        // Surface any active device observed by the firehose witness that the PDS omitted
+        // (split-view hiding attack) as an unrecognized `witness_only` entry.
+        for missing_id in &witness_report.missing_from_pds_devices {
+            if !out.iter().any(|d| &d.device_id == missing_id) {
+                out.push(RegisteredDeviceInfo {
+                    device_id: missing_id.clone(),
+                    device_name: None,
+                    signature_public_key: Vec::new(),
+                    key_id: String::new(),
+                    auth_generation: 0,
+                    status: "witness_only".to_owned(),
+                    created_at: String::new(),
+                    last_active_at: None,
+                    dormant_at: None,
+                    labyrinth_device_key_hex: None,
+                    is_current_device: false,
+                    unrecognized: true,
+                });
+            }
+        }
+        // P0 S4: proactively emit high-urgency own-device alerts whenever any unrecognized,
+        // `pds_only`, `witness_only`, or `pending_approval` sibling device is observed.
+        for dev in &out {
+            if dev.unrecognized || dev.status == "pending_approval" {
+                self.notify_change(PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                    device_id: dev.device_id.clone(),
+                    status: dev.status.clone(),
+                });
+            }
         }
         Ok(out)
     }

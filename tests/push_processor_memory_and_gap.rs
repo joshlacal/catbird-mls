@@ -386,7 +386,7 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
                     last_seq: 1,
                     sequencer_did: "did:web:ds.example".to_string(),
                     space_uri: Some(
-                        format!("at:space/did:web:ds.example/blue.catbird.labyrinth.conversation/{conversation_id}-0"),
+                        format!("at:space/did:web:ds.example/blue.catbird.partridge.conversation/{conversation_id}-0"),
                     ),
                     title: Some("Initial Nest".to_string()),
                     unread_count: 0,
@@ -476,7 +476,15 @@ fn seal_bob_application_message<P: OpenMlsProvider>(
 ) -> Result<(Vec<u8>, Vec<u8>), MLSError> {
     let archive_commitment =
         labyrinth_protocol::receipt::compute_archive_commitment(&frame_nonce, payload_json);
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let bob_pk: [u8; 32] = fixture
+        .bob_signer
+        .public()
+        .try_into()
+        .expect("32-byte Ed25519 pk");
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        &fixture.bob_did,
+        &fixture.bob_device_id,
+        &bob_pk,
         &fixture.conversation_id,
         message_id,
         &archive_commitment,
@@ -508,12 +516,12 @@ fn seal_bob_application_message<P: OpenMlsProvider>(
         "originalSenderAttestation": attestation.to_aad_json(),
     });
     tamper(&mut attestation, &mut aad);
-    let inner_plaintext = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+    let inner_plaintext = PrivateMessagePlaintextEnvelope {
         frame_nonce,
         canonical_payload_bytes: payload_json.to_vec(),
         original_sender_attestation: Some(attestation),
-    })
-    .map_err(|error| MLSError::Internal(format!("serialize push plaintext: {error}")))?;
+    }
+    .to_padded_bytes()?;
     let aad = catbird_mls::canonical_transport::canonical_application_aad_bytes(&aad)
         .map_err(|error| MLSError::Cryptography(format!("canonical application AAD: {error}")))?;
     Ok((inner_plaintext, aad))
@@ -1521,7 +1529,7 @@ fn catbird_mls_client_enforces_i8_i9_i15_d3_d4_and_pq_otc() {
     assert!(receipt.labyrinth_backup_enabled);
     assert_eq!(
         receipt.mailbox_space_uri,
-        "at:space/did:plc:sdkuser00000000000000000/blue.catbird.labyrinth.mailbox/self"
+        "at:space/did:plc:sdkuser00000000000000000/blue.catbird.partridge.mailbox/self"
     );
 
     // Group + message + D3 admin-only removal + Labyrinth 40-char recovery code + PQ OTC + I9 background close!
@@ -2564,7 +2572,7 @@ fn push_refuses_an_original_sender_attestation_that_does_not_verify() {
         .expect_err("a forged original sender attestation is refused");
         assert!(
             matches!(&error, MLSError::Cryptography(message)
-                if message.contains("invalid original sender archive attestation")
+                if message.contains("original sender archive attestation")
                     || message.contains("missing archiveCommitment")),
             "{message_id}: {error:?}"
         );
@@ -2820,4 +2828,36 @@ fn push_cache_hit_requires_persisted_verified_receipt_marker() {
         !cached_unverified.receipt_verified,
         "from_cache must not synthesize receipt_verified without persisted proof: {cached_unverified:?}"
     );
+}
+
+#[test]
+fn device_added_security_wake_returns_alert_preview_without_conversation_lookup() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let account_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let keystore = Arc::new(MemoryPushKeystore::new(account_hash, [0x77; 32], None));
+    for kind in ["deviceAdded", "device_added"] {
+        let wake = PushWakePayload {
+            kind: kind.to_owned(),
+            conversation_id: "33333333-3333-4333-8333-333333333333".to_owned(),
+            generation: 0,
+            entry_seq: 0,
+            message_id: "device-added-wake-1".to_owned(),
+            recipient_account_hash: account_hash.to_owned(),
+            fetch_required: true,
+            sender_did: Some("did:plc:alice".to_owned()),
+            inline_ciphertext: None,
+        };
+        let preview =
+            process_push_notification(tmp.path(), account_hash, keystore.clone(), None, &wake)
+                .expect("DeviceAdded push wake must succeed without conversation DB");
+        assert_eq!(
+            preview.group_title.as_deref(),
+            Some("New device on your account")
+        );
+        assert!(
+            !preview.body.is_empty() && !preview.fallback_generic,
+            "DeviceAdded preview must carry dedicated security alert copy: {preview:?}"
+        );
+        assert_eq!(preview.conversation_id, wake.conversation_id);
+    }
 }

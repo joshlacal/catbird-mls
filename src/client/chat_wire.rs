@@ -863,6 +863,27 @@ pub fn verified_participant_admission_key(cid: &str, did: &str) -> String {
     format!("verified_participant_admission:{cid}:{did}")
 }
 
+/// Exact `(actorDeviceId, keyId)` from a verified `ParticipantAcceptance` control entry for
+/// `(cid, did)`. Allows that exact accepting device to complete its initial zero-leaf `add`
+/// after a concurrent invitee supersedes its initial acceptance coordinate, without relaxing
+/// `P0 S2b` `admissionProof` enforcement for any other device of `did`.
+pub fn verified_admitted_device_key(cid: &str, did: &str) -> String {
+    format!("verified_admitted_device:{cid}:{did}")
+}
+
+/// Exact leaf Ed25519 signature public key (hex) held by `(did, device_id)` in the retired
+/// MLS ratchet tree immediately prior to a verified `activateReset` into `successor_generation`.
+/// Allows that exact previously-verified leaf device to rejoin `successor_generation` without
+/// relaxing `P0 S2b` `admissionProof` enforcement for any newly enrolled device.
+pub fn verified_reset_prior_leaf_key(
+    cid: &str,
+    successor_generation: i64,
+    did: &str,
+    device_id: &str,
+) -> String {
+    format!("verified_reset_prior_leaf:{cid}:{successor_generation}:{did}:{device_id}")
+}
+
 /// The authorization a verified `participantAcceptanceBody` of `cid` grants: the add request it
 /// signed for exactly the accepting device, key ID and auth generation, bound to the acceptance's
 /// `next` (mls-ds binds an acceptance's request to that coordinate, never to `prior`).
@@ -876,6 +897,516 @@ pub fn leaf_recovery_authorization(acceptance: &Value, cid: &str) -> Result<Valu
         "recoveryKind": "add",
         "boundCoordinate": verify_state_version_step(acceptance, cid)?,
     }))
+}
+
+/// Domain prefix for `blue.catbird.chat.defs#siblingLeafApproval` Ed25519 signatures (`P0 S2b`).
+pub const SIBLING_LEAF_APPROVAL_DOMAIN: &[u8] = b"CATBIRD-CHAT-SIBLING-LEAF-APPROVAL-V1\0";
+
+/// `account_meta` key storing this device's own `admissionProof` JSON
+/// (`#siblingLeafApproval` or `#recoveryChainProof`) automatically attached to
+/// outgoing `requestLeafRecovery` (`recoveryKind = "add"`) mutations (`P0 S2b`).
+pub const OWN_ADMISSION_PROOF_META_KEY: &str = "own_leaf_recovery_admission_proof";
+
+/// `account_meta` key on an approving sibling storing the `#siblingLeafApproval`
+/// certificate it signed for `target_device_id`.
+pub fn sibling_approval_issued_key(target_device_id: &str) -> String {
+    format!("sibling_leaf_approval_issued:{target_device_id}")
+}
+
+/// Canonical length-prefixed transcript signed under `approverSigningPublicKey` for
+/// `blue.catbird.chat.defs#siblingLeafApproval` (`P0 S2b`).
+///
+/// Format:
+/// `CATBIRD-CHAT-SIBLING-LEAF-APPROVAL-V1\0`
+/// `|| u32_be(requester_did.len()) || requester_did`
+/// `|| u32_be(requester_device_id.len()) || requester_device_id`
+/// `|| requester_signing_public_key(32)`
+/// `|| requester_auth_generation.to_be_bytes()(8)`
+/// `|| u32_be(approver_device_id.len()) || approver_device_id`
+/// `|| u32_be(issued_at.len()) || issued_at`
+pub fn sibling_leaf_approval_transcript(
+    requester_did: &str,
+    requester_device_id: &str,
+    requester_signing_public_key: &[u8; 32],
+    requester_auth_generation: i64,
+    approver_device_id: &str,
+    issued_at: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        SIBLING_LEAF_APPROVAL_DOMAIN.len()
+            + 4 * 4
+            + requester_did.len()
+            + requester_device_id.len()
+            + 32
+            + 8
+            + approver_device_id.len()
+            + issued_at.len(),
+    );
+    out.extend_from_slice(SIBLING_LEAF_APPROVAL_DOMAIN);
+    for field in [requester_did, requester_device_id] {
+        let len = u32::try_from(field.len()).expect("sibling approval field fits in u32");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    out.extend_from_slice(requester_signing_public_key);
+    out.extend_from_slice(&requester_auth_generation.to_be_bytes());
+    for field in [approver_device_id, issued_at] {
+        let len = u32::try_from(field.len()).expect("sibling approval field fits in u32");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    out
+}
+
+/// Sign and construct a `blue.catbird.chat.defs#siblingLeafApproval` JSON certificate (`P0 S2b`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sibling_leaf_approval(
+    approver_signer: &SignatureKeyPair,
+    approver_device_id: &str,
+    requester_did: &str,
+    requester_device_id: &str,
+    requester_signing_public_key: &[u8; 32],
+    requester_auth_generation: i64,
+    issued_at: &str,
+) -> Result<Value, MLSError> {
+    if approver_device_id == requester_device_id {
+        return Err(MLSError::invalid_input(
+            "siblingLeafApproval cannot be self-signed by the requester device",
+        ));
+    }
+    if requester_auth_generation < 1 {
+        return Err(MLSError::invalid_input(
+            "siblingLeafApproval requesterAuthGeneration must be >= 1",
+        ));
+    }
+    let approver_pk = approver_signer.public();
+    if approver_pk.len() != 32 {
+        return Err(MLSError::Cryptography(
+            "approver signing public key must be 32 bytes".into(),
+        ));
+    }
+    let transcript = sibling_leaf_approval_transcript(
+        requester_did,
+        requester_device_id,
+        requester_signing_public_key,
+        requester_auth_generation,
+        approver_device_id,
+        issued_at,
+    );
+    let sig = approver_signer.sign(&transcript).map_err(|e| {
+        MLSError::Cryptography(format!("sign siblingLeafApproval transcript: {e:?}"))
+    })?;
+    Ok(json!({
+        "$type": "blue.catbird.chat.defs#siblingLeafApproval",
+        "approverDeviceId": approver_device_id,
+        "approverKeyId": derive_key_id(approver_pk),
+        "approverSigningPublicKey": { "$bytes": STANDARD.encode(approver_pk) },
+        "requesterDeviceId": requester_device_id,
+        "requesterSigningPublicKey": { "$bytes": STANDARD.encode(requester_signing_public_key) },
+        "requesterAuthGeneration": requester_auth_generation,
+        "issuedAt": issued_at,
+        "signature": { "$bytes": STANDARD.encode(sig) },
+    }))
+}
+
+/// Construct a `blue.catbird.chat.defs#recoveryChainProof` JSON object (`P0 S2b`).
+pub fn build_recovery_chain_proof(
+    epoch_number: u64,
+    epoch_head: &[u8; 32],
+    promotion_sig: &[u8; 64],
+    mailbox_keys_proof: Option<&[u8]>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "$type".into(),
+        Value::String("blue.catbird.chat.defs#recoveryChainProof".into()),
+    );
+    obj.insert("epochNumber".into(), Value::Number(epoch_number.into()));
+    obj.insert(
+        "epochHead".into(),
+        json!({ "$bytes": STANDARD.encode(epoch_head) }),
+    );
+    obj.insert(
+        "promotionSig".into(),
+        json!({ "$bytes": STANDARD.encode(promotion_sig) }),
+    );
+    if let Some(car) = mailbox_keys_proof {
+        if !car.is_empty() {
+            obj.insert(
+                "mailboxKeysProof".into(),
+                json!({ "$bytes": STANDARD.encode(car) }),
+            );
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Verify a `blue.catbird.chat.defs#siblingLeafApproval` certificate against the exact
+/// requester identity, key, generation, and the conversation's live MLS ratchet-tree leaves
+/// (`(user_did, device_id, ed25519_sig_pubkey)`).
+pub fn verify_sibling_leaf_approval(
+    proof: &Value,
+    expected_requester_did: &str,
+    expected_requester_device_id: &str,
+    expected_requester_key: &[u8; 32],
+    expected_requester_auth_generation: i64,
+    group_leaves_with_keys: &[(String, String, [u8; 32])],
+) -> Result<(), MLSError> {
+    let refused = |msg: &str| MLSError::Cryptography(format!("siblingLeafApproval: {msg}"));
+    let obj = proof.as_object().ok_or_else(|| refused("not an object"))?;
+    if obj.get("$type").and_then(Value::as_str)
+        != Some("blue.catbird.chat.defs#siblingLeafApproval")
+    {
+        return Err(refused("unexpected $type"));
+    }
+    if obj.len() != 9 {
+        return Err(refused("unexpected field count"));
+    }
+    let approver_device_id = obj
+        .get("approverDeviceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing approverDeviceId"))?;
+    let approver_key_id = obj
+        .get("approverKeyId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing approverKeyId"))?;
+    let approver_pk_vec = json_bytes(
+        obj.get("approverSigningPublicKey")
+            .ok_or_else(|| refused("missing approverSigningPublicKey"))?,
+    )?;
+    let approver_pk: [u8; 32] = approver_pk_vec
+        .try_into()
+        .map_err(|_| refused("approverSigningPublicKey must be 32 bytes"))?;
+    let requester_device_id = obj
+        .get("requesterDeviceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing requesterDeviceId"))?;
+    let requester_pk_vec = json_bytes(
+        obj.get("requesterSigningPublicKey")
+            .ok_or_else(|| refused("missing requesterSigningPublicKey"))?,
+    )?;
+    let requester_pk: [u8; 32] = requester_pk_vec
+        .try_into()
+        .map_err(|_| refused("requesterSigningPublicKey must be 32 bytes"))?;
+    let requester_auth_gen = obj
+        .get("requesterAuthGeneration")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| refused("missing requesterAuthGeneration"))?;
+    let issued_at = obj
+        .get("issuedAt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused("missing issuedAt"))?;
+    let sig_vec = json_bytes(
+        obj.get("signature")
+            .ok_or_else(|| refused("missing signature"))?,
+    )?;
+    let sig_bytes: [u8; 64] = sig_vec
+        .try_into()
+        .map_err(|_| refused("signature must be 64 bytes"))?;
+
+    if approver_device_id == expected_requester_device_id {
+        return Err(refused("approverDeviceId cannot equal requesterDeviceId"));
+    }
+    if requester_device_id != expected_requester_device_id {
+        return Err(refused("requesterDeviceId mismatch"));
+    }
+    if requester_pk != *expected_requester_key {
+        return Err(refused("requesterSigningPublicKey mismatch"));
+    }
+    if requester_auth_gen != expected_requester_auth_generation || requester_auth_gen < 1 {
+        return Err(refused("requesterAuthGeneration mismatch"));
+    }
+    if derive_key_id(&approver_pk) != approver_key_id {
+        return Err(refused(
+            "approverKeyId does not match approverSigningPublicKey",
+        ));
+    }
+    if issued_at.len() != 24 || !issued_at.ends_with('Z') {
+        return Err(refused("invalid issuedAt canonical datetime"));
+    }
+    // Critical ratchet-tree binding: the approving sibling MUST currently hold an active
+    // MLS leaf in this conversation under the exact same DID, deviceId, and signing key.
+    let approver_in_tree = group_leaves_with_keys.iter().any(|(did, dev, key)| {
+        did == expected_requester_did && dev == approver_device_id && key == &approver_pk
+    });
+    if !approver_in_tree {
+        return Err(refused(
+            "approver is not an active same-DID leaf in the conversation ratchet tree",
+        ));
+    }
+    let transcript = sibling_leaf_approval_transcript(
+        expected_requester_did,
+        expected_requester_device_id,
+        expected_requester_key,
+        expected_requester_auth_generation,
+        approver_device_id,
+        issued_at,
+    );
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&approver_pk)
+        .map_err(|_| refused("invalid approver Ed25519 public key"))?;
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+    vk.verify_strict(&transcript, &sig)
+        .map_err(|_| refused("Ed25519 signature verification failed"))?;
+    Ok(())
+}
+
+/// Parse a CARv1-verified `blue.catbird.partridge.mailboxKeys` record JSON into a
+/// zero-secrets [`labyrinth_protocol::EpochPublicHeader`].
+pub fn parse_mailbox_keys_record_to_header(
+    record_value: &Value,
+) -> Result<labyrinth_protocol::EpochPublicHeader, MLSError> {
+    let err = |msg: &str| MLSError::Cryptography(format!("mailboxKeys header: {msg}"));
+    if record_value.get("$type").and_then(Value::as_str)
+        != Some("blue.catbird.partridge.mailboxKeys")
+    {
+        return Err(err("unexpected $type"));
+    }
+    let current = record_value
+        .get("current")
+        .ok_or_else(|| err("missing current epoch"))?;
+    let seq = current
+        .get("epochNumber")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| err("missing epochNumber"))?;
+    let decode32 = |val: Option<&Value>, label: &str| -> Result<[u8; 32], MLSError> {
+        let bytes = json_bytes(val.ok_or_else(|| err(label))?)?;
+        bytes
+            .try_into()
+            .map_err(|_| err(&format!("{label} must be 32 bytes")))
+    };
+    let decode64 = |val: Option<&Value>, label: &str| -> Result<[u8; 64], MLSError> {
+        let bytes = json_bytes(val.ok_or_else(|| err(label))?)?;
+        bytes
+            .try_into()
+            .map_err(|_| err(&format!("{label} must be 64 bytes")))
+    };
+    let auth_pubkey = decode32(current.get("authPubkey"), "authPubkey")?;
+    let encryption_pubkey = json_bytes(
+        current
+            .get("encryptionPubkey")
+            .ok_or_else(|| err("missing encryptionPubkey"))?,
+    )?;
+    let signing_pubkey = decode32(current.get("signingPubkey"), "signingPubkey")?;
+    let members_hash = decode32(current.get("membersHash"), "membersHash")?;
+    let prev_head = match current.get("previousEpochHead") {
+        Some(v) if !v.is_null() => Some(decode32(Some(v), "previousEpochHead")?),
+        _ => None,
+    };
+    let head = decode32(current.get("epochHead"), "epochHead")?;
+    let self_sig = decode64(current.get("selfSig"), "selfSig")?;
+    let prev_sig = match current.get("prevSig") {
+        Some(v) if !v.is_null() => Some(decode64(Some(v), "prevSig")?),
+        _ => None,
+    };
+    let att = current
+        .get("attestation")
+        .ok_or_else(|| err("missing attestation"))?;
+    let attestation_pubkey = decode32(att.get("transportPubkey"), "attestation.transportPubkey")?;
+    let attestation_sig = decode64(att.get("sig"), "attestation.sig")?;
+    Ok(labyrinth_protocol::EpochPublicHeader {
+        seq,
+        auth_pubkey,
+        encryption_pubkey,
+        signing_pubkey,
+        members_hash,
+        prev_head,
+        head,
+        self_sig,
+        prev_sig,
+        attestation_pubkey,
+        attestation_sig,
+    })
+}
+
+/// Extract `(epoch_number, epoch_head, promotion_sig, optional_mailbox_keys_car)` from a
+/// `blue.catbird.chat.defs#recoveryChainProof` JSON object.
+pub fn parse_recovery_chain_proof_wire(
+    proof: &Value,
+) -> Result<(u64, [u8; 32], [u8; 64], Option<Vec<u8>>), MLSError> {
+    let refused = |msg: &str| MLSError::Cryptography(format!("recoveryChainProof: {msg}"));
+    let obj = proof.as_object().ok_or_else(|| refused("not an object"))?;
+    if obj.get("$type").and_then(Value::as_str) != Some("blue.catbird.chat.defs#recoveryChainProof")
+    {
+        return Err(refused("unexpected $type"));
+    }
+    let has_inline = obj.get("mailboxKeysProof").is_some_and(|v| !v.is_null());
+    let expected_len = if has_inline { 5 } else { 4 };
+    if obj.len() != expected_len {
+        return Err(refused("unexpected field count"));
+    }
+    let epoch_number = obj
+        .get("epochNumber")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| refused("missing epochNumber"))?;
+    let epoch_head: [u8; 32] = json_bytes(
+        obj.get("epochHead")
+            .ok_or_else(|| refused("missing epochHead"))?,
+    )?
+    .try_into()
+    .map_err(|_| refused("epochHead must be 32 bytes"))?;
+    let promotion_sig: [u8; 64] = json_bytes(
+        obj.get("promotionSig")
+            .ok_or_else(|| refused("missing promotionSig"))?,
+    )?
+    .try_into()
+    .map_err(|_| refused("promotionSig must be 64 bytes"))?;
+    let mailbox_keys_proof = if has_inline {
+        let bytes = json_bytes(obj.get("mailboxKeysProof").unwrap())?;
+        if bytes.is_empty() || bytes.len() > 65_536 {
+            return Err(refused("mailboxKeysProof out of bounds"));
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok((epoch_number, epoch_head, promotion_sig, mailbox_keys_proof))
+}
+
+/// `account_meta` key storing the locally pinned monotonic Partridge epoch head anchor
+/// `"{seq}:{hex_head}"` for `did` (`P0 S2b`).
+pub fn partridge_epoch_anchor_key(did: &str) -> String {
+    format!("partridge_epoch_anchor:{did}")
+}
+
+/// Encode a monotonic Partridge epoch head anchor `"{seq}:{hex_head}"` for `account_meta`.
+pub fn encode_partridge_epoch_anchor(seq: u64, head: &[u8; 32]) -> String {
+    format!("{seq}:{}", hex::encode(head))
+}
+
+/// Decode a monotonic Partridge epoch head anchor `"{seq}:{hex_head}"` from `account_meta`.
+pub fn decode_partridge_epoch_anchor(raw: &str) -> Option<(u64, [u8; 32])> {
+    let (seq_str, head_hex) = raw.split_once(':')?;
+    let seq = seq_str.parse::<u64>().ok()?;
+    let head_bytes = hex::decode(head_hex).ok()?;
+    let head: [u8; 32] = head_bytes.try_into().ok()?;
+    Some((seq, head))
+}
+
+/// Verify a `blue.catbird.chat.defs#recoveryChainProof` against a CARv1-verified contiguous
+/// Partridge `mailboxKeys` epoch chain (`P0 S2b`).
+pub fn verify_recovery_chain_proof_wire(
+    proof: &Value,
+    expected_requester_did: &str,
+    expected_requester_device_id: &str,
+    expected_requester_key: &[u8; 32],
+    epoch_chain: &[labyrinth_protocol::EpochPublicHeader],
+    floor_seq: u64,
+    anchor_head: Option<&[u8; 32]>,
+) -> Result<labyrinth_protocol::VerifiedEpochChain, MLSError> {
+    let (epoch_number, epoch_head, promotion_sig, _) = parse_recovery_chain_proof_wire(proof)?;
+    let verified = labyrinth_protocol::epoch_chain::verify_recovery_chain_proof(
+        expected_requester_did,
+        expected_requester_device_id,
+        expected_requester_key,
+        epoch_chain,
+        floor_seq,
+        anchor_head,
+        &promotion_sig,
+    )
+    .map_err(|e| MLSError::Cryptography(format!("recoveryChainProof rejected: {e}")))?;
+    if verified.latest.seq != epoch_number || verified.latest.head != epoch_head {
+        return Err(MLSError::Cryptography(
+            "recoveryChainProof epochNumber/epochHead does not match verified chain tip".into(),
+        ));
+    }
+    Ok(verified)
+}
+
+/// Verify a `blue.catbird.chat.defs#recoveryChainProof` with cryptographic trust-root anchoring
+/// (`P0 S2b`), closing the compromised-PDS unanchored-chain fabrication attack:
+///
+/// - When `pinned_anchor` is `Some((pin_seq, pin_head))`, enforces `verified.latest.seq >= pin_seq`
+///   and verifies that `epoch_chain` descends from `(pin_seq, pin_head)`.
+/// - When `pinned_anchor` is `None` (no local Partridge head pinned yet for `expected_requester_did`),
+///   requires at least one strict ancestor epoch `h` (`h.seq < verified.latest.seq`) in
+///   `epoch_chain` whose verified `h.attestation_pubkey` matches a trusted live MLS leaf in
+///   `trusted_ancestor_keys` (strictly excluding `expected_requester_key`).
+///   Unanchored chains attested solely by the requester or unknown devices fail closed.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_recovery_chain_proof_anchored(
+    proof: &Value,
+    expected_requester_did: &str,
+    expected_requester_device_id: &str,
+    expected_requester_key: &[u8; 32],
+    epoch_chain: &[labyrinth_protocol::EpochPublicHeader],
+    floor_seq: u64,
+    pinned_anchor: Option<(u64, [u8; 32])>,
+    trusted_ancestor_keys: &[[u8; 32]],
+) -> Result<labyrinth_protocol::VerifiedEpochChain, MLSError> {
+    let (effective_floor, anchor_head_ref) = match pinned_anchor.as_ref() {
+        Some((pin_seq, pin_head)) => (floor_seq.max(*pin_seq), Some(pin_head)),
+        None => (floor_seq, None),
+    };
+    let verified = verify_recovery_chain_proof_wire(
+        proof,
+        expected_requester_did,
+        expected_requester_device_id,
+        expected_requester_key,
+        epoch_chain,
+        effective_floor,
+        anchor_head_ref,
+    )?;
+    if let Some((pin_seq, pin_head)) = pinned_anchor {
+        let matched_pin = epoch_chain
+            .iter()
+            .any(|h| h.seq == pin_seq && bool::from(h.head.ct_eq(&pin_head)));
+        if !matched_pin {
+            return Err(MLSError::Cryptography(
+                "recoveryChainProof rejected: epoch chain does not descend from pinned epoch anchor"
+                    .into(),
+            ));
+        }
+    } else {
+        let has_trusted_ancestor = epoch_chain.iter().any(|h| {
+            if h.seq >= verified.latest.seq {
+                return false;
+            }
+            if bool::from(h.attestation_pubkey.ct_eq(expected_requester_key)) {
+                return false;
+            }
+            trusted_ancestor_keys
+                .iter()
+                .any(|tk| bool::from(tk.ct_eq(&h.attestation_pubkey)))
+        });
+        if !has_trusted_ancestor {
+            return Err(MLSError::Cryptography(
+                "recoveryChainProof rejected: unanchored epoch chain lacks any ancestor attested by a trusted MLS leaf"
+                    .into(),
+            ));
+        }
+    }
+    Ok(verified)
+}
+
+/// Verify a CARv1 repository inclusion proof (`com.atproto.sync.getRecord`) for
+/// `blue.catbird.partridge.mailboxKeys/{rkey}` under `atproto_key` and parse its
+/// verified record block into `(EpochPublicHeader, commit_rev)`.
+pub fn decode_verified_car_mailbox_keys_header(
+    car_bytes: &[u8],
+    expected_did: &str,
+    rkey: &str,
+    atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+) -> Result<Option<(labyrinth_protocol::EpochPublicHeader, String)>, MLSError> {
+    const COLLECTION: &str = "blue.catbird.partridge.mailboxKeys";
+    let (proved, commit_rev) = crate::repo_proof::verify_car_record_proof_with_rev(
+        car_bytes,
+        expected_did,
+        COLLECTION,
+        rkey,
+        atproto_key,
+    )
+    .map_err(|e| MLSError::Cryptography(format!("mailboxKeys CAR proof failed: {e}")))?;
+    let Some((_, dagcbor)) = proved else {
+        return Ok(None);
+    };
+    let val: petrel_core::Value = petrel_core::from_dag_cbor(&dagcbor)
+        .map_err(|e| MLSError::Cryptography(format!("mailboxKeys DAG-CBOR decode: {e}")))?;
+    let json_bytes_raw = petrel_core::to_json(&val)
+        .map_err(|e| MLSError::Cryptography(format!("mailboxKeys JSON render: {e}")))?;
+    let record_json: Value = serde_json::from_slice(&json_bytes_raw)
+        .map_err(|e| MLSError::Cryptography(format!("mailboxKeys JSON parse: {e}")))?;
+    let header = parse_mailbox_keys_record_to_header(&record_json)?;
+    Ok(Some((header, commit_rev)))
 }
 
 /// The authorization a `leafRecoveryRequestBody` of `cid`, verified under its signing device's
@@ -893,7 +1424,7 @@ pub fn leaf_recovery_request_authorization(body: &Value, cid: &str) -> Result<Va
             "leaf recovery: not an active recovery request of this conversation".into(),
         ));
     }
-    Ok(json!({
+    let mut out = json!({
         "recoveryRequestId": body["recoveryRequestId"],
         "requesterDid": body["actorDid"],
         "requesterDeviceId": body["actorDeviceId"],
@@ -901,23 +1432,31 @@ pub fn leaf_recovery_request_authorization(body: &Value, cid: &str) -> Result<Va
         "authGeneration": body["authGeneration"],
         "recoveryKind": body["recoveryKind"],
         "boundCoordinate": prior,
-    }))
+    });
+    if let Some(proof) = body.get("admissionProof").filter(|v| !v.is_null()) {
+        out["admissionProof"] = proof.clone();
+    }
+    Ok(out)
 }
 
 /// Whether this device (`own_did`, `own_device`) may fulfill the request `authorization` (from
 /// [`leaf_recovery_request_authorization`]) in a group whose current leaves are `leaves`
-/// (`(did, device)`), given its verified `roster` and durable `verified_admission`. Never its own
-/// request. A `replace` re-adds an exact current leaf and may be fulfilled by any active group
-/// member other than the requesting device itself (`did != own_did || device != own_device`),
-/// including an online sibling device on the same account. An `add` adds a
-/// device the tree does not hold, for a DID that either holds another current leaf or is active in
-/// the verified roster and whose invitation and acceptance this device verified. Server roster
-/// state alone never entitles a zero-leaf account.
+/// (`(did, device)`), given its verified `roster`, durable `verified_admission`, and whether the
+/// request's cryptographic `admissionProof` (`#siblingLeafApproval` or `#recoveryChainProof`,
+/// `P0 S2b`) verified cleanly. Never its own request. A `replace` re-adds an exact current leaf
+/// and may be fulfilled by any active group member other than the requesting device itself
+/// (`did != own_did || device != own_device`), including an online sibling device on the same
+/// account. An `add` adds a device the tree does not hold ONLY when `admission_proof_verified` is
+/// true AND the DID either holds another current leaf or is active in the verified roster and
+/// whose invitation and acceptance this device verified. Server roster state alone never entitles
+/// a zero-leaf account, and an `add` without a verified `admissionProof` is unconditionally
+/// refused.
 pub fn recovery_request_entitled(
     authorization: &Value,
     leaves: &[(String, String)],
     roster: Option<&Value>,
     verified_admission: bool,
+    admission_proof_verified: bool,
     own_did: &str,
     own_device: &str,
 ) -> bool {
@@ -937,6 +1476,7 @@ pub fn recovery_request_entitled(
         Some("replace") => holds_leaf && (did != own_did || device != own_device),
         Some("add") => {
             !holds_leaf
+                && admission_proof_verified
                 && (leaves.iter().any(|(leaf_did, _)| leaf_did == did)
                     || (verified_admission && roster_active(roster, did)))
         }
@@ -1006,7 +1546,34 @@ pub fn leaf_recovery_request_body(
     recovery_kind: &str,
     signed_at: &str,
 ) -> Result<Value, MLSError> {
-    Ok(json!({
+    leaf_recovery_request_body_with_admission_proof(
+        recovery_request_id,
+        actor_did,
+        actor_device_id,
+        key_id,
+        auth_generation,
+        prior,
+        recovery_kind,
+        signed_at,
+        None,
+    )
+}
+
+/// Like [`leaf_recovery_request_body`], attaching an optional cryptographic `admissionProof`
+/// (`blue.catbird.chat.defs#siblingLeafApproval` or `#recoveryChainProof`, `P0 S2b`).
+#[allow(clippy::too_many_arguments)]
+pub fn leaf_recovery_request_body_with_admission_proof(
+    recovery_request_id: &str,
+    actor_did: &str,
+    actor_device_id: &str,
+    key_id: &str,
+    auth_generation: i64,
+    prior: &Value,
+    recovery_kind: &str,
+    signed_at: &str,
+    admission_proof: Option<&Value>,
+) -> Result<Value, MLSError> {
+    let mut body = json!({
         "$type": "blue.catbird.chat.defs#leafRecoveryRequestBody",
         "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\0",
         "recoveryRequestId": recovery_request_id,
@@ -1018,7 +1585,11 @@ pub fn leaf_recovery_request_body(
         "recoveryKind": recovery_kind,
         "idempotencyKey": recovery_request_id,
         "signedAt": signed_at,
-    }))
+    });
+    if let Some(proof) = admission_proof.filter(|v| !v.is_null()) {
+        body["admissionProof"] = proof.clone();
+    }
+    Ok(body)
 }
 
 /// What this device records of its own open request from mls-ds's `view` of it (the answer to
@@ -4124,7 +4695,7 @@ pub fn build_space_apply_writes_for_queue_payload(
         Some(uri) => uri,
         None => atproto_spaces::SpaceUri::new(
             &payload.sequencer_did,
-            "blue.catbird.labyrinth.conversation",
+            "blue.catbird.partridge.conversation",
             &format!("{}-0", payload.conversation_id),
         )
         .map(|u| u.as_str().to_owned())
@@ -4522,11 +5093,23 @@ mod tests {
         ]))
         .unwrap();
         let entitled = |a: &Value, roster: Option<&Value>, verified_admission: bool| {
-            recovery_request_entitled(a, &leaves, roster, verified_admission, alice, "a1")
+            recovery_request_entitled(a, &leaves, roster, verified_admission, true, alice, "a1")
         };
         assert!(
             entitled(&auth(bob, "b2", "add"), None, false),
-            "a member's new device"
+            "a member's new device with verified admissionProof"
+        );
+        assert!(
+            !recovery_request_entitled(
+                &auth(bob, "b2", "add"),
+                &leaves,
+                None,
+                false,
+                false,
+                alice,
+                "a1",
+            ),
+            "P0 S2b: add without verified admissionProof must be refused"
         );
         assert!(
             entitled(&auth(bob, "b1", "replace"), None, false),
@@ -4544,10 +5127,11 @@ mod tests {
                 &sibling_leaves,
                 None,
                 false,
+                false,
                 alice,
                 "a1",
             ),
-            "sibling device may fulfill a held-leaf replace"
+            "sibling device may fulfill a held-leaf replace without admissionProof"
         );
         assert!(
             !recovery_request_entitled(
@@ -4555,6 +5139,7 @@ mod tests {
                 &sibling_leaves,
                 None,
                 false,
+                true,
                 alice,
                 "a1",
             ),

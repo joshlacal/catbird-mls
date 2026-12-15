@@ -8,7 +8,7 @@
 //! ```
 //!
 //! `--author-epoch` is the `com.atproto.repo.getRecord` response (`uri`, `cid`,
-//! `value`) for the author's `blue.catbird.labyrinth.mailboxKeys` record,
+//! `value`) for the author's `blue.catbird.partridge.mailboxKeys` record,
 //! fetched from the author's own PDS. The JSON file is NOT trusted on its own:
 //! `--author-repo-proof` (CARv1 from `com.atproto.sync.getRecord`) must prove
 //! signed repository inclusion under `--author-did-doc`'s `#atproto` key, and
@@ -44,7 +44,7 @@ const USAGE: &str = "usage: circle-report-decrypt --record <post-record.json> --
 
 const HELP: &str = "\
 --author-epoch is the com.atproto.repo.getRecord response (with its `uri` and `cid`) for the
-author's blue.catbird.labyrinth.mailboxKeys record. Runbook: the epoch file must be fetched from the
+author's blue.catbird.partridge.mailboxKeys record. Runbook: the epoch file must be fetched from the
 author's own PDS and is NOT trusted on its own; --author-did-doc (#atproto signing key),
 --author-repo-proof (com.atproto.sync.getRecord CARv1 for mailboxKeys), and --author-device-proof
 (com.atproto.sync.getRecord CARv1 for blue.catbird.chat.device/<device-id>) are verified offline
@@ -152,10 +152,10 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Args, String> {
     })
 }
 
-const MAILBOX_KEYS: &str = "blue.catbird.labyrinth.mailboxKeys";
+const MAILBOX_KEYS: &str = "blue.catbird.partridge.mailboxKeys";
 
 /// The author's epoch from a `getRecord` response, refused unless its URI names
-/// `at://<author_did>/blue.catbird.labyrinth.mailboxKeys/<rkey>` and its bytes
+/// `at://<author_did>/blue.catbird.partridge.mailboxKeys/<rkey>` and its bytes
 /// match the signed CARv1 repository proof under `#atproto`.
 fn parse_and_verify_author_epoch(
     json: &str,

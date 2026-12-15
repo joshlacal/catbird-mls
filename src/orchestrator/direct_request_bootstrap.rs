@@ -295,6 +295,7 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
         .lifetime(Lifetime::init(now.saturating_sub(60), now + 29 * 86400))
         .use_ratchet_tree_extension(true)
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
         .sender_ratchet_configuration(
             crate::types::GroupConfig::default().sender_ratchet_configuration(),
         )
@@ -361,8 +362,21 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
         .map_err(crypto_error)?;
     let frame_nonce = provider.rand().random_array().map_err(crypto_error)?;
     let (plaintext, opening) = introduction_plaintext(input, &frame_nonce)?;
+    let actor_did = ctx["actorDid"]
+        .as_str()
+        .ok_or_else(|| invalid("Missing actor"))?;
+    let actor_device_id = ctx["actorDeviceId"]
+        .as_str()
+        .ok_or_else(|| invalid("Missing actor device"))?;
+    let sender_pk: [u8; 32] = signer
+        .public()
+        .try_into()
+        .map_err(|_| invalid("Signer public key is not 32 bytes"))?;
     let attestation_transcript =
-        labyrinth_protocol::transcripts::original_sender_archive_transcript(
+        labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            actor_did,
+            actor_device_id,
+            &sender_pk,
             ctx["conversationId"]
                 .as_str()
                 .ok_or_else(|| invalid("Missing conversation"))?,
@@ -373,14 +387,8 @@ pub fn prepare_with_provider<P: OpenMlsProvider>(
         );
     let original_sender_attestation =
         crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope {
-            sender_did: ctx["actorDid"]
-                .as_str()
-                .ok_or_else(|| invalid("Missing actor"))?
-                .to_owned(),
-            sender_device_id: ctx["actorDeviceId"]
-                .as_str()
-                .ok_or_else(|| invalid("Missing actor device"))?
-                .to_owned(),
+            sender_did: actor_did.to_owned(),
+            sender_device_id: actor_device_id.to_owned(),
             sender_transport_public_key: signer.public().to_vec(),
             signature: signer.sign(&attestation_transcript).map_err(crypto_error)?,
         };
@@ -675,6 +683,7 @@ pub fn import_with_provider<P: OpenMlsProvider>(
     let config = MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(crate::messaging::receive::LIVE_MLS_PADDING_SIZE)
         .sender_ratchet_configuration(
             crate::types::GroupConfig::default().sender_ratchet_configuration(),
         )
@@ -1242,11 +1251,40 @@ mod opening_vector_tests {
                 publication.get("originalSenderAttestation").unwrap(),
             )
             .unwrap();
-        verify_opening_receipt_binding(
+        // Clean-slate Partridge cutover enforces v2-only OriginalSenderArchiveAttestation:
+        // legacy pre-cutover v1 fixture attestation fails closed, while the receipt itself
+        // verifies cleanly without a v1 attestation and with a freshly signed v2 attestation.
+        assert!(verify_opening_receipt_binding(
             publication,
             &publication["next"],
             &opening.archive_commitment,
             Some(&original_sender_attestation),
+            &published["receipt"]["sequencerReceipt"],
+            "did:web:chat.catbird.blue",
+            &key,
+        )
+        .is_err());
+        let v2_signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+        let v2_pk: [u8; 32] = v2_signer.public().try_into().unwrap();
+        let v2_transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            publication["actorDid"].as_str().unwrap(),
+            publication["actorDeviceId"].as_str().unwrap(),
+            &v2_pk,
+            publication["conversationId"].as_str().unwrap(),
+            publication["firstMessageId"].as_str().unwrap(),
+            &opening.archive_commitment,
+        );
+        let v2_attestation = crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope {
+            sender_did: publication["actorDid"].as_str().unwrap().to_owned(),
+            sender_device_id: publication["actorDeviceId"].as_str().unwrap().to_owned(),
+            sender_transport_public_key: v2_pk.to_vec(),
+            signature: v2_signer.sign(&v2_transcript).unwrap(),
+        };
+        verify_opening_receipt_binding(
+            publication,
+            &publication["next"],
+            &opening.archive_commitment,
+            Some(&v2_attestation),
             &published["receipt"]["sequencerReceipt"],
             "did:web:chat.catbird.blue",
             &key,

@@ -857,7 +857,7 @@ impl CatbirdMlsClient {
         }
         let code = self
             .hooks
-            .with_labyrinth_rng(labyrinth::recovery_code::RecoveryCode::generate)
+            .with_labyrinth_rng(labyrinth::recovery_code::RecoveryCode::generate_v2)
             .map_err(|e| MLSError::Cryptography(format!("generate RecoveryCode: {e}")))?;
         let grouped = code.format_grouped();
         let now_ms = self.hooks.now_ms();
@@ -970,6 +970,7 @@ impl CatbirdMlsClient {
                     .map(|wrapped_code| labyrinth::records::mailbox::PasskeyWrap {
                         wrapped_code,
                         credential_id: credential_id.to_vec(),
+                        rp_id: None,
                     })
             })
             .transpose()
@@ -1581,10 +1582,49 @@ impl CatbirdMlsClient {
         let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
             return false;
         };
-        parsed
-            .get("value")
-            .unwrap_or(&parsed)
-            == expected_value
+        let existing = parsed.get("value").unwrap_or(&parsed);
+        if existing == expected_value {
+            return true;
+        }
+        // Randomized AEAD batches (24-byte random nonce per seal attempt) produce a fresh
+        // ciphertext on retry after a dropped 200 response; verify canonical batch identity
+        // fields match when the deterministic rkey already committed.
+        if collection == labyrinth::records::nsid::BATCH {
+            let (Ok(have), Ok(want)) = (
+                serde_json::from_value::<labyrinth::records::Batch>(existing.clone()),
+                serde_json::from_value::<labyrinth::records::Batch>(expected_value.clone()),
+            ) else {
+                return false;
+            };
+            return have.type_ == want.type_
+                && have.thread_id == want.thread_id
+                && have.created_at == want.created_at
+                && have.items.len() == want.items.len()
+                && have.items.iter().zip(want.items.iter()).all(|(a, b)| {
+                    a.message_id == b.message_id
+                        && a.seq == b.seq
+                        && a.timestamp == b.timestamp
+                        && a.mek_id == b.mek_id
+                        && a.sender_transport_pubkey == b.sender_transport_pubkey
+                });
+        }
+        if collection == labyrinth::records::nsid::OWNER_BATCH {
+            let (Ok(have), Ok(want)) = (
+                serde_json::from_value::<labyrinth::records::OwnerBatch>(existing.clone()),
+                serde_json::from_value::<labyrinth::records::OwnerBatch>(expected_value.clone()),
+            ) else {
+                return false;
+            };
+            return have.type_ == want.type_
+                && have.thread_id == want.thread_id
+                && have.items.len() == want.items.len()
+                && have.items.iter().zip(want.items.iter()).all(|(a, b)| {
+                    a.message_id == b.message_id
+                        && a.timestamp == b.timestamp
+                        && a.epoch_number == b.epoch_number
+                });
+        }
+        false
     }
 
     fn list_space_records_if_supported(

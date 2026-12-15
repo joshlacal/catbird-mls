@@ -1079,7 +1079,7 @@ impl NativeArchiveAuthFixture {
                 if rkey != "self" {
                     return Ok(reply(
                         403,
-                        json!({"error": "Forbidden", "message": "Overwriting immutable blue.catbird.labyrinth.mailboxKeys epoch snapshots is forbidden"}),
+                        json!({"error": "Forbidden", "message": "Overwriting immutable blue.catbird.partridge.mailboxKeys epoch snapshots is forbidden"}),
                     ));
                 }
                 let current = world.mailbox_keys.get(&(repo.into(), rkey.into()));
@@ -1141,7 +1141,7 @@ impl NativeArchiveAuthFixture {
                 // cover deletes), so account deletion must continue past unretractable keys.
                 Ok(reply(
                     403,
-                    json!({"error": "Forbidden", "message": "Deleting blue.catbird.labyrinth.mailboxKeys records is forbidden"}),
+                    json!({"error": "Forbidden", "message": "Deleting blue.catbird.partridge.mailboxKeys records is forbidden"}),
                 ))
             }
             _ => Err(failure(format!("unsupported mailbox endpoint: {nsid}"))),
@@ -1170,7 +1170,7 @@ impl NativeArchiveAuthFixture {
         }
         let space = SpaceUri::parse_hedged(text(body, "space")?).map_err(failure)?;
         let unsigned_space_not_found = self.world.lock().unwrap().unsigned_space_not_found;
-        if space.space_type == "blue.catbird.labyrinth.conversation" {
+        if space.space_type == "blue.catbird.partridge.conversation" {
             if let Some((_, status)) = unsigned_space_not_found
                 .filter(|(operation, _)| *operation == "com.atproto.space.applyWrites")
             {
@@ -1305,13 +1305,13 @@ impl NativeArchiveAuthFixture {
         if proof.credential_jwt != jwt || proof.audience_did != writer {
             return Err(failure("Space proof binding mismatch"));
         }
-        if space.space_type == "blue.catbird.labyrinth.mailbox"
+        if space.space_type == "blue.catbird.partridge.mailbox"
             && (space.authority != account || writer != account || space.rkey != "self")
         {
             return Ok(reply(403, json!({"error": "NotAuthorized"})));
         }
         let unsigned_space_not_found = self.world.lock().unwrap().unsigned_space_not_found;
-        if space.space_type == "blue.catbird.labyrinth.conversation" {
+        if space.space_type == "blue.catbird.partridge.conversation" {
             if let Some((_, status)) =
                 unsigned_space_not_found.filter(|(operation, _)| *operation == nsid)
             {
@@ -1482,7 +1482,7 @@ impl NativeArchiveAuthFixture {
             }
             "com.atproto.space.getSpace" => Ok(reply(
                 200,
-                json!({"uri": space.raw, "policy": {"$type": "blue.catbird.labyrinth.conversationPolicy", "authority": space.authority}}),
+                json!({"uri": space.raw, "policy": {"$type": "blue.catbird.partridge.conversationPolicy", "authority": space.authority}}),
             )),
             "com.atproto.space.getLatestCommit"
             | "com.atproto.space.getRepo"

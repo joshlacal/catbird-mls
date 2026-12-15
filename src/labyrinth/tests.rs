@@ -135,6 +135,7 @@ struct MockDsState {
     chat_keys: HashMap<String, Vec<[u8; 32]>>,
     conversations: HashMap<String, (String, Vec<String>)>,
     did_docs: HashMap<String, Vec<u8>>,
+    recovery_shares: HashMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     publish_epoch_failures: usize,
 }
 
@@ -159,17 +160,119 @@ impl LabyrinthGateway for MockSixEndpointGateway {
     async fn submit_labyrinth(&self, request: LabyrinthRequest) -> Result<GatewayResponse, String> {
         let mut st = self.state.lock().unwrap();
         match request.nsid.as_str() {
-            "blue.catbird.labyrinth.getRecoveryShareCapabilities" => Ok(GatewayResponse {
+            "blue.catbird.partridge.getRecoveryShareCapabilities" => Ok(GatewayResponse {
                 status: 200,
                 content_type: Some("application/json".into()),
-                body: br#"{"supported":true,"version":1,"hpkeSuite":"DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM","keyId":"fixture-kek"}"#.to_vec(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "supported": true,
+                    "version": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                    "hpkeSuite": labyrinth_protocol::recovery_transit::RECOVERY_SHARE_PQ_SUITE,
+                    "keyId": "fixture-kek",
+                }))
+                .unwrap(),
             }),
-            "blue.catbird.labyrinth.deleteRecoveryShare" => Ok(GatewayResponse {
-                status: 404,
-                content_type: Some("application/json".into()),
-                body: br#"{"error":"RecoveryShareNotFound"}"#.to_vec(),
-            }),
-            "blue.catbird.labyrinth.publishEpochHead" => {
+            "blue.catbird.partridge.putRecoveryShare" => {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                        .map_err(|e| e.to_string())?;
+                let vid: [u8; 16] = crate::client::chat_wire::json_bytes(&parsed["vdeviceId"])
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "vdeviceId length".to_string())?;
+                let share: [u8; 32] =
+                    crate::client::chat_wire::json_bytes(&parsed["share"])
+                        .map_err(|e| e.to_string())?
+                        .try_into()
+                        .map_err(|_| "share length".to_string())?;
+                let verifier: [u8; 32] =
+                    crate::client::chat_wire::json_bytes(&parsed["fetchVerifier"])
+                        .map_err(|e| e.to_string())?
+                        .try_into()
+                        .map_err(|_| "fetchVerifier length".to_string())?;
+                st.recovery_shares
+                    .insert((self.actor_did.clone(), vid), (share, verifier));
+                Ok(GatewayResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "vdeviceId": parsed["vdeviceId"],
+                    }))
+                    .unwrap(),
+                })
+            }
+            "blue.catbird.partridge.getRecoveryShare" => {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                        .map_err(|e| e.to_string())?;
+                let vid: [u8; 16] = crate::client::chat_wire::json_bytes(&parsed["vdeviceId"])
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "vdeviceId length".to_string())?;
+                let token: [u8; 32] = crate::client::chat_wire::json_bytes(&parsed["fetchToken"])
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "fetchToken length".to_string())?;
+                let pk: [u8; labyrinth_protocol::limits::RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN] =
+                    crate::client::chat_wire::json_bytes(&parsed["recipientPublicKey"])
+                        .map_err(|e| e.to_string())?
+                        .try_into()
+                        .map_err(|_| "recipientPublicKey length".to_string())?;
+                let expected = labyrinth::recovery_share::fetch_verifier(
+                    &self.actor_did,
+                    &vid,
+                    &token,
+                );
+                let Some((share, verifier)) =
+                    st.recovery_shares.get(&(self.actor_did.clone(), vid)).copied()
+                else {
+                    return Ok(GatewayResponse {
+                        status: 404,
+                        content_type: Some("application/json".into()),
+                        body: br#"{"error":"RecoveryShareUnavailable"}"#.to_vec(),
+                    });
+                };
+                if verifier != expected {
+                    return Ok(GatewayResponse {
+                        status: 404,
+                        content_type: Some("application/json".into()),
+                        body: br#"{"error":"RecoveryShareUnavailable"}"#.to_vec(),
+                    });
+                }
+                let (enc, sealed) = labyrinth_protocol::recovery_transit::seal_recovery_share(
+                    &self.actor_did,
+                    &vid,
+                    &pk,
+                    &share,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                Ok(GatewayResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "vdeviceId": { "$bytes": STANDARD_NO_PAD.encode(vid) },
+                        "enc": { "$bytes": STANDARD_NO_PAD.encode(enc) },
+                        "sealedShare": { "$bytes": STANDARD_NO_PAD.encode(sealed) },
+                    }))
+                    .unwrap(),
+                })
+            }
+            "blue.catbird.partridge.deleteRecoveryShare" => {
+                if let Ok(parsed) =
+                    serde_json::from_slice::<serde_json::Value>(request.body.as_deref().unwrap_or(b"{}"))
+                {
+                    if let Ok(bytes) = crate::client::chat_wire::json_bytes(&parsed["vdeviceId"]) {
+                        if let Ok(vid) = <[u8; 16]>::try_from(bytes) {
+                            st.recovery_shares.remove(&(self.actor_did.clone(), vid));
+                        }
+                    }
+                }
+                Ok(GatewayResponse {
+                    status: 404,
+                    content_type: Some("application/json".into()),
+                    body: br#"{"error":"RecoveryShareNotFound"}"#.to_vec(),
+                })
+            }
+            "blue.catbird.partridge.publishEpochHead" => {
                 if st.publish_epoch_failures > 0 {
                     st.publish_epoch_failures -= 1;
                     return Err("injected publishEpochHead failure".into());
@@ -189,7 +292,7 @@ impl LabyrinthGateway for MockSixEndpointGateway {
                     body: b"{}".to_vec(),
                 })
             }
-            "blue.catbird.labyrinth.purgeMailbox" | "blue.catbird.labyrinth.deleteAccountData" => {
+            "blue.catbird.partridge.purgeMailbox" | "blue.catbird.partridge.deleteAccountData" => {
                 st.heads.remove(&self.actor_did);
                 Ok(GatewayResponse {
                     status: 200,
@@ -197,7 +300,7 @@ impl LabyrinthGateway for MockSixEndpointGateway {
                     body: b"{}".to_vec(),
                 })
             }
-            "blue.catbird.labyrinth.getEpochHead" => {
+            "blue.catbird.partridge.getEpochHead" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
                 let seq =
                     query_param(&request.path, "epochNumber").and_then(|s| s.parse::<u64>().ok());
@@ -233,7 +336,7 @@ impl LabyrinthGateway for MockSixEndpointGateway {
                     }),
                 }
             }
-            "blue.catbird.labyrinth.getChatDeviceKeys" => {
+            "blue.catbird.partridge.getChatDeviceKeys" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
                 let keys = st.chat_keys.get(&did).cloned().unwrap_or_default();
                 let items: Vec<_> = keys
@@ -250,7 +353,7 @@ impl LabyrinthGateway for MockSixEndpointGateway {
                     body: serde_json::to_vec(&serde_json::json!({ "items": items })).unwrap(),
                 })
             }
-            "blue.catbird.labyrinth.getMemberDevices" => {
+            "blue.catbird.partridge.getMemberDevices" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
                 let keys = st.chat_keys.get(&did).cloned().unwrap_or_default();
                 let items: Vec<_> = keys
@@ -1200,7 +1303,7 @@ async fn fault_line_5_did_document_url_ssrf_and_fail_closed_on_403_503_with_plac
         kicked_conv.to_owned(),
         ThreadPlacement {
             space: Some(format!(
-                "at:space/{foreign_ds}/blue.catbird.labyrinth.conversation/{kicked_conv}-0"
+                "at:space/{foreign_ds}/blue.catbird.partridge.conversation/{kicked_conv}-0"
             )),
             generation: 0,
             group_id: None,
@@ -1391,7 +1494,7 @@ impl labyrinth::store::space::SpaceRpc for UncreatedMailboxRpc {
                 ));
             }
             return Ok(
-                br#"{"space":"at:space/did:plc:fixture/blue.catbird.labyrinth.mailbox/self"}"#
+                br#"{"space":"at:space/did:plc:fixture/blue.catbird.partridge.mailbox/self"}"#
                     .to_vec(),
             );
         }
@@ -1427,7 +1530,7 @@ async fn enable_creates_the_personal_mailbox_space_before_using_it() {
     assert_eq!(
         *rpc.creations.lock().unwrap(),
         vec![serde_json::json!({
-            "spaceType": "blue.catbird.labyrinth.mailbox",
+            "spaceType": "blue.catbird.partridge.mailbox",
             "skey": "self",
             "policy": { "$type": "com.atproto.personalspace.policy" },
         })],
@@ -1555,7 +1658,7 @@ async fn owner_mailbox_invite_link_secret_roundtrip_and_delete() {
                 ("repo", did.to_owned()),
                 (
                     "collection",
-                    "blue.catbird.labyrinth.inviteLinkSecret".to_owned(),
+                    "blue.catbird.partridge.inviteLinkSecret".to_owned(),
                 ),
                 ("rkey", link_id_1.to_owned()),
             ],
@@ -1577,7 +1680,7 @@ async fn owner_mailbox_invite_link_secret_roundtrip_and_delete() {
         "validate": false,
         "writes": [{
             "$type": "com.atproto.space.applyWrites#create",
-            "collection": "blue.catbird.labyrinth.inviteLinkSecret",
+            "collection": "blue.catbird.partridge.inviteLinkSecret",
             "rkey": swapped_rkey,
             "value": envelope,
         }],

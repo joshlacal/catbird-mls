@@ -271,7 +271,7 @@ mod native_archive_space_auth {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) {
                             if request.nsid == "com.atproto.space.createSpace"
                                 && v.get("spaceType").and_then(serde_json::Value::as_str)
-                                    == Some("blue.catbird.labyrinth.mailbox")
+                                    == Some("blue.catbird.partridge.mailbox")
                                 && matches!(self.account_has_atproto_kem(), Ok(false))
                             {
                                 return Err("native_space_writer_missing_atproto_kem".into());
@@ -345,7 +345,7 @@ mod native_archive_space_auth {
             if !atproto_spaces::is_valid_did(&writer) {
                 return Err("native_space_invalid_writer".into());
             }
-            let personal = space.space_type == "blue.catbird.labyrinth.mailbox";
+            let personal = space.space_type == "blue.catbird.partridge.mailbox";
             if personal {
                 if space.authority != self.config.account_did
                     || space.rkey != "self"
@@ -353,7 +353,7 @@ mod native_archive_space_auth {
                 {
                     return Err("native_space_personal_mailbox_binding_mismatch".into());
                 }
-            } else if space.space_type != "blue.catbird.labyrinth.conversation" {
+            } else if space.space_type != "blue.catbird.partridge.conversation" {
                 return Err("native_space_unsupported_space_type".into());
             }
             let owner_cfg = self.auth_cache.get_owner_space(&space.raw);
@@ -489,7 +489,7 @@ mod native_archive_space_auth {
                 owner_cfg,
             };
             if !is_owner_shard
-                && context.space.space_type == "blue.catbird.labyrinth.conversation"
+                && context.space.space_type == "blue.catbird.partridge.conversation"
                 && matches!(nsid, GET_RECORD | LIST_RECORDS)
             {
                 // Conversation records are listed only from a verified writer inventory. A listing
@@ -2142,7 +2142,7 @@ mod native_archive_space_auth {
             response: &mut PlatformHttpResponse,
         ) -> Result<(), String> {
             if context.owner_cfg.is_none()
-                && context.space.space_type == "blue.catbird.labyrinth.conversation"
+                && context.space.space_type == "blue.catbird.partridge.conversation"
             {
                 return self.release_verified_inventory_records(context, params, response);
             }
@@ -2928,7 +2928,7 @@ mod native_archive_space_auth {
         const ACCOUNT: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
         const WRITER: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
         const AUTHORITY: &str = "did:web:foreign.example";
-        const COLLECTION: &str = "blue.catbird.labyrinth.messageBatch";
+        const COLLECTION: &str = "blue.catbird.partridge.messageBatch";
         const REV: &str = "3jzfcijpj2z2a";
         const NOW: u64 = 1_700_000_000;
         const BLOB: &[u8] = b"sealed attachment ciphertext";
@@ -3488,7 +3488,7 @@ mod native_archive_space_auth {
                         value
                     };
                     return Ok(response(json!({"records": [{
-                        "collection": if fault == "listed_collection" { "blue.catbird.labyrinth.other" } else { COLLECTION },
+                        "collection": if fault == "listed_collection" { "blue.catbird.partridge.other" } else { COLLECTION },
                         "rkey": "batch-1",
                         "cid": if fault == "listed_cid" { compute_dagcbor_cid(b"other").to_string() } else { cid.to_string() },
                         "value": listed_value,
@@ -3708,11 +3708,11 @@ mod native_archive_space_auth {
 
         fn space(personal: bool) -> SpaceUri {
             if personal {
-                SpaceUri::new(ACCOUNT, "blue.catbird.labyrinth.mailbox", "self").unwrap()
+                SpaceUri::new(ACCOUNT, "blue.catbird.partridge.mailbox", "self").unwrap()
             } else {
                 SpaceUri::new(
                     AUTHORITY,
-                    "blue.catbird.labyrinth.conversation",
+                    "blue.catbird.partridge.conversation",
                     "conversation-0",
                 )
                 .unwrap()
@@ -4369,7 +4369,7 @@ mod native_archive_space_auth {
             for served in [
                 serde_json::to_value(served_record()).unwrap(),
                 json!({
-                    "$type": "blue.catbird.labyrinth.test",
+                    "$type": "blue.catbird.partridge.test",
                     "prev": {"$link": link},
                     "nested": [{"key": {"$bytes": STANDARD.encode([0xffu8; 33]).trim_end_matches('=')}}, 7, null, true],
                     "text": "caf\u{e9} \u{1f426}",
@@ -4694,7 +4694,7 @@ mod native_archive_space_auth {
                 headers: Vec::new(),
                 body: Some(
                     serde_json::to_vec(&serde_json::json!({
-                        "spaceType": "blue.catbird.labyrinth.mailbox",
+                        "spaceType": "blue.catbird.partridge.mailbox",
                         "skey": "self",
                         "policy": { "$type": "com.atproto.personalspace.policy" },
                     }))

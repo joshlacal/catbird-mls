@@ -78,9 +78,9 @@ mod tests {
     #[test]
     fn rewrites_only_old_form_space_uris() {
         assert_eq!(
-            from_legacy_space_uri("at://did:plc:alice/space/blue.catbird.labyrinth.mailbox/self")
+            from_legacy_space_uri("at://did:plc:alice/space/blue.catbird.partridge.mailbox/self")
                 .as_deref(),
-            Some("at:space/did:plc:alice/blue.catbird.labyrinth.mailbox/self")
+            Some("at:space/did:plc:alice/blue.catbird.partridge.mailbox/self")
         );
         assert_eq!(
             from_legacy_space_uri("at://did:web:ds.example/space/t.y.p/k/did:plc:bob/c.o.l/r")
@@ -88,7 +88,7 @@ mod tests {
             Some("at:space/did:web:ds.example/t.y.p/k/did:plc:bob/c.o.l/r")
         );
         for unchanged in [
-            "at:space/did:plc:alice/blue.catbird.labyrinth.mailbox/self",
+            "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self",
             "at://did:plc:alice/app.bsky.feed.post/3k",
             "at://alice.test/space/t.y.p/k",
             "at://did:plc:alice/space/",

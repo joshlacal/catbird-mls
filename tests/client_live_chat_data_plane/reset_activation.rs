@@ -436,7 +436,7 @@ fn admin_reset_activates_and_its_echo_is_idempotent() {
     assert_eq!(
         reset.space_uri,
         Some(format!(
-            "at:space/{DS_DID}/blue.catbird.labyrinth.conversation/{cid}-{}",
+            "at:space/{DS_DID}/blue.catbird.partridge.conversation/{cid}-{}",
             reset.generation
         )),
         "the successor generation's conversation Space"

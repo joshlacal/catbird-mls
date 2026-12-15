@@ -70,6 +70,28 @@ pub enum PlatformChangeEvent {
     LabyrinthStatusChanged {
         epoch_seq: u64,
     },
+    /// High-urgency alert when an unrecognized, `pds_only`, `pending_approval`, or
+    /// witness-divergent sibling device is detected on this account (`P0 S4`).
+    UnrecognizedOwnDeviceDetected {
+        device_id: String,
+        status: String,
+    },
+    /// High-urgency alert when an unrecognized same-DID MLS leaf is merged into a group (`P0 S4`).
+    UnexpectedOwnLeafAdded {
+        conversation_id: String,
+        device_id: String,
+    },
+    /// Non-blocking inline alert when a peer adds a new device leaf to a group (`P0 S4`).
+    PeerDeviceAdded {
+        conversation_id: String,
+        peer_did: String,
+        device_id: String,
+    },
+    /// Non-blocking thread alert when a peer's `#atproto` DID signing key changes or
+    /// fails a firehose witness cross-check (`P0 S4`).
+    PeerIdentityKeyChanged {
+        peer_did: String,
+    },
     Backgrounded,
     Resumed,
 }

@@ -609,12 +609,12 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
             Some(self.1.clone())
         }
     }
-    let space_uri = "at:space/did:plc:alice/blue.catbird.labyrinth.mailbox/self";
+    let space_uri = "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self";
     let key_share = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
     let secret = [0x91u8; 32];
     let verifier =
         AtprotoSpaceMacVerifier::new(Arc::new(StaticMacLookup(secret, key_share.into())));
-    let record_uri = format!("{space_uri}/blue.catbird.labyrinth.epoch/000000000000");
+    let record_uri = format!("{space_uri}/blue.catbird.partridge.epoch/000000000000");
     let cid_str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
     let (hdrs, valid_mac) =
         atproto_spaces::mac::sign_record_mac(&secret, key_share, "mac", &record_uri, cid_str)

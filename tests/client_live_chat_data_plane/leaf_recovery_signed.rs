@@ -13,8 +13,20 @@ fn request_recovery(
     cid: &str,
     kind: &str,
 ) -> Value {
+    request_recovery_with_proof(ds, signer, did, device, cid, kind, None)
+}
+
+fn request_recovery_with_proof(
+    ds: &SharedMockDs,
+    signer: &SignatureKeyPair,
+    did: &str,
+    device: &str,
+    cid: &str,
+    kind: &str,
+    admission_proof: Option<&Value>,
+) -> Value {
     let prior = ds.inner.lock().unwrap().conversations[cid]["coordinates"].clone();
-    let body = chat_wire::leaf_recovery_request_body(
+    let body = chat_wire::leaf_recovery_request_body_with_admission_proof(
         &new_id(),
         did,
         device,
@@ -23,6 +35,7 @@ fn request_recovery(
         &prior,
         kind,
         &chat_wire::now_rfc3339_millis(),
+        admission_proof,
     )
     .unwrap();
     let prepared = chat_wire::sign_clean_chat_mutation(
@@ -179,13 +192,21 @@ fn malicious_ds_recovery_views_never_add_a_device() {
     let before = local();
     assert_eq!(before.1, [format!("{ALICE_DID}#{alice_dev}")]);
 
-    let genuine = request_recovery(
+    let alice2_signer = enrolled_signer(&alice2);
+    let alice2_proof: Value = serde_json::from_str(
+        &alice
+            .sign_sibling_leaf_approval(&alice2_dev, alice2_signer.public(), 1)
+            .expect("alice signs siblingLeafApproval for alice2"),
+    )
+    .unwrap();
+    let genuine = request_recovery_with_proof(
         &ds,
-        &enrolled_signer(&alice2),
+        &alice2_signer,
         ALICE_DID,
         &alice2_dev,
         cid,
         "add",
+        Some(&alice2_proof),
     )["recovery"]
         .clone();
     assert_eq!(genuine["status"], "open", "{genuine}");
@@ -335,8 +356,22 @@ fn existing_members_new_device_is_added_once_from_its_signed_request() {
     let (ds, cid, alice) = (&f.ds, f.cid.as_str(), &f.alice);
     let bob2_dev = new_id();
     let bob2 = enrolled(&f.tmp, ds, "bob2", BOB_DID, &bob2_dev);
-    let request = request_recovery(ds, &enrolled_signer(&bob2), BOB_DID, &bob2_dev, cid, "add")
-        ["recovery"]
+    let bob2_signer = enrolled_signer(&bob2);
+    let bob2_proof: Value = serde_json::from_str(
+        &f.bob
+            .sign_sibling_leaf_approval(&bob2_dev, bob2_signer.public(), 1)
+            .expect("bob signs siblingLeafApproval for bob2"),
+    )
+    .unwrap();
+    let request = request_recovery_with_proof(
+        ds,
+        &bob2_signer,
+        BOB_DID,
+        &bob2_dev,
+        cid,
+        "add",
+        Some(&bob2_proof),
+    )["recovery"]
         .clone();
     assert_eq!(request["status"], "open", "{request}");
     let earlier = fulfillments(ds, &f.alice_dev).len();
@@ -426,7 +461,22 @@ fn signed_replace_removes_and_readds_the_exact_leaf() {
     eve.sync().expect("eve joins");
     let bob2_dev = new_id();
     let bob2 = enrolled(&f.tmp, ds, "bob2", BOB_DID, &bob2_dev);
-    request_recovery(ds, &enrolled_signer(&bob2), BOB_DID, &bob2_dev, cid, "add");
+    let bob2_signer = enrolled_signer(&bob2);
+    let bob2_proof: Value = serde_json::from_str(
+        &f.bob
+            .sign_sibling_leaf_approval(&bob2_dev, bob2_signer.public(), 1)
+            .expect("bob signs siblingLeafApproval for bob2"),
+    )
+    .unwrap();
+    request_recovery_with_proof(
+        ds,
+        &bob2_signer,
+        BOB_DID,
+        &bob2_dev,
+        cid,
+        "add",
+        Some(&bob2_proof),
+    );
     alice.sync().expect("alice adds bob's second device");
     bob2.sync().expect("bob's second device joins");
     eve.sync().expect("eve applies the add");

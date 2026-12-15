@@ -117,7 +117,7 @@ impl Fixture {
         let (_, repo_proof_car) = build_repo_proof_car_v1(
             AUTHOR,
             COMMIT_REV,
-            &[("blue.catbird.labyrinth.mailboxKeys/self".into(), epoch_cbor)],
+            &[("blue.catbird.partridge.mailboxKeys/self".into(), epoch_cbor)],
             &atproto_signer,
         )
         .unwrap();
@@ -210,7 +210,7 @@ impl Drop for Fixture {
 
 fn envelope_with_cid(repo: &str, cid: &str, value: Value) -> String {
     json!({
-        "uri": format!("at://{repo}/blue.catbird.labyrinth.mailboxKeys/self"),
+        "uri": format!("at://{repo}/blue.catbird.partridge.mailboxKeys/self"),
         "cid": cid,
         "value": value,
     })
@@ -365,7 +365,7 @@ fn forged_self_signed_epoch_under_wrong_atproto_key_is_refused() {
     let (_, forged_car) = build_repo_proof_car_v1(
         AUTHOR,
         COMMIT_REV,
-        &[("blue.catbird.labyrinth.mailboxKeys/self".into(), epoch_cbor)],
+        &[("blue.catbird.partridge.mailboxKeys/self".into(), epoch_cbor)],
         &attacker_key,
     )
     .unwrap();

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::MLSError;
 
 /// Locally encrypted attachment staged via `com.atproto.repo.uploadBlob` awaiting
-/// `blue.catbird.labyrinth.attachmentManifest` commit in the conversation Space.
+/// `blue.catbird.partridge.attachmentManifest` commit in the conversation Space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedAttachmentInput {
     pub rkey: String,
@@ -51,7 +51,7 @@ pub struct LeaveRearchiveReport {
 }
 
 /// Enforce Gate 5: every encrypted attachment MUST be promoted from `.staged` to `.space`
-/// (committing `blue.catbird.labyrinth.attachmentManifest` via `com.atproto.space.applyWrites`
+/// (committing `blue.catbird.partridge.attachmentManifest` via `com.atproto.space.applyWrites`
 /// so the blob is never orphaned or `404` for recipients) **strictly before** invoking
 /// `send_mls_message`. If any promotion fails, `send_mls_message` is never called.
 #[cfg(feature = "labyrinth")]
