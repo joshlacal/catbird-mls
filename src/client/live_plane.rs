@@ -385,6 +385,12 @@ pub(super) struct PendingResetActivation {
     pub(super) successor: Value,
     /// The staged writes of the successor's genesis group, this device its only leaf.
     pub(super) kv_batch: KvWriteBatch,
+    /// Optional target delivery service DID when activating a sequencer migration (`P2-5a`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) new_sequencer_did: Option<String>,
+    /// Optional strictly increasing sequencer term paired with `new_sequencer_did` (`P2-5a`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) new_sequencer_term: Option<i64>,
 }
 
 /// `pending_ops` kind holding the one outgoing `C33` creation per normalized peer DID. The DS
@@ -9082,9 +9088,47 @@ impl CatbirdMlsClient {
     /// semantic refusal (mls-ds never sequenced those bytes)
     /// drops it and returns its typed error. Returns the conversation as reset.
     pub fn reset_conversation(&self, conversation_id: &str) -> Result<ConversationRow, MLSError> {
+        self.reset_conversation_inner(conversation_id, None, None)
+    }
+
+    /// Admin-signed `generation + 1` sequencer migration (`Workstream C P2-5a`, ZERO External
+    /// Commits).
+    ///
+    /// Validates `new_sequencer_did` is a canonical bare DID differing from the conversation's
+    /// current sequencer, computes `newSequencerTerm = max(local_term, server_term) + 1`, signs
+    /// and submits `requestReset(newSequencerDid)` followed by
+    /// `activateReset(newSequencerDid, newSequencerTerm)`, verifies the `I13` receipt strictly
+    /// under `new_sequencer_did`, and atomically updates `conversations.sequencer_did`,
+    /// `sequencer_term:{cid}`, and any 1:1 `PairCoordinatorPin` for `generation + 1`.
+    /// Works on both active-leaf devices and wiped/zero-leaf active-admin devices (`P1-3`).
+    pub fn migrate_conversation_sequencer(
+        &self,
+        conversation_id: &str,
+        new_sequencer_did: &str,
+        reason: Option<&str>,
+    ) -> Result<ConversationRow, MLSError> {
+        let validated_did = super::sequencer_migration::validate_bare_sequencer_did(
+            new_sequencer_did,
+            "new_sequencer_did",
+        )?;
+        let validated_reason = super::sequencer_migration::validate_reset_reason(reason)?;
+        self.reset_conversation_inner(
+            conversation_id,
+            Some(&validated_did),
+            Some(validated_reason),
+        )
+    }
+
+    fn reset_conversation_inner(
+        &self,
+        conversation_id: &str,
+        migration_target: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<ConversationRow, MLSError> {
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
+        let reset_reason = super::sequencer_migration::validate_reset_reason(reason)?;
         let canonical_dev_id = self.live_device_id()?;
         let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
         let cid = convo_uuid.hyphenated().to_string();
@@ -9096,305 +9140,372 @@ impl CatbirdMlsClient {
             Some(row) => !self.is_retired(row)?,
             None => false,
         };
-        let (signer, auth_gen, state, prior, reset_request_id, origin_seq, sequencer_did) =
-            if has_active_local_group {
-                let mut convo = local_convo.ok_or_else(|| MLSError::group_not_found(&cid))?;
-                let mut roster = self
-                    .db
-                    .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?;
-                chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
-                let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
-                self.sync_conversation_entries(&canonical_dev_id, &signer, &convo)?;
-                convo = self
-                    .db
-                    .read_tx(|tx| tx.get_conversation(&cid))?
-                    .ok_or_else(|| MLSError::group_not_found(&cid))?;
-                if self.is_conversation_closed(&cid)? {
-                    return Err(MLSError::InvalidState("conversation is closed".into()));
-                }
-                roster = self
-                    .db
-                    .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?;
-                chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
-                let stale = || MLSError::InvalidState("StaleCoordinates".into());
-                let prior = self.local_coordinates(&cid)?.ok_or_else(stale)?;
-
-                let view = self.query_signed_chat_ds(
-                    "blue.catbird.chat.getConversationState",
-                    &[
-                        ("actorDeviceId", &canonical_dev_id),
-                        ("conversationId", &cid),
-                    ],
-                    &canonical_dev_id,
-                    &signer,
-                )?;
-                let state = view["state"].clone();
-                if chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))?
-                    != prior
-                {
-                    return Err(stale());
-                }
-                if chat_wire::roster_from_participants(&state["participants"]).ok() != roster {
-                    return Err(MLSError::Cryptography(
-                        "reset: mls-ds roster is not this device's verified roster".into(),
-                    ));
-                }
-                let verified_pending = || -> Result<Option<String>, MLSError> {
-                    let raw = self.db.read_tx(|tx| {
-                        tx.get_account_meta(&chat_wire::verified_reset_request_key(&cid))
-                    })?;
-                    let Some(raw) = raw else {
-                        return Ok(None);
-                    };
-                    let request: Value = serde_json::from_str(&raw)?;
-                    if request["actorDid"] != self.normalized_did.as_str()
-                        || request["actorDeviceId"] != canonical_dev_id.as_str()
-                        || chat_wire::canonicalize_wire_coordinate(&request["prior"], Some(&cid))?
-                            != prior
-                    {
-                        return Ok(None);
-                    }
-                    Ok(request["resetRequestId"].as_str().map(str::to_owned))
-                };
-                let reset_request_id = match verified_pending()? {
-                    Some(id) => id,
-                    None => {
-                        let id = self.hooks.uuid_v4().to_string();
-                        let body = json!({
-                            "$type": "blue.catbird.chat.defs#resetRequestBody",
-                            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
-                            "resetRequestId": id,
-                            "idempotencyKey": id,
-                            "actorDid": self.normalized_did,
-                            "actorDeviceId": canonical_dev_id,
-                            "keyId": derive_key_id(signer.public()),
-                            "authGeneration": auth_gen,
-                            "prior": prior,
-                            "reason": "manualRecovery",
-                            "signedAt": self.hooks.now_rfc3339_millis(),
-                        });
-                        let (answer, sent) = self.submit_own_control(
-                            &canonical_dev_id,
-                            auth_gen,
-                            CanonicalOperation::RequestReset,
-                            &body,
-                            &signer,
-                        )?;
-                        let request_seq = verify_own_answer(
-                            &answer,
-                            &sent,
-                            &cid,
-                            crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
-                        )?;
-                        let current = self
-                            .db
-                            .read_tx(|tx| tx.get_conversation(&cid))?
-                            .ok_or_else(|| MLSError::group_not_found(&cid))?;
-                        self.sync_conversation_entries(&canonical_dev_id, &signer, &current)?;
-                        convo = self
-                            .db
-                            .read_tx(|tx| tx.get_conversation(&cid))?
-                            .ok_or_else(|| MLSError::group_not_found(&cid))?;
-                        if convo.last_seq < request_seq
-                            || verified_pending()?.as_deref() != Some(&id)
-                        {
-                            return Err(MLSError::Cryptography(
-                                "own reset request did not enter the verified contiguous tail"
-                                    .into(),
-                            ));
-                        }
-                        id
-                    }
-                };
-                // The activation lands one past the normal sync path's authenticated contiguous tail.
-                let origin_seq = convo.last_seq.checked_add(1).ok_or_else(|| {
-                    MLSError::Cryptography("reset: entry sequence exhausted".into())
-                })?;
-                let sequencer_did = self.db.read_tx(|tx| {
+        let (
+            signer,
+            auth_gen,
+            state,
+            prior,
+            prior_roster,
+            reset_request_id,
+            origin_seq,
+            sequencer_did,
+        ) = if has_active_local_group {
+            let mut convo = local_convo.ok_or_else(|| MLSError::group_not_found(&cid))?;
+            let mut roster = self.db.read_tx(|tx| {
+                super::live_sync::effective_verified_reset_roster(tx, &cid, Some(&convo))
+            })?;
+            chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
+            if let Some(target) = migration_target {
+                let pre_sync_sequencer_did = self.db.read_tx(|tx| {
                     tx.effective_conversation_sequencer(
                         &cid,
                         convo.generation,
                         &convo.sequencer_did,
                     )
                 })?;
-                (
-                    signer,
-                    auth_gen,
-                    state,
-                    prior,
-                    reset_request_id,
-                    origin_seq,
-                    sequencer_did,
-                )
-            } else {
-                // P1-3: Zero-leaf / wiped-device active admin recovery path (ZERO External Commits).
-                // When this device has no active local MLS group (e.g., reinstalled phone or
-                // simultaneous 1:1 amnesia), accept authoritative server-side coordinates, roster,
-                // and active-admin status from `getConversationState`, authenticate `requestReset`
-                // under the conversation's sequencer I13 receipt, and activate a fresh epoch-0
-                // successor generation without requiring local OpenMLS state or local `last_seq`.
-                if let Some(local_roster) = self
-                    .db
-                    .read_tx(|tx| super::live_sync::stored_roster(tx, &cid))?
+                if super::sequencer_migration::canonical_sequencer_did(target)
+                    == super::sequencer_migration::canonical_sequencer_did(&pre_sync_sequencer_did)
                 {
-                    chat_wire::require_active_admin(
-                        Some(&local_roster),
-                        &self.normalized_did,
-                        &cid,
+                    return Err(MLSError::invalid_input(
+                        "new_sequencer_did must differ from the conversation's current sequencer_did",
+                    ));
+                }
+            }
+            let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+            self.sync_conversation_entries(&canonical_dev_id, &signer, &convo)?;
+            convo = self
+                .db
+                .read_tx(|tx| tx.get_conversation(&cid))?
+                .ok_or_else(|| MLSError::group_not_found(&cid))?;
+            if self.is_conversation_closed(&cid)? {
+                return Err(MLSError::InvalidState("conversation is closed".into()));
+            }
+            roster = self.db.read_tx(|tx| {
+                super::live_sync::effective_verified_reset_roster(tx, &cid, Some(&convo))
+            })?;
+            chat_wire::require_active_admin(roster.as_ref(), &self.normalized_did, &cid)?;
+            let current_sequencer_did = self.db.read_tx(|tx| {
+                tx.effective_conversation_sequencer(&cid, convo.generation, &convo.sequencer_did)
+            })?;
+            if let Some(target) = migration_target {
+                if super::sequencer_migration::canonical_sequencer_did(target)
+                    == super::sequencer_migration::canonical_sequencer_did(&current_sequencer_did)
+                {
+                    return Err(MLSError::invalid_input(
+                        "new_sequencer_did must differ from the conversation's current sequencer_did",
+                    ));
+                }
+            }
+            let stale = || MLSError::InvalidState("StaleCoordinates".into());
+            let prior = self.local_coordinates(&cid)?.ok_or_else(stale)?;
+
+            let view = self.query_signed_chat_ds(
+                "blue.catbird.chat.getConversationState",
+                &[
+                    ("actorDeviceId", &canonical_dev_id),
+                    ("conversationId", &cid),
+                ],
+                &canonical_dev_id,
+                &signer,
+            )?;
+            let state = view["state"].clone();
+            if chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))? != prior
+            {
+                return Err(stale());
+            }
+            if chat_wire::roster_from_participants(&state["participants"]).ok() != roster {
+                return Err(MLSError::Cryptography(
+                    "reset: mls-ds roster is not this device's verified roster".into(),
+                ));
+            }
+            let prior_roster = roster.ok_or_else(|| MLSError::RosterUnverified {
+                conversation_id: cid.clone(),
+            })?;
+            let verified_pending = || -> Result<Option<String>, MLSError> {
+                let raw = self.db.read_tx(|tx| {
+                    tx.get_account_meta(&chat_wire::verified_reset_request_key(&cid))
+                })?;
+                let Some(raw) = raw else {
+                    return Ok(None);
+                };
+                let request: Value = serde_json::from_str(&raw)?;
+                if request["actorDid"] != self.normalized_did.as_str()
+                    || request["actorDeviceId"] != canonical_dev_id.as_str()
+                    || request.get("newSequencerDid").and_then(Value::as_str) != migration_target
+                    || chat_wire::canonicalize_wire_coordinate(&request["prior"], Some(&cid))?
+                        != prior
+                {
+                    return Ok(None);
+                }
+                Ok(request["resetRequestId"].as_str().map(str::to_owned))
+            };
+            let reset_request_id = match verified_pending()? {
+                Some(id) => id,
+                None => {
+                    let id = self.hooks.uuid_v4().to_string();
+                    let mut body = json!({
+                        "$type": "blue.catbird.chat.defs#resetRequestBody",
+                        "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+                        "resetRequestId": id,
+                        "idempotencyKey": id,
+                        "actorDid": self.normalized_did,
+                        "actorDeviceId": canonical_dev_id,
+                        "keyId": derive_key_id(signer.public()),
+                        "authGeneration": auth_gen,
+                        "prior": prior,
+                        "reason": reset_reason,
+                        "signedAt": self.hooks.now_rfc3339_millis(),
+                    });
+                    if let Some(target) = migration_target {
+                        body["newSequencerDid"] = json!(target);
+                    }
+                    let (answer, sent) = self.submit_own_control(
+                        &canonical_dev_id,
+                        auth_gen,
+                        CanonicalOperation::RequestReset,
+                        &body,
+                        &signer,
                     )?;
-                }
-                let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
-                let view = self.query_signed_chat_ds(
-                    "blue.catbird.chat.getConversationState",
-                    &[
-                        ("actorDeviceId", &canonical_dev_id),
-                        ("conversationId", &cid),
-                    ],
-                    &canonical_dev_id,
-                    &signer,
-                )?;
-                let state = view["state"].clone();
-                if state["coordinates"]["lifecycle"].as_str() != Some("active") {
-                    return Err(MLSError::InvalidState("conversation is closed".into()));
-                }
-                let prior =
-                    chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))?;
-                let server_roster = chat_wire::roster_from_participants(&state["participants"])?;
-                chat_wire::require_active_admin(Some(&server_roster), &self.normalized_did, &cid)?;
-                let prior_gen = prior["generation"]
-                    .as_i64()
-                    .ok_or_else(|| MLSError::Cryptography("reset: prior generation".into()))?;
-                let sequencer_did = self.db.read_tx(|tx| {
-                    if let Some(pin) = tx.get_pair_coordinator_pin(&cid, prior_gen)? {
-                        return Ok(pin.coordinator_did);
+                    let request_seq = verify_own_answer(
+                        &answer,
+                        &sent,
+                        &cid,
+                        crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+                    )?;
+                    let current = self
+                        .db
+                        .read_tx(|tx| tx.get_conversation(&cid))?
+                        .ok_or_else(|| MLSError::group_not_found(&cid))?;
+                    self.sync_conversation_entries(&canonical_dev_id, &signer, &current)?;
+                    convo = self
+                        .db
+                        .read_tx(|tx| tx.get_conversation(&cid))?
+                        .ok_or_else(|| MLSError::group_not_found(&cid))?;
+                    if convo.last_seq < request_seq || verified_pending()?.as_deref() != Some(&id) {
+                        return Err(MLSError::Cryptography(
+                            "own reset request did not enter the verified contiguous tail".into(),
+                        ));
                     }
-                    if let Some(local) = local_convo.as_ref() {
-                        if !local.sequencer_did.is_empty() {
-                            return Ok(local.sequencer_did.clone());
-                        }
+                    id
+                }
+            };
+            // The activation lands one past the normal sync path's authenticated contiguous tail.
+            let origin_seq = convo
+                .last_seq
+                .checked_add(1)
+                .ok_or_else(|| MLSError::Cryptography("reset: entry sequence exhausted".into()))?;
+            let sequencer_did = self.db.read_tx(|tx| {
+                tx.effective_conversation_sequencer(&cid, convo.generation, &convo.sequencer_did)
+            })?;
+            (
+                signer,
+                auth_gen,
+                state,
+                prior,
+                prior_roster,
+                reset_request_id,
+                origin_seq,
+                sequencer_did,
+            )
+        } else {
+            // P1-3: Zero-leaf / wiped-device active admin recovery path (ZERO External Commits).
+            // When this device has no active local MLS group (e.g., reinstalled phone or
+            // simultaneous 1:1 amnesia), accept authoritative server-side coordinates, roster,
+            // and active-admin status from `getConversationState`, authenticate `requestReset`
+            // under the conversation's sequencer I13 receipt, and activate a fresh epoch-0
+            // successor generation without requiring local OpenMLS state or local `last_seq`.
+            if let Some(local_roster) = self.db.read_tx(|tx| {
+                super::live_sync::effective_verified_reset_roster(tx, &cid, local_convo.as_ref())
+            })? {
+                chat_wire::require_active_admin(Some(&local_roster), &self.normalized_did, &cid)?;
+            }
+            let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+            let view = self.query_signed_chat_ds(
+                "blue.catbird.chat.getConversationState",
+                &[
+                    ("actorDeviceId", &canonical_dev_id),
+                    ("conversationId", &cid),
+                ],
+                &canonical_dev_id,
+                &signer,
+            )?;
+            let state = view["state"].clone();
+            if state["coordinates"]["lifecycle"].as_str() != Some("active") {
+                return Err(MLSError::InvalidState("conversation is closed".into()));
+            }
+            let prior = chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))?;
+            let server_roster = chat_wire::roster_from_participants(&state["participants"])?;
+            chat_wire::require_active_admin(Some(&server_roster), &self.normalized_did, &cid)?;
+            let prior_gen = prior["generation"]
+                .as_i64()
+                .ok_or_else(|| MLSError::Cryptography("reset: prior generation".into()))?;
+            let sequencer_did = self.db.read_tx(|tx| {
+                if let Some(pin) = tx.get_pair_coordinator_pin(&cid, prior_gen)? {
+                    return Ok(pin.coordinator_did);
+                }
+                if let Some(local) = local_convo.as_ref() {
+                    if !local.sequencer_did.is_empty() {
+                        return Ok(local.sequencer_did.clone());
                     }
-                    if let Some(state_seq) = state
-                        .get("sequencerDid")
+                }
+                if let Some(state_seq) = state
+                    .get("sequencerDid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(state_seq.to_owned());
+                }
+                Ok(self.config.home_ds_did.clone())
+            })?;
+            if let Some(target) = migration_target {
+                if super::sequencer_migration::canonical_sequencer_did(target)
+                    == super::sequencer_migration::canonical_sequencer_did(&sequencer_did)
+                {
+                    return Err(MLSError::invalid_input(
+                        "new_sequencer_did must differ from the conversation's current sequencer_did",
+                    ));
+                }
+            }
+            let find_pending_in_view = |v: &Value| -> Option<(String, Option<i64>)> {
+                let pending = v.get("pendingResetRequests").and_then(Value::as_array)?;
+                for item in pending {
+                    let status = item
+                        .get("status")
                         .and_then(Value::as_str)
-                        .map(str::trim)
+                        .unwrap_or("pending");
+                    if status != "pending" {
+                        continue;
+                    }
+                    if item.get("newSequencerDid").and_then(Value::as_str) != migration_target {
+                        continue;
+                    }
+                    let Ok(item_prior) =
+                        chat_wire::canonicalize_wire_coordinate(&item["prior"], Some(&cid))
+                    else {
+                        continue;
+                    };
+                    if item_prior != prior {
+                        continue;
+                    }
+                    if let Some(rid) = item
+                        .get("resetRequestId")
+                        .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        return Ok(state_seq.to_owned());
+                        let snap_seq = v.pointer("/state/snapshotSeq").and_then(Value::as_i64);
+                        return Some((rid.to_owned(), snap_seq));
                     }
-                    Ok(self.config.home_ds_did.clone())
-                })?;
-                let find_pending_in_view = |v: &Value| -> Option<(String, Option<i64>)> {
-                    let pending = v.get("pendingResetRequests").and_then(Value::as_array)?;
-                    for item in pending {
-                        let status = item
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("pending");
-                        if status != "pending" {
-                            continue;
-                        }
-                        let Ok(item_prior) =
-                            chat_wire::canonicalize_wire_coordinate(&item["prior"], Some(&cid))
-                        else {
-                            continue;
-                        };
-                        if item_prior != prior {
-                            continue;
-                        }
-                        if let Some(rid) = item
-                            .get("resetRequestId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let snap_seq = v.pointer("/state/snapshotSeq").and_then(Value::as_i64);
-                            return Some((rid.to_owned(), snap_seq));
-                        }
-                    }
-                    None
-                };
-                let (reset_request_id, origin_seq) = match find_pending_in_view(&view) {
-                    Some((existing_id, Some(snap_seq))) if snap_seq >= 1 => (
-                        existing_id,
-                        snap_seq.checked_add(1).ok_or_else(|| {
-                            MLSError::Cryptography("reset: entry sequence exhausted".into())
-                        })?,
-                    ),
-                    _ => {
-                        let id = self.hooks.uuid_v4().to_string();
-                        let body = json!({
-                            "$type": "blue.catbird.chat.defs#resetRequestBody",
-                            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
-                            "resetRequestId": id,
-                            "idempotencyKey": id,
-                            "actorDid": self.normalized_did,
-                            "actorDeviceId": canonical_dev_id,
-                            "keyId": derive_key_id(signer.public()),
-                            "authGeneration": auth_gen,
-                            "prior": prior,
-                            "reason": "manualRecovery",
-                            "signedAt": self.hooks.now_rfc3339_millis(),
-                        });
-                        match self.submit_own_control_for_authority(
-                            &canonical_dev_id,
-                            auth_gen,
-                            CanonicalOperation::RequestReset,
-                            &body,
-                            &signer,
-                            Some(&sequencer_did),
-                        ) {
-                            Ok((answer, sent)) => {
-                                let request_seq = verify_own_answer(
-                                    &answer,
-                                    &sent,
-                                    &cid,
-                                    crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
-                                )?;
-                                let snapshot_seq = state
-                                    .get("snapshotSeq")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0);
-                                let tail_seq = request_seq.max(snapshot_seq);
-                                let origin_seq = tail_seq.checked_add(1).ok_or_else(|| {
-                                    MLSError::Cryptography("reset: entry sequence exhausted".into())
-                                })?;
-                                (id, origin_seq)
-                            }
-                            Err(MLSError::InvalidState(code)) if code == "ResetAlreadyPending" => {
-                                let refreshed = self.query_signed_chat_ds(
-                                    "blue.catbird.chat.getConversationState",
-                                    &[
-                                        ("actorDeviceId", &canonical_dev_id),
-                                        ("conversationId", &cid),
-                                    ],
-                                    &canonical_dev_id,
-                                    &signer,
-                                )?;
-                                let (existing_id, snap_seq) = find_pending_in_view(&refreshed)
-                                    .and_then(|(rid, seq)| {
-                                        seq.filter(|s| *s >= 1).map(|s| (rid, s))
-                                    })
-                                    .ok_or_else(|| {
-                                        MLSError::InvalidState("ResetAlreadyPending".into())
-                                    })?;
-                                let origin_seq = snap_seq.checked_add(1).ok_or_else(|| {
-                                    MLSError::Cryptography("reset: entry sequence exhausted".into())
-                                })?;
-                                (existing_id, origin_seq)
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                };
-                (
-                    signer,
-                    auth_gen,
-                    state,
-                    prior,
-                    reset_request_id,
-                    origin_seq,
-                    sequencer_did,
-                )
+                }
+                None
             };
+            let (reset_request_id, origin_seq) = match find_pending_in_view(&view) {
+                Some((existing_id, Some(snap_seq))) if snap_seq >= 1 => (
+                    existing_id,
+                    snap_seq.checked_add(1).ok_or_else(|| {
+                        MLSError::Cryptography("reset: entry sequence exhausted".into())
+                    })?,
+                ),
+                _ => {
+                    let id = self.hooks.uuid_v4().to_string();
+                    let mut body = json!({
+                        "$type": "blue.catbird.chat.defs#resetRequestBody",
+                        "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+                        "resetRequestId": id,
+                        "idempotencyKey": id,
+                        "actorDid": self.normalized_did,
+                        "actorDeviceId": canonical_dev_id,
+                        "keyId": derive_key_id(signer.public()),
+                        "authGeneration": auth_gen,
+                        "prior": prior,
+                        "reason": reset_reason,
+                        "signedAt": self.hooks.now_rfc3339_millis(),
+                    });
+                    if let Some(target) = migration_target {
+                        body["newSequencerDid"] = json!(target);
+                    }
+                    match self.submit_own_control_for_authority(
+                        &canonical_dev_id,
+                        auth_gen,
+                        CanonicalOperation::RequestReset,
+                        &body,
+                        &signer,
+                        Some(&sequencer_did),
+                    ) {
+                        Ok((answer, sent)) => {
+                            let request_seq = verify_own_answer(
+                                &answer,
+                                &sent,
+                                &cid,
+                                crate::chat_v2::wire::RESET_REQUEST_ENTRY_KIND,
+                            )?;
+                            let snapshot_seq = state
+                                .get("snapshotSeq")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            let tail_seq = request_seq.max(snapshot_seq);
+                            let origin_seq = tail_seq.checked_add(1).ok_or_else(|| {
+                                MLSError::Cryptography("reset: entry sequence exhausted".into())
+                            })?;
+                            (id, origin_seq)
+                        }
+                        Err(MLSError::InvalidState(code)) if code == "ResetAlreadyPending" => {
+                            let refreshed = self.query_signed_chat_ds(
+                                "blue.catbird.chat.getConversationState",
+                                &[
+                                    ("actorDeviceId", &canonical_dev_id),
+                                    ("conversationId", &cid),
+                                ],
+                                &canonical_dev_id,
+                                &signer,
+                            )?;
+                            let (existing_id, snap_seq) = find_pending_in_view(&refreshed)
+                                .and_then(|(rid, seq)| seq.filter(|s| *s >= 1).map(|s| (rid, s)))
+                                .ok_or_else(|| {
+                                    MLSError::InvalidState("ResetAlreadyPending".into())
+                                })?;
+                            let origin_seq = snap_seq.checked_add(1).ok_or_else(|| {
+                                MLSError::Cryptography("reset: entry sequence exhausted".into())
+                            })?;
+                            (existing_id, origin_seq)
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+            (
+                signer,
+                auth_gen,
+                state,
+                prior,
+                server_roster,
+                reset_request_id,
+                origin_seq,
+                sequencer_did,
+            )
+        };
+
+        let migration_plan: Option<(String, i64)> = match migration_target {
+            Some(target) => {
+                let local_term = self
+                    .db
+                    .read_tx(|tx| super::sequencer_migration::read_sequencer_term(tx, &cid))?;
+                let server_term = state
+                    .get("sequencerTerm")
+                    .and_then(Value::as_i64)
+                    .filter(|term| *term >= 0)
+                    .unwrap_or(0);
+                let current_term = local_term.max(server_term);
+                let new_term = current_term
+                    .checked_add(1)
+                    .filter(|term| *term <= crate::chat_v2::ids::MAX_SAFE_INTEGER)
+                    .ok_or_else(|| {
+                        MLSError::Cryptography("reset: sequencer_term overflow".into())
+                    })?;
+                Some((target.to_owned(), new_term))
+            }
+            None => None,
+        };
 
         // The manifest echoes mls-ds's participant rows exactly: order, role, status, provenance.
         let participants: Vec<Value> = state["participants"]
@@ -9459,7 +9570,7 @@ impl CatbirdMlsClient {
             .and_then(|version| version.checked_add(1))
             .ok_or_else(|| MLSError::Cryptography("reset: stateVersion".into()))?);
         retired["lifecycle"] = json!("superseded");
-        let body = json!({
+        let mut body = json!({
             "$type": "blue.catbird.chat.defs#resetActivationBody",
             "signatureDomain": "CATBIRD-CHAT-RESET-ACTIVATE\0",
             "resetRequestId": reset_request_id,
@@ -9490,6 +9601,10 @@ impl CatbirdMlsClient {
             "metadataSnapshot": snapshot,
             "signedAt": self.hooks.now_rfc3339_millis(),
         });
+        if let Some((ref target_did, new_term)) = migration_plan {
+            body["newSequencerDid"] = json!(target_did);
+            body["newSequencerTerm"] = json!(new_term);
+        }
         let prepared = chat_wire::sign_clean_chat_mutation(
             &self.normalized_did,
             &canonical_dev_id,
@@ -9506,6 +9621,8 @@ impl CatbirdMlsClient {
             conversation_id: cid.clone(),
             successor: successor.clone(),
             kv_batch,
+            new_sequencer_did: migration_plan.as_ref().map(|(did, _)| did.clone()),
+            new_sequencer_term: migration_plan.as_ref().map(|(_, term)| *term),
         };
         let payload = serde_json::to_string(&journal)?;
         self.db.write_tx(|tx| {
@@ -9539,8 +9656,12 @@ impl CatbirdMlsClient {
             SignedMutationKind::ResetActivation,
             signer.public(),
         )?;
+        let receipt_authority = migration_plan
+            .as_ref()
+            .map(|(did, _)| did.clone())
+            .unwrap_or_else(|| sequencer_did.clone());
         let verified_ctrl = self.verify_control_entry_receipt(
-            &sequencer_did,
+            &receipt_authority,
             &cid,
             entry,
             seq,
@@ -9567,15 +9688,29 @@ impl CatbirdMlsClient {
         } else {
             Some(seq)
         };
-        let bootstrap_meta = (!has_active_local_group)
-            .then_some((sequencer_did.as_str(), state["conversationKind"].as_str()));
-        self.apply_reset_activation_with_bootstrap(
+        let bootstrap_meta = (!has_active_local_group).then_some((
+            receipt_authority.as_str(),
+            state["conversationKind"].as_str(),
+        ));
+        let applied_migration = migration_plan.map(|(target_did, new_term)| {
+            super::live_sync::AppliedSequencerMigration {
+                new_sequencer_did: target_did,
+                new_sequencer_term: new_term,
+                prior_coordinate: prior.clone(),
+                prior_roster,
+                supersede_pair_pin: false,
+                alert: None,
+                replace_cursor: false,
+            }
+        });
+        self.apply_reset_activation_with_options(
             &cid,
             &successor,
             &roster,
             cursor,
             Some((&journal.kv_batch, &snapshot)),
             bootstrap_meta,
+            applied_migration,
         )?;
         self.enqueue_control_marker_standalone(&cid, verified_ctrl.as_ref());
         self.notify_change(PlatformChangeEvent::ConversationsUpdated);

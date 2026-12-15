@@ -352,7 +352,13 @@ pub fn verify_signed_mutation_body_and_digest(
         .map_err(|e| MLSError::Cryptography(format!("project signed transition: {e}")))?;
     let verified = VerifiedMutation::verify(projected, wrapper.signature, public_key)
         .map_err(|e| MLSError::Cryptography(format!("verify signed transition: {e}")))?;
-    Ok((normalized["body"].take(), *verified.request_digest()))
+    let body = normalized["body"].take();
+    if kind == SignedMutationKind::ResetActivation {
+        let _ = super::sequencer_migration::extract_reset_activation_migration(&body)?;
+    } else if kind == SignedMutationKind::ResetRequest {
+        let _ = super::sequencer_migration::extract_reset_request_new_sequencer_did(&body)?;
+    }
+    Ok((body, *verified.request_digest()))
 }
 
 /// Verify an outer signed transition or application send under `public_key` and return its
@@ -4479,6 +4485,7 @@ pub fn collect_dids_from_json(val: &Value, out: &mut BTreeMap<String, ()>) {
                     k.as_str(),
                     "sequencerReceipt"
                         | "sequencerDid"
+                        | "newSequencerDid"
                         | "authorityDid"
                         | "serviceDid"
                         | "coordinatorDid"

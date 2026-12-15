@@ -21,6 +21,7 @@ use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as Tl
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
+use rusqlite::OptionalExtension as _;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -53,6 +54,13 @@ use crate::storage::{
 
 use super::live_plane::{verify_own_answer, PendingCommitTransition};
 use super::native_client::CatbirdMlsClient;
+use super::sequencer_migration::{
+    extract_reset_activation_migration, read_sequencer_equivocation_alerts,
+    read_sequencer_migration_prior, read_sequencer_term, record_sequencer_equivocation_alert,
+    resolve_sequencer_precedence, write_sequencer_migration_prior, write_sequencer_term,
+    SequencerCandidate, SequencerEquivocationAlert, SequencerMigrationPrior,
+    SequencerPrecedenceDecision,
+};
 
 fn build_join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
@@ -240,6 +248,86 @@ pub(super) fn stored_roster(
     tx.get_account_meta(&chat_wire::conversation_roster_key(cid))?
         .map(|raw| serde_json::from_str(&raw).map_err(MLSError::from))
         .transpose()
+}
+
+/// Authenticated reset/migration authorization roster for `cid`.
+///
+/// - When a member-authenticated `stored_roster` exists, it is authoritative.
+/// - For a 1:1 `direct` conversation without a `stored_roster` baseline (e.g.,
+///   before its first reset), both participants of an accepted direct request
+///   retain role `admin`; a pending invitee stays `pending` and cannot activate.
+///   When no request row exists, active I4-verified OpenMLS leaf identities on
+///   the direct group establish active participants.
+/// - For `group` conversations without a verified roster, returns `None` so
+///   callers fail closed with [`MLSError::RosterUnverified`].
+pub(super) fn effective_verified_reset_roster(
+    tx: &crate::storage::SqlReadTx<'_>,
+    cid: &str,
+    convo: Option<&ConversationRow>,
+) -> Result<Option<Value>, MLSError> {
+    if let Some(roster) = stored_roster(tx, cid)? {
+        return Ok(Some(roster));
+    }
+    let is_direct = tx
+        .get_account_meta(&format!("conversation_kind:{cid}"))?
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"));
+    if !is_direct {
+        return Ok(None);
+    }
+    if let Some((sender, recipient)) = tx
+        .conn()
+        .query_row(
+            "SELECT sender_did, recipient_did FROM requests \
+             WHERE conversation_id = ?1 AND consent = 'accepted' LIMIT 1",
+            [cid],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| map_rusqlite_err("read accepted direct request for reset", &e))?
+    {
+        return Ok(Some(json!({
+            sender: { "status": "active", "role": "admin" },
+            recipient: { "status": "active", "role": "admin" },
+        })));
+    }
+    if let Some((sender, recipient)) = tx
+        .conn()
+        .query_row(
+            "SELECT sender_did, recipient_did FROM requests \
+             WHERE conversation_id = ?1 \
+               AND consent IN ('pending', 'incomingPending', 'outgoingPending') \
+             LIMIT 1",
+            [cid],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| map_rusqlite_err("read pending direct request for reset", &e))?
+    {
+        return Ok(Some(json!({
+            sender: { "status": "active", "role": "admin" },
+            recipient: { "status": "pending", "role": "admin" },
+        })));
+    }
+    if let Some(row) = convo {
+        let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+        if let Some(group) = MlsGroup::load(&storage, &GroupId::from_slice(&row.group_id))
+            .map_err(|e| MLSError::Internal(format!("load direct group for reset: {e:?}")))?
+            .filter(|g| g.is_active())
+        {
+            let mut map = serde_json::Map::new();
+            for member in group.members() {
+                if let Ok((did, _)) =
+                    root_did_from_credential_bytes(member.credential.serialized_content())
+                {
+                    map.insert(did, json!({ "status": "active", "role": "admin" }));
+                }
+            }
+            if !map.is_empty() {
+                return Ok(Some(Value::Object(map)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn clear_roster_baseline(tx: &crate::storage::SqlTx<'_>, cid: &str) -> Result<(), MLSError> {
@@ -661,6 +749,745 @@ impl CatbirdMlsClient {
     pub(super) fn local_coordinates(&self, cid: &str) -> Result<Option<Value>, MLSError> {
         self.db.read_tx(|tx| stored_coordinate(tx, cid))
     }
+}
+
+/// Verified admin-signed sequencer migration state to commit atomically inside
+/// [`CatbirdMlsClient::apply_reset_activation_with_options`].
+pub(super) struct AppliedSequencerMigration {
+    pub(super) new_sequencer_did: String,
+    pub(super) new_sequencer_term: i64,
+    pub(super) prior_coordinate: Value,
+    pub(super) prior_roster: Value,
+    pub(super) supersede_pair_pin: bool,
+    pub(super) alert: Option<SequencerEquivocationAlert>,
+    pub(super) replace_cursor: bool,
+}
+
+enum ResetActivationOutcome {
+    OwnEchoCursorOnly,
+    AppliedOwn {
+        migrated_to: Option<String>,
+        decision: Option<SequencerPrecedenceDecision>,
+    },
+    AppliedPeer {
+        migrated_to: Option<String>,
+        decision: Option<SequencerPrecedenceDecision>,
+    },
+    KeptCurrentEquivocation {
+        decision: SequencerPrecedenceDecision,
+    },
+}
+
+impl CatbirdMlsClient {
+    /// Read durable ATProto non-CAS sequencer equivocation alerts recorded for
+    /// `conversation_id` (`P2-5a`), in observation order.
+    pub fn sequencer_equivocation_alerts(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<SequencerEquivocationAlert>, MLSError> {
+        self.db
+            .read_tx(|tx| read_sequencer_equivocation_alerts(tx, conversation_id))
+    }
+
+    /// Read the durable `sequencer_term` persisted for `conversation_id`
+    /// (defaults to `0` prior to any admin-signed sequencer migration).
+    pub fn sequencer_term(&self, conversation_id: &str) -> Result<i64, MLSError> {
+        self.db
+            .read_tx(|tx| read_sequencer_term(tx, conversation_id))
+    }
+
+    /// Verify and apply a single admin-signed `resetActivationEntry` carrying a
+    /// sequencer migration — including out-of-band competing migrations from
+    /// another delivery service at the same `(generation, sequencer_term)`.
+    pub fn verify_and_apply_sequencer_migration_entry(
+        &self,
+        conversation_id: &str,
+        entry: &Value,
+    ) -> Result<SequencerPrecedenceDecision, MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let canonical_dev_id = self.live_device_id()?;
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        let entry_seq = entry
+            .get("seq")
+            .and_then(Value::as_i64)
+            .filter(|seq| *seq >= 1)
+            .ok_or_else(|| {
+                MLSError::Cryptography("resetActivationEntry missing a positive seq".into())
+            })?;
+        let mut candidate_dids = BTreeMap::new();
+        chat_wire::collect_dids_from_json(entry, &mut candidate_dids);
+        let mut auth_keys_by_did = BTreeMap::new();
+        for did in candidate_dids.into_keys() {
+            let keys = self.fetch_and_cache_authorized_pds_device_keys(&did)?;
+            auth_keys_by_did.insert(did, keys);
+        }
+        let outcome = self.verify_and_apply_reset_activation_entry(
+            conversation_id,
+            &canonical_dev_id,
+            &signer,
+            entry,
+            entry_seq,
+            &[],
+            &auth_keys_by_did,
+            true,
+        )?;
+        match outcome {
+            ResetActivationOutcome::AppliedOwn {
+                decision: Some(decision),
+                ..
+            }
+            | ResetActivationOutcome::AppliedPeer {
+                decision: Some(decision),
+                ..
+            }
+            | ResetActivationOutcome::KeptCurrentEquivocation { decision } => {
+                self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+                Ok(decision)
+            }
+            ResetActivationOutcome::OwnEchoCursorOnly => {
+                let (gen, term, did) = self.db.read_tx(|tx| {
+                    let row = tx
+                        .get_conversation(conversation_id)?
+                        .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
+                    let seq_did = tx.effective_conversation_sequencer(
+                        conversation_id,
+                        row.generation,
+                        &row.sequencer_did,
+                    )?;
+                    let seq_term = read_sequencer_term(tx, conversation_id)?;
+                    Ok((row.generation, seq_term, seq_did))
+                })?;
+                Ok(SequencerPrecedenceDecision::KeepCurrent {
+                    winner: SequencerCandidate {
+                        generation: gen,
+                        sequencer_term: term,
+                        sequencer_did: did,
+                    },
+                })
+            }
+            ResetActivationOutcome::AppliedOwn { decision: None, .. }
+            | ResetActivationOutcome::AppliedPeer { decision: None, .. } => Err(
+                MLSError::invalid_input("resetActivationEntry carried no sequencer migration"),
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_apply_reset_activation_entry(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        entry: &Value,
+        entry_seq: i64,
+        earlier: &[Value],
+        auth_keys_by_did: &BTreeMap<String, Vec<AuthorizedPeerDeviceKey>>,
+        allow_equal_or_lower_seq: bool,
+    ) -> Result<ResetActivationOutcome, MLSError> {
+        let now_ms = self.hooks.now_ms();
+        let signed_req = entry.get("signedRequest").unwrap_or(entry);
+        let body = signed_req.get("body").unwrap_or(signed_req);
+        let actor_did = body["actorDid"].as_str().unwrap_or_default();
+        let actor_dev = body["actorDeviceId"].as_str().unwrap_or_default();
+        let is_own = actor_did == self.normalized_did && actor_dev == canonical_dev_id;
+        let key = if is_own {
+            signer.public().to_vec()
+        } else {
+            self.pds_device_key(actor_did, actor_dev, auth_keys_by_did)?
+        };
+        let (verified, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+            signed_req,
+            SignedMutationKind::ResetActivation,
+            &key,
+        )?;
+        let migration = extract_reset_activation_migration(&verified)?;
+        let successor = chat_wire::reset_successor(&verified, cid)?;
+        let successor_gen = successor["generation"].as_i64().ok_or_else(|| {
+            MLSError::Cryptography("reset activation: missing successor generation".into())
+        })?;
+        let prior = chat_wire::canonicalize_wire_coordinate(&verified["prior"], None)?;
+        let manifest_roster =
+            chat_wire::roster_from_participants(&verified["manifest"]["participants"])?;
+
+        let (
+            local_convo,
+            local_sequencer_did,
+            local_sequencer_term,
+            local_roster,
+            migration_prior,
+            local_coords,
+        ) = self.db.read_tx(|tx| {
+            let convo = tx
+                .get_conversation(cid)?
+                .ok_or_else(|| MLSError::group_not_found(cid))?;
+            let seq_did =
+                tx.effective_conversation_sequencer(cid, convo.generation, &convo.sequencer_did)?;
+            let seq_term = read_sequencer_term(tx, cid)?;
+            let roster = effective_verified_reset_roster(tx, cid, Some(&convo))?;
+            let mig_prior = read_sequencer_migration_prior(tx, cid)?;
+            let coords = tx
+                .get_account_meta(&format!("conversation_coords:{cid}"))?
+                .map(|raw| serde_json::from_str::<Value>(&raw))
+                .transpose()?
+                .map(|val| chat_wire::canonicalize_wire_coordinate(&val, Some(cid)))
+                .transpose()?;
+            Ok((convo, seq_did, seq_term, roster, mig_prior, coords))
+        })?;
+
+        let Some(mig) = migration else {
+            // Ordinary same-DS reset activation (no sequencer migration).
+            let verified_ctrl = self.verify_control_entry_receipt(
+                &local_sequencer_did,
+                cid,
+                entry,
+                entry_seq,
+                &verified,
+                &request_digest,
+            )?;
+            chat_wire::require_active_admin(local_roster.as_ref(), actor_did, cid)?;
+            if is_own && local_coords.as_ref() == Some(&successor) {
+                self.db.write_tx(|tx| {
+                    if let Some(mut c) = tx.get_conversation(cid)? {
+                        c.last_seq = c.last_seq.max(entry_seq);
+                        c.updated_at_ms = now_ms;
+                        tx.upsert_conversation(&c)?;
+                    }
+                    self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
+                    Ok(())
+                })?;
+                return Ok(ResetActivationOutcome::OwnEchoCursorOnly);
+            }
+            chat_wire::steps_from_local(
+                &verified["prior"],
+                &verified["retired"],
+                local_coords.as_ref(),
+                false,
+                cid,
+            )?;
+            if is_own {
+                let transition_id = verified["transitionId"].as_str().unwrap_or_default();
+                let journal: super::live_plane::PendingResetActivation = self
+                    .db
+                    .read_tx(|tx| {
+                        tx.get_pending_op(super::live_plane::RESET_ACTIVATION_OP, transition_id)
+                    })?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?
+                    .ok_or_else(|| {
+                        MLSError::InvalidState(format!(
+                            "own reset activation {transition_id} has no journal"
+                        ))
+                    })?;
+                if journal.conversation_id != cid
+                    || journal.successor != successor
+                    || journal.new_sequencer_did.is_some()
+                    || journal.new_sequencer_term.is_some()
+                {
+                    return Err(MLSError::Cryptography(
+                        "reset journal does not match the sequenced own activation".into(),
+                    ));
+                }
+                self.apply_reset_activation_with_options(
+                    cid,
+                    &successor,
+                    &manifest_roster,
+                    Some(entry_seq),
+                    Some((&journal.kv_batch, &verified["metadataSnapshot"])),
+                    None,
+                    None,
+                )?;
+                self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+                return Ok(ResetActivationOutcome::AppliedOwn {
+                    migrated_to: None,
+                    decision: None,
+                });
+            }
+            self.verify_peer_reset_old_group(cid, &prior)?;
+            self.require_participant(
+                canonical_dev_id,
+                signer,
+                cid,
+                &local_sequencer_did,
+                actor_did,
+                None,
+                entry_seq,
+                earlier,
+                auth_keys_by_did,
+            )?;
+            self.apply_reset_activation_with_options(
+                cid,
+                &successor,
+                &manifest_roster,
+                Some(entry_seq),
+                None,
+                None,
+                None,
+            )?;
+            self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+            return Ok(ResetActivationOutcome::AppliedPeer {
+                migrated_to: None,
+                decision: None,
+            });
+        };
+
+        // Admin-signed sequencer migration (`P2-5a`):
+        let current_cand = SequencerCandidate {
+            generation: local_convo.generation,
+            sequencer_term: local_sequencer_term,
+            sequencer_did: local_sequencer_did.clone(),
+        };
+        let incoming_cand = SequencerCandidate {
+            generation: successor_gen,
+            sequencer_term: mig.new_sequencer_term,
+            sequencer_did: mig.new_sequencer_did.clone(),
+        };
+        let decision = resolve_sequencer_precedence(cid, &current_cand, &incoming_cand, now_ms)?;
+
+        // Own echo of an already-applied migration.
+        if is_own
+            && matches!(decision, SequencerPrecedenceDecision::KeepCurrent { .. })
+            && local_coords.as_ref() == Some(&successor)
+        {
+            let auth_roster = migration_prior
+                .as_ref()
+                .map(|mp| &mp.prior_roster)
+                .or(local_roster.as_ref());
+            chat_wire::require_active_admin(auth_roster, actor_did, cid)?;
+            let verified_ctrl = self.verify_control_entry_receipt(
+                &mig.new_sequencer_did,
+                cid,
+                entry,
+                entry_seq,
+                &verified,
+                &request_digest,
+            )?;
+            self.db.write_tx(|tx| {
+                if let Some(mut c) = tx.get_conversation(cid)? {
+                    c.last_seq = c.last_seq.max(entry_seq);
+                    c.updated_at_ms = now_ms;
+                    tx.upsert_conversation(&c)?;
+                }
+                self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
+                Ok(())
+            })?;
+            return Ok(ResetActivationOutcome::OwnEchoCursorOnly);
+        }
+
+        let next_gen = local_convo.generation.checked_add(1).ok_or_else(|| {
+            MLSError::Cryptography("reset activation: local generation overflow".into())
+        })?;
+
+        if successor_gen == next_gen {
+            // Forward `generation + 1` migration: require strictly increasing `sequencer_term`.
+            if mig.new_sequencer_term <= local_sequencer_term {
+                return Err(MLSError::Cryptography(format!(
+                    "reset activation: stale newSequencerTerm {} <= local sequencer_term {}",
+                    mig.new_sequencer_term, local_sequencer_term
+                )));
+            }
+            chat_wire::require_active_admin(local_roster.as_ref(), actor_did, cid)?;
+            let prior_roster = local_roster.ok_or_else(|| MLSError::RosterUnverified {
+                conversation_id: cid.to_owned(),
+            })?;
+            chat_wire::steps_from_local(
+                &verified["prior"],
+                &verified["retired"],
+                local_coords.as_ref(),
+                false,
+                cid,
+            )?;
+            // Verify I13 receipt strictly under `newSequencerDid` (`P2-5a`).
+            let verified_ctrl = self.verify_control_entry_receipt(
+                &mig.new_sequencer_did,
+                cid,
+                entry,
+                entry_seq,
+                &verified,
+                &request_digest,
+            )?;
+            let applied_migration = AppliedSequencerMigration {
+                new_sequencer_did: mig.new_sequencer_did.clone(),
+                new_sequencer_term: mig.new_sequencer_term,
+                prior_coordinate: prior.clone(),
+                prior_roster,
+                supersede_pair_pin: false,
+                alert: None,
+                replace_cursor: allow_equal_or_lower_seq,
+            };
+            if is_own {
+                let transition_id = verified["transitionId"].as_str().unwrap_or_default();
+                let journal: super::live_plane::PendingResetActivation = self
+                    .db
+                    .read_tx(|tx| {
+                        tx.get_pending_op(super::live_plane::RESET_ACTIVATION_OP, transition_id)
+                    })?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?
+                    .ok_or_else(|| {
+                        MLSError::InvalidState(format!(
+                            "own reset activation {transition_id} has no journal"
+                        ))
+                    })?;
+                if journal.conversation_id != cid
+                    || journal.successor != successor
+                    || journal.new_sequencer_did.as_deref() != Some(mig.new_sequencer_did.as_str())
+                    || journal.new_sequencer_term != Some(mig.new_sequencer_term)
+                {
+                    return Err(MLSError::Cryptography(
+                        "reset journal does not match the sequenced own migration".into(),
+                    ));
+                }
+                self.apply_reset_activation_with_options(
+                    cid,
+                    &successor,
+                    &manifest_roster,
+                    Some(entry_seq),
+                    Some((&journal.kv_batch, &verified["metadataSnapshot"])),
+                    None,
+                    Some(applied_migration),
+                )?;
+                self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+                return Ok(ResetActivationOutcome::AppliedOwn {
+                    migrated_to: Some(mig.new_sequencer_did),
+                    decision: Some(decision),
+                });
+            }
+            self.verify_peer_reset_old_group(cid, &prior)?;
+            self.require_participant(
+                canonical_dev_id,
+                signer,
+                cid,
+                &local_sequencer_did,
+                actor_did,
+                None,
+                entry_seq,
+                earlier,
+                auth_keys_by_did,
+            )?;
+            self.apply_reset_activation_with_options(
+                cid,
+                &successor,
+                &manifest_roster,
+                Some(entry_seq),
+                None,
+                None,
+                Some(applied_migration),
+            )?;
+            self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+            return Ok(ResetActivationOutcome::AppliedPeer {
+                migrated_to: Some(mig.new_sequencer_did),
+                decision: Some(decision),
+            });
+        }
+
+        if successor_gen == local_convo.generation {
+            // Same-generation competing migration (equivocation tie-break or higher term).
+            match decision {
+                SequencerPrecedenceDecision::RejectedStale => {
+                    return Err(MLSError::Cryptography(format!(
+                        "reset activation: stale newSequencerTerm {} < local sequencer_term {}",
+                        mig.new_sequencer_term, local_sequencer_term
+                    )));
+                }
+                SequencerPrecedenceDecision::KeepCurrent { .. } => {
+                    if local_coords.as_ref() != Some(&successor) {
+                        return Err(MLSError::Cryptography(
+                            "reset activation: conflicting successor from same sequencer at same generation and term"
+                                .into(),
+                        ));
+                    }
+                    let auth_roster = migration_prior
+                        .as_ref()
+                        .map(|mp| &mp.prior_roster)
+                        .or(local_roster.as_ref());
+                    chat_wire::require_active_admin(auth_roster, actor_did, cid)?;
+                    let verified_ctrl = self.verify_control_entry_receipt(
+                        &mig.new_sequencer_did,
+                        cid,
+                        entry,
+                        entry_seq,
+                        &verified,
+                        &request_digest,
+                    )?;
+                    self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+                    return Ok(ResetActivationOutcome::KeptCurrentEquivocation { decision });
+                }
+                SequencerPrecedenceDecision::KeepCurrentWithEquivocation { winner, alert } => {
+                    let mp = migration_prior.ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "reset activation: competing migration lacks prior migration anchor"
+                                .into(),
+                        )
+                    })?;
+                    if mp.generation != local_convo.generation || mp.prior_coordinate != prior {
+                        return Err(MLSError::Cryptography(
+                            "reset activation: competing migration prior does not match retired generation coordinate"
+                                .into(),
+                        ));
+                    }
+                    chat_wire::require_active_admin(Some(&mp.prior_roster), actor_did, cid)?;
+                    // Cryptographically verify competing DS's I13 receipt BEFORE recording alert.
+                    let _ = self.verify_control_entry_receipt(
+                        &mig.new_sequencer_did,
+                        cid,
+                        entry,
+                        entry_seq,
+                        &verified,
+                        &request_digest,
+                    )?;
+                    tracing::warn!(
+                        cid,
+                        generation = alert.generation,
+                        sequencer_term = alert.sequencer_term,
+                        winning_sequencer = %alert.winning_sequencer_did,
+                        competing_sequencer = %alert.competing_sequencer_did,
+                        "sequencer equivocation detected on competing resetActivationEntry; retaining lexicographically lower sequencer"
+                    );
+                    self.db.write_tx(|tx| {
+                        record_sequencer_equivocation_alert(tx, &alert, now_ms)?;
+                        if !allow_equal_or_lower_seq && entry_seq > local_convo.last_seq {
+                            if let Some(mut c) = tx.get_conversation(cid)? {
+                                c.last_seq = c.last_seq.max(entry_seq);
+                                c.updated_at_ms = now_ms;
+                                tx.upsert_conversation(&c)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(ResetActivationOutcome::KeptCurrentEquivocation {
+                        decision: SequencerPrecedenceDecision::KeepCurrentWithEquivocation {
+                            winner,
+                            alert,
+                        },
+                    });
+                }
+                SequencerPrecedenceDecision::AdoptEquivocationWinner { winner, alert } => {
+                    let mp = migration_prior.ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "reset activation: competing migration lacks prior migration anchor"
+                                .into(),
+                        )
+                    })?;
+                    if mp.generation != local_convo.generation || mp.prior_coordinate != prior {
+                        return Err(MLSError::Cryptography(
+                            "reset activation: competing migration prior does not match retired generation coordinate"
+                                .into(),
+                        ));
+                    }
+                    chat_wire::require_active_admin(Some(&mp.prior_roster), actor_did, cid)?;
+                    let verified_ctrl = self.verify_control_entry_receipt(
+                        &mig.new_sequencer_did,
+                        cid,
+                        entry,
+                        entry_seq,
+                        &verified,
+                        &request_digest,
+                    )?;
+                    tracing::warn!(
+                        cid,
+                        generation = alert.generation,
+                        sequencer_term = alert.sequencer_term,
+                        winning_sequencer = %alert.winning_sequencer_did,
+                        competing_sequencer = %alert.competing_sequencer_did,
+                        "sequencer equivocation detected on competing resetActivationEntry; switching to lexicographically lower sequencer"
+                    );
+                    let applied_migration = AppliedSequencerMigration {
+                        new_sequencer_did: mig.new_sequencer_did.clone(),
+                        new_sequencer_term: mig.new_sequencer_term,
+                        prior_coordinate: mp.prior_coordinate,
+                        prior_roster: mp.prior_roster,
+                        supersede_pair_pin: true,
+                        alert: Some(alert.clone()),
+                        replace_cursor: allow_equal_or_lower_seq,
+                    };
+                    let final_decision =
+                        SequencerPrecedenceDecision::AdoptEquivocationWinner { winner, alert };
+                    if is_own {
+                        let transition_id = verified["transitionId"].as_str().unwrap_or_default();
+                        let journal: super::live_plane::PendingResetActivation = self
+                            .db
+                            .read_tx(|tx| {
+                                tx.get_pending_op(
+                                    super::live_plane::RESET_ACTIVATION_OP,
+                                    transition_id,
+                                )
+                            })?
+                            .map(|raw| serde_json::from_str(&raw))
+                            .transpose()?
+                            .ok_or_else(|| {
+                                MLSError::InvalidState(format!(
+                                    "own reset activation {transition_id} has no journal"
+                                ))
+                            })?;
+                        if journal.conversation_id != cid
+                            || journal.successor != successor
+                            || journal.new_sequencer_did.as_deref()
+                                != Some(mig.new_sequencer_did.as_str())
+                            || journal.new_sequencer_term != Some(mig.new_sequencer_term)
+                        {
+                            return Err(MLSError::Cryptography(
+                                "reset journal does not match the sequenced own migration".into(),
+                            ));
+                        }
+                        self.apply_reset_activation_with_options(
+                            cid,
+                            &successor,
+                            &manifest_roster,
+                            Some(entry_seq),
+                            Some((&journal.kv_batch, &verified["metadataSnapshot"])),
+                            None,
+                            Some(applied_migration),
+                        )?;
+                        self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+                        return Ok(ResetActivationOutcome::AppliedOwn {
+                            migrated_to: Some(mig.new_sequencer_did),
+                            decision: Some(final_decision),
+                        });
+                    }
+                    self.apply_reset_activation_with_options(
+                        cid,
+                        &successor,
+                        &manifest_roster,
+                        Some(entry_seq),
+                        None,
+                        None,
+                        Some(applied_migration),
+                    )?;
+                    self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+                    return Ok(ResetActivationOutcome::AppliedPeer {
+                        migrated_to: Some(mig.new_sequencer_did),
+                        decision: Some(final_decision),
+                    });
+                }
+                SequencerPrecedenceDecision::AdoptIncoming { winner } => {
+                    let mp = migration_prior.ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "reset activation: same-generation higher-term migration lacks prior migration anchor"
+                                .into(),
+                        )
+                    })?;
+                    if mp.generation != local_convo.generation || mp.prior_coordinate != prior {
+                        return Err(MLSError::Cryptography(
+                            "reset activation: same-generation higher-term migration prior does not match retired generation coordinate"
+                                .into(),
+                        ));
+                    }
+                    chat_wire::require_active_admin(Some(&mp.prior_roster), actor_did, cid)?;
+                    let verified_ctrl = self.verify_control_entry_receipt(
+                        &mig.new_sequencer_did,
+                        cid,
+                        entry,
+                        entry_seq,
+                        &verified,
+                        &request_digest,
+                    )?;
+                    let applied_migration = AppliedSequencerMigration {
+                        new_sequencer_did: mig.new_sequencer_did.clone(),
+                        new_sequencer_term: mig.new_sequencer_term,
+                        prior_coordinate: mp.prior_coordinate,
+                        prior_roster: mp.prior_roster,
+                        supersede_pair_pin: true,
+                        alert: None,
+                        replace_cursor: allow_equal_or_lower_seq,
+                    };
+                    let final_decision = SequencerPrecedenceDecision::AdoptIncoming { winner };
+                    if is_own {
+                        let transition_id = verified["transitionId"].as_str().unwrap_or_default();
+                        let journal: super::live_plane::PendingResetActivation = self
+                            .db
+                            .read_tx(|tx| {
+                                tx.get_pending_op(
+                                    super::live_plane::RESET_ACTIVATION_OP,
+                                    transition_id,
+                                )
+                            })?
+                            .map(|raw| serde_json::from_str(&raw))
+                            .transpose()?
+                            .ok_or_else(|| {
+                                MLSError::InvalidState(format!(
+                                    "own reset activation {transition_id} has no journal"
+                                ))
+                            })?;
+                        if journal.conversation_id != cid
+                            || journal.successor != successor
+                            || journal.new_sequencer_did.as_deref()
+                                != Some(mig.new_sequencer_did.as_str())
+                            || journal.new_sequencer_term != Some(mig.new_sequencer_term)
+                        {
+                            return Err(MLSError::Cryptography(
+                                "reset journal does not match the sequenced own migration".into(),
+                            ));
+                        }
+                        self.apply_reset_activation_with_options(
+                            cid,
+                            &successor,
+                            &manifest_roster,
+                            Some(entry_seq),
+                            Some((&journal.kv_batch, &verified["metadataSnapshot"])),
+                            None,
+                            Some(applied_migration),
+                        )?;
+                        self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+                        return Ok(ResetActivationOutcome::AppliedOwn {
+                            migrated_to: Some(mig.new_sequencer_did),
+                            decision: Some(final_decision),
+                        });
+                    }
+                    self.apply_reset_activation_with_options(
+                        cid,
+                        &successor,
+                        &manifest_roster,
+                        Some(entry_seq),
+                        None,
+                        None,
+                        Some(applied_migration),
+                    )?;
+                    self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
+                    return Ok(ResetActivationOutcome::AppliedPeer {
+                        migrated_to: Some(mig.new_sequencer_did),
+                        decision: Some(final_decision),
+                    });
+                }
+            }
+        }
+
+        if successor_gen < local_convo.generation {
+            return Err(MLSError::Cryptography(format!(
+                "reset activation: stale successor generation {successor_gen} < local generation {}",
+                local_convo.generation
+            )));
+        }
+        Err(MLSError::Cryptography(format!(
+            "reset activation: successor generation {successor_gen} skips ahead of local generation {}",
+            local_convo.generation
+        )))
+    }
+
+    fn verify_peer_reset_old_group(&self, cid: &str, prior: &Value) -> Result<(), MLSError> {
+        self.db.read_tx(|tx| {
+            let c = tx
+                .get_conversation(cid)?
+                .ok_or_else(|| MLSError::group_not_found(cid))?;
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = self.hooks.openmls_provider(storage);
+            let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
+                .map_err(|e| MLSError::Internal(format!("load reset group: {e:?}")))?
+                .filter(|group| group.is_active())
+                .ok_or_else(|| {
+                    MLSError::Cryptography(
+                        "reset activation: no old-generation leaf here to retire".into(),
+                    )
+                })?;
+            if prior["generation"].as_i64() != Some(c.generation) {
+                return Err(MLSError::Cryptography(
+                    "reset activation: prior is not the local generation".into(),
+                ));
+            }
+            chat_wire::require_coordinate_names_group(prior, &group, &provider)
+        })
+    }
 
     /// A verified reset activation moves `cid` to its `successor` generation in one transaction
     /// (`CHAT_PROTOCOL` §6): the old MLS group, its epoch secrets, every staged Commit and own
@@ -674,6 +1501,7 @@ impl CatbirdMlsClient {
     /// conversation stays unsendable until a recovery Welcome of the successor adds this device.
     /// This device's own activation (`own`: its journaled successor group and the metadata
     /// snapshot it signed) installs that group, this device its only leaf, and that snapshot.
+    #[allow(dead_code)]
     pub(super) fn apply_reset_activation(
         &self,
         cid: &str,
@@ -682,13 +1510,14 @@ impl CatbirdMlsClient {
         cursor: Option<i64>,
         own: Option<(&crate::storage::KvWriteBatch, &Value)>,
     ) -> Result<(), MLSError> {
-        self.apply_reset_activation_with_bootstrap(cid, successor, roster, cursor, own, None)
+        self.apply_reset_activation_with_options(cid, successor, roster, cursor, own, None, None)
     }
 
     /// Variant of [`Self::apply_reset_activation`] that also supports creating the local
     /// `ConversationRow` from scratch when a wiped / zero-leaf active admin activates a reset
     /// (`P1-3`). `bootstrap_meta` is `(sequencer_did, conversation_kind)` and is only honored when
     /// `own.is_some()`.
+    #[allow(dead_code)]
     pub(super) fn apply_reset_activation_with_bootstrap(
         &self,
         cid: &str,
@@ -697,6 +1526,30 @@ impl CatbirdMlsClient {
         cursor: Option<i64>,
         own: Option<(&crate::storage::KvWriteBatch, &Value)>,
         bootstrap_meta: Option<(&str, Option<&str>)>,
+    ) -> Result<(), MLSError> {
+        self.apply_reset_activation_with_options(
+            cid,
+            successor,
+            roster,
+            cursor,
+            own,
+            bootstrap_meta,
+            None,
+        )
+    }
+
+    /// Full atomic reset activation commit supporting both zero-leaf bootstrap (`P1-3`) and
+    /// admin-signed sequencer migration / equivocation resolution (`P2-5a`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_reset_activation_with_options(
+        &self,
+        cid: &str,
+        successor: &Value,
+        roster: &Value,
+        cursor: Option<i64>,
+        own: Option<(&crate::storage::KvWriteBatch, &Value)>,
+        bootstrap_meta: Option<(&str, Option<&str>)>,
+        migration: Option<AppliedSequencerMigration>,
     ) -> Result<(), MLSError> {
         let successor_group = chat_wire::json_bytes(&successor["groupId"])?;
         let generation = successor["generation"]
@@ -813,9 +1666,19 @@ impl CatbirdMlsClient {
                     now_ms,
                 )?;
             }
-            let effective_sequencer =
-                tx.effective_conversation_sequencer(cid, old_generation, &convo.sequencer_did)?;
-            let prior_pin = tx.get_pair_coordinator_pin(cid, old_generation)?;
+            let effective_sequencer = match migration.as_ref() {
+                Some(mig) => mig.new_sequencer_did.clone(),
+                None => {
+                    tx.effective_conversation_sequencer(cid, old_generation, &convo.sequencer_did)?
+                }
+            };
+            let prior_pin = match tx.get_pair_coordinator_pin(cid, old_generation)? {
+                Some(pin) => Some(pin),
+                None if old_generation > 0 => {
+                    tx.get_pair_coordinator_pin(cid, old_generation - 1)?
+                }
+                None => None,
+            };
             let is_direct = tx
                 .get_account_meta(&format!("conversation_kind:{cid}"))?
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"));
@@ -829,7 +1692,11 @@ impl CatbirdMlsClient {
             ));
             convo.epoch = 0;
             if let Some(seq) = cursor {
-                convo.last_seq = convo.last_seq.max(seq);
+                if migration.as_ref().is_some_and(|mig| mig.replace_cursor) {
+                    convo.last_seq = seq;
+                } else {
+                    convo.last_seq = convo.last_seq.max(seq);
+                }
             }
             convo.updated_at_ms = now_ms;
             tx.upsert_conversation(&convo)?;
@@ -839,14 +1706,36 @@ impl CatbirdMlsClient {
                     .map(|p| (p.peer_home_ds_did.clone(), p.peer_did.clone()))
                     .unwrap_or_default();
                 if !effective_sequencer.is_empty() {
-                    tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                    let pin = crate::storage::PairCoordinatorPin {
                         conversation_id: cid.to_owned(),
                         generation,
                         coordinator_did: effective_sequencer,
                         peer_home_ds_did,
                         peer_did,
                         pinned_at_ms: now_ms,
-                    })?;
+                    };
+                    if migration.as_ref().is_some_and(|mig| mig.supersede_pair_pin) {
+                        tx.supersede_pair_coordinator_pin_for_verified_migration(&pin)?;
+                    } else {
+                        tx.pin_pair_coordinator_immutable(&pin)?;
+                    }
+                }
+            }
+            if let Some(mig) = migration.as_ref() {
+                write_sequencer_term(tx, cid, mig.new_sequencer_term, now_ms)?;
+                write_sequencer_migration_prior(
+                    tx,
+                    cid,
+                    &SequencerMigrationPrior {
+                        generation,
+                        sequencer_term: mig.new_sequencer_term,
+                        prior_coordinate: mig.prior_coordinate.clone(),
+                        prior_roster: mig.prior_roster.clone(),
+                    },
+                    now_ms,
+                )?;
+                if let Some(alert) = mig.alert.as_ref() {
+                    record_sequencer_equivocation_alert(tx, alert, now_ms)?;
                 }
             }
             tx.put_account_meta(
@@ -2133,11 +3022,17 @@ impl CatbirdMlsClient {
 
         let has_local = local.is_some();
         // Direct rows take their authority from the request entry's own receipt.
-        if let (Some(row), Some(authority), "group") =
-            (&local, state_view_sequencer_did(state), kind)
-        {
-            if row.sequencer_did.is_empty() {
+        // Unsigned inventory views must NEVER replace an existing pinned sequencer.
+        if let (Some(row), Some(authority)) = (&local, state_view_sequencer_did(state)) {
+            if row.sequencer_did.is_empty() && kind == "group" {
                 self.repair_conversation_authority(cid, authority)?;
+            } else if !row.sequencer_did.is_empty() && row.sequencer_did != authority {
+                tracing::warn!(
+                    cid,
+                    pinned_sequencer = %row.sequencer_did,
+                    inventory_sequencer = %authority,
+                    "refusing unsigned conversationState.sequencerDid swap; sequencer changes require an admin-signed resetActivationEntry"
+                );
             }
         }
 
@@ -5244,7 +6139,7 @@ impl CatbirdMlsClient {
                 &convo.sequencer_did,
             )
         })?;
-        let convo = &convo;
+        let convo = &mut convo;
         let mut pass = EntryPass {
             max_seq: convo.last_seq,
             ..EntryPass::default()
@@ -5522,10 +6417,11 @@ impl CatbirdMlsClient {
         sorted_entries: &mut Vec<Value>,
     ) -> Result<(), MLSError> {
         let mut latest_state = None;
+        let mut convo = convo.clone();
         self.apply_conversation_entries_with_state(
             canonical_dev_id,
             signer,
-            convo,
+            &mut convo,
             pass,
             sorted_entries,
             &mut latest_state,
@@ -5612,13 +6508,14 @@ impl CatbirdMlsClient {
         &self,
         canonical_dev_id: &str,
         signer: &SignatureKeyPair,
-        convo: &ConversationRow,
+        convo: &mut ConversationRow,
         pass: &mut EntryPass,
         sorted_entries: &mut Vec<Value>,
         latest_state: &mut Option<Value>,
         mut prefetched: Option<PrefetchedEntryPage>,
     ) -> Result<(), MLSError> {
-        let cid = convo.conversation_id.as_str();
+        let cid_owned = convo.conversation_id.clone();
+        let cid = cid_owned.as_str();
         if self.is_conversation_closed(cid)? {
             return Ok(());
         }
@@ -5843,6 +6740,7 @@ impl CatbirdMlsClient {
         const DIRECT_REQUEST_ACCEPTANCE_BODY: &str =
             "blue.catbird.chat.defs#directRequestAcceptanceBody";
         let mut batch_skip_until = 0usize;
+        let mut retired_by_migration = false;
         for (index, entry) in sorted_entries.iter().enumerate() {
             if index < batch_skip_until {
                 continue;
@@ -5858,6 +6756,15 @@ impl CatbirdMlsClient {
             let signed_req = entry.get("signedRequest").unwrap_or(entry);
             let body = signed_req.get("body").unwrap_or(signed_req);
             let body_type = body.get("$type").and_then(|v| v.as_str()).unwrap_or("");
+            if retired_by_migration {
+                let is_competing_migration = body_type
+                    == SignedMutationKind::ResetActivation.type_id()
+                    && (body.get("newSequencerDid").is_some()
+                        || body.get("newSequencerTerm").is_some());
+                if !is_competing_migration {
+                    break;
+                }
+            }
             let now_ms = self.hooks.now_ms();
             // The exact `$type` label classifies an entry; an unlabelled one, its signed body.
             let is_application = label.map_or(
@@ -6732,147 +7639,50 @@ impl CatbirdMlsClient {
             }
 
             if kind == Some(SignedMutationKind::ResetActivation) {
-                // A reset activation retires exactly this device's current state: its `prior` is
-                // the recorded coordinate (a replayed or reordered activation names a state this
-                // device already left and is refused), `retired` steps it to superseded and
-                // `successor` opens the next generation on a fresh group
-                // (`chat_wire::reset_successor`). Before any effect its activator must be an
-                // active admin by this device's verified roster: without one nothing establishes
-                // it (`MLSError::RosterUnverified`), and a participant's signature never does. The
-                // manifest's roster then replaces this device's in the transaction that applies
-                // the reset ([`Self::apply_reset_activation`]).
-                //
-                // This device's own activation verifies under its own key. Once its answer
-                // applied (the local coordinate already is its `successor`) the echo moves only
-                // the cursor; otherwise it applies exactly this device's journal of that
-                // `transitionId` ([`super::live_plane::RESET_ACTIVATION_OP`]), and without one it
-                // is refused. A peer device's activation, signed under its PDS-authorized key by
-                // a participant, retires this device's old-generation leaf, which `prior` must
-                // name: every old leaf but the activator only closes (`CHAT_PROTOCOL` §6), so
-                // nothing past the reset is read.
-                let is_own = actor_did == self.normalized_did && actor_dev == canonical_dev_id;
-                let key = if is_own {
-                    signer.public().to_vec()
-                } else {
-                    self.pds_device_key(actor_did, actor_dev, &auth_keys_by_did)?
-                };
-                let (verified, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
-                    signed_req,
-                    SignedMutationKind::ResetActivation,
-                    &key,
-                )?;
-                let verified_ctrl = self.verify_control_entry_receipt(
-                    &convo.sequencer_did,
+                match self.verify_and_apply_reset_activation_entry(
                     cid,
-                    entry,
-                    entry_seq,
-                    &verified,
-                    &request_digest,
-                )?;
-                let successor = chat_wire::reset_successor(&verified, cid)?;
-                let roster = self.db.read_tx(|tx| stored_roster(tx, cid))?;
-                chat_wire::require_active_admin(roster.as_ref(), actor_did, cid)?;
-                let manifest_roster =
-                    chat_wire::roster_from_participants(&verified["manifest"]["participants"])?;
-                let local = self.local_coordinates(cid)?;
-                if is_own && local.as_ref() == Some(&successor) {
-                    self.db.write_tx(|tx| {
-                        if let Some(mut c) = tx.get_conversation(cid)? {
-                            c.last_seq = c.last_seq.max(entry_seq);
-                            c.updated_at_ms = now_ms;
-                            tx.upsert_conversation(&c)?;
-                        }
-                        self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
-                        Ok(())
-                    })?;
-                    pass.max_seq = pass.max_seq.max(entry_seq);
-                    continue;
-                }
-                chat_wire::steps_from_local(
-                    &verified["prior"],
-                    &verified["retired"],
-                    local.as_ref(),
-                    false,
-                    cid,
-                )?;
-                if is_own {
-                    let transition_id = verified["transitionId"].as_str().unwrap_or_default();
-                    let journal: super::live_plane::PendingResetActivation = self
-                        .db
-                        .read_tx(|tx| {
-                            tx.get_pending_op(super::live_plane::RESET_ACTIVATION_OP, transition_id)
-                        })?
-                        .map(|raw| serde_json::from_str(&raw))
-                        .transpose()?
-                        .ok_or_else(|| {
-                            MLSError::InvalidState(format!(
-                                "own reset activation {transition_id} has no journal"
-                            ))
-                        })?;
-                    if journal.conversation_id != cid || journal.successor != successor {
-                        return Err(MLSError::Cryptography(
-                            "reset journal does not match the sequenced own activation".into(),
-                        ));
-                    }
-                    self.apply_reset_activation(
-                        cid,
-                        &successor,
-                        &manifest_roster,
-                        Some(entry_seq),
-                        Some((&journal.kv_batch, &verified["metadataSnapshot"])),
-                    )?;
-                    self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
-                    pass.max_seq = pass.max_seq.max(entry_seq);
-                    pass.applied = pass.applied.saturating_add(1);
-                    continue;
-                }
-                let prior = chat_wire::canonicalize_wire_coordinate(&verified["prior"], None)?;
-                self.db.read_tx(|tx| {
-                    let c = tx
-                        .get_conversation(cid)?
-                        .ok_or_else(|| MLSError::group_not_found(cid))?;
-                    let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-                    let provider = self.hooks.openmls_provider(storage);
-                    let group =
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
-                            .map_err(|e| MLSError::Internal(format!("load reset group: {e:?}")))?
-                            .filter(|group| group.is_active())
-                            .ok_or_else(|| {
-                                MLSError::Cryptography(
-                                    "reset activation: no old-generation leaf here to retire"
-                                        .into(),
-                                )
-                            })?;
-                    if prior["generation"].as_i64() != Some(c.generation) {
-                        return Err(MLSError::Cryptography(
-                            "reset activation: prior is not the local generation".into(),
-                        ));
-                    }
-                    chat_wire::require_coordinate_names_group(&prior, &group, &provider)
-                })?;
-                self.require_participant(
                     canonical_dev_id,
                     signer,
-                    cid,
-                    &convo.sequencer_did,
-                    actor_did,
-                    None,
+                    entry,
                     entry_seq,
                     earlier,
                     &auth_keys_by_did,
-                )?;
-                self.apply_reset_activation(
-                    cid,
-                    &successor,
-                    &manifest_roster,
-                    Some(entry_seq),
-                    None,
-                )?;
-                self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
-                pass.was_retired = true;
-                pass.max_seq = pass.max_seq.max(entry_seq);
-                pass.applied = pass.applied.saturating_add(1);
-                break;
+                    false,
+                )? {
+                    ResetActivationOutcome::OwnEchoCursorOnly => {
+                        pass.max_seq = pass.max_seq.max(entry_seq);
+                        continue;
+                    }
+                    ResetActivationOutcome::KeptCurrentEquivocation { .. } => {
+                        pass.max_seq = pass.max_seq.max(entry_seq);
+                        continue;
+                    }
+                    ResetActivationOutcome::AppliedOwn { migrated_to, .. } => {
+                        if migrated_to.is_some() {
+                            if let Some(updated) = self.db.read_tx(|tx| tx.get_conversation(cid))? {
+                                *convo = updated;
+                            }
+                        }
+                        pass.max_seq = pass.max_seq.max(entry_seq);
+                        pass.applied = pass.applied.saturating_add(1);
+                        continue;
+                    }
+                    ResetActivationOutcome::AppliedPeer { migrated_to, .. } => {
+                        if migrated_to.is_some() {
+                            if let Some(updated) = self.db.read_tx(|tx| tx.get_conversation(cid))? {
+                                *convo = updated;
+                            }
+                            retired_by_migration = true;
+                        }
+                        pass.was_retired = true;
+                        pass.max_seq = pass.max_seq.max(entry_seq);
+                        pass.applied = pass.applied.saturating_add(1);
+                        if !retired_by_migration {
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
 
             if let Some(

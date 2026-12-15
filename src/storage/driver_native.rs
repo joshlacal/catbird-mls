@@ -2434,6 +2434,60 @@ impl<'a> SqlTx<'a> {
         Ok(normalized)
     }
 
+    /// Update a 1:1 pair coordinator pin for `(conversation_id, generation)` ONLY after
+    /// cryptographically verifying an admin-signed sequencer migration or deterministic
+    /// equal-`(generation, sequencer_term)` equivocation tie-break (`P2-5a`).
+    ///
+    /// Preserves any previously pinned `peer_home_ds_did` / `peer_did` when the incoming
+    /// record leaves them empty. Ordinary callers MUST continue using
+    /// [`Self::pin_pair_coordinator_immutable`].
+    pub(crate) fn supersede_pair_coordinator_pin_for_verified_migration(
+        &self,
+        pin: &PairCoordinatorPin,
+    ) -> Result<PairCoordinatorPin, MLSError> {
+        let coordinator = pin.coordinator_did.trim();
+        if coordinator.is_empty() {
+            return Err(MLSError::invalid_input(
+                "verified migration pair coordinator pin requires non-empty coordinator_did",
+            ));
+        }
+        let existing = self
+            .read
+            .get_pair_coordinator_pin(&pin.conversation_id, pin.generation)?;
+        let peer_home = if !pin.peer_home_ds_did.trim().is_empty() {
+            pin.peer_home_ds_did.trim().to_owned()
+        } else {
+            existing
+                .as_ref()
+                .map(|p| p.peer_home_ds_did.clone())
+                .unwrap_or_default()
+        };
+        let peer_did = pin
+            .peer_did
+            .clone()
+            .or_else(|| existing.and_then(|p| p.peer_did));
+        let normalized = PairCoordinatorPin {
+            conversation_id: pin.conversation_id.clone(),
+            generation: pin.generation,
+            coordinator_did: coordinator.to_owned(),
+            peer_home_ds_did: peer_home,
+            peer_did,
+            pinned_at_ms: pin.pinned_at_ms,
+        };
+        let key = SqlReadTx::pair_coordinator_pin_key(&pin.conversation_id, pin.generation);
+        let encoded = serde_json::to_string(&normalized)
+            .map_err(|e| MLSError::Internal(format!("encode pair coordinator pin: {e}")))?;
+        self.put_account_meta(&key, &encoded, normalized.pinned_at_ms)?;
+        if !normalized.peer_home_ds_did.is_empty() {
+            self.sync_conversation_peer_home_ds(
+                &normalized.conversation_id,
+                normalized.generation,
+                &normalized.peer_home_ds_did,
+            )?;
+        }
+        Ok(normalized)
+    }
+
     fn sync_conversation_peer_home_ds(
         &self,
         conversation_id: &str,

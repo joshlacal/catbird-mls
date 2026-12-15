@@ -28,6 +28,7 @@ mod live_sync;
 pub(crate) mod message_erase;
 pub mod qr_rendezvous;
 pub mod send_counter;
+pub mod sequencer_migration;
 pub mod spaces_gate;
 pub mod traits;
 pub mod witness;
@@ -49,6 +50,13 @@ pub use qr_rendezvous::{
     QrRendezvousChannelKind, QrRendezvousHandoffFrame, QrRendezvousInitiator,
     QrRendezvousKemAccept, QrRendezvousOffer, QrRendezvousQrPayload, QrRendezvousResponder,
     RendezvousChannelCreated, RendezvousHandoffBundle, RendezvousPollResult,
+};
+pub use sequencer_migration::{
+    canonical_sequencer_did, extract_reset_activation_migration,
+    extract_reset_request_new_sequencer_did, resolve_sequencer_precedence,
+    sequencer_equivocation_key, sequencer_migration_prior_key, sequencer_term_key,
+    ResetSequencerMigration, SequencerCandidate, SequencerEquivocationAlert,
+    SequencerPrecedenceDecision,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use spaces_gate::probe_and_check_spaces_eligibility;
