@@ -68,15 +68,21 @@ jobs:
           set -euo pipefail
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
-      - name: Run all Kani library proofs
+      - name: Run all Kani library proofs sequentially
         working-directory: catbird-mls
         run: |
           set -euo pipefail
-          cargo kani --manifest-path Cargo.toml \
-            -Z unstable-options -Z stubbing \
-            --harness-timeout 600s \
-            --lib \
-            --cbmc-args --object-bits 16
+          harnesses="$(python3 -c 'import re; src = open("src/kani_proofs.rs").read(); print("\n".join(re.findall(r"#\[kani::proof\](?:\s*#\[[^\]]+\])*\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\s*\(", src)))')"
+          test -n "${harnesses}"
+          for h in ${harnesses}; do
+            echo "=== Kani harness: ${h} ==="
+            cargo kani --manifest-path Cargo.toml \
+              -Z unstable-options -Z stubbing \
+              --harness-timeout 600s \
+              --lib \
+              --harness "${h}" \
+              --cbmc-args --object-bits 16
+          done
 
   miri:
     name: Miri strict provenance & aliasing
@@ -147,9 +153,13 @@ jobs:
             kani_proofs::tests::openmls_kv_codec_v2_and_welcome_admission_parity_properties
 
   mutants:
-    name: cargo-mutants security gate
+    name: cargo-mutants security gate (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -189,14 +199,16 @@ jobs:
           workspaces: catbird-mls
           shared-key: mutants
       - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants --version 27.1.0
-      - name: Run cargo-mutants and enforce 0 missed/timeout
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run cargo-mutants shard ${{ matrix.shard }}/4 and enforce 0 missed/timeout
         working-directory: catbird-mls
         run: |
           set -euo pipefail
-          OUT_DIR="${RUNNER_TEMP}/mutants-catbird-mls"
+          OUT_DIR="${RUNNER_TEMP}/mutants-catbird-mls-shard-${{ matrix.shard }}"
           mkdir -p "${OUT_DIR}"
-          cargo mutants --manifest-path "${PWD}/Cargo.toml" --in-place --output "${OUT_DIR}" --no-times
+          cargo mutants --manifest-path "${PWD}/Cargo.toml" --shard "${{ matrix.shard }}/4" --in-place --output "${OUT_DIR}" --no-times
           python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -346,9 +358,9 @@ jobs:
             --test mutants_wire_and_circles_killers
 
   sanitizers-and-dudect-macos:
-    name: ASan/UBSan + leaks + dudect (macOS)
+    name: ASan/UBSan + TSan + leaks + FFI diff + WAL chaos + dudect (macOS)
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -414,6 +426,95 @@ jobs:
           LEAKS_BIN="$(cargo test --locked --no-run --message-format=json --test ffi_boundary_sanitizer_and_diff | python3 -c 'import json, sys; bins = [json.loads(l).get("executable") for l in sys.stdin if l.startswith("{")]; bins = [b for b in bins if b]; print(bins[-1] if bins else "")')"
           test -n "${LEAKS_BIN}" && test -x "${LEAKS_BIN}"
           leaks --atExit -- "${LEAKS_BIN}" --test-threads=1
+      - name: Pass 1c - TSan (-Zsanitizer=thread -Zbuild-std)
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+          NIGHTLY_BIN="$(dirname "$(rustup which --toolchain nightly-2026-08-21 cargo)")"
+          export PATH="${LLVM_BIN}:${NIGHTLY_BIN}:${PATH}"
+          export RUSTC="${NIGHTLY_BIN}/rustc"
+          export CC="${LLVM_BIN}/clang"
+          export CXX="${LLVM_BIN}/clang++"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP}/target-tsan"
+          export RUSTFLAGS="-Zsanitizer=thread -Cforce-frame-pointers=yes"
+          export CFLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+          export CXXFLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+          cargo test --locked -Zbuild-std --target aarch64-apple-darwin \
+            --test ffi_boundary_sanitizer_and_diff -- --test-threads=1
+      - name: Pass 1d - 50-trace Pure-Rust vs Swift/UniFFI differential check
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          TARGET_DIR="${RUNNER_TEMP}/target-diff"
+          WORK_DIR="${RUNNER_TEMP}/ffi-diff-work"
+          GEN_SWIFT="${WORK_DIR}/gen-swift"
+          mkdir -p "${GEN_SWIFT}"
+          CARGO_TARGET_DIR="${TARGET_DIR}" \
+          CARGO_PROFILE_DEV_OPT_LEVEL=2 \
+          RUSTFLAGS="--cfg catbird_mls_xctest_fixture" \
+            cargo build --locked --lib --bin ffi_trace_runner --bin uniffi-bindgen
+          DYLIB="${TARGET_DIR}/debug/libcatbird_mls.dylib"
+          TRACE_BIN="${TARGET_DIR}/debug/ffi_trace_runner"
+          BINDGEN_BIN="${TARGET_DIR}/debug/uniffi-bindgen"
+          "${BINDGEN_BIN}" generate \
+            --library "${DYLIB}" \
+            --language swift \
+            --out-dir "${GEN_SWIFT}" \
+            --config "${PWD}/uniffi.toml"
+          SWIFT_BIN="${WORK_DIR}/swift_trace_driver"
+          swiftc -O \
+            -Xcc "-fmodule-map-file=${GEN_SWIFT}/CatbirdMLSFFI.modulemap" \
+            -I "${GEN_SWIFT}" \
+            -L "${TARGET_DIR}/debug" \
+            -lcatbird_mls \
+            -Xlinker -rpath -Xlinker "${TARGET_DIR}/debug" \
+            "${GEN_SWIFT}/CatbirdMLS.swift" \
+            scripts/ffi-diff/swift_trace_driver.swift \
+            -o "${SWIFT_BIN}"
+          "${TRACE_BIN}" generate --count 50 --seed 6171499848905677502 --out "${WORK_DIR}/traces.jsonl"
+          "${TRACE_BIN}" run-rust --traces "${WORK_DIR}/traces.jsonl" --out "${WORK_DIR}/rust_outcomes.jsonl"
+          rm -f "${WORK_DIR}/proxy.port"
+          "${TRACE_BIN}" serve-proxy --traces "${WORK_DIR}/traces.jsonl" --port-file "${WORK_DIR}/proxy.port" &
+          PROXY_PID=$!
+          trap 'kill "${PROXY_PID}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do
+            if [ -s "${WORK_DIR}/proxy.port" ]; then break; fi
+            sleep 0.05
+          done
+          test -s "${WORK_DIR}/proxy.port"
+          PROXY_PORT="$(tr -d '[:space:]' < "${WORK_DIR}/proxy.port")"
+          "${SWIFT_BIN}" --traces "${WORK_DIR}/traces.jsonl" --out "${WORK_DIR}/swift_outcomes.jsonl" --proxy "http://127.0.0.1:${PROXY_PORT}"
+          kill "${PROXY_PID}" 2>/dev/null || true
+          wait "${PROXY_PID}" 2>/dev/null || true
+          trap - EXIT
+          "${TRACE_BIN}" compare --rust "${WORK_DIR}/rust_outcomes.jsonl" --swift "${WORK_DIR}/swift_outcomes.jsonl" --min-traces 50
+      - name: Pass 1e - multiproc-wal-chaos 100 SIGKILL cycles (FULL & NORMAL)
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          CHAOS_TARGET="${RUNNER_TEMP}/target-chaos"
+          CARGO_TARGET_DIR="${CHAOS_TARGET}" cargo build --release --locked --features sim,clap --bin multiproc-wal-chaos
+          CHAOS_BIN="${CHAOS_TARGET}/release/multiproc-wal-chaos"
+          for mode in full normal; do
+            mkdir -p "${RUNNER_TEMP}/chaos-${mode}"
+            "${CHAOS_BIN}" --role supervisor \
+              --db "${RUNNER_TEMP}/chaos-${mode}/wal.db" \
+              --mode "${mode}" \
+              --cycles 100 \
+              --json-out "${RUNNER_TEMP}/chaos-${mode}/report.json"
+            python3 - "${RUNNER_TEMP}/chaos-${mode}/report.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              r = json.load(fh)
+          assert r["integrity_failures"] == 0, r
+          assert r["epoch_fork_failures"] == 0, r
+          assert r["lost_message_failures"] == 0, r
+          assert r["deadlock_failures"] == 0, r
+          assert r["verified_messages"] == r["witnessed_messages"] and r["witnessed_messages"] > 0, r
+          print(f"{r['mode']}: verified={r['verified_messages']}/{r['witnessed_messages']}, cycles={r['cycles']} OK")
+          PY
+          done
       - name: Pass 2 - Release dudect constant-time Welch t-test
         working-directory: catbird-mls
         env:

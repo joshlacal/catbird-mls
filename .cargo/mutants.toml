@@ -16,8 +16,16 @@ additional_cargo_args = [
     "--test", "mutants_wire_and_circles_killers",
 ]
 additional_cargo_test_args = ["--", "chat_wire"]
+minimum_test_timeout = 120
 
 # Provably equivalent / non-functional mutants documented with 1-line justifications:
 exclude_re = [
-    # Default::default() on OpenedCircleKey is never reached when open_circle_key returns Ok(None), only listed here if any equivalent mutant arises during triage.
+    # `STATIC_PREFIX_LEN` only sizes `Vec::with_capacity(...)` before extending AAD bytes, so arithmetic mutations cannot alter output bytes.
+    "src/circles/keys\\.rs:156:\\d+: replace \\+ with (-|\\*) in circle_key_aad_from_encoded",
+    # `project_signed_body` at line 351 already validates `newSequencerDid: #bareDid` on `ResetRequest` and rejects it on all other non-`ResetActivation` kinds.
+    "src/client/chat_wire\\.rs:358:20: replace == with != in verify_signed_mutation_body_and_digest",
+    # Line 747 (`to != expected`) already enforces `from["conversationId"] == to["conversationId"]`, so either both differ from `cid` or `to != expected` rejects.
+    "src/client/chat_wire\\.rs:737:53: replace \\|\\| with && in verify_coordinate_step",
+    # Line 1799 (`canonicalize_wire_coordinate`) guarantees `current["generation"].as_i64()` is `Some(_)`, so `bound_gen.is_none()` implies `bound_gen != current["generation"].as_i64()`.
+    "src/client/chat_wire\\.rs:1812:32: replace \\|\\| with && in own_leaf_recovery_open",
 ]

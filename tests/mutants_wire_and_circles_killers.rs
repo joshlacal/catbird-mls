@@ -17,7 +17,8 @@ use catbird_mls::chat_v2::transcript::SignedMutationKind;
 use catbird_mls::circles::error::CircleError;
 use catbird_mls::circles::keys::{
     bucket_size, circle_key_aad, circle_key_generate, open_circle_key,
-    require_owner_is_space_authority, wrap_circle_key, CircleKeyParams, VerifiedRecipient,
+    require_owner_is_space_authority, wrap_circle_key, CircleKeyParams, OpenedCircleKey,
+    VerifiedRecipient,
 };
 use catbird_mls::client::chat_wire::*;
 use catbird_mls::client::invite_link::{InviteLinkMode, VerifiedActiveInviteLink};
@@ -31,6 +32,7 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tls_codec::{Deserialize as _, Serialize as _};
+use zeroize::Zeroize as _;
 
 const OWNER: &str = "did:plc:owner";
 const ALICE: &str = "did:plc:alice";
@@ -300,10 +302,10 @@ fn chat_wire_and_circles_keys_kill_all_mutants() {
                 return Err(::labyrinth::Error::Rng);
             }
             let val: u64 = match k {
-                0 => u64::MAX - 7, // exact zone for bound=8: must be rejected!
-                1 => 9,            // 9 % 8 == 1 (vs 9/8==1 -> wait: 10 % 8 == 2 != 10/8==1!)
-                2 => u64::MAX - 1, // exact zone for bound=7: must be rejected!
-                3 => 10,           // 10 % 7 == 3 (vs 10/7 == 1, 10+7 == 17 panics)
+                0 => u64::MAX - 7,  // exact zone for bound=8: must be rejected!
+                1 => u64::MAX - 13, // < zone under % (residue 2 -> bob to 7), >= zone under / (kills rejection_sampling_zone % -> /)
+                2 => u64::MAX - 1,  // exact zone for bound=7: must be rejected!
+                3 => 11,            // 11 % 7 == 4 (and 11 % 8 == 3 != 2 if k=1 rejected under /)
                 4 => 1, // for i = 1 (final step): bound = 2, 1 % 2 == 1 (vs i*1=1 -> 1%1=0!)
                 _ => 1,
             };
@@ -343,13 +345,10 @@ fn chat_wire_and_circles_keys_kill_all_mutants() {
     // Verify exact deterministic permutation of owner/alice/bob entries under Fisher-Yates!
     // Trace:
     // Start: [owner(0), alice(1), bob(2), pad(3..7)]
-    // i=7 (bound 8): k=0 rejected (u64::MAX-7), k=1 val=9 -> j = 9 % 8 = 1. Swap(7, 1) -> alice at 7, pad at 1.
+    // i=7 (bound 8): k=0 rejected (u64::MAX-7), k=1 val=10 -> j = 10 % 8 = 2. Swap(7, 2) -> bob at 7, pad at 2.
     // i=6 (bound 7): k=2 rejected (u64::MAX-1), k=3 val=10 -> j = 10 % 7 = 3. Swap(6, 3) -> pad at 6.
-    // i=5 (bound 6): k=4 val=1 -> j = 1 % 6 = 1. Swap(5, 1).
-    // i=4 (bound 5): k=5 val=1 -> j = 1 % 5 = 1. Swap(4, 1).
-    // i=3 (bound 4): k=6 val=1 -> j = 1 % 4 = 1. Swap(3, 1).
-    // i=2 (bound 3): k=7 val=1 -> j = 1 % 3 = 1. Swap(2, 1) -> bob at 1, pad at 2.
-    // i=1 (bound 2): k=8 val=1 -> j = 1 % 2 = 1. Swap(1, 1) -> bob stays at 1! (If i*1, j=0, owner & bob swap!)
+    // i=5 (bound 6): k=4 val=1 -> j = 1 % 6 = 1. Swap(5, 1) -> alice at 5, pad at 1.
+    // i=4..1: k=5..8 val=1 -> j = 1. Swaps pad(4..1) with pad(1).
     let entry_aad = |head: &[u8; 32]| circle_key_aad(CIRCLE_ID, 2, head, &owner_epoch.head, SPACE);
     assert!(hawk_decrypt(
         &owner_keys.enc_public,
@@ -360,18 +359,18 @@ fn chat_wire_and_circles_keys_kill_all_mutants() {
     )
     .is_ok());
     assert!(hawk_decrypt(
-        &bob_keys.enc_public,
-        &bob_keys.enc_secret,
-        &owner_epoch.keys.auth,
-        &entry_aad(&bob_epoch.head),
-        &det_body.recipients[1]
-    )
-    .is_ok());
-    assert!(hawk_decrypt(
         &alice_keys.enc_public,
         &alice_keys.enc_secret,
         &owner_epoch.keys.auth,
         &entry_aad(&alice_epoch.head),
+        &det_body.recipients[5]
+    )
+    .is_ok());
+    assert!(hawk_decrypt(
+        &bob_keys.enc_public,
+        &bob_keys.enc_secret,
+        &owner_epoch.keys.auth,
+        &entry_aad(&bob_epoch.head),
         &det_body.recipients[7]
     )
     .is_ok());
@@ -392,6 +391,39 @@ fn chat_wire_and_circles_keys_kill_all_mutants() {
     assert!(dbg.contains("<redacted>"));
     assert!(dbg.contains(CIRCLE_ID));
     assert!(!dbg.contains(&hex::encode(k1)));
+
+    // OpenedCircleKey PartialEq, Zeroize, Drop killers
+    assert_eq!(opened, opened.clone());
+    let mut diff_key = opened.clone();
+    diff_key.key[0] ^= 0xff;
+    assert_ne!(opened, diff_key);
+    let mut diff_cid = opened.clone();
+    diff_cid.circle_id.push('x');
+    assert_ne!(opened, diff_cid);
+    let mut diff_ver = opened.clone();
+    diff_ver.key_version += 1;
+    assert_ne!(opened, diff_ver);
+
+    let mut zero_check = OpenedCircleKey {
+        key: [0x55u8; 32],
+        circle_id: CIRCLE_ID.to_owned(),
+        key_version: 9,
+    };
+    zero_check.zeroize();
+    assert_eq!(zero_check.key, [0u8; 32]);
+
+    let mut drop_slot = std::mem::ManuallyDrop::new(OpenedCircleKey {
+        key: [0x66u8; 32],
+        circle_id: CIRCLE_ID.to_owned(),
+        key_version: 10,
+    });
+    let drop_ptr: *const [u8; 32] = &drop_slot.key;
+    // SAFETY: `drop_slot` stays on the stack for the rest of the scope; `ManuallyDrop::drop`
+    // executes `<OpenedCircleKey as Drop>::drop` in place without freeing stack memory.
+    unsafe {
+        std::mem::ManuallyDrop::drop(&mut drop_slot);
+        assert_eq!(std::ptr::read_volatile(drop_ptr), [0u8; 32]);
+    }
 
     // 6. Negative & boundary coverage for circles/keys (explicitly in killer binary)
     // 6a. Tampered recipient self_sig rejected in wrap_circle_key
@@ -713,6 +745,9 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         verify_coordinate_step(&c0, &sample_coord("other", 1, 6, 4, 1), CID, "active").is_err()
     );
     assert!(verify_coordinate_step(&c1_retired, &c1, CID, "active").is_err());
+    let mut c0_retired = c0.clone();
+    c0_retired["lifecycle"] = json!("superseded");
+    assert!(verify_coordinate_step(&c0_retired, &c1, CID, "active").is_err());
     assert!(verify_coordinate_step(&c0, &c1_retired, CID, "active").is_err());
     let mut c1_bad_ep = c1.clone();
     c1_bad_ep["epoch"] = json!(5);
@@ -780,16 +815,112 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
     )
     .unwrap();
     assert_eq!(req_auth["recoveryKind"], "replace");
+    let req_auth_null = leaf_recovery_request_authorization(
+        &json!({
+            "recoveryRequestId": "req-1n",
+            "actorDid": BOB,
+            "actorDeviceId": "b1",
+            "keyId": "k2",
+            "authGeneration": 2,
+            "recoveryKind": "replace",
+            "prior": c0,
+            "admissionProof": Value::Null,
+        }),
+        CID,
+    )
+    .unwrap();
+    assert!(req_auth_null.get("admissionProof").is_none());
+    let req_proof = json!({ "$type": "blue.catbird.chat.defs#siblingLeafApproval", "proof": "ok" });
+    let req_auth_with_proof = leaf_recovery_request_authorization(
+        &json!({
+            "recoveryRequestId": "req-1p",
+            "actorDid": BOB,
+            "actorDeviceId": "b1",
+            "keyId": "k2",
+            "authGeneration": 2,
+            "recoveryKind": "add",
+            "prior": c0,
+            "admissionProof": req_proof,
+        }),
+        CID,
+    )
+    .unwrap();
+    assert_eq!(req_auth_with_proof.get("admissionProof"), Some(&req_proof));
+
     assert!(leaf_recovery_request_authorization(
         &json!({ "prior": sample_coord("other", 1, 5, 4, 1), "recoveryKind": "add" }),
         CID
     )
     .is_err());
+    let req_auth_null = leaf_recovery_request_authorization(
+        &json!({
+            "recoveryRequestId": "req-1n",
+            "actorDid": BOB,
+            "actorDeviceId": "b1",
+            "keyId": "k2",
+            "authGeneration": 2,
+            "recoveryKind": "replace",
+            "prior": c0,
+            "admissionProof": Value::Null,
+        }),
+        CID,
+    )
+    .unwrap();
+    assert!(req_auth_null.get("admissionProof").is_none());
+    let req_proof = json!({ "$type": "blue.catbird.chat.defs#siblingLeafApproval", "proof": "ok" });
+    let req_auth_with_proof = leaf_recovery_request_authorization(
+        &json!({
+            "recoveryRequestId": "req-1p",
+            "actorDid": BOB,
+            "actorDeviceId": "b1",
+            "keyId": "k2",
+            "authGeneration": 2,
+            "recoveryKind": "add",
+            "prior": c0,
+            "admissionProof": req_proof,
+        }),
+        CID,
+    )
+    .unwrap();
+    assert_eq!(req_auth_with_proof.get("admissionProof"), Some(&req_proof));
+
     assert!(leaf_recovery_request_authorization(
         &json!({ "prior": c1_retired, "recoveryKind": "add" }),
         CID
     )
     .is_err());
+    let req_auth_null = leaf_recovery_request_authorization(
+        &json!({
+            "recoveryRequestId": "req-1n",
+            "actorDid": BOB,
+            "actorDeviceId": "b1",
+            "keyId": "k2",
+            "authGeneration": 2,
+            "recoveryKind": "replace",
+            "prior": c0,
+            "admissionProof": Value::Null,
+        }),
+        CID,
+    )
+    .unwrap();
+    assert!(req_auth_null.get("admissionProof").is_none());
+    let req_proof = json!({ "$type": "blue.catbird.chat.defs#siblingLeafApproval", "proof": "ok" });
+    let req_auth_with_proof = leaf_recovery_request_authorization(
+        &json!({
+            "recoveryRequestId": "req-1p",
+            "actorDid": BOB,
+            "actorDeviceId": "b1",
+            "keyId": "k2",
+            "authGeneration": 2,
+            "recoveryKind": "add",
+            "prior": c0,
+            "admissionProof": req_proof,
+        }),
+        CID,
+    )
+    .unwrap();
+    assert_eq!(req_auth_with_proof.get("admissionProof"), Some(&req_proof));
+
     assert!(leaf_recovery_request_authorization(
         &json!({ "prior": c0, "recoveryKind": "joinAdd" }),
         CID
@@ -839,6 +970,15 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
     ));
     assert!(!recovery_request_entitled(
         &json!({ "requesterDid": BOB, "requesterDeviceId": "dev1", "recoveryKind": "add" }),
+        &leaves,
+        None,
+        false,
+        true,
+        ALICE,
+        "dev1"
+    ));
+    assert!(!recovery_request_entitled(
+        &json!({ "requesterDid": CAROL, "requesterDeviceId": "c1", "recoveryKind": "add" }),
         &leaves,
         None,
         false,
@@ -978,6 +1118,21 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         &malformed,
         &kp_ref
     ));
+    let mut own_no_gen = rec.clone();
+    own_no_gen
+        .as_object_mut()
+        .unwrap()
+        .remove("boundGeneration");
+    own_no_gen
+        .as_object_mut()
+        .unwrap()
+        .remove("boundCoordinate");
+    assert!(!own_recovery_welcome_conflicts(
+        &own_no_gen,
+        &json!({ "recoveryRequestId": "req-other" }),
+        &json!({ "conversationId": CID }),
+        &kp_ref
+    ));
 
     // authorized_recovery_reservation for add, replace, joinAdd + all failure paths
     let kp_bytes = vec![0xAAu8; 64];
@@ -1078,6 +1233,15 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
     bad_add_a["boundCoordinate"] = c1.clone();
     assert!(authorized_recovery_reservation(&bad_add_a, &bad_add_r, &bad_add_s, &c0, CID).is_err());
 
+    // Kill `||` -> `&&` in `!id.is_string() || !did.is_string() || !device.is_string()` even when all 3 match:
+    for non_str_field in ["recoveryRequestId", "requesterDid", "requesterDeviceId"] {
+        let (mut a, mut r, s) = make_res_case("joinAdd", &c0, &c1);
+        a[non_str_field] = json!(1);
+        r[non_str_field] = json!(1);
+        r["reservation"][non_str_field] = json!(1);
+        assert!(authorized_recovery_reservation(&a, &r, &s, &c1, CID).is_err());
+    }
+
     // attested_active_invite_links, invitation_provenance, fulfillment_welcome_next
     let link = VerifiedActiveInviteLink {
         invite_link_id: ENTRY_ID.to_owned(),
@@ -1175,6 +1339,43 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         .get("invitationProvenance")
         .is_none());
 
+    // roster_has_pending_invitation true & false branches
+    let inv_prov = json!({
+        "invitationTransitionId": "tr-pend",
+        "invitedByDid": ALICE,
+        "invitedByDeviceId": "a1",
+    });
+    let pend_roster = roster_from_participants(&json!([
+        { "userDid": ALICE, "role": "admin", "status": "active" },
+        { "userDid": BOB, "role": "member", "status": "pending", "invitationProvenance": inv_prov },
+    ]))
+    .unwrap();
+    assert!(roster_has_pending_invitation(
+        Some(&pend_roster),
+        BOB,
+        &inv_prov
+    ));
+    assert!(!roster_has_pending_invitation(None, BOB, &inv_prov));
+    assert!(!roster_has_pending_invitation(
+        Some(&pend_roster),
+        ALICE,
+        &inv_prov
+    ));
+    let mut bad_prov = inv_prov.clone();
+    bad_prov["invitedByDeviceId"] = json!("wrong");
+    assert!(!roster_has_pending_invitation(
+        Some(&pend_roster),
+        BOB,
+        &bad_prov
+    ));
+    let mut empty_prov = inv_prov.clone();
+    empty_prov["invitationTransitionId"] = json!("");
+    assert!(!roster_has_pending_invitation(
+        Some(&pend_roster),
+        BOB,
+        &empty_prov
+    ));
+
     let mut bad_att_stray: Value = serde_json::from_slice(&att_ten_bytes).unwrap();
     bad_att_stray["roster"][ALICE]["invitationProvenance"] = json!({
         "invitationTransitionId": "tr-x",
@@ -1238,6 +1439,46 @@ fn chat_wire_recovery_and_coordinate_validators_kill_all_mutants() {
         invitation_provenance(SignedMutationKind::Creation, &creation_body, "other", CAROL),
         None
     );
+    let mut wrong_creation_cid = creation_body.clone();
+    wrong_creation_cid["conversationId"] = json!("other");
+    assert_eq!(
+        invitation_provenance(
+            SignedMutationKind::Creation,
+            &wrong_creation_cid,
+            CID,
+            CAROL
+        ),
+        None
+    );
+    let mut active_creation = creation_body.clone();
+    active_creation["manifest"]["participants"][0]["status"] = json!("active");
+    assert_eq!(
+        invitation_provenance(SignedMutationKind::Creation, &active_creation, CID, CAROL),
+        None
+    );
+    let mut wrong_policy_prior = json!({
+        "prior": { "conversationId": "other" },
+        "next": { "conversationId": CID },
+        "transitionId": "tr-1",
+        "actorDid": ALICE,
+        "actorDeviceId": "a1",
+        "participantChanges": [{
+            "$type": "blue.catbird.chat.defs#addParticipant",
+            "userDid": CAROL,
+            "status": "pending",
+            "invitationProvenance": prov,
+        }]
+    });
+    assert_eq!(
+        invitation_provenance(
+            SignedMutationKind::PolicyTransition,
+            &wrong_policy_prior,
+            CID,
+            CAROL
+        ),
+        None
+    );
+    let _ = &mut wrong_policy_prior;
     let policy_body = json!({
         "prior": { "conversationId": CID },
         "next": { "conversationId": CID },
@@ -1464,17 +1705,27 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
     let mut auth_map = BTreeMap::new();
     auth_map.insert(
         alice_did.to_owned(),
-        vec![(alice_dev.to_owned(), alice_signer.public().to_vec())],
+        vec![
+            (alice_dev.to_owned(), alice_signer.public().to_vec()),
+            ("other".to_owned(), vec![0xEEu8; 32]),
+            ("shared-dev".to_owned(), alice_signer.public().to_vec()),
+        ],
     );
     auth_map.insert(
         bob_did.to_owned(),
         vec![(bob_dev.to_owned(), bob_signer.public().to_vec())],
     );
     assert_eq!(
+        authorized_device_key(alice_did, alice_dev, &auth_map),
+        Some(alice_signer.public())
+    );
+    assert_eq!(authorized_device_key(alice_did, "missing", &auth_map), None);
+    assert_eq!(
         authorized_leaf_key(&group, alice_did, alice_dev, &auth_map).unwrap(),
         alice_signer.public()
     );
     assert!(authorized_leaf_key(&group, alice_did, "other", &auth_map).is_err());
+    assert!(authorized_leaf_key(&group, alice_did, "shared-dev", &auth_map).is_err());
     assert!(authorized_leaf_key(&group, bob_did, bob_dev, &auth_map).is_err());
 
     // Stage Add commit & verify via I4 helpers
@@ -1590,6 +1841,12 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
             signature_public_key: bob2_signer.public().to_vec(),
         },
     ];
+    let mut auth_alice_only = BTreeMap::new();
+    auth_alice_only.insert(
+        alice_did.to_owned(),
+        vec![(alice_dev.to_owned(), alice2_signer.public().to_vec())],
+    );
+    verify_staged_commit_pds_map_i4(&g_b2, &sender, &staged, &auth_alice_only).unwrap();
     verify_staged_commit_pds_map_i4(&g_b2, &sender, &staged, &auth2).unwrap();
     verify_staged_commit_slice_i4(&g_b2, &sender, &staged, &slice_keys).unwrap();
     assert!(
@@ -1598,6 +1855,47 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
     assert!(verify_staged_commit_pds_map_i4(&g_b2, &sender, &staged, &BTreeMap::new()).is_err());
     assert!(verify_staged_commit_slice_i4(&g_b2, &sender, &staged, &[]).is_err());
     g_b2.merge_staged_commit(&bob2_prov, *staged).unwrap();
+    g_a2.merge_pending_commit(&alice2_prov).unwrap();
+
+    // Exercise queued UpdateProposal in verify_staged_commit_pds_map_i4 (`update_proposals()` branch):
+    let (prop_msg, _) = g_b2
+        .propose_self_update(&bob2_prov, &bob2_signer, LeafNodeParameters::default())
+        .unwrap();
+    let prop_bytes = prop_msg.tls_serialize_detached().unwrap();
+    let pm_prop = g_a2
+        .process_message(
+            &alice2_prov,
+            ProtocolMessage::try_from(MlsMessageIn::tls_deserialize_exact(&prop_bytes).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+    let ProcessedMessageContent::ProposalMessage(queued_prop) = pm_prop.into_content() else {
+        panic!("expected queued update proposal");
+    };
+    g_a2.store_pending_proposal(alice2_prov.storage(), *queued_prop)
+        .unwrap();
+    let (commit_upd_msg, _, _) = g_a2
+        .commit_to_pending_proposals(&alice2_prov, &alice2_signer)
+        .unwrap();
+    let commit_upd_bytes = commit_upd_msg.tls_serialize_detached().unwrap();
+    let pm_upd = g_b2
+        .process_message(
+            &bob2_prov,
+            ProtocolMessage::try_from(
+                MlsMessageIn::tls_deserialize_exact(&commit_upd_bytes).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let upd_prop_sender = pm_upd.sender().clone();
+    let ProcessedMessageContent::StagedCommitMessage(staged_upd_prop) = pm_upd.into_content()
+    else {
+        panic!("expected staged commit with queued UpdateProposal");
+    };
+    assert_eq!(staged_upd_prop.update_proposals().count(), 1);
+    verify_staged_commit_pds_map_i4(&g_b2, &upd_prop_sender, &staged_upd_prop, &auth2).unwrap();
+    g_b2.merge_staged_commit(&bob2_prov, *staged_upd_prop)
+        .unwrap();
     g_a2.merge_pending_commit(&alice2_prov).unwrap();
 
     // verify_leaf_pds_map_i4 direct scoped/unscoped/negative checks
@@ -1771,6 +2069,86 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
     });
     assert!(signed_entry_kind(&entry_relabelled).is_err());
 
+    // verify_signed_mutation_body_and_digest ResetActivation migration validation branch (line 356):
+    let rr_id = "00000000-0000-4000-8000-00000000e502";
+
+    let ra_id = "00000000-0000-4000-8000-00000000e503";
+    let mut ra_retired = coord.clone();
+    ra_retired["stateVersion"] = json!(1);
+    ra_retired["lifecycle"] = json!("superseded");
+    let ra_ct = [0x63u8; 48];
+    let ra_gi = [0x64u8; 64];
+    let bad_reset_act = json!({
+        "$type": "blue.catbird.chat.defs#resetActivationBody",
+        "signatureDomain": "CATBIRD-CHAT-RESET-ACTIVATE\0",
+        "resetRequestId": rr_id,
+        "transitionId": ra_id,
+        "idempotencyKey": ra_id,
+        "conversationKind": "group",
+        "actorDid": alice_did,
+        "actorDeviceId": alice_dev,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "prior": coord,
+        "retired": ra_retired,
+        "successor": sample_coord(CID, 1, 0, 0, 2),
+        "manifest": {
+            "participants": [{ "userDid": alice_did, "role": "admin", "status": "active" }],
+            "actorLeaf": { "userDid": alice_did, "deviceId": alice_dev, "leafOrigin": "genesis" },
+        },
+        "genesisGroupInfo": {
+            "framing": "mlsMessage",
+            "contentType": "groupInfo",
+            "bytes": { "$bytes": STANDARD.encode(ra_gi) },
+            "sha256": STANDARD.encode(Sha256::digest(ra_gi)),
+        },
+        "metadataSnapshot": {
+            "authorProof": {
+                "authGenerationAtOrigin": 1,
+                "authorDeviceId": alice_dev,
+                "authorDid": alice_did,
+                "authorKeyId": key_id,
+                "deviceStatusAtOrigin": "active",
+                "originSeq": 1,
+                "originTransitionId": ra_id,
+                "roleAtOrigin": "admin",
+                "signaturePublicKey": { "$bytes": STANDARD.encode(alice_signer.public()) },
+            },
+            "ciphertext": { "$bytes": STANDARD.encode(ra_ct) },
+            "ciphertextSha256": STANDARD.encode(Sha256::digest(ra_ct)),
+            "ciphertextSize": ra_ct.len(),
+            "coordinate": {
+                "conversationId": STANDARD.encode([0x11u8; 16]),
+                "generation": 1,
+                "epoch": 0,
+                "groupId": { "$bytes": STANDARD.encode([2u8; 32]) },
+                "groupContextHash": { "$bytes": STANDARD.encode([3u8; 32]) },
+                "confirmationTag": { "$bytes": STANDARD.encode([4u8; 32]) },
+            },
+            "metadataVersion": 2,
+            "nonce": { "$bytes": STANDARD.encode([0x65u8; 12]) },
+            "originTransitionId": ra_id,
+        },
+        "newSequencerDid": "did:web:new-seq.example.com",
+        "signedAt": "2026-11-13T00:00:00.000Z",
+    });
+    let prep_ra = sign_clean_chat_mutation(
+        alice_did,
+        alice_dev,
+        Some(1),
+        CanonicalOperation::ActivateReset,
+        &bad_reset_act,
+        &alice_signer,
+    )
+    .unwrap();
+    let sub_ra: Value = serde_json::from_slice(&prep_ra.body.unwrap()).unwrap();
+    assert!(verify_signed_mutation_body_and_digest(
+        &sub_ra["signedRequest"],
+        SignedMutationKind::ResetActivation,
+        alice_signer.public(),
+    )
+    .is_err());
+
     // parse_and_verify_i13_sequencer_receipt original_sender_attestation & field mismatches
     let r_signer = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
     let r_pub = sec1(&r_signer);
@@ -1835,8 +2213,15 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
     )
     .unwrap();
 
-    let mut wrong_did_att = valid_att.clone();
-    wrong_did_att.sender_did = ALICE.to_owned();
+    let alice_att_msg = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        ALICE, "device", &sender_pk, CID, ENTRY_ID, &[9u8; 32],
+    );
+    let wrong_did_att = catbird_mls::messaging::receive::OriginalSenderArchiveAttestationEnvelope {
+        sender_did: ALICE.to_owned(),
+        sender_device_id: "device".to_owned(),
+        sender_transport_public_key: sender_pk.to_vec(),
+        signature: sender_sk.sign(&alice_att_msg).to_bytes().to_vec(),
+    };
     assert!(parse_and_verify_i13_sequencer_receipt(
         &receipt,
         &r_pub,
@@ -1880,6 +2265,71 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
         ENTRY_ID,
         &[9u8; 32],
         Some(&bad_sig_att),
+    )
+    .is_err());
+
+    // verify_control_sequencer_receipt + verify_pruned_application_receipt
+    let ctrl_coord = sample_coord(CID, 0, 0, 3, 7);
+    verify_control_sequencer_receipt(
+        &receipt,
+        &r_pub,
+        SEQUENCER,
+        CID,
+        ENTRY_ID,
+        4,
+        "did:plc:sender",
+        "device",
+        &ctrl_coord,
+        &[9u8; 32],
+    )
+    .unwrap();
+    assert!(verify_control_sequencer_receipt(
+        &receipt,
+        &r_pub,
+        SEQUENCER,
+        CID,
+        ENTRY_ID,
+        5,
+        "did:plc:sender",
+        "device",
+        &ctrl_coord,
+        &[9u8; 32],
+    )
+    .is_err());
+    assert!(verify_control_sequencer_receipt(
+        &receipt,
+        &r_pub,
+        SEQUENCER,
+        CID,
+        ENTRY_ID,
+        4,
+        ALICE,
+        "device",
+        &ctrl_coord,
+        &[9u8; 32],
+    )
+    .is_err());
+
+    let pruned = verify_pruned_application_receipt(
+        &receipt, &r_pub, SEQUENCER, CID, &[7u8; 32], ENTRY_ID, 4,
+    )
+    .unwrap();
+    assert_eq!(pruned.generation, 0);
+    assert_eq!(pruned.epoch, 3);
+    assert_eq!(pruned.sender_did, "did:plc:sender");
+    assert_eq!(pruned.sender_device_id, "device");
+    assert!(verify_pruned_application_receipt(
+        &receipt, &r_pub, SEQUENCER, CID, &[7u8; 32], ENTRY_ID, 5,
+    )
+    .is_err());
+    assert!(verify_pruned_application_receipt(
+        &receipt,
+        &r_pub,
+        SEQUENCER,
+        "other-cid",
+        &[7u8; 32],
+        ENTRY_ID,
+        4,
     )
     .is_err());
 }
