@@ -1046,27 +1046,41 @@ mod proofs {
     }
 
     #[cfg(feature = "labyrinth")]
+    unsafe fn kani_write_volatile<T>(dst: *mut T, src: T) {
+        // SAFETY: Identical memory-store precondition as `core::ptr::write_volatile`,
+        // avoiding CBMC symbolic volatile-barrier blowup inside `zeroize`.
+        unsafe {
+            core::ptr::write(dst, src);
+        }
+    }
+
+    #[cfg(feature = "labyrinth")]
     #[kani::proof]
-    #[kani::unwind(48)]
+    #[kani::unwind(42)]
     #[kani::stub(core::str::from_utf8, kani_str_from_utf8)]
+    #[kani::stub(core::ptr::write_volatile, kani_write_volatile)]
     fn kani_gf32_recovery_code_single_error_rejection() {
         // Directly exercises `labyrinth::recovery_code::RecoveryCode::parse` across bad version,
         // bad identifier, separator-shortened length, single-symbol GF(32) ECC-tail substitution,
-        // and '?' erasure rejection via per-arm concrete `&'static str` dispatch (avoiding CBMC
-        // heap guard-poisoning from `chars.zeroize()`). Exhaustive 38x31 single-error rejection
+        // and '?' erasure rejection via a single stack buffer mutated at only indices 0, 1, 39
+        // and a single `RecoveryCode::parse(input)` call. Exhaustive 38x31 single-error rejection
         // across all codeword columns and alphabet symbols is verified in `kani_proofs::tests`.
         use labyrinth::recovery_code::RecoveryCode;
 
         let case: u8 = kani::any();
         kani::assume(case < 5);
 
-        let parsed = match case {
-            0 => RecoveryCode::parse("10AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-            1 => RecoveryCode::parse("21AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-            2 => RecoveryCode::parse("20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-"),
-            3 => RecoveryCode::parse("20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC"),
-            _ => RecoveryCode::parse("20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA?"),
-        };
+        let mut buf = *b"20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        match case {
+            0 => buf[0] = b'1',
+            1 => buf[1] = b'1',
+            2 => buf[39] = b'-',
+            3 => buf[39] = b'C',
+            _ => buf[39] = b'?',
+        }
+        // SAFETY: Every byte in `buf` is valid ASCII (`b'-'`, `b'0'..=b'2'`, `b'?'`, `b'A'`, `b'C'`).
+        let input = unsafe { core::str::from_utf8_unchecked(&buf) };
+        let parsed = RecoveryCode::parse(input);
         assert!(parsed.is_err());
 
         kani::cover!(
@@ -1425,9 +1439,12 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(36)]
+    #[kani::unwind(16)]
     #[kani::stub(core::str::from_utf8, kani_str_from_utf8)]
+    #[kani::stub(core::slice::memchr::memchr, kani_memchr)]
+    #[kani::stub(core::slice::memchr::memrchr, kani_memrchr)]
     #[kani::stub(std::fmt::format, kani_err_fmt_stub)]
+    #[kani::stub(core::fmt::write, kani_fmt_write_noop)]
     fn kani_atproto_spaces_uri_and_hedged_normalization() {
         // Directly exercises `atproto_spaces::{is_atproto_did, is_valid_did, is_valid_nsid, is_valid_rkey, SpaceUri::record_uri}`
         // over zero-alloc symbolic stack `&str` rkeys (`0..=3` bytes).

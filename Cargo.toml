@@ -28,6 +28,11 @@ name = "ffi_trace_runner"
 path = "src/bin/ffi_trace_runner.rs"
 required-features = ["labyrinth"]
 
+[[bin]]
+name = "multiproc-wal-chaos"
+path = "src/bin/multiproc_wal_chaos.rs"
+required-features = ["sim", "clap"]
+
 [[example]]
 name = "generate_mls_chat_crypto_wire"
 path = "examples/generate_mls_chat_crypto_wire.rs"
@@ -448,6 +453,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 shuttle = { version = "0.8.1", optional = true }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))'.dependencies]

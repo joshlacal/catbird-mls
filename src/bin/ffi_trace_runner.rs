@@ -200,7 +200,7 @@ struct CirclesTrace {
     post_text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TraceOutcome {
     trace_id: u64,
     did_hash_plc: String,
@@ -217,14 +217,14 @@ struct TraceOutcome {
     circles: CirclesOutcome,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ParsedInviteOutcome {
     invite_link_id: String,
     sequencer_did: String,
     canonical_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LifecycleOutcome {
     account_did_hash: String,
     bg_handle_closed: bool,
@@ -233,7 +233,7 @@ struct LifecycleOutcome {
     wakeup_ok: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PushOutcome {
     message_id: String,
     conversation_id: String,
@@ -245,7 +245,7 @@ struct PushOutcome {
     darwin_notification_name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct OwnerStateOutcome {
     circle_id: String,
     space_uri: String,
@@ -255,7 +255,7 @@ struct OwnerStateOutcome {
     updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CirclesOutcome {
     wrapped_rkey: String,
     excluded_count: usize,
@@ -1555,10 +1555,133 @@ fn serve_proxy(traces_path: &Path, port_file: &Path) {
     }
 }
 
+fn canonical_crdt_sha256(state: &OwnerStateOutcome) -> String {
+    let joined: std::collections::BTreeMap<String, u64> =
+        serde_json::from_str(&state.joined_at_version_json).expect("joined_at_version_json");
+    let ops: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&state.pending_ops_json).expect("pending_ops_json");
+    let canonical = serde_json::json!({
+        "circleId": state.circle_id,
+        "spaceUri": state.space_uri,
+        "currentKeyVersion": state.current_key_version,
+        "joinedAtVersionByDid": joined,
+        "pendingOps": ops,
+        "updatedAt": state.updated_at,
+    });
+    let bytes = serde_json::to_vec(&canonical).expect("canonical serialize");
+    hex::encode(Sha256::digest(&bytes))
+}
+
+fn load_outcomes(path: &Path) -> Vec<TraceOutcome> {
+    let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    BufReader::new(file)
+        .lines()
+        .filter_map(|l| {
+            let line = l.expect("read line");
+            if line.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::from_str::<TraceOutcome>(&line).unwrap_or_else(|e| {
+                        panic!("parse outcome in {}: {e}\nline={line}", path.display())
+                    }),
+                )
+            }
+        })
+        .collect()
+}
+
+fn compare_outcomes(rust_path: &Path, swift_path: &Path, min_traces: usize) {
+    let rust_outcomes = load_outcomes(rust_path);
+    let swift_outcomes = load_outcomes(swift_path);
+
+    assert!(
+        rust_outcomes.len() >= min_traces,
+        "expected >= {min_traces} Pure-Rust outcomes, got {}",
+        rust_outcomes.len()
+    );
+    assert_eq!(
+        rust_outcomes.len(),
+        swift_outcomes.len(),
+        "trace count mismatch: rust={} vs swift={}",
+        rust_outcomes.len(),
+        swift_outcomes.len()
+    );
+
+    let mut mismatches = 0usize;
+    let mut inline_push_count = 0usize;
+    let mut commit_fetch_push_count = 0usize;
+    for (r, s) in rust_outcomes.iter().zip(swift_outcomes.iter()) {
+        let r_digest = canonical_crdt_sha256(&r.crdt_owner_state);
+        let s_digest = canonical_crdt_sha256(&s.crdt_owner_state);
+        if r != s || r_digest != s_digest {
+            mismatches += 1;
+            eprintln!(
+                "MISMATCH on trace_id={}: rust_sha256={r_digest} swift_sha256={s_digest}\n  rust={r:?}\n  swift={s:?}",
+                r.trace_id
+            );
+        }
+        if r.trace_id % 2 == 0 {
+            inline_push_count += 1;
+            assert_eq!(
+                r.push_0x0010.epoch, 1,
+                "trace {} even inline epoch",
+                r.trace_id
+            );
+            assert!(
+                r.push_0x0010.body.starts_with("diff-0x0010-msg "),
+                "trace {} inline push_0x0010 fell back instead of decrypting: {:?}",
+                r.trace_id,
+                r.push_0x0010.body
+            );
+        } else {
+            commit_fetch_push_count += 1;
+            // P0-1: NSE unconditionally defers incoming MLS Commits to foreground sync
+            // and renders the generic fallback preview (`epoch == 0`).
+            assert_eq!(
+                r.push_0x0010.epoch, 0,
+                "trace {} odd commit-fetch trace must defer commit under P0-1 (epoch 0), got {}",
+                r.trace_id, r.push_0x0010.epoch
+            );
+            assert_eq!(
+                r.push_0x0010.body, "New encrypted message",
+                "trace {} odd commit-fetch trace must return P0-1 generic fallback, got {:?}",
+                r.trace_id, r.push_0x0010.body
+            );
+        }
+        assert!(
+            r.invalid_did_rejected,
+            "trace {} invalid DID must fail closed",
+            r.trace_id
+        );
+        assert!(r.lifecycle.is_closed_after_bg);
+        assert!(!r.lifecycle.is_closed_after_resume);
+        assert!(r.lifecycle.wakeup_ok);
+        assert!(!r.push_0x0010.group_id_hex.is_empty());
+        assert_eq!(r.circles.excluded_count, 0);
+    }
+
+    if mismatches > 0 {
+        eprintln!(
+            "FAIL: {mismatches}/{} traces diverged between Pure Rust and Swift/UniFFI",
+            rust_outcomes.len()
+        );
+        std::process::exit(1);
+    }
+
+    println!(
+        "PASS: {}/{} differential traces matched bit-for-bit (inline_0x0010={}, commit_fetch_0x0010={}, crdt_parity=100%, circles_parity=100%)",
+        rust_outcomes.len(),
+        rust_outcomes.len(),
+        inline_push_count,
+        commit_fetch_push_count
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: ffi_trace_runner <generate|run-rust|serve-proxy> ...");
+        eprintln!("Usage: ffi_trace_runner <generate|run-rust|serve-proxy|compare> ...");
         std::process::exit(2);
     }
     match args[1].as_str() {
@@ -1636,6 +1759,34 @@ fn main() {
                 }
             }
             serve_proxy(&traces_path, &port_file);
+        }
+        "compare" => {
+            let mut rust_path: Option<PathBuf> = None;
+            let mut swift_path: Option<PathBuf> = None;
+            let mut min_traces = 50usize;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--rust" => {
+                        rust_path = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--swift" => {
+                        swift_path = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--min-traces" => {
+                        min_traces = args[i + 1].parse().expect("min-traces usize");
+                        i += 2;
+                    }
+                    other => panic!("unknown arg: {other}"),
+                }
+            }
+            compare_outcomes(
+                rust_path.as_deref().expect("--rust <path> required"),
+                swift_path.as_deref().expect("--swift <path> required"),
+                min_traces,
+            );
         }
         other => {
             eprintln!("Unknown subcommand: {other}");

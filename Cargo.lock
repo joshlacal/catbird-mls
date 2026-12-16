@@ -558,6 +558,7 @@ dependencies = [
  "labyrinth",
  "labyrinth-protocol",
  "lazy_static",
+ "libc",
  "libcrux-ecdh",
  "libcrux-kem",
  "multibase",
