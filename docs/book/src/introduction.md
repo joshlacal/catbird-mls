@@ -1,8 +1,8 @@
 # Catbird MLS
 
-`catbird-mls` is the client library behind Catbird's end-to-end encrypted chat. It implements the client side of Catbird's chat protocol on AT Protocol: [Messaging Layer Security](https://www.rfc-editor.org/rfc/rfc9420) (MLS) groups with a post-quantum ciphersuite, a delivery service that orders messages and signs receipts for them, and encrypted, recoverable history through [Labyrinth](https://joshlacal.github.io/labyrinth/). One Rust crate serves iOS, macOS, Android and the web.
+`catbird-mls` is the client library behind Catbird's end-to-end encrypted chat and encrypted Circles. It implements the client side of Catbird's chat protocol on AT Protocol: [Messaging Layer Security](https://www.rfc-editor.org/rfc/rfc9420) (MLS) groups with a hybrid post-quantum ciphersuite (`0x0010`), a delivery service that orders messages and signs receipts for them, and encrypted, recoverable history through [Labyrinth / Partridge](https://joshlacal.github.io/labyrinth/) (`blue.catbird.partridge.*`). One Rust crate serves iOS, macOS, Android and the web.
 
-> **Status: Catbird 1.0 baseline (unaudited).** `catbird-mls` powers shipped Catbird 1.0 encrypted messaging on OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), encrypted group invite links, and Labyrinth AT Protocol Space backups. It has not yet undergone an independent third-party cryptographic audit; treat every security property on these pages as an implemented and simulation-tested engineering contract rather than an externally audited guarantee.
+> **Status: Catbird 1.0 baseline (unaudited).** `catbird-mls` powers shipped Catbird 1.0 encrypted messaging on OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), encrypted group invite links, and 5-plane decoupled Partridge AT Protocol Space backups (`CB-44`–`CB-48`). It has not yet undergone an independent third-party cryptographic audit; treat every security property on these pages as an implemented, formally/adversarially tested engineering contract rather than an externally audited guarantee.
 
 ## Who this is for
 
@@ -13,12 +13,13 @@
 
 | Component | Role |
 |---|---|
-| [`catbird-mls`](https://github.com/joshlacal/catbird-mls) | This library. MLS groups, the chat wire protocol, the local encrypted database, push handling, and the Labyrinth archive integration. Exposed to Swift and Kotlin through UniFFI. |
-| [`mls-ds`](https://github.com/joshlacal/mls-ds) | Catbird's delivery service. It enrolls devices, stores KeyPackages, orders each conversation's entries, signs a receipt for each one, holds Welcomes, sends push wakes and federates with other delivery services. It holds no MLS secrets. |
-| The user's PDS | Publishes the account's chat devices and its choice of delivery service, and hosts the account's encrypted history in AT Protocol Spaces. |
-| [Labyrinth](https://joshlacal.github.io/labyrinth/) | Encrypted, recoverable message history, stored in Spaces. |
-| [`CatbirdMLSCore`](https://github.com/joshlacal/CatbirdMLSCore) | The Swift package that ships the compiled library and Swift wrappers for Catbird's Apple apps. |
-| `catbird-mls-web` | The web facade, `WasmMlsClient`, in a separate repository. |
+| [`catbird-mls`](https://github.com/joshlacal/catbird-mls) | This library. MLS groups, the chat wire protocol (using Petrel Rust AT Protocol types), the local encrypted database, push handling, Circles crypto, and the Partridge (`labyrinth` crate) archive integration. Exposed to Swift and Kotlin through UniFFI. |
+| [`mls-ds`](https://github.com/joshlacal/mls-ds) | Catbird's MLS delivery service (`#mls_ds`). It enrolls devices, stores KeyPackages, orders each conversation's entries, signs `I13` ES256 receipts (`{sequencerDid}#mls-receipt-N`), holds Welcomes, sends push wakes and federates with other delivery services. It holds zero MLS secrets and zero history-backup state (`CB-44`–`CB-48`). |
+| The user's PDS & `#atproto_spaces` (`atproto-spacesd`) | Publishes the account's chat devices, delivery-service declaration, and `blue.catbird.partridge.mailboxKeys`, and hosts the account's personal mailbox Space plus owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`, `CB-45`–`CB-46`). |
+| `labyrinth-witness` (`#labyrinth_witness`) & `labyrinth-recovery` (`#labyrinth_recovery`) | Standalone history transparency witness (monotonic `EpochPublic` head chain + `RecoveryCustodianBinding`, `CB-47`) and standalone rate-limited, hybrid-PQ-sealed v3 recovery-share custodian (`CB-48`). |
+| [Labyrinth (`blue.catbird.partridge.*`)](https://joshlacal.github.io/labyrinth/) | Sans-I/O encrypted, recoverable message history and Circles `CircleOwnerState` CRDT engine stored in AT Protocol Spaces (currently in the `labyrinth` crate/repo; wire namespace `blue.catbird.partridge.*`). |
+| [`CatbirdMLSCore`](https://github.com/joshlacal/CatbirdMLSCore) | The Swift package (`CatbirdMLSFFI` `v1.5.48`, `Petrel`, `PetrelCatbird`, `CatbirdNetGuard`) that ships the compiled library and Swift wrappers for Catbird's Apple apps. |
+| `catbird-mls-web` | The browser `wasm32` facade, `WasmMlsClient`, backed by an encrypted OPFS SQLite VFS in a dedicated Web Worker. |
 
 ## Sources
 

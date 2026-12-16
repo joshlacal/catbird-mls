@@ -2,13 +2,13 @@
 
 ## Overview
 
-`catbird-mls` is the core MLS (Messaging Layer Security) SDK for all Catbird clients. It implements OpenMLS group cryptography (pinned at `=0.10.0-rc.1`, rev `8724162888dc9d9d71d84e997286cadfb1084d83`, hybrid PQ suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`; do not change the pin), the `CatbirdMlsClient` SDK with its Labyrinth history archive, a platform-agnostic orchestrator (sync, recovery, messaging policy), and UniFFI bindings, so Swift and Kotlin call one Rust library. It also contains voice encoding (Opus/OGG) and blob crypto (AES-256-GCM), which makes it a monolith that should eventually be split. For the current chat contract, read `docs/mls-v2/CHAT_PROTOCOL.md` and `docs/INVARIANTS.md` in the Catbird+Petrel workspace. The earlier `docs/MLS_CLIENT_PROTOCOL.md` describes the retired `blue.catbird.mlsChat.*` API.
+`catbird-mls` is the core MLS (Messaging Layer Security) SDK for all Catbird clients. It implements OpenMLS group cryptography (pinned at `=0.10.0-rc.1`, rev `8724162888dc9d9d71d84e997286cadfb1084d83`, hybrid PQ suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, superseding historical `0x004D` X-Wing; do not change the pin), the `CatbirdMlsClient` SDK with its 5-plane decoupled Partridge (`labyrinth` crate, wire namespace `blue.catbird.partridge.*`, `CB-44`–`CB-48`) history archive and encrypted Circles (`src/circles/`), Petrel Rust AT Protocol bindings (`petrel`, `petrel-core`, `petrel-api`, `petrel-catbird`, replacing `jacquard`), a platform-agnostic orchestrator, and UniFFI bindings so Swift and Kotlin call one Rust library. It also contains voice encoding (Opus/OGG via `audiopus_sys`) and blob crypto (AES-256-GCM). For the current chat contract, read `docs/mls-v2/CHAT_PROTOCOL.md`, `docs/INVARIANTS.md`, and [AGENTS.md](AGENTS.md). The earlier `docs/MLS_CLIENT_PROTOCOL.md` describes the retired `blue.catbird.mlsChat.*` API.
 
 ## Build & Test Commands
 
 ```bash
-# Standard build
-cd catbird-mls && cargo build
+# Standard build (export CMAKE_POLICY_VERSION_MINIMUM=3.5 for audiopus_sys on CMake 4.x)
+cd catbird-mls && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build
 
 # Tests (default features include `labyrinth`)
 cargo test
@@ -19,6 +19,8 @@ cargo test --lib native_restore_tests        # verified restore, witness copies,
 cargo test --lib native_archive_space_auth   # Space credential PoP / KEM / MAC / CID checks
 cargo test --features sim --test client_labyrinth_fault_lines    # test-only Space archive harness
 cargo test --features sim --test push_processor_memory_and_gap   # NSE push processor
+cargo test --features sim --test torn_write_sqlcipher_durability # TornWriteVfs SQLCipher WAL power-loss torture
+cargo test --features shuttle --test shuttle_sync_and_circles_cas # Shuttle concurrency schedule exploration
 python3 scripts/quint-chat.py run --traces 8 --steps 20          # native delivery, restart and retry
 
 # Lint
@@ -105,11 +107,14 @@ All source is in `src/`. Single crate, no workspace.
 |------|---------|
 | `client/mod.rs` | `CatbirdMlsClient` (UniFFI object): `open`, `open_with_hooks`, the encrypted account DB, Labyrinth status and recovery entry points, `QueuedLabyrinthArchivePayload` |
 | `client/live_plane.rs` | Live sends, membership mutations, C33 direct requests, `close_conversation` |
-| `client/live_sync.rs` | `sync()`: ordered `getEntries`, `I4`/`I13` verification, witness enqueue, account deletions, C33 import |
-| `client/native_archive.rs` | Production Labyrinth archive: flush, kick rescue, restore, owner batches |
-| `client/native_archive_space.rs` | Space credential, PoP, KEM, MAC and CID verification for every Space read |
+| `client/live_sync.rs` | `sync()`: ordered `getEntries`, `I4`/`I13` verification, witness & control-seq marker enqueue, account deletions, P2-5a sequencer migration, C33 import |
+| `client/partridge_leaf_ext.rs` | Workstream D `0xFF02` (`PartridgeEpochFloorExt`) MLS leaf capability floor & rollback defense |
+| `client/sequencer_migration.rs` | Workstream C P2-5a admin-signed `generation+1` sequencer migration & equivocation alerts |
+| `client/qr_rendezvous.rs` | Post-OAuth stateless QR Partridge device handoff |
+| `client/native_archive.rs` | Production Partridge (`blue.catbird.partridge.*`) archive: v6 MLS-bound AAD flush, control-seq markers, Hard Shred, kick rescue, multi-shard + `ownerBatch` restore |
+| `client/native_archive_space.rs` | Space credential (`catbird-space-read-cap+jwt`), PoP, KEM, MAC and CID verification for every Space read |
 | `client/offline_archive.rs` | Test-only Space archive harness (`test`, `test-utils` or `sim`) |
-| `labyrinth/` | `LabyrinthSession` and `SessionDeps` (`CompositeDirectory` over the PDS and mls-ds), the Space and mls-ds transports, and the `MLSOrchestrator` Labyrinth hooks |
+| `labyrinth/` | Decoupled `LabyrinthSession` and `SessionDeps` (`CompositeDirectory` over PDS and `#labyrinth_witness`), `#labyrinth_recovery` share custody (`RecoveryCustodianBinding`), `#atproto_spaces` owner-authority shard transports (`CB-44`–`CB-48`) |
 | `push/processor.rs` | NSE/FCM push processor on the shared account DB (`OpenMode::PushExtension`) |
 | `high_level_contract.rs` | Request/response structs for the easy-mode facade |
 
@@ -232,27 +237,21 @@ The full receipt is bound into owner AEAD. A fresh removed device may bootstrap 
 receipt-key lookup from that authenticated issuer, never from an untrusted public
 receipt; an existing sequencer pin cannot be overridden.
 
-A joined group's `sequencer_did` and Space authority are pinned at initial bootstrap.
-Unsigned inventory may fill an empty pin but cannot replace one or rewrite a reserved
-application send; changing authority requires a verified transfer. NSE commits reconcile
-conversation coordinates from authenticated MLS AAD and the merged group before an app
-can reserve a sender ratchet step.
+A joined group's `sequencer_did` is pinned at initial bootstrap (with 1:1 coordinator pinning on direct requests), while conversation history shards are owner-authority per writer (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`, `CB-45`). Unsigned inventory may fill an empty pin but cannot replace one or rewrite a reserved application send; changing `sequencer_did` requires an admin-signed `generation+1` sequencer migration (`ResetSequencerMigration`, P2-5a), which closes the prior sequencer's archived `SequencerReceiptKeyBinding` at the split boundary (`CB-44`) and raises `SequencerEquivocationAlert` on conflicting claims. NSE commits reconcile conversation coordinates from authenticated MLS AAD and the merged group before an app can reserve a sender ratchet step.
 
-### Native archive contract (Labyrinth over Spaces)
+### Native archive contract (Partridge / Labyrinth over Spaces)
 
-**Status (2026-12-03).** Shipped Catbird 1.0 contract on `main` (OpenMLS `0.10.0-rc.1` suite `0x0010`, Labyrinth Space backups, and encrypted group invite links).
-- The bookmark `clean-slate-2026-10-31` is R0 (`79a40b5f`). That historical review covered `bb43b958`, built against `labyrinth@276c0972` (path dependency `../labyrinth`).
-- The independent R3 review of that cut failed. Fix Round 4 is changing this contract as described below; nothing is sealed.
+**Status (2026-12-16).** Active `main` contract on OpenMLS `0.10.0-rc.1` suite `0x0010`, incorporating 5-plane `mls-ds` decoupling (`CB-44`–`CB-48`, `#83`), the Partridge `blue.catbird.partridge.*` wire/lexicon cutover & stateless QR handoff (`#84`), Workstream C P2-5a sequencer migration + P2-6 control-seq markers (`#85`), and Workstream D `0xFF02` leaf floor + v6 MLS-bound AAD + explicit Hard Shred (`#86`).
 
-Protocol detail is in `../labyrinth/docs/SPACE_CONVERSATIONS.md` and `../labyrinth/docs/MLSDS_BACKEND.md`.
+Protocol detail is in `../labyrinth/docs/DECOUPLING_ARCHITECTURE.md`, `../labyrinth/docs/SPACE_CONVERSATIONS.md`, and `../labyrinth/docs/MLSDS_BACKEND.md`.
 
 **Identity.** Production `open` and `open_with_hooks` reject any device ID that is not UUIDv4, and every archive call re-checks it. The Space-only harness (`src/client/offline_archive.rs`) uses a static per-conversation sender MEK instead of real MEK distribution. It compiles only under `test`, `test-utils` or `sim`, and only `open_offline_archive_for_test` or `open_offline_archive_with_hooks_for_test` selects it. A device ID's shape never selects weaker archive behavior. Run its integration targets with `--features sim`.
 
-**Session.** `native_archive_deps` builds a `LabyrinthSession` whose directory is always `CompositeDirectory::new(PdsDirectory, DsDirectoryStore)`. A peer head must agree between the peer's public `mailboxKeys` and mls-ds; otherwise the result is `DirectoryIncomplete` or `DirectoryFork`. Each new epoch is published to the account PDS (`mailboxKeys/<12-digit epoch>` create-only, then `self` under `swapRecord`) and to mls-ds (`publishEpochHead`). Opening a session backfills a missing or stale PDS copy. Session state and Space pins live in `labyrinth_state` (`native.session`, `native.placements`).
+**Session (`CB-44`–`CB-48`).** `mls-ds` has zero history-backup knowledge. `native_archive_deps` builds a `LabyrinthSession` whose directory is `CompositeDirectory` over `PdsDirectory` (`blue.catbird.partridge.mailboxKeys`) and standalone `#labyrinth_witness` (`labyrinth-witness`, `CB-47`), reinforced by MLS `0xFF02` (`PartridgeEpochFloorExt`) leaf rollback floors (`Workstream D`). A peer head must agree between the peer's public PDS `mailboxKeys` and `#labyrinth_witness` (and satisfy any MLS-observed `0xFF02` floor); otherwise the result is `DirectoryIncomplete`, `DirectoryFork`, or `PartridgeFloorRollbackError`. Each new epoch is published to the account PDS (`blue.catbird.partridge.mailboxKeys/<12-digit epoch>` create-only, then `self` under `swapRecord`) and to `#labyrinth_witness` (`blue.catbird.partridge.publishEpochHead`). Erasable v3 recovery shares live on standalone `#labyrinth_recovery` (`labyrinth-recovery`), authenticated via witnessed `RecoveryCustodianBinding` (`CB-48`), and cold restore verifies `I13` receipts offline against archived epoch-scoped `SequencerReceiptKeyBinding` entries (`CB-44`).
 
 **Space reads** pass through `native_archive_space.rs` before any byte reaches Labyrinth:
-- a fresh P-256 credential key per request, and a delegation token from the account PDS;
-- a credential exchange: `getSpaceCredential` for the mailbox, `blue.catbird.chat.relaySpaceCredential` for a conversation;
+- a fresh P-256 credential key per request;
+- direct credential exchange (`com.atproto.space.authorizeSpaceSync`): owner delegation for the personal mailbox (`at:space/{did}/blue.catbird.partridge.mailbox/self`), or a deterministic Ed25519 `catbird-space-read-cap+jwt` capability proof derived from the conversation generation secret directly at `{writerDid}`'s PDS or `#atproto_spaces` sidecar (`atproto-spacesd`) for owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`, `CB-45`–`CB-46`; `mls-ds` never mints or relays Space credentials);
 - an HTTP-signature proof of possession, a fresh KEM share, and exactly one `Atproto-Space-Mac`;
 - URI, CID, LtHash and STAR checks.
 
@@ -296,9 +295,7 @@ Rows are dequeued only after their page is written, so a retry can republish ide
 - A gap, receipt mismatch or unverifiable entry returns the generic foreground-sync preview and rolls the transaction back.
 - A verified Commit writes `conversation_coords:{cid}` from its authenticated commit-AAD prior. The app's `write_tx` reconciles `PRAGMA data_version` inside `BEGIN IMMEDIATE` and evicts cached groups before mutating (`I7`).
 
-OAuth requests must use `REQUIRED_LABYRINTH_OAUTH_SCOPES` with explicitly stated
-`read/create/update/delete` actions and the declared record collections. The old
-default-action Space grants require reauthorization: hardened PDS delegation rejects
+OAuth requests must use `REQUIRED_LABYRINTH_OAUTH_SCOPES` under the active `blue.catbird.partridge.*` namespace with explicitly stated `read/create/update/delete` actions and the declared record collections. Sessions holding retired `blue.catbird.labyrinth.*` or default-action Space grants require reauthorization: hardened PDS delegation rejects
 them even if a normalized scope string later looks equivalent. Scope eligibility is a
 static coverage check, not proof of original grant provenance; the native credential
 exchange remains authoritative and fails closed without dequeuing archive work.
@@ -379,10 +376,11 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 
 | Flag | Effect |
 |------|--------|
-| `labyrinth` (default) | Labyrinth 1.1 history over Spaces (`dep:labyrinth`, path `../labyrinth`) |
+| `labyrinth` (default) | Partridge / Labyrinth 1.1 history (`blue.catbird.partridge.*`) & Circles over Spaces (`dep:labyrinth`, path `../labyrinth`) |
 | `browser` | Enables `labyrinth` |
-| `sim` | Deterministic simulation hooks (`buggify!`, `SimClock` KeyPackage lifetimes, `openmls/unchecked-conversions`); also compiles the test-only offline archive harness |
-| `plant_p1` … `plant_p15` | Planted-bug calibrations for `catbird-sim` (each implies `sim`) |
+| `sim` | Deterministic simulation hooks (`buggify!`, `SimClock` KeyPackage lifetimes, `TornWriteVfs`, `openmls/unchecked-conversions`); also compiles the test-only offline archive harness |
+| `shuttle` | Deterministic concurrency schedule exploration via Shuttle (`0.8.1`, `shuttle_sync_and_circles_cas`) |
+| `plant_p1` … `plant_p17` | Planted-bug calibrations for `catbird-sim` (each implies `sim`) |
 | `test-utils` | OpenMLS test utilities; also compiles the offline archive harness |
 | `e2e-aad` | In-process AAD emitters for cross-repo container tests; never UniFFI-exported |
 | `echo-bot` | Enables the echo-bot binary (adds `reqwest`, `clap`, `tracing-subscriber`) |
@@ -425,6 +423,6 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 - **SQLCipher plaintext header = 32 bytes.** Non-standard config for iOS GRDB WAL compat. Changing the key or salt derivation makes old databases unreadable.
 - **Own-commit dedup = SHA-256(ciphertext).** TTL 300s. If you change commit construction, verify the hash still matches echoed commits.
 - **`groups_being_created` set prevents sync from deleting nascent groups.** Group is added before server call, removed after. Sync must check this set.
-- **Voice encoding is native-only.** Cargo includes `audiopus_sys` and the Opus codec on non-WASM targets.
+- **Voice encoding is native-only (`CMAKE_POLICY_VERSION_MINIMUM=3.5`).** Cargo includes `audiopus_sys` and the Opus codec on non-WASM targets; CMake 4.x requires `CMAKE_POLICY_VERSION_MINIMUM=3.5` (configured in `.cargo/config.toml`).
 - **Android NDK linkers must be on PATH.** `.cargo/config.toml` specifies per-ABI linkers. `build-android.sh` auto-detects from `~/Library/Android/sdk/ndk`.
 - **`uniffi-bindgen` must match the library version.** If you update UniFFI in Cargo.toml, rebuild bindgen before regenerating Swift/Kotlin.

@@ -7,64 +7,76 @@
  │   └─ CatbirdMlsClient    │                 └────────┬─────────┘
  │       • MLS groups       │                          │
  │       • SQLCipher DB     │   signed requests,       │
- │       • Labyrinth client │   MLS ciphertext         │
- └───────┬───────────┬──────┘                          │
-         │           │                                 │
-         │           ▼                                 ▼
-         │   ┌─────────────────────────────────────────────────┐
-         │   │ mls-ds (each account's home delivery service)   │
-         │   │  devices, KeyPackages, Welcomes, ordering,      │
-         │   │  I13 receipts, push wakes, federation           │
-         │   └─────────────────────────────────────────────────┘
-         │ Spaces (encrypted history), device records
+ │       • Partridge archive│   MLS ciphertext         │
+ └───────┬──────┬─────┬─────┘                          │
+         │      │     │                                │
+         │      │     ▼                                ▼
+         │      │ ┌────────────────────────────────────────────────────┐
+         │      │ │ mls-ds (#mls_ds — MLS delivery & receipts ONLY)    │
+         │      │ │  devices, KeyPackages, Welcomes, ordering,         │
+         │      │ │  I13 receipts, push wakes, federation (zero backup)│
+         │      │ └────────────────────────────────────────────────────┘
+         │      │ epoch & custodian witness / v3 share custody
+         │      ▼
+         │ ┌───────────────────────────────────────────────────────────┐
+         │ │ labyrinth-witness (#labyrinth_witness)                    │
+         │ │ labyrinth-recovery (#labyrinth_recovery)                  │
+         │ └───────────────────────────────────────────────────────────┘
+         │ Spaces (blue.catbird.partridge.*), public device & mailboxKeys
          ▼
-   ┌─────────────────────────────┐
-   │ The account's PDS           │
-   │  public: chat devices,      │
-   │  declaration, mailboxKeys   │
-   │  Spaces: Labyrinth archive  │
-   └─────────────────────────────┘
+   ┌─────────────────────────────────────────────┐
+   │ Member PDSes / atproto-spacesd (#atproto_spaces) │
+   │  public: chat.device, chat.declaration,     │
+   │          partridge.mailboxKeys              │
+   │  Spaces: personal mailbox + owner-authority │
+   │          conversation shards (Ed25519 cap)  │
+   └─────────────────────────────────────────────┘
 ```
 
 ## Who does what
 
-**The client** holds every secret. It runs the MLS state machine, encrypts and decrypts messages, verifies everything the servers return, keeps its state in an encrypted local database, and archives history with Labyrinth. Native apps drive `CatbirdMlsClient`. Browsers drive `WasmMlsClient` in a dedicated worker. The browser wrapper uses the shared Rust protocol and storage modules with an encrypted SQLite database in the origin-private file system.
+**The client** holds every secret. It runs the MLS state machine, encrypts and decrypts messages, verifies everything the servers return, keeps its state in an encrypted local database, and archives history with Partridge (`labyrinth` crate, wire namespace `blue.catbird.partridge.*`). Native apps drive `CatbirdMlsClient`. Browsers drive `WasmMlsClient` in a dedicated worker with an encrypted SQLite database in the Origin Private File System (OPFS).
 
-**The home delivery service.** Each account names one delivery service in a public record on its PDS (`blue.catbird.chat.declaration/self`). The client talks only to that service. It:
+**The home delivery service (`mls-ds`, `#mls_ds`).** Each account names one delivery service in a public record on its PDS (`blue.catbird.chat.declaration/self`). `mls-ds` is completely decoupled from history backup (`CB-44`–`CB-48`) and holds zero Partridge/Labyrinth handlers, zero Space tables, and zero recovery shares. It:
 
 - enrolls the account's devices and stores their KeyPackages;
-- accepts each conversation's entries (MLS Commits, application messages, membership and policy changes), orders them, and signs a **sequencer receipt** for each;
+- accepts each conversation's entries (MLS Commits, application messages, membership and policy changes, admin-signed `generation+1` sequencer migrations), orders them, and signs an **`I13` sequencer receipt** (`{sequencerDid}#mls-receipt-N`) for each;
 - holds Welcomes until the joining device fetches them;
 - sends push wakes through the app's push gateway;
-- relays to and from other delivery services, when the members' accounts use different ones.
+- relays to and from other delivery services when members' accounts use different ones.
 
-The service that created a conversation is its **sequencer**: it assigns every entry's sequence number and signs its receipt. Other members' home services keep mirrors that only the sequencer can extend. mls-ds never holds MLS secrets; it checks the public parts of MLS messages and the signatures on each request.
+The service that created (or was migrated to via admin-signed reset) a conversation is its **sequencer**: it assigns every entry's sequence number and signs its receipt. Clients archive epoch-scoped `SequencerReceiptKeyBinding` and `MemberDeviceKeyBinding` records (`CB-44`) so cold restore verifies historical `I13` receipts offline even if an older sequencer is permanently offline.
 
-**The PDS** publishes the account's chat devices (`blue.catbird.chat.device`) and their revocations, so other clients can check that a device key really belongs to an account. It hosts the account’s personal Labyrinth mailbox. The client writes encrypted message batches to the conversation Space pinned for that conversation.
+**The PDS & `#atproto_spaces` (`atproto-spacesd`).** Publishes the account's chat devices (`blue.catbird.chat.device`), revocations, and public history epoch heads (`blue.catbird.partridge.mailboxKeys`). It (or its delegated `atproto-spacesd` sidecar, `CB-46`) hosts the account's personal mailbox Space (`at:space/{did}/blue.catbird.partridge.mailbox/self`) and the writer's owner-authority conversation shard (`at:space/{writerDid}/blue.catbird.partridge.conversation/{conversationId}-{generation}`, `CB-45`), read directly by peers using deterministic Ed25519 `catbird-space-read-cap+jwt` capability proofs.
+
+**`labyrinth-witness` (`#labyrinth_witness`) and `labyrinth-recovery` (`#labyrinth_recovery`).** `labyrinth-witness` maintains a monotonic transparency log of `EpochPublic` heads and `RecoveryCustodianBinding` records (`CB-47`) cross-checked against public PDS records by `CompositeDirectory`, reinforced in MLS trees by the `0xFF02` leaf capability floor (`Workstream D`). `labyrinth-recovery` stores rate-limited, hybrid-PQ-sealed 32-byte v3 recovery shares with an fsynced external tombstone journal (`CB-48`).
 
 ## Inside the crate
 
 | Area | Source | What it does |
 |---|---|---|
-| Client | `src/client/` | `CatbirdMlsClient`: enrollment, the live data plane (`live_plane.rs`), sync (`live_sync.rs`), the chat wire format (`chat_wire.rs`, `canonical_transport.rs`), the Labyrinth archive (`native_archive.rs`) |
+| Client | `src/client/` | `CatbirdMlsClient`: enrollment, live data plane (`live_plane.rs`), sync (`live_sync.rs`), chat wire format (`chat_wire.rs`, Petrel Rust types), `0xFF02` leaf floor (`partridge_leaf_ext.rs`), sequencer migration (`sequencer_migration.rs`), QR rendezvous (`qr_rendezvous.rs`), and Partridge archive (`native_archive.rs`, `native_archive_space.rs`) |
 | Platform traits | `src/client/traits.rs` | `PlatformKeyStore`, `PlatformTransport`, `PlatformChangeObserver` |
-| Storage | `src/storage/` | The per-account SQLCipher database, and the WASM storage driver |
+| Storage | `src/storage/` | Per-account SQLCipher database (`openmls_kv` CBOR codec v2), `TornWriteVfs` test VFS, and shared WASM storage helpers |
 | Push | `src/push/` | `process_push_notification` for the iOS Notification Service Extension and Android's push handler |
-| Metadata | `src/metadata.rs` | Encrypted group titles, descriptions and avatar pointers |
-| Labyrinth wiring | `src/labyrinth/` | The mls-ds directory transport, Space transport and session setup for the Labyrinth client |
-| Circles | `src/circles/` | Encrypted owner state for Catbird circles, stored in Spaces |
-| FFI | `src/ffi/` | The UniFFI exports |
-| Legacy engine | `src/orchestrator/`, `src/mls_engine_context.rs`, `src/engine.rs` | The previous generation of the client. Compiled only with the `legacy-orchestrator` feature and not used by the apps. |
+| Metadata | `src/metadata.rs` | Encrypted group titles, descriptions and avatar pointers (`ChaCha20-Poly1305` under MLS exporter) |
+| Partridge / Labyrinth wiring | `src/labyrinth/` | Decoupled `#labyrinth_witness`, `#labyrinth_recovery`, PDS, and `#atproto_spaces` (`catbird-space-read-cap+jwt`) transports and session setup |
+| Circles | `src/circles/` | Encrypted private social feeds and `CircleOwnerState` integration stored in Spaces |
+| Verification | `src/kani_proofs.rs`, `src/sim_hooks.rs` | Kani CBMC proof harnesses on production kernels and deterministic simulation fault hooks |
+| FFI | `src/ffi/` | UniFFI exports (`uniffi_exports.rs`, `circles_ffi.rs`) |
+| Legacy engine | `src/orchestrator/`, `src/mls_engine_context.rs`, `src/engine.rs` | Previous client generation, compiled only under `legacy-orchestrator` and unused by production apps |
 
-The ciphersuite is `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (`0x0010`), using a fork of [OpenMLS](https://github.com/joshlacal/openmls) (`0.10.0-rc.1`) with libcrux providing the cryptography.
+The ciphersuite is `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (`0x0010`), using a pinned fork of [OpenMLS](https://github.com/joshlacal/openmls) (`=0.10.0-rc.1`) with `libcrux` providing hybrid post-quantum cryptography.
 
 ## What lives where
 
 | Data | Where |
 |---|---|
-| MLS group state, device signing key, local message history | The device's encrypted database (and the platform keychain for the database key and signing key) |
-| MLS ciphertext of each message | mls-ds, until every recipient has acknowledged it (and at least 72 hours), and never more than 30 days |
-| Encrypted long-term history, recovery bundles | Encrypted batches in the conversation Space, recovery data in the account’s mailbox Space |
-| Encrypted group title, description and avatar pointer | mls-ds, as the latest metadata snapshot |
-| Encrypted avatar images and attachments | Blobs in the uploader's Space on its PDS |
-| Device public keys | The PDS (public records) and mls-ds |
+| MLS group state, device signing key, local message history | The device's encrypted SQLCipher / OPFS `sqlite3mc` database (and platform keychain for database & signing keys) |
+| MLS ciphertext of each live message | `mls-ds`, until every non-dormant recipient account acknowledges it (after 72 hours minimum) and never more than 30 days |
+| Encrypted long-term history, control-seq markers, MEKs | Owner-authority conversation shards (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`) on each writer's PDS or `atproto-spacesd`, plus periodic `ownerBatch` checkpoints in the personal mailbox Space |
+| Recovery bundles, offline `I13` key bindings, `CircleOwnerState` | Account's personal mailbox Space (`at:space/{did}/blue.catbird.partridge.mailbox/self`); v3 server share on `#labyrinth_recovery` |
+| Epoch-head & custodian transparency chain | Public PDS (`blue.catbird.partridge.mailboxKeys`), `#labyrinth_witness`, and MLS `0xFF02` leaf floor extensions |
+| Encrypted group title, description and avatar pointer | `mls-ds`, as the latest per-epoch encrypted metadata snapshot |
+| Encrypted avatar images and attachments | Blobs in the uploader's Space on its PDS / `atproto-spacesd` |
+| Device public keys | Public PDS (`blue.catbird.chat.device`) and `mls-ds` |
