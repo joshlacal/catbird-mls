@@ -1636,7 +1636,7 @@ fn key(did: &str, purpose: &[u8]) -> P256SecretKey {
 /// exactly as mls-ds `space_host` mints it.
 fn signed_denial(space: &SpaceUri, requester: &str, kid: &str, group: &[u8], now: u64) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use p256::ecdsa::signature::Signer as _;
+    use p256_spaces::ecdsa::signature::Signer as _;
     let (conversation, generation) = space.rkey.rsplit_once('-').expect("conversation Space key");
     let encode = |value: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap());
     let input = format!(
@@ -1649,8 +1649,9 @@ fn signed_denial(space: &SpaceUri, requester: &str, kid: &str, group: &[u8], now
             "groupId": hex::encode(group), "reason": "notActiveMember",
         })),
     );
-    let signature: p256::ecdsa::Signature =
-        p256::ecdsa::SigningKey::from(&key(&space.authority, b"sign")).sign(input.as_bytes());
+    let signature: p256_spaces::ecdsa::Signature =
+        p256_spaces::ecdsa::SigningKey::from(&key(&space.authority, b"sign"))
+            .sign(input.as_bytes());
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
 }
 

@@ -177,23 +177,23 @@ fn authority_did_doc(did: &str, mls_key: &P256SigningKey, dr_key: &P256SigningKe
     })
 }
 
-fn plc_atproto_secret(did: &str) -> p256::SecretKey {
+fn plc_atproto_secret(did: &str) -> p256_spaces::SecretKey {
     let mut hasher = Sha256::new();
     hasher.update(b"catbird-plane-mock-atproto:");
     hasher.update(did.as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
-    p256::SecretKey::from_slice(&digest).unwrap()
+    p256_spaces::SecretKey::from_slice(&digest).unwrap()
 }
 
 fn plc_did_doc(did: &str) -> Value {
-    let sk = P256SigningKey::from(&plc_atproto_secret(did));
+    let did_key = atproto_spaces::kem::encode_p256_did_key(&plc_atproto_secret(did).public_key());
     json!({
         "id": did,
         "verificationMethod": [{
             "id": format!("{did}#atproto"),
             "type": "Multikey",
             "controller": did,
-            "publicKeyMultibase": p256_multikey(&sk),
+            "publicKeyMultibase": did_key.strip_prefix("did:key:").unwrap(),
         }],
         "service": [{
             "id": "#atproto_pds",

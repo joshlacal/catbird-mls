@@ -1,6 +1,6 @@
 //! Proven `chat.declaration` reads.
 
-use p256::ecdsa::SigningKey as P256SigningKey;
+use p256_spaces::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -14,18 +14,18 @@ const PEER: &str = "did:plc:declpeerbbbbbbbbbbbbbbbb";
 const PEER_PDS: &str = "https://peer-pds.example.net";
 const PEER_DS: &str = "did:web:peer-ds.example.net";
 
-fn atproto_secret(did: &str, salt: &str) -> p256::SecretKey {
+fn atproto_secret(did: &str, salt: &str) -> p256_spaces::SecretKey {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(did.as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
-    p256::SecretKey::from_slice(&digest).unwrap()
+    p256_spaces::SecretKey::from_slice(&digest).unwrap()
 }
 
-fn multikey(secret: &p256::SecretKey) -> String {
+fn multikey(secret: &p256_spaces::SecretKey) -> String {
     let sec1 = P256SigningKey::from(secret)
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let mut prefixed = vec![0x80, 0x24];

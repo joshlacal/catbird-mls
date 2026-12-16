@@ -2948,7 +2948,7 @@ mod native_archive_space_auth {
             /// as mls-ds signs it, with one `mutation` applied.
             fn signed_refusal(&self, space: &SpaceUri, kid: &str, mutation: &str) -> Vec<u8> {
                 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-                use p256::ecdsa::signature::Signer as _;
+                use p256_spaces::ecdsa::signature::Signer as _;
                 if mutation == "unsigned" {
                     return br#"{"error":"NotAuthorized","message":"not a member"}"#.to_vec();
                 }
@@ -2995,8 +2995,8 @@ mod native_archive_space_auth {
                 } else {
                     self.signing.clone()
                 };
-                let signature: p256::ecdsa::Signature =
-                    p256::ecdsa::SigningKey::from(&signing).sign(input.as_bytes());
+                let signature: p256_spaces::ecdsa::Signature =
+                    p256_spaces::ecdsa::SigningKey::from(&signing).sign(input.as_bytes());
                 let mut signature = signature.to_bytes().to_vec();
                 if mutation == "tampered_signature" {
                     signature[7] ^= 1;

@@ -273,7 +273,7 @@ impl PlatformTransport for TailTransport {
                 let (cid, dag) =
                     crate::repo_proof::encode_atproto_json_record_dagcbor(&value).unwrap();
                 let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-                    &p256::SecretKey::from_slice(&self.sequencer_key.to_bytes()).unwrap(),
+                    &p256_spaces::SecretKey::from_slice(&self.sequencer_key.to_bytes()).unwrap(),
                     format!("{did}#atproto"),
                 );
                 let (_, car) = crate::repo_proof::build_repo_proof_car_v1(

@@ -363,7 +363,9 @@ unicode-segmentation = "1.13"
 unicode-normalization = "0.1"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
+# The receipt API still exposes 0.13 keys. Spaces uses the 0.14 curve types.
 p256 = { version = "0.13", features = ["ecdsa"] }
+p256-spaces = { package = "p256", version = "0.14", features = ["ecdsa"] }
 uuid = { version = "1.11", features = ["v4", "js"] }
 uniffi = { version = "0.28", features = ["cli"] }
 once_cell = "1.21"
