@@ -61,15 +61,13 @@ mod cbor_bytes {
 fn sign_space_key_raw(signing_key: &SpaceSigningKey, signing_input: &[u8]) -> Vec<u8> {
     match signing_key {
         SpaceSigningKey::P256 { signing_key, .. } => {
-            use p256::ecdsa::signature::Signer as _;
-            let sig: p256::ecdsa::Signature = signing_key.sign(signing_input);
-            sig.normalize_s().unwrap_or(sig).to_bytes().to_vec()
+            use p256_spaces::ecdsa::signature::Signer as _;
+            let sig: p256_spaces::ecdsa::Signature = signing_key.sign(signing_input);
+            sig.normalize_s().to_bytes().to_vec()
         }
         SpaceSigningKey::K256 { signing_key, .. } => {
-            let (sig, _) = signing_key
-                .sign_recoverable(signing_input)
-                .expect("secp256k1 ECDSA sign");
-            sig.normalize_s().unwrap_or(sig).to_bytes().to_vec()
+            let (sig, _) = signing_key.sign_recoverable(signing_input);
+            sig.normalize_s().to_bytes().to_vec()
         }
     }
 }

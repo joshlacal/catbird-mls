@@ -1058,7 +1058,7 @@ mod tests {
         let (device_key, mut entry) = signed(DELETE_ACCOUNT_DATA_NSID, signed_at);
         let device_vk: [u8; 32] = device_key.verifying_key().to_bytes();
 
-        let repo_sk = p256::SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let repo_sk = p256_spaces::SecretKey::from_slice(&[9u8; 32]).unwrap();
         let repo_key = SpaceSigningKey::from_p256_secret(&repo_sk, "#atproto");
         let repo_did_key = atproto_spaces::kem::encode_p256_did_key(&repo_sk.public_key());
         let did_doc = serde_json::to_vec(&json!({

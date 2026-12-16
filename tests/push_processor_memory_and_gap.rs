@@ -1859,9 +1859,10 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
                                     &v["record"],
                                 )
                                 .unwrap();
-                            let secret =
-                                p256::SecretKey::from_slice(&self.sequencer_signing_key.to_bytes())
-                                    .unwrap();
+                            let secret = p256_spaces::SecretKey::from_slice(
+                                &self.sequencer_signing_key.to_bytes(),
+                            )
+                            .unwrap();
                             let signing_key =
                                 atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
                                     &secret,

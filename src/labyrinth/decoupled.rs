@@ -71,6 +71,7 @@ use labyrinth::store::{
 use labyrinth::virtual_device::OtcPayload;
 use labyrinth::virtual_device::{seal_virtual_device_with_share, Mechanism};
 use labyrinth::{Error, Result};
+use p256_spaces::elliptic_curve::Generate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest as _;
@@ -279,10 +280,10 @@ impl OwnerJwtSigner {
                 let signing_input = format!("{hdr_b64}.{claims_b64}");
                 let sig_bytes = match sk {
                     SpaceSigningKey::P256 { signing_key, .. } => {
-                        use p256::ecdsa::signature::Signer as _;
-                        let sig: p256::ecdsa::Signature =
+                        use p256_spaces::ecdsa::signature::Signer as _;
+                        let sig: p256_spaces::ecdsa::Signature =
                             signing_key.sign(signing_input.as_bytes());
-                        sig.normalize_s().unwrap_or(sig).to_bytes().to_vec()
+                        sig.normalize_s().to_bytes().to_vec()
                     }
                     SpaceSigningKey::K256 { .. } => {
                         return Err(Error::NotSupported("ES256K owner JWT signing"));
@@ -562,7 +563,7 @@ async fn exchange_capability_credential(
     let (sk_seed, _) =
         derive_space_read_capability_keypair(gen_secret, conversation_id, generation);
     let sk_seed = Zeroizing::new(sk_seed);
-    let cred_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let cred_key = P256SecretKey::generate();
     let cred_kid = encode_p256_did_key(&cred_key.public_key());
     let claims = SpaceReadCapClaims {
         iss: reader_did.to_owned(),
@@ -635,7 +636,7 @@ async fn exchange_owner_credential(
     host: &SpaceHostInfo,
     now_secs: u64,
 ) -> Result<CachedDelegatedCredential> {
-    let cred_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let cred_key = P256SecretKey::generate();
     let cred_kid = encode_p256_did_key(&cred_key.public_key());
     let delegation_jwt =
         owner_signer.mint_delegation_jwt(owner_did, space_uri, &host.service_did, now_secs)?;

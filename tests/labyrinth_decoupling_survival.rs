@@ -1470,7 +1470,8 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         .register_own_read_capability(conv_id)
         .await
         .expect("register capability");
-    let spy_key = atproto_spaces::kem::P256SecretKey::random(&mut rand::rngs::OsRng);
+    use p256_spaces::elliptic_curve::Generate;
+    let spy_key = atproto_spaces::kem::P256SecretKey::generate();
     let spy_did_key = atproto_spaces::kem::encode_p256_did_key(&spy_key.public_key());
     let unauth_resp = http
         .send(HttpRequest {
