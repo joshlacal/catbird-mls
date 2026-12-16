@@ -2305,6 +2305,53 @@ async fn workstream_d_v6_mls_bound_archive_restore_tamper_rejection_and_v4_v5_co
             .expect("flush v5");
     }
 
+    // The browser transport can write a witness copy on another device. The v6
+    // binding names the original sender from the receipt, never that writer.
+    {
+        let (_, nonce, archived, queued) =
+            make_receipt_and_queued("msg-web", 9, 2, 1_791_400_001_100, 0x15, "web");
+        let mek = labyrinth::mek::Mek::generate(&[[42; 32]]).unwrap();
+        let signer = openmls_basic_credential::SignatureKeyPair::new(
+            crate::CLEAN_CHAT_CIPHERSUITE.signature_algorithm(),
+        )
+        .unwrap();
+        let build = |item: &crate::client::QueuedLabyrinthArchivePayload| {
+            crate::client::chat_wire::build_space_apply_writes_for_queue_payload(
+                item, &mek, &signer, bob,
+            )
+        };
+        let (space, body) = build(&queued).unwrap();
+        assert_eq!(space, expected_space_uri);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let batch: labyrinth::records::Batch =
+            serde_json::from_value(json["writes"][0]["value"].clone()).unwrap();
+        let sealed = batch.to_messages().unwrap();
+        let open = |uri| {
+            labyrinth::message::open_sender_committed_with_binding(
+                &sealed[0],
+                conv_id,
+                &mek,
+                Some(uri),
+            )
+        };
+        let (actual_nonce, frame, binding) = open(&space).unwrap();
+        assert_eq!(actual_nonce, nonce);
+        assert_eq!(frame, queued.labyrinth_frame_json.as_bytes());
+        assert_eq!(
+            binding.unwrap(),
+            MlsTranscriptBinding::from_receipt(&space, &archived).unwrap()
+        );
+        assert!(
+            open("at:space/did:web:other.example/blue.catbird.partridge.conversation/x").is_err()
+        );
+        let mut stale = queued.clone();
+        stale.epoch += 1;
+        assert!(build(&stale).is_err());
+        stale.epoch = queued.epoch;
+        stale.group_id_hex = hex::encode([0; 32]);
+        assert!(build(&stale).is_err());
+    }
+
     // 2. Archive a v6 MLS-bound message via `LabyrinthSession::archive_sent_mls_bound`.
     let (v6_frame, v6_nonce, v6_archived, _) =
         make_receipt_and_queued("msg-v6-direct", 2, 2, 1_791_400_002_000, 0x22, "v6 direct");
