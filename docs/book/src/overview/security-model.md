@@ -11,13 +11,13 @@ This page says what Catbird's encrypted chat is meant to protect, against whom, 
 3. **Post-quantum confidentiality.** The ciphersuite (`0x0010`, `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`) uses hybrid `ML-KEM-768 + X25519` key encapsulation, so recorded traffic stays confidential against a future quantum computer (`I16`). Signatures (Ed25519 and P-256) are not post-quantum; they authenticate online delivery and already-verified transcripts.
 4. **Authentic senders.** Every message is signed by the sender's device, and every device key must match a device the account published on its own PDS (`I4`).
 5. **One agreed order & offline receipt survival.** The sequencer signs an `I13` receipt (`{sequencerDid}#mls-receipt-N`) for every entry, clients accept an entry only with a valid receipt, and archived epoch-scoped `SequencerReceiptKeyBinding` entries (`CB-44`) preserve offline verification across sequencer rotations and admin-signed `generation+1` sequencer migrations (`P2-5a`).
-6. **Decoupled, rollback-resistant recoverable history** through Partridge (`labyrinth` crate, `CB-44`–`CB-48`), with `mls-ds` holding zero backup state, `0xFF02` MLS leaf extensions enforcing Partridge epoch rollback floors, v6 MLS-bound `AES-256-DNDK-GCM` archive AAD, and explicit Hard Shred (`Workstream D`).
+6. **Decoupled, rollback-resistant recoverable history** through Partridge (`labyrinth` crate, `CB-44`–`CB-48`), with separate witness and recovery services where configured, `0xFF02` MLS leaf extensions enforcing Partridge epoch rollback floors, v6 MLS-bound `AES-256-DNDK-GCM` archive AAD, and explicit Hard Shred (`Workstream D`).
 
 ## Who we defend against
 
 | Adversary | Assumed able to | Answer |
 |---|---|---|
-| **The delivery service** (`mls-ds`, home or sequencer) | read everything it stores and relays, drop or delay requests, sign receipts | It never holds MLS secrets or Partridge backup state (`CB-44`–`CB-48`), so it cannot read messages, titles, attachments, or archives. It cannot forge a message or a sender: each request is signed by the sending device, and each MLS message by the sender's leaf. It cannot add a device to a group, because Commits and Welcomes are checked by the members. If a sequencer fails or equivocates, admins can migrate the conversation to a new sequencer at `generation + 1` (`P2-5a`), and conflicting claims surface `SequencerEquivocationAlert`. |
+| **The delivery service** (`mls-ds`, home or sequencer) | read everything it stores and relays, drop or delay requests, sign receipts | It does not hold MLS group secrets, so it cannot read messages, titles, attachments, or archives. It cannot forge a message or a sender: each request is signed by the sending device, and each MLS message by the sender's leaf. It cannot add a device to a group, because Commits and Welcomes are checked by the members. If a sequencer fails or equivocates, admins can migrate the conversation to a new sequencer at `generation + 1` (`P2-5a`), and conflicting claims surface `SequencerEquivocationAlert`. |
 | **Another delivery service** (federation) | relay for its own users, send anything | Entries relayed from another service are re-verified: device signature, sequencer receipt and the evidence it supplies. |
 | **A PDS or directory witness** | serve a different or stale set of device or `mailboxKeys` records | Device keys for other accounts require a repository CAR proof signed by the account's DID key with a monotonic revision floor (`I4`). History keys require `CompositeDirectory` agreement between the PDS and `#labyrinth_witness` (`CB-47`) **and** must satisfy the peer's MLS-signed `0xFF02` `PartridgeEpochFloorExt` floor (`Workstream D`). |
 | **A removed member** | keep what it already had | It keeps the messages it already decrypted. After the Commit that removes it, it cannot derive later MLS epochs' keys or new Partridge MEKs. |
@@ -39,7 +39,7 @@ This page says what Catbird's encrypted chat is meant to protect, against whom, 
 
 ## What the delivery service can see
 
-`mls-ds` is a public-state sequencing service: it sees the metadata it needs to order and deliver MLS entries, and zero history-backup records.
+`mls-ds` is a public-state sequencing service: it sees the metadata it needs to order and deliver MLS entries, and can serve Partridge requests when selected as the fallback.
 
 - **Membership.** Every conversation's member accounts and their roles, each member's devices and which leaf each device holds, and every change to them. Commits are sent as MLS *public* messages, so membership changes are visible to the service by design, and the ratchet tree in each GroupInfo names every leaf as `did#deviceId` (plus any leaf extensions such as `0xFF02`).
 - **Senders and timing.** For each message: the sender's account and device, the exact time the service received it, the device's signed timestamp, and its sequence number.

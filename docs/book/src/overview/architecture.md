@@ -14,7 +14,7 @@
          │      │ ┌────────────────────────────────────────────────────┐
          │      │ │ mls-ds (#mls_ds — MLS delivery & receipts ONLY)    │
          │      │ │  devices, KeyPackages, Welcomes, ordering,         │
-         │      │ │  I13 receipts, push wakes, federation (zero backup)│
+         │      │ │  I13 receipts, push wakes, federation              │
          │      │ └────────────────────────────────────────────────────┘
          │      │ epoch & custodian witness / v3 share custody
          │      ▼
@@ -37,7 +37,7 @@
 
 **The client** holds every secret. It runs the MLS state machine, encrypts and decrypts messages, verifies everything the servers return, keeps its state in an encrypted local database, and archives history with Partridge (`labyrinth` crate, wire namespace `blue.catbird.partridge.*`). Native apps drive `CatbirdMlsClient`. Browsers drive `WasmMlsClient` in a dedicated worker with an encrypted SQLite database in the Origin Private File System (OPFS).
 
-**The home delivery service (`mls-ds`, `#mls_ds`).** Each account names one delivery service in a public record on its PDS (`blue.catbird.chat.declaration/self`). `mls-ds` is completely decoupled from history backup (`CB-44`–`CB-48`) and holds zero Partridge/Labyrinth handlers, zero Space tables, and zero recovery shares. It:
+**The home delivery service (`mls-ds`, `#mls_ds`).** Each account names one delivery service in a public record on its PDS (`blue.catbird.chat.declaration/self`). Standalone services can handle history backups. The delivery server still includes Partridge routes and Space hosting for compatibility. Its delivery responsibilities include the following.
 
 - enrolls the account's devices and stores their KeyPackages;
 - accepts each conversation's entries (MLS Commits, application messages, membership and policy changes, admin-signed `generation+1` sequencer migrations), orders them, and signs an **`I13` sequencer receipt** (`{sequencerDid}#mls-receipt-N`) for each;

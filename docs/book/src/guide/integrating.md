@@ -64,7 +64,7 @@ Call `sync()` whenever there may be new entries: when the realtime stream delive
 _ = try client.flushLabyrinthQueue()
 ```
 
-Nothing is written to the archive on the send path itself. Call this after sending and syncing, and before the app is suspended. Flushes write v6 MLS-bound `AES-256-DNDK-GCM` batches plus encrypted control-seq markers into the caller's owner-authority conversation shard (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`, `CB-45`), with zero history writes to `mls-ds`.
+Nothing is written to the archive on the send path itself. Call this after sending and syncing, and before the app is suspended. Flushes write v6 MLS-bound `AES-256-DNDK-GCM` batches plus encrypted control-seq markers into the caller's owner-authority conversation shard (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`, `CB-45`). Check whether discovery selects a separate host or a compatibility endpoint.
 
 ## 7. Push extension
 

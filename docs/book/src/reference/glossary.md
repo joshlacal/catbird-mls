@@ -12,7 +12,7 @@
 
 **Conversation, generation.** A conversation has a UUIDv4 ID; each reset (or `P2-5a` sequencer migration) starts a new generation with a new MLS group.
 
-**Delivery service / home DS (`#mls_ds`).** The server an account names in `blue.catbird.chat.declaration/self`. Catbird's is `mls-ds`. Handles MLS delivery and `I13` receipts only, with zero history-backup state (`CB-44`–`CB-48`).
+**Delivery service / home DS (`#mls_ds`).** The server an account names in `blue.catbird.chat.declaration/self`. Catbird's is `mls-ds`. Handles MLS delivery and `I13` receipts. Current servers also expose Partridge compatibility routes.
 
 **Device.** One install, with a UUIDv4 device ID and an Ed25519 signing key.
 

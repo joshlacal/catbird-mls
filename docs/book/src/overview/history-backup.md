@@ -4,7 +4,7 @@ MLS deliberately forgets: old epoch keys are deleted, and the delivery service d
 
 ## Decoupled storage & what is archived
 
-`mls-ds` holds zero history-backup state, hosts zero Spaces, and holds zero recovery shares (`CB-44`–`CB-48`). Whether a conversation is backed up is a **conversation policy**, visible to every member. `set_history_backup_enabled` publishes it as an MLS-authenticated, sequenced change: any active member may turn backup off, and turning it back on is a separate signed action.
+The target design separates backup services from delivery. Current clients can still use the verified home delivery service for compatibility. Whether a conversation is backed up is a **conversation policy**, visible to every member. `set_history_backup_enabled` publishes it as an MLS-authenticated, sequenced change: any active member may turn backup off, and turning it back on is a separate signed action.
 
 While backup is on and the account has it enabled, each message the device sends or receives is queued for the archive with its frame, frame nonce, `I13` sequencer receipt, MLS coordinates, and original-sender attestation. Sequenced control transitions also archive encrypted **control-seq markers** (`P2-6`) so readers distinguish legitimate non-message `I13` sequence numbers from missing application messages (`missing_receipt_seqs` in `HistoryPage`). The app writes the queue out with `flush_labyrinth_queue`; nothing is flushed on the send path itself, so apps should call it after sending and syncing and before suspending. A failed flush keeps the queued rows.
 

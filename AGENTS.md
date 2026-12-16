@@ -14,7 +14,7 @@ Engineering and coding-agent guidelines for `catbird-mls`. Deep architectural de
 
 ## Architectural Invariants (`main`)
 
-- **5-Plane `mls-ds` Decoupling (`CB-44`–`CB-48`, `#83`):** `mls-ds` handles only RFC 9420 MLS delivery, push wakes, and `I13` ES256 receipt signing (`{sequencerDid}#mls-receipt-N`). It holds zero history-backup state, zero epoch heads, zero Spaces, and zero recovery shares:
+- **5-Plane `mls-ds` Decoupling (`CB-44`–`CB-48`, `#83`):** The target separates delivery, Space hosting, epoch witnessing and share custody. Keep the verified home-service fallback in `src/client/native_archive.rs` compatible with servers that still expose Partridge routes.
   - Conversation archives write to owner-authority shards (`at:space/{writerDid}/blue.catbird.partridge.conversation/{conversationId}-{generation}`) on each writer's PDS or `#atproto_spaces` sidecar (`atproto-spacesd`), read via deterministic Ed25519 `catbird-space-read-cap+jwt` grants (`CB-45`, `CB-46`).
   - Peer and own epoch heads cross-check public PDS `blue.catbird.partridge.mailboxKeys` records against standalone `#labyrinth_witness` (`labyrinth-witness`, `CB-47`).
   - Erasable v3 recovery shares live on standalone `#labyrinth_recovery` (`labyrinth-recovery`), authenticated by witnessed `RecoveryCustodianBinding` (`CB-48`), never pinned to `#mls_ds`.
