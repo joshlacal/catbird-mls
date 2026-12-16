@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
+          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
           path: Petrel
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/labyrinth
-          ref: 0fd437c1df0bb192fe28ef1198518a0942d26c2a
+          ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
           path: labyrinth
           persist-credentials: false
       - name: Install Rust toolchain

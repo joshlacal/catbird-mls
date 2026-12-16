@@ -10,6 +10,7 @@ export CATBIRD_MLS_APPLE_SCOPE="${CATBIRD_MLS_APPLE_SCOPE:-apple-all-targets}"
 case "$CATBIRD_MLS_APPLE_SCOPE" in
     apple-all-targets) FRAMEWORK_NAME="CatbirdMLSFFI.xcframework" ;;
     ios-arm64-simulator-only) FRAMEWORK_NAME="CatbirdMLSFFISimulator.xcframework" ;;
+    ios-arm64-device-only) FRAMEWORK_NAME="CatbirdMLSFFIDevice.xcframework" ;;
     *) echo "Unsupported Apple artifact scope: $CATBIRD_MLS_APPLE_SCOPE" >&2; exit 1 ;;
 esac
 
@@ -49,7 +50,11 @@ fi
 
 echo "🔧 Step 1: Build host library for metadata extraction"
 echo "Target: $HOST_TARGET"
-cargo build --locked --release --target "$HOST_TARGET" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+HOST_ARGS=()
+if [ "$CATBIRD_MLS_APPLE_SCOPE" = "ios-arm64-device-only" ]; then
+    HOST_ARGS=(--lib)
+fi
+cargo build ${HOST_ARGS[@]+"${HOST_ARGS[@]}"} --locked --release --target "$HOST_TARGET" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
 echo ""
 echo "🧠 Step 2: Generate Swift bindings from compiled library"
@@ -65,22 +70,29 @@ cargo run --locked --bin uniffi-bindgen generate \
     --out-dir build/bindings \
     --config uniffi.toml
 
-# This deliberately separate artifact lets simulator verification overlap the
-# remaining release targets. It cannot satisfy the full release matrix.
-if [ "$CATBIRD_MLS_APPLE_SCOPE" = "ios-arm64-simulator-only" ]; then
-    rustup target add aarch64-apple-ios-sim
-    cargo build --locked --release --target aarch64-apple-ios-sim ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
-    mkdir -p build/libs/ios-arm64-simulator/Headers
-    cp "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libcatbird_mls.a" \
-        build/libs/ios-arm64-simulator/libCatbirdMLSFFI.a
-    cp build/bindings/CatbirdMLSFFI.h build/libs/ios-arm64-simulator/Headers/
-    cp build/bindings/CatbirdMLSFFI.modulemap build/libs/ios-arm64-simulator/Headers/module.modulemap
+# Each partial artifact is intentionally distinct from the release framework.
+if [ "$CATBIRD_MLS_APPLE_SCOPE" != "apple-all-targets" ]; then
+    if [ "$CATBIRD_MLS_APPLE_SCOPE" = "ios-arm64-device-only" ]; then
+        TARGET=aarch64-apple-ios
+        SLICE=build/libs/ios-arm64
+        rustup target add "$TARGET"
+        cargo build --lib --release --locked --target "$TARGET" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    else
+        TARGET=aarch64-apple-ios-sim
+        SLICE=build/libs/ios-arm64-simulator
+        rustup target add "$TARGET"
+        cargo build --locked --release --target "$TARGET" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    fi
+    mkdir -p "$SLICE/Headers"
+    cp "$CARGO_TARGET_DIR/$TARGET/release/libcatbird_mls.a" "$SLICE/libCatbirdMLSFFI.a"
+    cp build/bindings/CatbirdMLSFFI.h "$SLICE/Headers/"
+    cp build/bindings/CatbirdMLSFFI.modulemap "$SLICE/Headers/module.modulemap"
     xcodebuild -create-xcframework \
-        -library build/libs/ios-arm64-simulator/libCatbirdMLSFFI.a \
-        -headers build/libs/ios-arm64-simulator/Headers \
+        -library "$SLICE/libCatbirdMLSFFI.a" \
+        -headers "$SLICE/Headers" \
         -output "$FRAMEWORK_NAME"
     python3 scripts/normalize_xcframework_plist.py "$FRAMEWORK_NAME/Info.plist"
-    echo "Simulator-only artifact complete: $FRAMEWORK_NAME (not a release framework)"
+    echo "$CATBIRD_MLS_APPLE_SCOPE artifact complete: $FRAMEWORK_NAME (not a release framework)"
     exit 0
 fi
 

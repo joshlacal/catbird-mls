@@ -413,6 +413,8 @@ e2e-aad = []
 test-utils = ["openmls/test-utils", "openmls_rust_crypto/test-utils", "openmls_memory_storage/test-utils"]
 # Labyrinth 1.1 encrypted history backup over ATProto Spaces (enabled by default per D4).
 labyrinth = ["dep:labyrinth"]
+# Staged iOS rollout while installed clients still read binding-aware v4.
+state-v4-compat = ["labyrinth"]
 # Deterministic simulation testing (DST) fault-injection (`buggify!`) and `SimClock` KP lifetime hooks.
 sim = ["openmls/unchecked-conversions", "labyrinth?/sim"]
 # Deterministic concurrency schedule exploration via Shuttle (`Verification v2 §6.2`, `ctl #258`).

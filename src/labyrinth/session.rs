@@ -1972,6 +1972,13 @@ struct VaultStateSink {
 }
 
 impl labyrinth::client::StateSink for VaultStateSink {
+    // Select the writer on the vault so a crash before finish() cannot
+    // leave an intermediate security checkpoint in a different format.
+    #[cfg(feature = "state-v4-compat")]
+    fn requires_v4_with_bindings(&self) -> bool {
+        true
+    }
+
     fn save_state(&self, state: &[u8]) -> labyrinth::Result<()> {
         let mut guard = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().map(|p| p.as_slice()) == Some(state) {
