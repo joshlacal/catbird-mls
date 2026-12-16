@@ -2797,6 +2797,12 @@ impl LabyrinthSession {
             &self.did,
             self.lab.writer_rev_floors(),
         );
+        #[cfg(feature = "state-v4-compat")]
+        let next = self
+            .lab
+            .export_state_v4_with_bindings()
+            .map_err(map_error)?;
+        #[cfg(not(feature = "state-v4-compat"))]
         let next = self.lab.export_state().map_err(map_error)?;
         let mut guard = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().map(|p| p.as_slice()) == Some(next.as_slice()) {
