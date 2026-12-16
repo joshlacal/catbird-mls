@@ -493,6 +493,50 @@ fn build_deps(
 }
 
 #[tokio::test]
+async fn checkpoint_and_session_save_use_the_same_state_format() {
+    let did = "did:plc:archiveowner000000000000000";
+    let deps = build_deps(
+        did,
+        "dev-a1",
+        11,
+        Arc::new(Mutex::new(MockDsState::default())),
+        &MemorySpaceHost::default(),
+        &MemoryPublicRepoHost::default(),
+        None,
+    );
+    let header = if cfg!(feature = "state-v4-compat") {
+        b"LBYS\x04"
+    } else {
+        b"LBYS\x05"
+    };
+    let mut session = deps.clone().enable().await.unwrap();
+    assert!(deps.vault.load(did).unwrap().unwrap().starts_with(header));
+    let binding = labyrinth::protocol::bindings::MemberDeviceKeyBinding {
+        account_did: did.to_owned(),
+        device_id: "dev-a1".to_owned(),
+        signing_public_key: deps.signer.public_key(),
+        joined_seq: 1,
+        removed_seq: None,
+    };
+    // Interrupt after the synchronous security checkpoint, before finish() can
+    // overwrite it. A restart must find the new proof in the selected format.
+    session
+        .labyrinth_mut()
+        .register_member_device_binding("thread", binding.clone())
+        .unwrap();
+    drop(session);
+    assert!(deps.vault.load(did).unwrap().unwrap().starts_with(header));
+    let resumed = deps.clone().open().await.unwrap().unwrap();
+    assert_eq!(
+        resumed
+            .export_thread_bindings("thread")
+            .member_device_bindings,
+        vec![binding]
+    );
+    assert!(deps.vault.load(did).unwrap().unwrap().starts_with(header));
+}
+
+#[tokio::test]
 async fn fresh_device_must_restore_existing_mailbox_before_genesis_writes() {
     let did = "did:plc:archiveowner000000000000000";
     let space_host = MemorySpaceHost::default();
