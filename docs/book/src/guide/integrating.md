@@ -38,9 +38,9 @@ if status.eligible {
 }
 ```
 
-`enroll_device` is idempotent. It needs the OAuth scopes for Spaces, `blue.catbird.chat.device`, `blue.catbird.chat.deviceRevocation` and `blue.catbird.labyrinth.mailboxKeys`; `MLSAppGroupStorage.requiredSpacesScopes` in CatbirdMLSCore lists them. On a second device, `is_device_pending_approval()` is true until another device calls `approve_device`.
+`enroll_device` is idempotent. It requires the explicit `blue.catbird.partridge.*` Spaces and repository OAuth scopes (`space:blue.catbird.partridge.mailbox?...`, `space:blue.catbird.partridge.conversation?...`, `repo:blue.catbird.partridge.mailboxKeys`, and `repo:blue.catbird.chat.device`); `MLSAppGroupStorage.requiredSpacesScopes` in CatbirdMLSCore lists the exact strings (`REQUIRED_LABYRINTH_OAUTH_SCOPES` in Rust). Sessions holding only retired `blue.catbird.labyrinth.*` or default-action grants report missing scopes and must re-authorize. On a second device, `is_device_pending_approval()` is true until an active device approves it (`approve_device`) or completes a post-OAuth stateless QR Partridge handoff (`qr_rendezvous`) / 6-digit `CPace + ML-KEM-768` OTC pairing.
 
-The native client replenishes ordinary KeyPackages at enrollment and during sync. For push notifications, build and send the registration with `build_signed_push_gateway_registration`.
+The native client advertises MLS private leaf extension `0xFF02` (`PartridgeEpochFloorExt`) on Partridge-enabled KeyPackages and leaves so peers enforce an MLS-tree-authenticated Partridge epoch floor (`#86`). It replenishes ordinary KeyPackages at enrollment and during sync. For push notifications, build and send the registration with `build_signed_push_gateway_registration`.
 
 ## 4. Conversations and messages
 
@@ -64,7 +64,7 @@ Call `sync()` whenever there may be new entries: when the realtime stream delive
 _ = try client.flushLabyrinthQueue()
 ```
 
-Nothing is written to the archive on the send path itself. Call this after sending and syncing, and before the app is suspended.
+Nothing is written to the archive on the send path itself. Call this after sending and syncing, and before the app is suspended. Flushes write v6 MLS-bound `AES-256-DNDK-GCM` batches plus encrypted control-seq markers into the caller's owner-authority conversation shard (`at:space/{writerDid}/blue.catbird.partridge.conversation/{id}-{gen}`, `CB-45`). Check whether discovery selects a separate host or a compatibility endpoint.
 
 ## 7. Push extension
 
@@ -78,9 +78,10 @@ let preview = try processPushNotification(storageRoot: root, accountDidHash: has
 
 Show `preview`. If `preview.receiptVerified` is false, label it as unconfirmed (see [Local storage and push](../overview/storage-and-push.md)). The extension posts `blue.catbird.mls.nseDidCommit`; when the app receives it, call `handle_darwin_push_wakeup()`.
 
-## 8. Background, sign-out, deletion
+## 8. Background, sign-out, shred, and deletion
 
 - `prepare_for_background()` before suspension; `resume_from_background()` on return.
 - Signing out keeps this device's chat identity. Call `prepare_for_background()` and drop the client: the database, its keys and the device's enrolment stay, so the device keeps receiving messages and signing back in opens the same client. The database is only as protected as the keychain or keystore entries that hold its key, so choose their accessibility class with that in mind.
+- Explicit **Hard Shred** (`Workstream D`, `#86`) cryptographically shreds targeted per-message archive subkeys via the GGM `VaultKeyTable` (`PartridgeHardShredReport`) in addition to cooperative author redactions (`unsend_message`).
 - Erasing chats from the device is a separate, explicit choice (selling or handing off the phone, removing the account). Call `retire_current_device()`. It leaves the device's conversations, publishes its revocation and revokes it on the delivery service, all best effort, then calls `sign_out_and_wipe()` itself to delete local state and keys. A revocation that fails is logged, not returned, so other members may keep encrypting to the retired device until its removal reaches them.
-- `delete_account_data()` deletes the account: it publishes this device's revocation on the PDS, purges the account's history mailbox and its delivery-service state, then wipes local state. It keeps retry state, so an interrupted deletion can be resumed by calling it again.
+- `delete_account_data()` deletes the account: it publishes this device's revocation on the PDS, purges the account's history mailbox, witness floor (`#labyrinth_witness`), and delivery-service state, then wipes local state. It keeps retry state, so an interrupted deletion can be resumed by calling it again.

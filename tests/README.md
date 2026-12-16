@@ -1,28 +1,42 @@
-# catbird-mls integration tests
+# catbird-mls integration & verification tests
 
-Integration targets for `catbird-mls`. Run them from the repository root.
+Integration, simulation, and formal-verification targets for `catbird-mls`. Run them from the repository root.
 
-The crate pins OpenMLS `=0.10.0-rc.1` (rev `8724162888dc9d9d71d84e997286cadfb1084d83`, suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`). It also depends on the sibling `labyrinth` crate through the default `labyrinth` feature, so the toolchain must build edition-2024 crates (Rust 1.85 or later).
+The crate pins OpenMLS `=0.10.0-rc.1` (rev `8724162888dc9d9d71d84e997286cadfb1084d83`, suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, superseding historical `0x004D` X-Wing). It depends on sibling `Petrel`, `PetrelCatbird`, `catbird-atproto`, and `labyrinth` (`edition = "2024"`, Rust **1.88 or later**). On CMake 4.x hosts, ensure `CMAKE_POLICY_VERSION_MINIMUM=3.5` is set (configured in `.cargo/config.toml`) when compiling `audiopus_sys` on native targets.
 
-## Client and archive contract targets
+## Client, archive, and adversarial verification targets
 
-The archive contract these targets pin is described in `CLAUDE.md`, under "Native archive contract". Run the target that exercises the client behavior you changed.
+The archive and decoupling contracts these targets pin are described in [AGENTS.md](../AGENTS.md) and [CLAUDE.md](../CLAUDE.md). Run the target that exercises the client or storage boundary you changed.
 
 | Target | Covers | Command |
 |---|---|---|
-| `client_live_chat_data_plane` | Live sends, ordered sync, `I4`/`I13` verification, C33, and the C33 creation and acceptance retry journals (`Retry-After`, exact replay) | `cargo test --features sim --test client_live_chat_data_plane` |
-| `two_process_data_version_and_background` | App and NSE on one database: `PRAGMA data_version` reconciliation (`I7`) and backgrounding (`I9`) | `cargo test --features sim --test two_process_data_version_and_background` |
+| `client_live_chat_data_plane` | Live sends, ordered sync, `I4`/`I13` verification, C33 creation/acceptance retry journals (`Retry-After`, exact replay), P2-5a sequencer migration | `cargo test --features sim --test client_live_chat_data_plane` |
+| `two_process_data_version_and_background` | Host app and NSE on one SQLCipher database: `PRAGMA data_version` reconciliation (`I7`) and backgrounding (`I9`) | `cargo test --features sim --test two_process_data_version_and_background` |
+| `torn_write_sqlcipher_durability` | `TornWriteVfs` SQLCipher WAL power-loss & torn-frame durability across host + NSE opens | `cargo test --features sim --test torn_write_sqlcipher_durability` |
+| `shuttle_sync_and_circles_cas` | Deterministic Shuttle concurrency schedule exploration over `SpacesProbeCache`, `NativeSessionCache`, sync, and Circles CAS | `cargo test --features shuttle --test shuttle_sync_and_circles_cas` |
+| `proptest_mls_group_sqlcipher_state_machine` | Stateful `0x0010` `MlsGroup` + SQLCipher `openmls_kv` codec v2 property tests (S1) | `cargo test --test proptest_mls_group_sqlcipher_state_machine` |
+| `migration_and_mixed_version_proptest` | Mixed-version wire, `CircleOwnerState`, and SQLCipher schema/codec migration proptests (S3) | `cargo test --test migration_and_mixed_version_proptest` |
+| `secret_hygiene_and_dudect` | Secret zeroization/redaction checks + release `dudect` Welch t-test constant-time gates (S6) | `CATBIRD_RUN_DUDECT_CI=1 cargo test --release --test secret_hygiene_and_dudect -- --test-threads=1` |
 | `determinism_seams_test` | Deterministic clock and entropy seams | `cargo test --features sim --test determinism_seams_test` |
 | `client_labyrinth_fault_lines` | The **test-only** offline Space archive harness (`open_offline_archive_for_test`), not the production archive | `cargo test --features sim --test client_labyrinth_fault_lines` |
-| `push_processor_memory_and_gap` | The NSE/FCM push processor | `cargo test --features sim --test push_processor_memory_and_gap` |
+| `push_processor_memory_and_gap` | The NSE/FCM push processor (`OpenMode::PushExtension`) | `cargo test --features sim --test push_processor_memory_and_gap` |
 
-`client_labyrinth_fault_lines` and `push_processor_memory_and_gap` declare `required-features = ["sim"]` in `Cargo.toml`.
+`client_labyrinth_fault_lines`, `push_processor_memory_and_gap`, and `torn_write_sqlcipher_durability` declare `required-features = ["sim"]` in `Cargo.toml`; `shuttle_sync_and_circles_cas` declares `required-features = ["shuttle"]`.
+
+## Tier-2 formal & fuzzing verification
+
+`.github/workflows/verification-deep.yml` runs the deep verification gates on production kernels:
+
+- **Kani CBMC (`0.68.0`):** `cargo kani -Z unstable-options -Z stubbing --harness-timeout 600s --lib --cbmc-args --object-bits 16` (`src/kani_proofs.rs`: `CircleOwnerState` semilattice proofs, `openmls_kv` codec v2 parity, SQLCipher 96-hex derivation, `I13` receipts, GF(32) recovery math, Padmé padding, counter bounds).
+- **Miri (`nightly-2026-08-21`):** strict-provenance and symbolic-alignment runs across `client::send_counter`, `circles::{keys,records,post}`, `ffi::circles_ffi`, `storage::openmls_kv`, and `kani_proofs::tests`.
+- **Fuzzing (`fuzz/`, `nightly-2026-08-21`):** `cargo +nightly-2026-08-21 fuzz run --fuzz-dir fuzz <target>` across `mls_commit_welcome_0x0010`, `circle_wire_in`, `owner_state_crdt_cbor`, `join_add_wire_canonical`, `mls_message_in`, `key_package_in`, `welcome_open`, `labyrinth_frame`, and `dag_cbor_canonical`.
+- **Protocol vectors:** `pq_0x0010` wire/transcript vectors (`examples/generate_mls_chat_crypto_wire.rs`, `src/chat_v2/transcript/`).
 
 ## Quint delivery and retry stress tests
 
 The [delivery model](quint/chat_delivery.qnt) describes what two members of an established group should see when sends, lost replies, restarts and syncs interleave. A service can accept a message even if its reply never reaches the sender. Retrying its ID must still yield one sequenced message, and a confirmed transcript must survive reopening the database. These properties come from the SDK's send-order and cursor contracts in [CLAUDE.md](../CLAUDE.md).
 
-The replay driver calls the public native client against the in-process delivery-service fixture. Each client uses OpenMLS and its own SQLCipher store. After each action the driver checks the service log and both local transcripts, including the IDs, senders, order and plaintext. A final sync must deliver the full transcript to both clients and clear the send journals. The schedules cover one established conversation, two members and up to twelve messages. They simulate losing a service reply and reopening a client between calls. OS power loss, production networking and concurrent threads have separate failure modes.
+The replay driver calls the public native client against the in-process delivery-service fixture. Each client uses OpenMLS and its own SQLCipher store. After each action the driver checks the service log and both local transcripts, including the IDs, senders, order and plaintext. A final sync must deliver the full transcript to both clients and clear the send journals. The schedules cover one established conversation, two members and up to twelve messages. They simulate losing a service reply and reopening a client between calls. OS power loss, production networking and concurrent threads have separate failure modes (covered by `torn_write_sqlcipher_durability` and `shuttle_sync_and_circles_cas`).
 
 From a checkout with the SDK's usual sibling dependencies, Python 3, Cargo and npm, run a short campaign or replay an individual failure. The campaign command uses pinned Quint 0.33.1 via `npx`, saves every schedule in Informal Trace Format (ITF), and prints the run directory before starting. Supply a new directory for each run. A replay of a saved file needs only Python and the Rust toolchain.
 
@@ -42,7 +56,7 @@ npx --yes --package=@informalsystems/quint@0.33.1 quint verify tests/quint/chat_
 
 For agent-authored tests, derive a new property from the client contract, add a model scenario that reaches it, and compare the real client state after the relevant action. Keep the failing ITF file and identify the first divergent action before changing the code. Include a deliberately wrong outcome that the assertion must detect. Here the model checks a service that accepts a retry twice, and the Rust test checks that an inflated accepted count fails at the sequencer assertion. These choices follow the 2026 work on deriving properties from requirements and testing their strength with incorrect implementations. [Spec-Driven PBT](https://arxiv.org/abs/2611.15920v2) · [PROBE, ACL Findings 2026](https://aclanthology.org/2026.findings-acl.683/) · [Quint model-based testing](https://quint.sh/docs/model-based-testing)
 
-The production archive's verified restore, witness copies, account-deletion hiding and Space read checks are covered by in-crate unit tests:
+The production archive's verified restore, witness copies, account-deletion hiding, 5-plane decoupling (`CB-44`–`CB-48`), and Space read checks are covered by in-crate unit and loopback survival tests:
 
 ```bash
 cargo test --lib native_restore_tests
@@ -51,7 +65,7 @@ cargo test --lib native_archive_space_auth
 
 ## Historical OpenMLS diagnostics
 
-`two_user_messaging_test.rs`, `persistence_repro.rs` and `member_removal_test.rs` date from the OpenMLS 0.7.1 era, when they isolated a `SecretReuseError`. They use `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` with `OpenMlsRustCrypto` in-memory storage, not the production X-Wing suite. Their earlier "all tests pass on OpenMLS 0.7.1" results were not re-run against the current pin.
+`two_user_messaging_test.rs`, `persistence_repro.rs` and `member_removal_test.rs` date from the OpenMLS 0.7.1 era, when they isolated a `SecretReuseError`. They use classical `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` with `OpenMlsRustCrypto` in-memory storage, not the production hybrid PQ suite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`). Their earlier "all tests pass on OpenMLS 0.7.1" results were not re-run against the current pin.
 
 ```bash
 cargo test --test two_user_messaging_test -- --nocapture
