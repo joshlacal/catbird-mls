@@ -6,6 +6,7 @@ on:
     paths-ignore: ['docs/**', '**/*.md']
   pull_request:
     paths-ignore: ['docs/**', '**/*.md']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +21,7 @@ env:
   CATBIRD_ATPROTO_REV: 87b4f8b05461f13836b06b796ffc4b42971e6a71
   PETREL_REV: 75784f9d7a3b1219fb97143b9fca90e3ca1985f4
   PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 0fd437c1df0bb192fe28ef1198518a0942d26c2a
+  LABYRINTH_REV: a462495a5c7579d4b080588938b5d4a422ef4ce1
 
 jobs:
   rust:
@@ -49,8 +50,88 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --lib -- -D warnings
       - run: |
-          cargo test --lib \
+          cargo test --locked --lib \
             --test proptest_mls_group_sqlcipher_state_machine \
             --test mutants_wire_and_circles_killers \
             --test migration_and_mixed_version_proptest \
-            --test secret_hygiene_and_dudect
+            --test secret_hygiene_and_dudect \
+            --test ffi_boundary_sanitizer_and_diff \
+            --test sqlcipher_96hex_and_openmls_kv \
+            --test two_process_data_version_and_background
+      - run: cargo test --locked --features sim --test torn_write_sqlcipher_durability
+      - run: cargo test --locked --features shuttle --test shuttle_sync_and_circles_cas
+
+  mutants-pr-diff:
+    name: cargo-mutants PR diff gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check changed security-critical files
+        id: diff
+        run: |
+          set -euo pipefail
+          changed_files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs)"
+          if [ -n "${changed_files}" ]; then
+            git diff "origin/${{ github.base_ref }}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs > "${RUNNER_TEMP}/mutants.diff"
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            echo "No changes to src/circles/keys.rs or src/client/chat_wire.rs; skipping mutants-pr-diff."
+          fi
+      - name: Check out sibling repositories
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
+            name="${pair%%:*}"; rev="${pair#*:}"
+            git init -q "../$name"
+            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
+            git -C "../$name" checkout -q FETCH_HEAD
+          done
+      - name: Install build dependencies
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.diff.outputs.changed == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.diff.outputs.changed == 'true'
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run cargo-mutants on PR diff
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/mutants-pr-diff"
+          mkdir -p "${OUT_DIR}"
+          cargo mutants --manifest-path "${PWD}/Cargo.toml" --in-diff "${RUNNER_TEMP}/mutants.diff" --in-place --output "${OUT_DIR}" --no-times
+          python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          counts = {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0}
+          for entry in data.get("outcomes", []):
+              sc = entry.get("scenario")
+              if not isinstance(sc, dict) or "Mutant" not in sc:
+                  continue
+              s = entry.get("summary", "")
+              if s == "CaughtMutant":
+                  counts["caught"] += 1
+              elif s == "MissedMutant":
+                  counts["missed"] += 1
+                  print(f"MISSED: {sc['Mutant'].get('name')}", file=sys.stderr)
+              elif s == "Timeout":
+                  counts["timeout"] += 1
+                  print(f"TIMEOUT: {sc['Mutant'].get('name')}", file=sys.stderr)
+              elif s == "Unviable":
+                  counts["unviable"] += 1
+          print(counts)
+          assert counts["missed"] == 0 and counts["timeout"] == 0
+          PY
