@@ -112,9 +112,20 @@ jobs:
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/mutants-pr-diff"
           mkdir -p "${OUT_DIR}"
-          cargo mutants --manifest-path "${PWD}/Cargo.toml" --in-diff "${RUNNER_TEMP}/mutants.diff" --in-place --output "${OUT_DIR}" --no-times
-          python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
+          # cargo-mutants 27.1 exits successfully without creating outcomes.json
+          # when the diff intersects no configured mutations. Check selection first.
+          args=(--manifest-path "${PWD}/Cargo.toml" --in-diff "${RUNNER_TEMP}/mutants.diff" --in-place)
+          test -s "${RUNNER_TEMP}/mutants.diff"
+          cargo mutants "${args[@]}" --list --json > "${OUT_DIR}/selected.json"
+          if [[ ! -s "${OUT_DIR}/selected.json" ]]; then
+            echo "No configured mutations intersect this diff."
+            exit 0
+          fi
+          cargo mutants "${args[@]}" --output "${OUT_DIR}" --no-times
+          python3 - "${OUT_DIR}/mutants.out/outcomes.json" "${OUT_DIR}/selected.json" <<'PY'
           import json, sys
+          with open(sys.argv[2], "r", encoding="utf-8") as fh:
+              selected = json.load(fh)
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
               data = json.load(fh)
           counts = {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0}
@@ -134,5 +145,8 @@ jobs:
               elif s == "Unviable":
                   counts["unviable"] += 1
           print(counts)
-          assert counts["missed"] == 0 and counts["timeout"] == 0
+          if not selected or sum(counts.values()) != len(selected):
+              sys.exit("Mutation results do not cover the selected diff.")
+          if counts["missed"] or counts["timeout"]:
+              sys.exit("A mutation survived or timed out.")
           PY
