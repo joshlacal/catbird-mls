@@ -4712,7 +4712,7 @@ fn deterministic_tid_wire(timestamp_ms: i64, sub_seq: u64, discriminator: &str) 
 }
 
 /// Build `(convo_space_uri, apply_writes_json_bytes)` for `com.atproto.space.applyWrites`: one
-/// `labyrinth::message::seal_sender_committed` frame under `mek`, written into the conversation
+/// MLS-bound v6 frame under `mek`, written into the conversation
 /// Space as `repo_did` (the writing account, not necessarily the message's sender). The payload
 /// must carry its 32-byte frame nonce, verified I13 receipt and original sender attestation, and
 /// the receipt must retain that exact attestation (`I13`, `D4`); anything else is not archivable.
@@ -4774,7 +4774,32 @@ pub fn build_space_apply_writes_for_queue_payload(
         ));
     }
     let archived = stored_receipt.to_labyrinth_archived()?;
-    let sealed_msg = labyrinth::message::seal_sender_committed(
+    let receipt = &archived.signed.payload;
+    if receipt.conversation_id != payload.conversation_id
+        || receipt.sequencer_did != payload.sequencer_did
+        || Some(receipt.seq) != u64::try_from(payload.seq).ok()
+        || Some(receipt.epoch) != u64::try_from(payload.epoch).ok()
+        || hex::decode(&payload.group_id_hex).as_deref() != Ok(receipt.group_id.as_slice())
+        || payload.sender_did != attestation.sender_did
+        || payload.sender_device_id != attestation.sender_device_id
+    {
+        return Err(MLSError::Cryptography(
+            "archive queue coordinates differ from verified receipt".into(),
+        ));
+    }
+    let convo_space = match payload.space_uri.clone() {
+        Some(uri) => uri,
+        None => atproto_spaces::SpaceUri::new(
+            &payload.sequencer_did,
+            "blue.catbird.partridge.conversation",
+            &format!("{}-0", payload.conversation_id),
+        )
+        .map(|u| u.as_str().to_owned())
+        .map_err(|e| MLSError::invalid_input(format!("invalid conversation Space URI: {e}")))?,
+    };
+    let binding = labyrinth::message::MlsTranscriptBinding::from_receipt(&convo_space, &archived)
+        .map_err(|e| MLSError::Cryptography(format!("archive MLS binding: {e}")))?;
+    let sealed_msg = labyrinth::message::seal_sender_mls_bound(
         mek,
         &payload.conversation_id,
         &payload.message_id,
@@ -4782,9 +4807,10 @@ pub fn build_space_apply_writes_for_queue_payload(
         &nonce_32,
         payload.labyrinth_frame_json.as_bytes(),
         &archived,
+        &binding,
         &transport_signer,
     )
-    .map_err(|e| MLSError::Cryptography(format!("seal_sender_committed: {e}")))?;
+    .map_err(|e| MLSError::Cryptography(format!("seal_sender_mls_bound: {e}")))?;
 
     let sender_batch = labyrinth::records::Batch::from_messages(
         &payload.conversation_id,
@@ -4800,16 +4826,6 @@ pub fn build_space_apply_writes_for_queue_payload(
         &format!("batch:{}:{}", payload.conversation_id, payload.message_id),
     );
     let rkey = format!("{item_seq_u64:016x}-{tid}");
-    let convo_space = match payload.space_uri.clone() {
-        Some(uri) => uri,
-        None => atproto_spaces::SpaceUri::new(
-            &payload.sequencer_did,
-            "blue.catbird.partridge.conversation",
-            &format!("{}-0", payload.conversation_id),
-        )
-        .map(|u| u.as_str().to_owned())
-        .map_err(|e| MLSError::invalid_input(format!("invalid conversation Space URI: {e}")))?,
-    };
     let apply_body = serde_json::to_vec(&json!({
         "space": convo_space,
         "repo": repo_did,
