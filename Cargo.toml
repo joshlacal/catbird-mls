@@ -415,6 +415,10 @@ echo-bot = ["reqwest/json", "clap", "tracing-subscriber", "legacy-orchestrator"]
 legacy-orchestrator = []
 # Enables Catbird's fork-recovery orchestration paths.
 fork-resolution = []
+# Routes public DID/PDS reads through the platform transport callback instead of the native
+# HTTPS client. Test-only: enabled by host-language fixture suites (CatbirdMLSCore nightly local
+# FFI), never by default, release or published builds.
+fixture-public-reads = []
 # In-process AAD emitters for cross-repository container tests; never UniFFI-exported.
 e2e-aad = []
 test-utils = ["openmls/test-utils", "openmls_rust_crypto/test-utils", "openmls_memory_storage/test-utils"]

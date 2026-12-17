@@ -134,8 +134,11 @@ impl dyn PlatformTransport + '_ {
             return fixture_get(fixture.0.as_ref(), url, limit);
         }
         // Unit tests use in-process callbacks. Integration fixtures explicitly install
-        // their in-memory reader when linking the ordinary SDK build.
-        if cfg!(test) {
+        // their in-memory reader when linking the ordinary SDK build. The `fixture-public-reads`
+        // Cargo feature is the build-time equivalent for host-language test harnesses (the Swift
+        // nightly FFI suite) that cannot call `in_memory_public_reads`; it is never a default or
+        // release feature, so shipped binaries always use `native_get`.
+        if cfg!(any(test, feature = "fixture-public-reads")) {
             return fixture_get(self, url, limit);
         }
         crate::async_runtime::block_on(async {
