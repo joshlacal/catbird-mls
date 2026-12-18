@@ -1080,6 +1080,10 @@ pub(crate) mod native_client {
         pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
         #[cfg(feature = "labyrinth")]
         pub(super) space_auth_cache: Arc<NativeSpaceAuthCache>,
+        /// Verified PDS device directories reused for 60 seconds by archive and Circle checks.
+        #[cfg(feature = "labyrinth")]
+        pub(super) verified_device_directories:
+            Arc<super::caches::VerifiedDirectoryCache<VerifiedPdsDevices>>,
         /// Rollout gate for emitting the `0xFF02` `partridge_epoch_floor` `LeafNode` extension
         /// (`Workstream D §1a`). Enabled by default whenever a local `PartridgeEpochFloorExt`
         /// snapshot is present; can be disabled for pre-`0xFF02` server rollouts.
@@ -1205,6 +1209,9 @@ pub(crate) mod native_client {
             let cached_pds_device_keys = Arc::new(Mutex::new(std::collections::HashMap::new()));
             #[cfg(feature = "labyrinth")]
             let space_auth_cache = Arc::new(NativeSpaceAuthCache::default());
+            #[cfg(feature = "labyrinth")]
+            let verified_device_directories =
+                Arc::new(super::caches::VerifiedDirectoryCache::new());
             {
                 // Hold `Weak` references in the DB eviction hook so `db` -> hook ->
                 // `cached_native_session` -> `NativeArchiveGateway`/`NativeArchiveVault` -> `db`
@@ -1218,6 +1225,8 @@ pub(crate) mod native_client {
                 let pds_keys_ref = Arc::downgrade(&cached_pds_device_keys);
                 #[cfg(feature = "labyrinth")]
                 let space_auth_ref = Arc::downgrade(&space_auth_cache);
+                #[cfg(feature = "labyrinth")]
+                let directories_ref = Arc::downgrade(&verified_device_directories);
                 db.register_cache_eviction_hook(Arc::new(move || {
                     if let Some(titles_ref) = titles_ref.upgrade() {
                         if let Ok(mut guard) = titles_ref.lock() {
@@ -1251,6 +1260,10 @@ pub(crate) mod native_client {
                     #[cfg(feature = "labyrinth")]
                     if let Some(space_auth_ref) = space_auth_ref.upgrade() {
                         space_auth_ref.clear();
+                    }
+                    #[cfg(feature = "labyrinth")]
+                    if let Some(directories_ref) = directories_ref.upgrade() {
+                        directories_ref.clear();
                     }
                 }));
             }
@@ -1321,6 +1334,8 @@ pub(crate) mod native_client {
                 pending_otc_initiator: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
                 space_auth_cache,
+                #[cfg(feature = "labyrinth")]
+                verified_device_directories,
                 emit_partridge_leaf_ext: AtomicBool::new(true),
                 wipe_report,
                 #[cfg(any(test, feature = "test-utils", feature = "sim"))]
@@ -2282,6 +2297,8 @@ pub(crate) mod native_client {
             }
             #[cfg(feature = "labyrinth")]
             self.space_auth_cache.clear();
+            #[cfg(feature = "labyrinth")]
+            self.verified_device_directories.clear();
             let _ = self.transport.disconnect_realtime_stream();
             let _ = self.db.prepare_for_background();
             for suffix in ["", "-wal", "-shm"] {

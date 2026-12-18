@@ -104,6 +104,72 @@ impl SpacesProbeCache {
     }
 }
 
+/// How long a verified PDS device directory is reused (`I4`). Matches the 60-second window the
+/// live-push path already allows for `authorized_device_keys`, so a revocation is still seen
+/// within a minute.
+pub const VERIFIED_DEVICE_DIRECTORY_TTL_MS: i64 = 60_000;
+
+/// Per-handle cache of verified PDS device directories, keyed by DID.
+///
+/// Verifying one account's directory walks its repository (one signed record proof per
+/// device plus the revocation inventory). Circle eligibility, archive writes and restores
+/// all ask for the same accounts within seconds, so without reuse a single check fans out
+/// into hundreds of public PDS requests and any one transport failure fails the whole
+/// check. Only verified answers are stored; errors are never cached. `clear` (sign-out,
+/// DB eviction) drops every entry and stops an in-flight read from storing its answer.
+pub struct VerifiedDirectoryCache<V> {
+    slots: Mutex<std::collections::HashMap<String, (i64, V)>>,
+    clear_gen: AtomicU64,
+}
+
+impl<V: Clone> Default for VerifiedDirectoryCache<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: Clone> VerifiedDirectoryCache<V> {
+    pub fn new() -> Self {
+        Self {
+            slots: Mutex::new(std::collections::HashMap::new()),
+            clear_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// A directory for `did` verified less than [`VERIFIED_DEVICE_DIRECTORY_TTL_MS`] ago.
+    /// A clock that moved backwards counts as expired.
+    pub fn get(&self, did: &str, now_ms: i64) -> Option<V> {
+        let guard = self.slots.lock().ok()?;
+        let (verified_at_ms, value) = guard.get(did)?;
+        now_ms
+            .checked_sub(*verified_at_ms)
+            .is_some_and(|age| (0..VERIFIED_DEVICE_DIRECTORY_TTL_MS).contains(&age))
+            .then(|| value.clone())
+    }
+
+    /// The clear generation to pass to [`Self::insert`]; read it before fetching.
+    pub fn generation(&self) -> u64 {
+        self.clear_gen.load(Ordering::Acquire)
+    }
+
+    /// Store a freshly verified directory unless the cache was cleared since `generation`.
+    pub fn insert(&self, did: &str, verified_at_ms: i64, generation: u64, value: V) {
+        if let Ok(mut guard) = self.slots.lock() {
+            if self.clear_gen.load(Ordering::Acquire) == generation {
+                guard.insert(did.to_owned(), (verified_at_ms, value));
+            }
+        }
+    }
+
+    /// Forget every directory and make in-flight reads drop their answers.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.slots.lock() {
+            self.clear_gen.fetch_add(1, Ordering::AcqRel);
+            guard.clear();
+        }
+    }
+}
+
 /// An enabled native archive session parked between operations (`B1`).
 pub struct ParkedNativeSession<S, G> {
     pub session: S,
@@ -307,5 +373,32 @@ mod tests {
             true,
         ));
         assert!(!cache.has_parked_session());
+    }
+
+    #[test]
+    fn verified_directory_cache_expires_and_ignores_reads_from_before_a_clear() {
+        let cache = VerifiedDirectoryCache::<u32>::new();
+        let g0 = cache.generation();
+        cache.insert("did:plc:a", 1_000, g0, 7);
+        assert_eq!(cache.get("did:plc:a", 1_000), Some(7));
+        assert_eq!(
+            cache.get("did:plc:a", 1_000 + VERIFIED_DEVICE_DIRECTORY_TTL_MS - 1),
+            Some(7)
+        );
+        assert_eq!(
+            cache.get("did:plc:a", 1_000 + VERIFIED_DEVICE_DIRECTORY_TTL_MS),
+            None
+        );
+        assert_eq!(cache.get("did:plc:a", 999), None, "clock moved backwards");
+        assert_eq!(cache.get("did:plc:b", 1_000), None);
+
+        // A read that started before sign-out or a DB eviction must not repopulate the cache.
+        let stale = cache.generation();
+        cache.clear();
+        assert_eq!(cache.get("did:plc:a", 1_000), None);
+        cache.insert("did:plc:a", 1_000, stale, 9);
+        assert_eq!(cache.get("did:plc:a", 1_000), None);
+        cache.insert("did:plc:a", 1_000, cache.generation(), 9);
+        assert_eq!(cache.get("did:plc:a", 1_000), Some(9));
     }
 }

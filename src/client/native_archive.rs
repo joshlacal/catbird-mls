@@ -852,7 +852,12 @@ struct NativeLocalAuthority {
     cached_group_rosters: Arc<Mutex<std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>>>,
     tombstoned_pds_dids: Mutex<std::collections::BTreeSet<String>>,
     preverified_deleted_dids: std::collections::BTreeMap<String, u64>,
+    verified_device_directories: Arc<super::caches::VerifiedDirectoryCache<VerifiedPdsDevices>>,
 }
+
+/// A verified PDS device directory: the active Ed25519 device keys, and each retired key
+/// with its exclusive archive-validity cutoff. `None` means the repository is gone.
+pub(crate) type VerifiedPdsDevices = Option<(Vec<[u8; 32]>, Vec<([u8; 32], u64)>)>;
 
 #[cfg(feature = "labyrinth")]
 type NativeLocalGroup = (Vec<u8>, u64, i64, Vec<(String, Vec<u8>)>);
@@ -1108,10 +1113,30 @@ impl NativeLocalAuthority {
         Ok(Some(all_records))
     }
 
+    /// The verified PDS device directory for `did`, reused for
+    /// [`super::caches::VERIFIED_DEVICE_DIRECTORY_TTL_MS`] after it was proven.
     async fn fetch_verified_pds_chat_devices_with_times(
         &self,
         did: &str,
-    ) -> crate::orchestrator::error::Result<Option<(Vec<[u8; 32]>, Vec<([u8; 32], u64)>)>> {
+    ) -> crate::orchestrator::error::Result<VerifiedPdsDevices> {
+        if let Some(cached) = self.verified_device_directories.get(did, self.hooks.now_ms()) {
+            return Ok(cached);
+        }
+        let generation = self.verified_device_directories.generation();
+        let verified = self.fetch_uncached_verified_pds_chat_devices(did).await?;
+        self.verified_device_directories.insert(
+            did,
+            self.hooks.now_ms(),
+            generation,
+            verified.clone(),
+        );
+        Ok(verified)
+    }
+
+    async fn fetch_uncached_verified_pds_chat_devices(
+        &self,
+        did: &str,
+    ) -> crate::orchestrator::error::Result<VerifiedPdsDevices> {
         use crate::labyrinth::LabyrinthGateway as _;
         use crate::orchestrator::error::OrchestratorError;
 
@@ -2062,6 +2087,7 @@ impl CatbirdMlsClient {
                 cached_group_rosters: Arc::clone(&self.cached_group_rosters),
                 tombstoned_pds_dids: Mutex::new(std::collections::BTreeSet::new()),
                 preverified_deleted_dids,
+                verified_device_directories: Arc::clone(&self.verified_device_directories),
             })),
             sequencer_receipt_key: None,
             default_conversation_authority_did: None,
