@@ -62,16 +62,44 @@ fn public_client() -> Result<&'static reqwest::Client, MLSError> {
     PUBLIC_CLIENT.as_ref().map_err(network_error)
 }
 
+/// Pauses before the second and third attempt of a public GET whose request never got a
+/// response (a dropped or refused connection or HTTP/2 stream). Every public read is an
+/// idempotent GET, so repeating it is safe. HTTP statuses are answers and are not retried.
+const SEND_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(800)];
+
 async fn native_get(url: reqwest::Url, limit: usize) -> Result<PlatformHttpResponse, MLSError> {
     let client = public_client()?;
-    let response = client
-        .get(url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .send()
-        .await
-        .map_err(network_error)?;
+    let response = retry_unanswered(&SEND_RETRY_DELAYS, || {
+        client
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+    })
+    .await?;
     read_public_response(response, limit).await
+}
+
+/// Run `send` once, then once more after each delay while the request got no response.
+/// A builder or redirect error is a fault in the request itself and is returned at once.
+async fn retry_unanswered<T, F, Fut>(delays: &[Duration], mut send: F) -> Result<T, MLSError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    let mut delays = delays.iter();
+    loop {
+        match send().await {
+            Ok(response) => return Ok(response),
+            Err(error) if error.is_builder() || error.is_redirect() => {
+                return Err(network_error(error))
+            }
+            Err(error) => match delays.next() {
+                Some(delay) => tokio::time::sleep(*delay).await,
+                None => return Err(network_error(error)),
+            },
+        }
+    }
 }
 
 async fn read_public_response(
@@ -212,6 +240,65 @@ mod tests {
         let redirect = read_public_response(reply(302, None), 0).await.unwrap();
         assert_eq!(redirect.status, 302);
         assert!(redirect.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_request_is_retried_until_the_delays_run_out() {
+        // Port 9 on loopback refuses the connection: a request that never got a response.
+        let unanswered = || async {
+            reqwest::Client::new()
+                .get("http://127.0.0.1:9/")
+                .send()
+                .await
+                .map(|_| ())
+        };
+        let attempts = std::cell::Cell::new(0);
+        let delays = [Duration::from_millis(1), Duration::from_millis(1)];
+        let error = retry_unanswered(&delays, || {
+            attempts.set(attempts.get() + 1);
+            unanswered()
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.get(), 3);
+        assert!(
+            matches!(error, MLSError::Internal(message) if message.starts_with("public repository GET"))
+        );
+
+        let attempts = std::cell::Cell::new(0);
+        let answered = retry_unanswered(&delays, || {
+            attempts.set(attempts.get() + 1);
+            let first = attempts.get() == 1;
+            async move {
+                if first {
+                    unanswered().await.map(|_| 0)
+                } else {
+                    Ok(200)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((answered, attempts.get()), (200, 2));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_request_is_not_retried() {
+        let attempts = std::cell::Cell::new(0);
+        let delays = [Duration::from_millis(1), Duration::from_millis(1)];
+        let result = retry_unanswered(&delays, || {
+            attempts.set(attempts.get() + 1);
+            async {
+                reqwest::Client::new()
+                    .get("not a url")
+                    .send()
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]
