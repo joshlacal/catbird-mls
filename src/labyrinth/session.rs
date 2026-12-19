@@ -244,6 +244,13 @@ pub trait LocalConversationAuthority: MaybeSend + MaybeSync {
         Ok(false)
     }
 
+    /// Drop any reused verified PDS device directory for `did`, so the next
+    /// [`Self::chat_device_authorization`] proves it again. Returns whether one was held.
+    fn forget_cached_chat_device_directory(&self, did: &str) -> bool {
+        let _ = did;
+        false
+    }
+
     /// Enforce Workstream D §1a `0xFF02` `partridge_epoch_floor` + witness + local-anchor
     /// rollback defense against a fetched `EpochPublic` before it can be used for Hawk-HPKE MEK
     /// wrapping. Default implementation is a no-op for legacy/non-native authorities.
@@ -322,6 +329,92 @@ impl MailboxDirectory for LocallyCheckedDirectory {
     }
 
     async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
+        match self.checked_device_transport_keys(did).await? {
+            CheckedDeviceKeys::Keys(keys) => Ok(keys),
+            // The PDS directory may be a reused proof from before the peer published a
+            // revocation or enrolled a device. Prove it again once before failing closed.
+            CheckedDeviceKeys::SharedLeafMismatch(error)
+                if !self.authority.forget_cached_chat_device_directory(did) =>
+            {
+                Err(error)
+            }
+            CheckedDeviceKeys::SharedLeafMismatch(_) => {
+                match self.checked_device_transport_keys(did).await? {
+                    CheckedDeviceKeys::Keys(keys) => Ok(keys),
+                    CheckedDeviceKeys::SharedLeafMismatch(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn member_device_keys(
+        &self,
+        thread_id: &str,
+        did: &str,
+    ) -> labyrinth::Result<Option<Vec<MemberDeviceKey>>> {
+        let reported = self.inner.member_device_keys(thread_id, did).await?;
+        let local = self
+            .authority
+            .leaf_keys(thread_id, did)
+            .await
+            .map_err(|error| labyrinth::Error::Backend(format!("local MLS group: {error}")))?;
+        if let Some(local) = local {
+            let active: std::collections::BTreeSet<[u8; 32]> = reported
+                .iter()
+                .flatten()
+                .filter(|device| device.active_at(local.applied_chat_seq))
+                .map(|device| device.key)
+                .collect();
+            if active != local.keys.into_iter().collect() {
+                return Err(labyrinth::Error::Backend(
+                    "mls-ds member devices disagree with the local MLS group".into(),
+                ));
+            }
+        }
+        Ok(reported)
+    }
+
+    async fn sequencer_receipt_key(
+        &self,
+        thread_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner.sequencer_receipt_key(thread_id).await
+    }
+
+    async fn sequencer_receipt_key_for_authority(
+        &self,
+        thread_id: &str,
+        expected_authority: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner
+            .sequencer_receipt_key_for_authority(thread_id, expected_authority)
+            .await
+    }
+
+    async fn sequencer_receipt_key_by_id(
+        &self,
+        thread_id: &str,
+        expected_authority: &str,
+        key_id: &str,
+    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
+        self.inner
+            .sequencer_receipt_key_by_id(thread_id, expected_authority, key_id)
+            .await
+    }
+}
+
+/// The DS device keys for one DID after the PDS and local MLS cross-checks.
+enum CheckedDeviceKeys {
+    Keys(Vec<ChatDeviceKey>),
+    /// A live shared MLS leaf is missing or revoked without a PDS revocation.
+    SharedLeafMismatch(labyrinth::Error),
+}
+
+impl LocallyCheckedDirectory {
+    async fn checked_device_transport_keys(
+        &self,
+        did: &str,
+    ) -> labyrinth::Result<CheckedDeviceKeys> {
         let mut reported = self.inner.device_transport_keys(did).await?;
         // Snapshot the raw DS view before PDS filtering so mismatch diagnostics can distinguish
         // `omitted_from_ds`, `revoked_on_ds_without_pds_revocation`, and `omitted_from_pds`.
@@ -426,71 +519,18 @@ impl MailboxDirectory for LocallyCheckedDirectory {
                                 Some(None) => "omitted_from_pds",
                             };
                             let convo = conversation_id.as_deref().unwrap_or("unknown");
-                            return Err(labyrinth::Error::Backend(format!(
-                                "chat device directory omits or revokes a live shared MLS group leaf \
-                                 (kind={mismatch_kind}, peer={did}, conversation={convo})"
-                            )));
+                            return Ok(CheckedDeviceKeys::SharedLeafMismatch(
+                                labyrinth::Error::Backend(format!(
+                                    "chat device directory omits or revokes a live shared MLS group leaf \
+                                     (kind={mismatch_kind}, peer={did}, conversation={convo})"
+                                )),
+                            ));
                         }
                     }
                 }
             }
         }
-        Ok(reported)
-    }
-
-    async fn member_device_keys(
-        &self,
-        thread_id: &str,
-        did: &str,
-    ) -> labyrinth::Result<Option<Vec<MemberDeviceKey>>> {
-        let reported = self.inner.member_device_keys(thread_id, did).await?;
-        let local = self
-            .authority
-            .leaf_keys(thread_id, did)
-            .await
-            .map_err(|error| labyrinth::Error::Backend(format!("local MLS group: {error}")))?;
-        if let Some(local) = local {
-            let active: std::collections::BTreeSet<[u8; 32]> = reported
-                .iter()
-                .flatten()
-                .filter(|device| device.active_at(local.applied_chat_seq))
-                .map(|device| device.key)
-                .collect();
-            if active != local.keys.into_iter().collect() {
-                return Err(labyrinth::Error::Backend(
-                    "mls-ds member devices disagree with the local MLS group".into(),
-                ));
-            }
-        }
-        Ok(reported)
-    }
-
-    async fn sequencer_receipt_key(
-        &self,
-        thread_id: &str,
-    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
-        self.inner.sequencer_receipt_key(thread_id).await
-    }
-
-    async fn sequencer_receipt_key_for_authority(
-        &self,
-        thread_id: &str,
-        expected_authority: &str,
-    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
-        self.inner
-            .sequencer_receipt_key_for_authority(thread_id, expected_authority)
-            .await
-    }
-
-    async fn sequencer_receipt_key_by_id(
-        &self,
-        thread_id: &str,
-        expected_authority: &str,
-        key_id: &str,
-    ) -> labyrinth::Result<Option<SequencerReceiptKey>> {
-        self.inner
-            .sequencer_receipt_key_by_id(thread_id, expected_authority, key_id)
-            .await
+        Ok(CheckedDeviceKeys::Keys(reported))
     }
 }
 
@@ -4374,6 +4414,99 @@ mod history_error_tests {
         assert!(err.contains("kind=omitted_from_pds"), "{err}");
         assert!(err.contains(peer), "{err}");
         assert!(err.contains("conversation=convo-omitted-pds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reused_peer_directory_is_proven_again_before_a_shared_leaf_mismatch_fails() {
+        use super::{
+            LocalConversationAuthority, LocalGroupSnapshot, LocallyCheckedDirectory, Result,
+        };
+        use labyrinth::store::{memory::MemoryBackend, MailboxDirectory};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        /// Serves a reused directory from before the peer revoked `retired` until it is
+        /// forgotten; a fresh proof then carries the PDS revocation.
+        struct ReusedDirectory {
+            retired: [u8; 32],
+            reused: AtomicBool,
+            revocation_published: bool,
+            proofs: AtomicUsize,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl LocalConversationAuthority for ReusedDirectory {
+            async fn current_group_snapshot(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<LocalGroupSnapshot>> {
+                Ok(None)
+            }
+            async fn chat_device_authorization(
+                &self,
+                _: &str,
+            ) -> Result<(Option<Vec<[u8; 32]>>, Vec<([u8; 32], u64)>)> {
+                if self.reused.load(Ordering::SeqCst) || !self.revocation_published {
+                    return Ok((Some(vec![self.retired]), Vec::new()));
+                }
+                self.proofs.fetch_add(1, Ordering::SeqCst);
+                Ok((Some(Vec::new()), vec![(self.retired, 1_700_000_000_001)]))
+            }
+            async fn shared_group_leaf_entries(
+                &self,
+                _: &str,
+            ) -> Result<Option<Vec<(Option<String>, [u8; 32])>>> {
+                Ok(Some(vec![(Some("convo-retired".into()), self.retired)]))
+            }
+            fn forget_cached_chat_device_directory(&self, _: &str) -> bool {
+                self.reused.swap(false, Ordering::SeqCst)
+            }
+        }
+
+        let peer = "did:plc:peer7nmnou7umkr46rp7u2hbd3nb";
+        let retired = [0x44; 32];
+        let backend = MemoryBackend::new();
+        backend.register_chat_device(peer, retired);
+        backend.remove_chat_device(peer, retired, 1_700_000_000_001);
+
+        // The peer published its PDS revocation after this device cached its directory.
+        let published = std::sync::Arc::new(ReusedDirectory {
+            retired,
+            reused: AtomicBool::new(true),
+            revocation_published: true,
+            proofs: AtomicUsize::new(0),
+        });
+        let directory = LocallyCheckedDirectory {
+            inner: Box::new(backend.directory()),
+            authority: published.clone(),
+        };
+        let keys = directory
+            .device_transport_keys(peer)
+            .await
+            .expect("a fresh proof of the published revocation replaces the reused directory");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].removed_at, Some(1_700_000_000_001));
+        assert_eq!(published.proofs.load(Ordering::SeqCst), 1);
+
+        // Without a PDS revocation the fresh proof still fails closed.
+        let unpublished = LocallyCheckedDirectory {
+            inner: Box::new(backend.directory()),
+            authority: std::sync::Arc::new(ReusedDirectory {
+                retired,
+                reused: AtomicBool::new(true),
+                revocation_published: false,
+                proofs: AtomicUsize::new(0),
+            }),
+        };
+        let err = unpublished
+            .device_transport_keys(peer)
+            .await
+            .expect_err("a DS revocation the PDS never published fails closed")
+            .to_string();
+        assert!(
+            err.contains("kind=revoked_on_ds_without_pds_revocation"),
+            "{err}"
+        );
     }
 
     #[test]

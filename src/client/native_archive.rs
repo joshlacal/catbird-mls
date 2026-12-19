@@ -1224,6 +1224,10 @@ impl NativeLocalAuthority {
 #[cfg(feature = "labyrinth")]
 #[async_trait::async_trait]
 impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthority {
+    fn forget_cached_chat_device_directory(&self, did: &str) -> bool {
+        self.verified_device_directories.invalidate(did)
+    }
+
     async fn current_group_snapshot(
         &self,
         conversation_id: &str,
