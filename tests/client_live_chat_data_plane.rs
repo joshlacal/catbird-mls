@@ -11134,6 +11134,110 @@ fn own_pds_ghost_device_is_exposed_as_unrecognized() {
     );
 }
 
+/// The Devices screen reuses the directory it proved a moment ago, and one ghost device raises
+/// one security alert per session however often the list is read.
+///
+/// Fail-before: every `list_devices()` re-listed and re-proved the account's whole PDS device
+/// directory (a `getRecord` proof per record plus `getBlocks` for the revocation inventory),
+/// and every read re-emitted `UnrecognizedOwnDeviceDetected` for the same device.
+#[test]
+fn own_device_list_reuses_the_verified_directory_and_alerts_once_per_device() {
+    use catbird_mls::client::{PlatformChangeEvent, PlatformChangeObserver};
+
+    #[derive(Default)]
+    struct OwnDeviceAlerts(Mutex<Vec<String>>);
+    impl PlatformChangeObserver for OwnDeviceAlerts {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            if let PlatformChangeEvent::UnrecognizedOwnDeviceDetected { device_id, .. } = event {
+                self.0.lock().unwrap().push(device_id);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alerts = Arc::new(OwnDeviceAlerts::default());
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp
+                .path()
+                .join("ghost-alert-once")
+                .to_string_lossy()
+                .into_owned(),
+            account_did: ALICE_DID.to_string(),
+            device_id: new_id(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new()),
+        ds.for_account(ALICE_DID),
+        Some(alerts.clone()),
+    )
+    .expect("open client");
+    alice.enroll_device(&oauth_scopes()).expect("enroll");
+    let ghost_id = new_id();
+    let put: Value = serde_json::from_slice(
+        &chat_wire::build_pds_device_put_record_body_at(
+            ALICE_DID,
+            &ghost_id,
+            &[0x73u8; 32],
+            "2026-11-16T00:00:00.000Z",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    ds.inner.lock().unwrap().pds_records.insert(
+        (
+            ALICE_DID.to_owned(),
+            "blue.catbird.chat.device".to_owned(),
+            ghost_id.clone(),
+        ),
+        put["record"].clone(),
+    );
+    let directory_reads = |ds: &SharedMockDs| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(_, url, _)| {
+                url.contains("/xrpc/com.atproto.repo.listRecords")
+                    && url.contains("collection=blue.catbird.chat.device")
+            })
+            .count()
+    };
+
+    ds.inner.lock().unwrap().http_log.clear();
+    let first = alice.list_devices().expect("first device list");
+    assert!(first
+        .iter()
+        .any(|device| device.device_id == ghost_id && device.unrecognized));
+    let proved = directory_reads(&ds);
+    assert!(proved > 0, "the first list proves the PDS directory");
+
+    let second = alice.list_devices().expect("second device list");
+    assert!(second
+        .iter()
+        .any(|device| device.device_id == ghost_id && device.unrecognized));
+    assert_eq!(
+        directory_reads(&ds),
+        proved,
+        "a directory proved within the last minute is reused"
+    );
+    assert_eq!(
+        alerts
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|device_id| **device_id == ghost_id)
+            .count(),
+        1,
+        "one unrecognized device raises one alert per session"
+    );
+}
+
 #[test]
 fn verified_own_pds_ghost_remains_visible_when_home_ds_inventory_fails() {
     let tmp = tempfile::tempdir().expect("tempdir");

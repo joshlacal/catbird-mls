@@ -2438,6 +2438,12 @@ impl CatbirdMlsClient {
                 &mut welcomed,
                 &mut failures,
             )?);
+            // Every inventory item and pending Welcome of this session has now been handled
+            // (a per-conversation failure stays on the server and is retried by a later sync),
+            // so a realtime subscription may start at its snapshot cursor.
+            if let Some(sid) = inventory_session_id.as_deref() {
+                self.mark_inventory_session_applied(sid);
+            }
 
             // Owed leaf recoveries, once the Welcomes are in: a conversation with a Welcome pending
             // for this device requests nothing (a just-fulfilled device already holds a leaf).
@@ -4028,58 +4034,83 @@ impl CatbirdMlsClient {
         welcomed: &mut BTreeSet<String>,
         failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<u32, MLSError> {
-        let mut q_pairs: Vec<(&str, &str)> = vec![("actorDeviceId", canonical_dev_id)];
-        if let Some(sid) = inventory_session_id {
-            q_pairs.push(("inventorySessionId", sid));
-        }
-        q_pairs.extend_from_slice(&[
-            ("limit", "100"),
-            ("supportedProtocolVersions", "1"),
-            ("supportedProtocolVersions", "2"),
-        ]);
-        let resp = self.query_signed_chat_ds(
-            "blue.catbird.chat.getPendingWelcomes",
-            &q_pairs,
-            canonical_dev_id,
-            signer,
-        )?;
-        if let Some(sid) = inventory_session_id {
-            if resp.get("hasMore").and_then(Value::as_bool) != Some(true) {
-                self.mark_inventory_welcomes_consumed(sid);
-            }
-        }
-        let Some(welcomes) = resp
-            .get("items")
-            .or_else(|| resp.get("welcomes"))
-            .or_else(|| resp.get("deliveries"))
-            .and_then(|v| v.as_array())
-        else {
-            return Ok(0);
-        };
-
+        const NSID: &str = "blue.catbird.chat.getPendingWelcomes";
         let mut joined = 0u32;
-        for raw_item in welcomes {
-            let w_env = raw_item
-                .get("welcome")
-                .filter(|v| v.is_object() && v.get("welcomeId").is_some())
-                .unwrap_or(raw_item);
-            let Some(cid) = w_env
-                .pointer("/coordinates/conversationId")
-                .or_else(|| w_env.get("conversationId"))
-                .and_then(Value::as_str)
-            else {
-                continue;
+        let mut page_cursor: Option<String> = None;
+        let mut pagination =
+            crate::orchestrator::pagination::PaginationGuard::for_conversations(NSID);
+        // Every page is joined, not only the first, so a subscription that starts at this
+        // inventory session's snapshot cursor leaves no Welcome behind it.
+        loop {
+            let mut q_pairs: Vec<(&str, &str)> = vec![("actorDeviceId", canonical_dev_id)];
+            if let Some(sid) = inventory_session_id {
+                q_pairs.push(("inventorySessionId", sid));
+            }
+            q_pairs.extend_from_slice(&[
+                ("limit", "100"),
+                ("supportedProtocolVersions", "1"),
+                ("supportedProtocolVersions", "2"),
+            ]);
+            if let Some(cursor) = page_cursor.as_deref() {
+                q_pairs.push(("pageCursor", cursor));
+            }
+            let resp = self.query_signed_chat_ds(NSID, &q_pairs, canonical_dev_id, signer)?;
+            let next_cursor = match resp.get("nextPageCursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(v)) if !v.is_empty() => Some(v.clone()),
+                _ => {
+                    return Err(MLSError::Cryptography(format!(
+                        "{NSID} has an invalid continuation cursor"
+                    )));
+                }
             };
-            welcomed.insert(cid.to_owned());
-            match self.join_pending_welcome(canonical_dev_id, signer, auth_generation, w_env, cid) {
-                Ok(joined_one) => joined = joined.saturating_add(u32::from(joined_one)),
-                Err(error) => failures.push(ConversationSyncFailure {
-                    conversation_id: cid.to_owned(),
-                    error: Box::new(error),
-                }),
+            let welcomes = resp
+                .get("items")
+                .or_else(|| resp.get("welcomes"))
+                .or_else(|| resp.get("deliveries"))
+                .and_then(|v| v.as_array());
+            pagination
+                .observe_page(welcomes.map_or(0, Vec::len), next_cursor.as_deref())
+                .map_err(|error| MLSError::Cryptography(error.to_string()))?;
+            for raw_item in welcomes.into_iter().flatten() {
+                let w_env = raw_item
+                    .get("welcome")
+                    .filter(|v| v.is_object() && v.get("welcomeId").is_some())
+                    .unwrap_or(raw_item);
+                let Some(cid) = w_env
+                    .pointer("/coordinates/conversationId")
+                    .or_else(|| w_env.get("conversationId"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                welcomed.insert(cid.to_owned());
+                match self.join_pending_welcome(
+                    canonical_dev_id,
+                    signer,
+                    auth_generation,
+                    w_env,
+                    cid,
+                ) {
+                    Ok(joined_one) => joined = joined.saturating_add(u32::from(joined_one)),
+                    Err(error) => failures.push(ConversationSyncFailure {
+                        conversation_id: cid.to_owned(),
+                        error: Box::new(error),
+                    }),
+                }
+            }
+            match next_cursor {
+                Some(next) => page_cursor = Some(next),
+                None => {
+                    if let Some(sid) = inventory_session_id {
+                        if resp.get("hasMore").and_then(Value::as_bool) != Some(true) {
+                            self.mark_inventory_welcomes_consumed(sid);
+                        }
+                    }
+                    return Ok(joined);
+                }
             }
         }
-        Ok(joined)
     }
 
     /// One pending Welcome `w_env` of `cid`: joined as the Welcome of its verified fulfillment
@@ -10421,16 +10452,33 @@ impl CatbirdMlsClient {
                 existing.inventory_session_id == inventory_session_id
                     && existing.snapshot_event_cursor == snapshot_event_cursor
             });
-            let (welcomes_consumed, recovery_consumed) = preserve
-                .map(|existing| (existing.welcomes_consumed, existing.recovery_consumed))
-                .unwrap_or((false, false));
+            let (welcomes_consumed, recovery_consumed, applied) = preserve
+                .map(|existing| {
+                    (
+                        existing.welcomes_consumed,
+                        existing.recovery_consumed,
+                        existing.applied,
+                    )
+                })
+                .unwrap_or((false, false, false));
             *guard = Some(super::native_client::CachedInventorySession {
                 inventory_session_id: inventory_session_id.to_owned(),
                 snapshot_event_cursor: snapshot_event_cursor.to_owned(),
                 expires_at_ms,
                 welcomes_consumed,
                 recovery_consumed,
+                applied,
             });
+        }
+    }
+
+    fn mark_inventory_session_applied(&self, inventory_session_id: &str) {
+        if let Ok(mut guard) = self.latest_inventory_session.lock() {
+            if let Some(session) = guard.as_mut() {
+                if session.inventory_session_id == inventory_session_id {
+                    session.applied = true;
+                }
+            }
         }
     }
 
@@ -10460,7 +10508,9 @@ impl CatbirdMlsClient {
         }
     }
 
-    fn cached_live_inventory_session(
+    /// The latest inventory session whose items and Welcomes `sync()` applied, while it has
+    /// at least 30 seconds left. Only such a session may anchor a subscription cursor.
+    fn applied_live_inventory_session(
         &self,
     ) -> Option<super::native_client::CachedInventorySession> {
         let now_ms = self.hooks.now_ms();
@@ -10468,115 +10518,33 @@ impl CatbirdMlsClient {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+            .filter(|session| session.applied)
             .filter(|session| now_ms.saturating_add(30_000) < session.expires_at_ms)
     }
 
-    /// Consume every page of `getConversations` to establish one complete server inventory
-    /// session (`conversations_complete && conversations_consumed`).
-    fn acquire_completed_inventory_session(
+    /// Run a full `sync()` and return the inventory session it applied.
+    ///
+    /// A subscription delivers only events after its cursor. Everything recorded before the
+    /// cursor (a group invitation, a Welcome, a message sent while the stream was down) is
+    /// reached only through inventory, `getPendingWelcomes` and per-conversation entries,
+    /// which `sync()` applies under the usual verification. A per-conversation failure is
+    /// left on the server for a later sync and does not hold back the subscription; a
+    /// failure of the inventory or Welcome reads does, because their snapshot cursor would
+    /// skip what they did not apply.
+    fn sync_for_subscription(
         &self,
-        canonical_dev_id: &str,
-        signer: &SignatureKeyPair,
     ) -> Result<super::native_client::CachedInventorySession, MLSError> {
-        let mut page_cursor: Option<String> = None;
-        let mut inventory_session_id: Option<String> = None;
-        let mut snapshot_event_cursor: Option<String> = None;
-        let mut snapshot_expires_at_ms: Option<i64> = None;
-        let mut pagination = crate::orchestrator::pagination::PaginationGuard::for_conversations(
-            "subscription inventory anchor",
-        );
-        let started_ms = self.hooks.now_ms();
-        loop {
-            let mut params = vec![
-                ("actorDeviceId", canonical_dev_id),
-                ("limit", "100"),
-                ("supportedProtocolVersions", "1"),
-                ("supportedProtocolVersions", "2"),
-            ];
-            if let Some(cursor) = page_cursor.as_deref() {
-                params.push(("pageCursor", cursor));
+        let outcome = self.sync();
+        if let Some(session) = self.applied_live_inventory_session() {
+            if let Err(error) = &outcome {
+                tracing::warn!(%error, "sync before subscribing completed with failures");
             }
-            let Some(resp) = self.query_inventory_page(&params, canonical_dev_id, signer)? else {
-                return Err(MLSError::InvalidState("RateLimited".into()));
-            };
-            let page_sid = resp
-                .get("inventorySessionId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    MLSError::Cryptography(
-                        "conversation inventory missing inventorySessionId".into(),
-                    )
-                })?;
-            let page_event_cursor = resp
-                .get("snapshotEventCursor")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    MLSError::Cryptography(
-                        "conversation inventory missing snapshotEventCursor".into(),
-                    )
-                })?;
-            match &inventory_session_id {
-                None => {
-                    inventory_session_id = Some(page_sid);
-                    snapshot_event_cursor = Some(page_event_cursor);
-                    snapshot_expires_at_ms = resp
-                        .get("snapshotExpiresAt")
-                        .and_then(Value::as_str)
-                        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                        .map(|dt| dt.timestamp_millis());
-                }
-                Some(existing) if existing != &page_sid => {
-                    return Err(MLSError::Cryptography(
-                        "conversation inventory changed snapshot session between pages".into(),
-                    ));
-                }
-                Some(_) => {}
-            }
-            let next_cursor = match resp.get("nextPageCursor") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(v)) if !v.is_empty() => Some(v.clone()),
-                _ => {
-                    return Err(MLSError::Cryptography(
-                        "conversation inventory has an invalid continuation cursor".into(),
-                    ));
-                }
-            };
-            let item_count = resp
-                .get("items")
-                .or_else(|| resp.get("conversations"))
-                .or_else(|| resp.get("states"))
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            pagination
-                .observe_page(item_count, next_cursor.as_deref())
-                .map_err(|error| MLSError::Cryptography(error.to_string()))?;
-            match next_cursor {
-                Some(next) => page_cursor = Some(next),
-                None => break,
-            }
+            return Ok(session);
         }
-        let sid = inventory_session_id.ok_or_else(|| {
-            MLSError::Cryptography("conversation inventory missing inventorySessionId".into())
-        })?;
-        let cursor = snapshot_event_cursor.ok_or_else(|| {
-            MLSError::Cryptography("conversation inventory missing snapshotEventCursor".into())
-        })?;
-        let expires_at_ms =
-            snapshot_expires_at_ms.unwrap_or_else(|| started_ms.saturating_add(14 * 60 * 1_000));
-        self.record_completed_inventory_session(&sid, &cursor, expires_at_ms);
-        Ok(self.cached_live_inventory_session().unwrap_or(
-            super::native_client::CachedInventorySession {
-                inventory_session_id: sid,
-                snapshot_event_cursor: cursor,
-                expires_at_ms,
-                welcomes_consumed: false,
-                recovery_consumed: false,
-            },
-        ))
+        match outcome {
+            Err(error) => Err(error),
+            Ok(_) => Err(MLSError::InvalidState("InventorySessionUnavailable".into())),
+        }
     }
 
     fn drain_inventory_domain_for_session(
@@ -10754,9 +10722,12 @@ impl CatbirdMlsClient {
     /// Mint a one-use `blue.catbird.chat.subscribeEvents` WebSocket ticket JSON bundle
     /// (`{"wsUrl","endpoint","ticket","cursor","expiresAt"}`).
     ///
-    /// Reuses the most recent live `getConversations` inventory session (consuming its
-    /// `getPendingWelcomes` and `getLeafRecoveryInbox` domains once as required by `mls-ds`)
-    /// so reconnects do not mint redundant 15-minute `inventory_sessions` rows.
+    /// Reuses the most recent live `getConversations` inventory session that `sync()` applied
+    /// (consuming its `getPendingWelcomes` and `getLeafRecoveryInbox` domains once as required
+    /// by `mls-ds`) so reconnects do not mint redundant 15-minute `inventory_sessions` rows.
+    /// With no such session, or when the server refuses the cached one (it expired, or the
+    /// server restarted), a full `sync()` runs first, so nothing recorded before the new
+    /// session's snapshot cursor is skipped by the stream.
     pub fn prepare_subscription_ticket(&self) -> Result<String, MLSError> {
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
@@ -10765,12 +10736,9 @@ impl CatbirdMlsClient {
             MLSError::invalid_input("subscription ticket requires UUIDv4 device_id")
         })?;
         let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
-        let (mut session, from_cache) = match self.cached_live_inventory_session() {
+        let (mut session, from_cache) = match self.applied_live_inventory_session() {
             Some(cached) => (cached, true),
-            None => (
-                self.acquire_completed_inventory_session(&canonical_dev_id, &signer)?,
-                false,
-            ),
+            None => (self.sync_for_subscription()?, false),
         };
         match self.mint_subscription_ticket_for_session(&canonical_dev_id, &signer, &mut session) {
             Ok(json) => Ok(json),
@@ -10792,8 +10760,7 @@ impl CatbirdMlsClient {
                     ) =>
             {
                 self.clear_cached_inventory_session();
-                let mut fresh =
-                    self.acquire_completed_inventory_session(&canonical_dev_id, &signer)?;
+                let mut fresh = self.sync_for_subscription()?;
                 self.mint_subscription_ticket_for_session(&canonical_dev_id, &signer, &mut fresh)
             }
             Err(error) => Err(error),

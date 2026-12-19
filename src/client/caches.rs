@@ -161,6 +161,16 @@ impl<V: Clone> VerifiedDirectoryCache<V> {
         }
     }
 
+    /// Forget `did`'s directory, for example after this account enrolled or revoked a
+    /// device, and make every in-flight read drop its answer so none can store the
+    /// directory as it was before the change.
+    pub fn invalidate(&self, did: &str) {
+        if let Ok(mut guard) = self.slots.lock() {
+            self.clear_gen.fetch_add(1, Ordering::AcqRel);
+            guard.remove(did);
+        }
+    }
+
     /// Forget every directory and make in-flight reads drop their answers.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.slots.lock() {
@@ -400,5 +410,31 @@ mod tests {
         assert_eq!(cache.get("did:plc:a", 1_000), None);
         cache.insert("did:plc:a", 1_000, cache.generation(), 9);
         assert_eq!(cache.get("did:plc:a", 1_000), Some(9));
+    }
+
+    #[test]
+    fn verified_directory_invalidate_drops_one_did_and_reads_from_before_it() {
+        let cache = VerifiedDirectoryCache::<u32>::new();
+        let g0 = cache.generation();
+        cache.insert("did:plc:self", 1_000, g0, 1);
+        cache.insert("did:plc:peer", 1_000, g0, 2);
+
+        // A read of the account's own directory that began before an enrollment or revocation.
+        let before_change = cache.generation();
+        cache.invalidate("did:plc:self");
+        assert_eq!(cache.get("did:plc:self", 1_000), None);
+        assert_eq!(
+            cache.get("did:plc:peer", 1_000),
+            Some(2),
+            "other DIDs stay cached"
+        );
+        cache.insert("did:plc:self", 1_000, before_change, 3);
+        assert_eq!(
+            cache.get("did:plc:self", 1_000),
+            None,
+            "a read from before the change cannot store the old directory"
+        );
+        cache.insert("did:plc:self", 1_000, cache.generation(), 4);
+        assert_eq!(cache.get("did:plc:self", 1_000), Some(4));
     }
 }

@@ -852,7 +852,8 @@ struct NativeLocalAuthority {
     cached_group_rosters: Arc<Mutex<std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>>>,
     tombstoned_pds_dids: Mutex<std::collections::BTreeSet<String>>,
     preverified_deleted_dids: std::collections::BTreeMap<String, u64>,
-    verified_device_directories: Arc<super::caches::VerifiedDirectoryCache<VerifiedPdsDevices>>,
+    verified_device_directories:
+        Arc<super::caches::VerifiedDirectoryCache<VerifiedDeviceDirectory>>,
 }
 
 /// A verified PDS device directory: the active Ed25519 device keys, and each retired key
@@ -1120,23 +1121,40 @@ impl NativeLocalAuthority {
         did: &str,
     ) -> crate::orchestrator::error::Result<VerifiedPdsDevices> {
         if let Some(cached) = self.verified_device_directories.get(did, self.hooks.now_ms()) {
-            return Ok(cached);
+            return Self::pds_device_keys_of(&cached);
         }
         let generation = self.verified_device_directories.generation();
         let verified = self.fetch_uncached_verified_pds_chat_devices(did).await?;
-        self.verified_device_directories.insert(
-            did,
-            self.hooks.now_ms(),
-            generation,
-            verified.clone(),
-        );
-        Ok(verified)
+        let keys = Self::pds_device_keys_of(&verified)?;
+        self.verified_device_directories
+            .insert(did, self.hooks.now_ms(), generation, verified);
+        Ok(keys)
+    }
+
+    /// The Ed25519 keys of a verified directory's authorized devices, with its retired keys.
+    fn pds_device_keys_of(
+        directory: &VerifiedDeviceDirectory,
+    ) -> crate::orchestrator::error::Result<VerifiedPdsDevices> {
+        let Some((active, retired)) = directory else {
+            return Ok(None);
+        };
+        let keys = active
+            .iter()
+            .map(|device| {
+                device.signature_public_key.as_slice().try_into().map_err(|_| {
+                    crate::orchestrator::error::OrchestratorError::Credential(
+                        "verified device does not have a 32-byte Ed25519 key".into(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<[u8; 32]>, _>>()?;
+        Ok(Some((keys, retired.clone())))
     }
 
     async fn fetch_uncached_verified_pds_chat_devices(
         &self,
         did: &str,
-    ) -> crate::orchestrator::error::Result<VerifiedPdsDevices> {
+    ) -> crate::orchestrator::error::Result<VerifiedDeviceDirectory> {
         use crate::labyrinth::LabyrinthGateway as _;
         use crate::orchestrator::error::OrchestratorError;
 
@@ -1199,20 +1217,7 @@ impl NativeLocalAuthority {
             .map_err(OrchestratorError::Mls)?;
             Ok(read.map(Some))
         })?;
-        let Some((active, retired)) = read else {
-            return Ok(None);
-        };
-        let keys = active
-            .into_iter()
-            .map(|device| {
-                device.signature_public_key.try_into().map_err(|_| {
-                    OrchestratorError::Credential(
-                        "verified device does not have a 32-byte Ed25519 key".into(),
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some((keys, retired)))
+        Ok(read)
     }
 }
 
@@ -8529,6 +8534,7 @@ impl CatbirdMlsClient {
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
+        let _directory_change = self.own_device_directory_change();
         let _ = self.flush_labyrinth_queue();
         if let Some(own_device_id) = self.canonical_uuid_v4_device_id() {
             if let Ok((signer, auth_gen)) = self.load_enrolled_signer_and_auth_gen() {
@@ -8642,8 +8648,10 @@ impl CatbirdMlsClient {
         // when the home DS omits it or is temporarily unavailable. Every record and revocation
         // must have a CAR proof under the account DID's #atproto key; a bare PDS list is not
         // authoritative enough to decide whether a device is unrecognized.
+        // A directory proven within the last minute is reused; enrolling or revoking one of
+        // this account's devices drops it at once (`own_device_directory_change`).
         let mut pds_by_device: std::collections::BTreeMap<String, Vec<u8>> = self
-            .fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)?
+            .authorized_pds_device_keys_reusing_verified_directory(&self.normalized_did)?
             .into_iter()
             .map(|record| (record.device_id, record.signature_public_key))
             .collect();
@@ -8804,12 +8812,10 @@ impl CatbirdMlsClient {
         }
         // P0 S4: proactively emit high-urgency own-device alerts whenever any unrecognized,
         // `pds_only`, `witness_only`, or `pending_approval` sibling device is observed.
+        // Each device is reported once per session, however many reads observe it.
         for dev in &out {
             if dev.unrecognized || dev.status == "pending_approval" {
-                self.notify_change(PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
-                    device_id: dev.device_id.clone(),
-                    status: dev.status.clone(),
-                });
+                self.notify_unrecognized_own_device(&dev.device_id, &dev.status);
             }
         }
         Ok(out)
@@ -8825,6 +8831,7 @@ impl CatbirdMlsClient {
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
+        let _directory_change = self.own_device_directory_change();
         let target_trimmed = target_device_id.trim();
         if target_trimmed.is_empty() {
             return Err(MLSError::invalid_input(

@@ -4364,6 +4364,105 @@ fn live_push_device_keys_reuse_the_persisted_directory_row() {
     assert!(warm.iter().any(|k| k.device_id == DEV_B1));
 }
 
+/// The Devices-screen read reuses a directory any `I4` read proved within the last minute;
+/// a change to this account's own devices drops it at once, and message verification
+/// (`fetch_and_cache_authorized_pds_device_keys`) still proves the directory on every call.
+#[test]
+fn device_list_reuses_verified_directory_until_own_directory_changes() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+    }
+    let listings = |state: &Arc<Mutex<PlaneMockState>>| {
+        state
+            .lock()
+            .unwrap()
+            .seen_urls
+            .iter()
+            .filter(|url| url.contains("com.atproto.repo.listRecords"))
+            .count()
+    };
+
+    // A message-path read proves the directory and fills the shared cache.
+    let proved = client
+        .fetch_and_cache_authorized_pds_device_keys(ALICE_DID)
+        .expect("fresh directory read");
+    let after_proof = listings(&state);
+    assert!(after_proof > 0);
+
+    let reused = client
+        .authorized_pds_device_keys_reusing_verified_directory(ALICE_DID)
+        .expect("reused directory");
+    assert_eq!(reused, proved);
+    assert_eq!(listings(&state), after_proof, "no PDS read within the TTL");
+
+    // Message verification never takes the cached answer.
+    client
+        .fetch_and_cache_authorized_pds_device_keys(ALICE_DID)
+        .expect("fresh directory read");
+    let after_second_proof = listings(&state);
+    assert!(after_second_proof > after_proof);
+
+    // An enrollment or revocation of this account's devices drops the cached directory.
+    {
+        let _change = client.own_device_directory_change();
+        register_pds_device(&mut state.lock().unwrap(), ALICE_DID, DEV_B1, &[0x24; 32]);
+    }
+    let changed = client
+        .authorized_pds_device_keys_reusing_verified_directory(ALICE_DID)
+        .expect("re-proved directory");
+    assert!(listings(&state) > after_second_proof);
+    assert!(changed.iter().any(|key| key.device_id == DEV_B1));
+}
+
+/// One own device raises `UnrecognizedOwnDeviceDetected` once per handle session, whichever
+/// read (witness divergence or the home DS inventory) observes it.
+#[test]
+fn unrecognized_own_device_is_reported_once_per_session() {
+    #[derive(Default)]
+    struct Alerts(Mutex<Vec<(String, String)>>);
+    impl crate::client::traits::PlatformChangeObserver for Alerts {
+        fn on_change(&self, event: crate::client::traits::PlatformChangeEvent) {
+            use crate::client::traits::PlatformChangeEvent;
+            if let PlatformChangeEvent::UnrecognizedOwnDeviceDetected { device_id, status } = event
+            {
+                self.0.lock().unwrap().push((device_id, status));
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (transport, _state) = PlaneMockTransport::new();
+    let alerts = Arc::new(Alerts::default());
+    let client = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            account_did: ALICE_DID.to_string(),
+            device_id: DEV_A1.to_string(),
+            storage_root: dir.path().to_string_lossy().into_owned(),
+            home_ds_did: SEQUENCER_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(PlaneMemKeyStore::new()),
+        transport,
+        Some(alerts.clone()),
+    )
+    .unwrap();
+
+    client.notify_unrecognized_own_device(DEV_B1, "witness_divergent");
+    client.notify_unrecognized_own_device(DEV_B1, "pds_only");
+    client.notify_unrecognized_own_device(DEV_C1, "pending_approval");
+    client.notify_unrecognized_own_device(DEV_C1, "pending_approval");
+    assert_eq!(
+        *alerts.0.lock().unwrap(),
+        vec![
+            (DEV_B1.to_owned(), "witness_divergent".to_owned()),
+            (DEV_C1.to_owned(), "pending_approval".to_owned()),
+        ]
+    );
+}
+
 /// The SQL `native_archive_receipt` ack clamp equals the former full-scan `serde_json` filter.
 #[test]
 fn pending_archive_receipt_clamp_sql_matches_json_scan() {

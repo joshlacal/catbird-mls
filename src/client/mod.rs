@@ -1015,7 +1015,15 @@ pub(crate) mod native_client {
         pub(crate) expires_at_ms: i64,
         pub(crate) welcomes_consumed: bool,
         pub(crate) recovery_consumed: bool,
+        /// `sync()` applied this session's inventory items and pending Welcomes, so nothing
+        /// before `snapshot_event_cursor` is left for a subscription to skip.
+        pub(crate) applied: bool,
     }
+
+    /// A verified PDS device directory (`I4`): the authorized devices, and each retired key
+    /// with its exclusive archive-validity cutoff. `None` means the repository is gone.
+    pub(crate) type VerifiedDeviceDirectory =
+        Option<(Vec<AuthorizedPeerDeviceKey>, Vec<([u8; 32], u64)>)>;
 
     /// Unified per-account MLS + Labyrinth SDK client (`Spec §6.3`).
     #[derive(uniffi::Object)]
@@ -1080,10 +1088,13 @@ pub(crate) mod native_client {
         pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
         #[cfg(feature = "labyrinth")]
         pub(super) space_auth_cache: Arc<NativeSpaceAuthCache>,
-        /// Verified PDS device directories reused for 60 seconds by archive and Circle checks.
-        #[cfg(feature = "labyrinth")]
+        /// Verified PDS device directories reused for 60 seconds by archive and Circle checks
+        /// and by `list_devices`. Every fresh `I4` directory read refreshes its entry.
         pub(super) verified_device_directories:
-            Arc<super::caches::VerifiedDirectoryCache<VerifiedPdsDevices>>,
+            Arc<super::caches::VerifiedDirectoryCache<VerifiedDeviceDirectory>>,
+        /// Own device IDs already reported through `UnrecognizedOwnDeviceDetected` by this
+        /// handle, so one device raises one security event per session.
+        pub(super) reported_unrecognized_own_devices: Mutex<std::collections::BTreeSet<String>>,
         /// Rollout gate for emitting the `0xFF02` `partridge_epoch_floor` `LeafNode` extension
         /// (`Workstream D §1a`). Enabled by default whenever a local `PartridgeEpochFloorExt`
         /// snapshot is present; can be disabled for pre-`0xFF02` server rollouts.
@@ -1209,7 +1220,6 @@ pub(crate) mod native_client {
             let cached_pds_device_keys = Arc::new(Mutex::new(std::collections::HashMap::new()));
             #[cfg(feature = "labyrinth")]
             let space_auth_cache = Arc::new(NativeSpaceAuthCache::default());
-            #[cfg(feature = "labyrinth")]
             let verified_device_directories =
                 Arc::new(super::caches::VerifiedDirectoryCache::new());
             {
@@ -1225,7 +1235,6 @@ pub(crate) mod native_client {
                 let pds_keys_ref = Arc::downgrade(&cached_pds_device_keys);
                 #[cfg(feature = "labyrinth")]
                 let space_auth_ref = Arc::downgrade(&space_auth_cache);
-                #[cfg(feature = "labyrinth")]
                 let directories_ref = Arc::downgrade(&verified_device_directories);
                 db.register_cache_eviction_hook(Arc::new(move || {
                     if let Some(titles_ref) = titles_ref.upgrade() {
@@ -1261,7 +1270,6 @@ pub(crate) mod native_client {
                     if let Some(space_auth_ref) = space_auth_ref.upgrade() {
                         space_auth_ref.clear();
                     }
-                    #[cfg(feature = "labyrinth")]
                     if let Some(directories_ref) = directories_ref.upgrade() {
                         directories_ref.clear();
                     }
@@ -1334,8 +1342,8 @@ pub(crate) mod native_client {
                 pending_otc_initiator: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
                 space_auth_cache,
-                #[cfg(feature = "labyrinth")]
                 verified_device_directories,
+                reported_unrecognized_own_devices: Mutex::new(std::collections::BTreeSet::new()),
                 emit_partridge_leaf_ext: AtomicBool::new(true),
                 wipe_report,
                 #[cfg(any(test, feature = "test-utils", feature = "sim"))]
@@ -1876,6 +1884,8 @@ pub(crate) mod native_client {
             if !eligibility.eligible {
                 return Err(MLSError::insufficient_permissions(eligibility.user_message));
             }
+            // Enrollment writes this device's PDS record; no cached directory may hide it.
+            let _directory_change = self.own_device_directory_change();
 
             let now_secs = self.hooks.now_secs();
             let now_ms = self.hooks.now_ms();
@@ -2297,8 +2307,10 @@ pub(crate) mod native_client {
             }
             #[cfg(feature = "labyrinth")]
             self.space_auth_cache.clear();
-            #[cfg(feature = "labyrinth")]
             self.verified_device_directories.clear();
+            if let Ok(mut reported) = self.reported_unrecognized_own_devices.lock() {
+                reported.clear();
+            }
             let _ = self.transport.disconnect_realtime_stream();
             let _ = self.db.prepare_for_background();
             for suffix in ["", "-wal", "-shm"] {
