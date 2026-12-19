@@ -372,6 +372,16 @@ impl Drop for GroupCreationFlightGuard {
     }
 }
 
+/// Drops this account's cached verified device directory when it goes out of scope
+/// ([`CatbirdMlsClient::own_device_directory_change`]).
+pub(crate) struct OwnDeviceDirectoryChange<'a>(&'a CatbirdMlsClient);
+
+impl Drop for OwnDeviceDirectoryChange<'_> {
+    fn drop(&mut self) {
+        self.0.invalidate_own_device_directory();
+    }
+}
+
 /// `pending_ops` kind of this device's own reset activation, keyed by its `transitionId` and
 /// journaled before HTTP ([`CatbirdMlsClient::reset_conversation`]). Only the verified activation,
 /// its answer or its echo in sync, applies it; any reset of the conversation drops it.
@@ -1218,7 +1228,92 @@ impl CatbirdMlsClient {
     }
 
     /// Resolve and cache `ADR-009` `blue.catbird.chat.device` records for `target_did` (`Spec §5 I4`).
+    ///
+    /// Always proves the directory afresh, then cross-checks it against the firehose witness.
     pub(crate) fn fetch_and_cache_authorized_pds_device_keys(
+        &self,
+        target_did: &str,
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+        let result = self.refresh_authorized_pds_device_keys(target_did);
+        if let Ok(ref keys) = result {
+            // P0 S4: best-effort firehose witness cross-check during peer verification.
+            let pds_map: std::collections::BTreeMap<String, Vec<u8>> = keys
+                .iter()
+                .map(|k| (k.device_id.clone(), k.signature_public_key.clone()))
+                .collect();
+            if let Ok(report) = self.cross_check_witness_for_did(target_did, &pds_map) {
+                if report.anomalies_detected {
+                    if target_did == self.normalized_did {
+                        for dev in &report.missing_from_pds_devices {
+                            self.notify_unrecognized_own_device(dev, "witness_only");
+                        }
+                        for dev in &report.divergent_device_keys {
+                            self.notify_unrecognized_own_device(dev, "witness_divergent");
+                        }
+                    } else {
+                        self.notify_change(PlatformChangeEvent::PeerIdentityKeyChanged {
+                            peer_did: target_did.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// The authorized devices of `target_did`, reusing a directory verified within
+    /// [`super::caches::VERIFIED_DEVICE_DIRECTORY_TTL_MS`] (by any `I4` read, archive or
+    /// Circle check) before proving it afresh. For views such as the Devices screen; message
+    /// and membership verification proves the directory on every call.
+    pub(crate) fn authorized_pds_device_keys_reusing_verified_directory(
+        &self,
+        target_did: &str,
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+        if let Some(Some((authorized, _))) = self
+            .verified_device_directories
+            .get(target_did, self.hooks.now_ms())
+        {
+            if !authorized.is_empty() {
+                return Ok(authorized);
+            }
+        }
+        self.refresh_authorized_pds_device_keys(target_did)
+    }
+
+    /// Forget this account's verified device directory at once, so the next read after an
+    /// enrollment or revocation proves the changed directory instead of a cached one.
+    pub(crate) fn invalidate_own_device_directory(&self) {
+        self.verified_device_directories
+            .invalidate(&self.normalized_did);
+    }
+
+    /// Mark the start of a change to this account's device directory. The cached directory
+    /// is dropped now and again when the guard goes out of scope, on every exit path, so a
+    /// read that overlapped the PDS write can never be reused afterwards.
+    pub(crate) fn own_device_directory_change(&self) -> OwnDeviceDirectoryChange<'_> {
+        self.invalidate_own_device_directory();
+        OwnDeviceDirectoryChange(self)
+    }
+
+    /// Report an unrecognized own device once per handle session. Every list and directory
+    /// read can observe the same device again; the platform raises one security alert for it.
+    pub(crate) fn notify_unrecognized_own_device(&self, device_id: &str, status: &str) {
+        let first_report = self
+            .reported_unrecognized_own_devices
+            .lock()
+            .map(|mut reported| reported.insert(device_id.to_owned()))
+            .unwrap_or(true);
+        if first_report {
+            self.notify_change(PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                device_id: device_id.to_owned(),
+                status: status.to_owned(),
+            });
+        }
+    }
+
+    /// Prove `target_did`'s directory afresh and store it in the in-memory, persisted and
+    /// shared verified-directory caches. A failed read clears all three.
+    fn refresh_authorized_pds_device_keys(
         &self,
         target_did: &str,
     ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
@@ -1235,42 +1330,11 @@ impl CatbirdMlsClient {
             }
         }
         if result.is_err() {
+            self.verified_device_directories.invalidate(target_did);
             self.db.write_tx(|tx| {
                 tx.delete_account_meta(&cache_key)?;
                 tx.delete_account_meta(&verified_device_directory_key(target_did))
             })?;
-        } else if let Ok(ref keys) = result {
-            // P0 S4: best-effort firehose witness cross-check during peer verification.
-            let pds_map: std::collections::BTreeMap<String, Vec<u8>> = keys
-                .iter()
-                .map(|k| (k.device_id.clone(), k.signature_public_key.clone()))
-                .collect();
-            if let Ok(report) = self.cross_check_witness_for_did(target_did, &pds_map) {
-                if report.anomalies_detected {
-                    if target_did == self.normalized_did {
-                        for dev in &report.missing_from_pds_devices {
-                            self.notify_change(
-                                PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
-                                    device_id: dev.clone(),
-                                    status: "witness_only".to_owned(),
-                                },
-                            );
-                        }
-                        for dev in &report.divergent_device_keys {
-                            self.notify_change(
-                                PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
-                                    device_id: dev.clone(),
-                                    status: "witness_divergent".to_owned(),
-                                },
-                            );
-                        }
-                    } else {
-                        self.notify_change(PlatformChangeEvent::PeerIdentityKeyChanged {
-                            peer_did: target_did.to_owned(),
-                        });
-                    }
-                }
-            }
         }
         result
     }
@@ -1587,6 +1651,7 @@ impl CatbirdMlsClient {
             })?;
         let pds_endpoint = self.repo_pds_endpoint(target_did, resolved.as_deref())?;
 
+        let generation = self.verified_device_directories.generation();
         let read = read_settled_device_directory(std::convert::identity, || {
             let Some(raw_device_records) = self.paginate_pds_list_records(
                 &pds_endpoint,
@@ -1617,9 +1682,9 @@ impl CatbirdMlsClient {
                 &raw_device_records,
                 &raw_revocation_records,
             )?
-            .map(|(authorized, _)| Some(authorized)))
+            .map(Some))
         })?;
-        let Some(authorized) = read else {
+        let Some((authorized, retired)) = read else {
             // Available only to the explicit simulation fault.
             return Ok(Vec::new());
         };
@@ -1628,6 +1693,12 @@ impl CatbirdMlsClient {
                 "I4: all blue.catbird.chat.device records on PDS for `{target_did}` are revoked"
             )));
         }
+        self.verified_device_directories.insert(
+            target_did,
+            self.hooks.now_ms(),
+            generation,
+            Some((authorized.clone(), retired)),
+        );
         Ok(authorized)
     }
 

@@ -2035,6 +2035,89 @@ fn missing_atproto_kem_fails_cleanly_before_create_space_and_stops_queue_pileup(
     );
 }
 
+/// A reconnect whose cached inventory session the server refuses (it expired, or the server
+/// restarted) applies what arrived while the stream was down before it subscribes at the new
+/// session's snapshot cursor: a message, a group invitation, and later that group's Welcome.
+///
+/// Fail-before: the reconnect anchored a new inventory session by paging `getConversations`,
+/// `getPendingWelcomes` and `getLeafRecoveryInbox` only to satisfy the server's completion gate,
+/// discarded every item, and subscribed at the new cursor. Events recorded before that cursor
+/// were never delivered, so the message, the invitation and the Welcome stayed unseen until an
+/// unrelated full sync.
+#[test]
+fn reconnect_with_refused_inventory_session_applies_missed_items_before_subscribing() {
+    let (_tmp, ds, alice, bob, cid) = setup_two_party_room();
+    let _first: Value =
+        serde_json::from_str(&bob.prepare_subscription_ticket().expect("first ticket")).unwrap();
+
+    // While Bob's stream is down, Alice sends a message and invites him to a second group.
+    alice
+        .send_message(
+            cid,
+            "99999999-9999-4999-8999-999999999911",
+            "sent while the stream was down",
+        )
+        .unwrap();
+    let second = "44444444-4444-4444-8444-444444444499";
+    alice
+        .create_group(
+            second,
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Second Room".to_string()),
+            None,
+        )
+        .expect("alice creates the second group");
+
+    // The server restarted: Bob's cached session is refused on reconnect.
+    ds.expire_next_ticket_once.store(true, Ordering::Relaxed);
+    let ticket: Value = serde_json::from_str(
+        &bob.prepare_subscription_ticket()
+            .expect("reconnect after the refused session"),
+    )
+    .unwrap();
+    assert!(ticket["wsUrl"]
+        .as_str()
+        .unwrap()
+        .contains("cursor=wp-test-session-2"));
+    assert!(
+        bob.list_messages(cid, None, 10)
+            .unwrap()
+            .iter()
+            .any(|m| m.plaintext_json.contains("sent while the stream was down")),
+        "the message recorded before the new cursor is applied before subscribing"
+    );
+
+    // Bob accepted the invitation during that reconnect, so Alice can admit him. His Welcome
+    // is then recorded while his stream is down again.
+    alice.sync().expect("alice admits bob");
+    ds.expire_next_ticket_once.store(true, Ordering::Relaxed);
+    let ticket: Value = serde_json::from_str(
+        &bob.prepare_subscription_ticket()
+            .expect("second reconnect after the refused session"),
+    )
+    .unwrap();
+    assert!(ticket["wsUrl"]
+        .as_str()
+        .unwrap()
+        .contains("cursor=wp-test-session-3"));
+    assert!(
+        bob.list_conversations(None, 50)
+            .unwrap()
+            .iter()
+            .any(|row| row.conversation_id == second),
+        "the Welcome recorded before the new cursor is joined before subscribing"
+    );
+    alice
+        .send_message(
+            second,
+            "99999999-9999-4999-8999-999999999912",
+            "hello in the second room",
+        )
+        .unwrap();
+    assert_eq!(bob.sync_conversation(second).unwrap(), 1);
+}
+
 #[test]
 fn prepare_subscription_ticket_reuses_inventory_session_and_applies_dag_cbor_frames() {
     let (_tmp, ds, alice, bob, cid) = setup_two_party_room();
