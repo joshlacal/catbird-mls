@@ -142,22 +142,77 @@ async fn read_public_response(
     })
 }
 
+/// Parse `url` and refuse anything but a plain public HTTPS destination.
+fn public_destination(url: &str) -> Result<reqwest::Url, MLSError> {
+    let parsed = reqwest::Url::parse(url).map_err(network_error)?;
+    if parsed.scheme() != "https"
+        || parsed.port_or_known_default().is_none_or(|port| port == 0)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || !super::super::did_url::public_dns_host(parsed.host_str().unwrap_or_default())
+    {
+        return Err(invalid_response("invalid public HTTPS destination"));
+    }
+    Ok(parsed)
+}
+
+/// Most public GETs of one batch in flight at once. Every read of a batch runs on one
+/// runtime, so the reads share its pooled TLS connections instead of opening one each.
+const BATCH_CONCURRENCY: usize = 8;
+
+async fn native_get_bounded(
+    url: reqwest::Url,
+    limit: usize,
+) -> Result<PlatformHttpResponse, MLSError> {
+    tokio::time::timeout(Duration::from_secs(30), native_get(url, limit))
+        .await
+        .map_err(network_error)?
+}
+
+async fn native_get_many(
+    urls: Vec<reqwest::Url>,
+    limit: usize,
+) -> Vec<Result<PlatformHttpResponse, MLSError>> {
+    let mut results: Vec<Option<Result<PlatformHttpResponse, MLSError>>> =
+        (0..urls.len()).map(|_| None).collect();
+    let mut pending = urls.into_iter().enumerate();
+    let mut in_flight = tokio::task::JoinSet::new();
+    loop {
+        while in_flight.len() < BATCH_CONCURRENCY {
+            let Some((index, url)) = pending.next() else {
+                break;
+            };
+            in_flight.spawn(async move { (index, native_get_bounded(url, limit).await) });
+        }
+        let Some(joined) = in_flight.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok((index, result)) => results[index] = Some(result),
+            Err(error) => {
+                in_flight.abort_all();
+                let reason = format!("batched read task failed: {error}");
+                return results
+                    .into_iter()
+                    .map(|slot| slot.unwrap_or_else(|| Err(network_error(&reason))))
+                    .collect();
+            }
+        }
+    }
+    results
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err(network_error("batched read not run"))))
+        .collect()
+}
+
 impl dyn PlatformTransport + '_ {
     pub(crate) fn get_public(
         &self,
         url: &str,
         limit: usize,
     ) -> Result<PlatformHttpResponse, MLSError> {
-        let parsed = reqwest::Url::parse(url).map_err(network_error)?;
-        if parsed.scheme() != "https"
-            || parsed.port_or_known_default().is_none_or(|port| port == 0)
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.fragment().is_some()
-            || !super::super::did_url::public_dns_host(parsed.host_str().unwrap_or_default())
-        {
-            return Err(invalid_response("invalid public HTTPS destination"));
-        }
+        let parsed = public_destination(url)?;
         if let Some(fixture) = (self as &dyn std::any::Any).downcast_ref::<InMemoryPublicReads>() {
             return fixture_get(fixture.0.as_ref(), url, limit);
         }
@@ -166,11 +221,55 @@ impl dyn PlatformTransport + '_ {
         if cfg!(test) {
             return fixture_get(self, url, limit);
         }
-        crate::async_runtime::block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), native_get(parsed, limit))
-                .await
-                .map_err(network_error)?
-        })
+        crate::async_runtime::block_on(native_get_bounded(parsed, limit))
+    }
+
+    /// Run several public GETs together and return their answers in the order given.
+    ///
+    /// Each read is checked and bounded exactly as [`Self::get_public`] checks one, but
+    /// the batch runs on one runtime with up to [`BATCH_CONCURRENCY`] requests in flight,
+    /// so it opens one TLS connection per host instead of one per read. A URL that fails
+    /// the destination check yields its own error and does not stop the others.
+    pub(crate) fn get_public_many(
+        &self,
+        urls: &[String],
+        limit: usize,
+    ) -> Vec<Result<PlatformHttpResponse, MLSError>> {
+        let fixture = (self as &dyn std::any::Any).downcast_ref::<InMemoryPublicReads>();
+        if fixture.is_some() || cfg!(test) {
+            let transport: &dyn PlatformTransport = match fixture {
+                Some(fixture) => fixture.0.as_ref(),
+                None => self,
+            };
+            return urls
+                .iter()
+                .map(|url| {
+                    public_destination(url)?;
+                    fixture_get(transport, url, limit)
+                })
+                .collect();
+        }
+        let parsed: Vec<Result<reqwest::Url, MLSError>> =
+            urls.iter().map(|url| public_destination(url)).collect();
+        let valid: Vec<reqwest::Url> = parsed
+            .iter()
+            .filter_map(|p| p.as_ref().ok().cloned())
+            .collect();
+        let mut fetched = if valid.is_empty() {
+            Vec::new()
+        } else {
+            crate::async_runtime::block_on(native_get_many(valid, limit))
+        }
+        .into_iter();
+        parsed
+            .into_iter()
+            .map(|p| match p {
+                Ok(_) => fetched
+                    .next()
+                    .unwrap_or_else(|| Err(network_error("batched read missing"))),
+                Err(error) => Err(error),
+            })
+            .collect()
     }
 }
 
@@ -322,5 +421,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [approved]
         );
+    }
+
+    #[test]
+    fn a_batch_answers_in_order_and_refuses_bad_destinations_one_by_one() {
+        struct Echo;
+        impl PlatformTransport for Echo {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: request.url.into_bytes(),
+                })
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+        let urls = [
+            "https://pds.example.com/a".to_owned(),
+            "http://pds.example.com/insecure".to_owned(),
+            "https://pds.example.com/b".to_owned(),
+        ];
+        let transport: &dyn PlatformTransport = &Echo;
+        let answers = transport.get_public_many(&urls, 1024);
+        assert_eq!(answers.len(), 3);
+        assert_eq!(answers[0].as_ref().unwrap().body, urls[0].as_bytes());
+        assert!(answers[1].is_err(), "a plain-HTTP destination is refused");
+        assert_eq!(answers[2].as_ref().unwrap().body, urls[2].as_bytes());
+        assert!(transport.get_public_many(&[], 1024).is_empty());
     }
 }

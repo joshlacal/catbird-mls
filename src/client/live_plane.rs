@@ -1352,6 +1352,23 @@ impl CatbirdMlsClient {
         Ok(Some(all_records))
     }
 
+    fn inline_record_proof(record_entry: &Value) -> Option<&str> {
+        record_entry.get("proof").and_then(|p| {
+            p.as_str()
+                .or_else(|| p.get("$bytes").and_then(Value::as_str))
+        })
+    }
+
+    fn record_proof_url(pds_endpoint: &str, did: &str, collection: &str, rkey: &str) -> String {
+        format!(
+            "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
+            pds_endpoint.trim_end_matches('/'),
+            chat_wire::urlencode_form_component(did),
+            chat_wire::urlencode_form_component(collection),
+            chat_wire::urlencode_form_component(rkey),
+        )
+    }
+
     fn verified_device_record_proof(
         transport: &dyn PlatformTransport,
         pds_endpoint: &str,
@@ -1360,6 +1377,7 @@ impl CatbirdMlsClient {
         rkey: &str,
         record_entry: &Value,
         atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+        prefetched: Option<Result<PlatformHttpResponse, MLSError>>,
     ) -> Result<(Vec<u8>, cid::Cid, String), MLSError> {
         let expected_uri = format!("at://{target_did}/{collection}/{rkey}");
         let Some(expected_cid) = record_entry["cid"].as_str().filter(|c| !c.is_empty()) else {
@@ -1372,10 +1390,7 @@ impl CatbirdMlsClient {
                 "I4 missing record value for `{expected_uri}`"
             )));
         };
-        let inline_proof = record_entry.get("proof").and_then(|p| {
-            p.as_str()
-                .or_else(|| p.get("$bytes").and_then(Value::as_str))
-        });
+        let inline_proof = Self::inline_record_proof(record_entry);
         let max_car_bytes = super::deletion_authority::MAX_REVOCATION_PROOF_BYTES;
         let car_bytes = if let Some(b64) = inline_proof {
             if b64.len() > max_car_bytes.saturating_mul(2) {
@@ -1389,14 +1404,13 @@ impl CatbirdMlsClient {
                 ))
             })?
         } else {
-            let proof_url = format!(
-                "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
-                pds_endpoint.trim_end_matches('/'),
-                chat_wire::urlencode_form_component(target_did),
-                chat_wire::urlencode_form_component(collection),
-                chat_wire::urlencode_form_component(rkey),
-            );
-            let proof_resp = transport.get_public(&proof_url, max_car_bytes)?;
+            let proof_resp = match prefetched {
+                Some(answer) => answer?,
+                None => transport.get_public(
+                    &Self::record_proof_url(pds_endpoint, target_did, collection, rkey),
+                    max_car_bytes,
+                )?,
+            };
             if proof_resp.status >= 400 {
                 return Err(MLSError::Cryptography(format!(
                     "I4 sync.getRecord({expected_uri}) failed with HTTP {}",
@@ -1640,15 +1654,34 @@ impl CatbirdMlsClient {
         let mut snapshot: Option<(cid::Cid, String)> = None;
         let mut proven_revocations = BTreeMap::new();
         let mut enrolled_map = BTreeMap::new();
-        for (device_id, pk, record) in &entries {
+        // Fetch every proof the listing did not carry inline in one batch: one TLS
+        // connection instead of one per device record. Verification below still walks
+        // the records in order, so the first failure or moved commit decides as before.
+        let collection = super::deletion_authority::DEVICE_RECORD_COLLECTION;
+        let remote: Vec<usize> = (0..entries.len())
+            .filter(|&i| Self::inline_record_proof(&entries[i].2).is_none())
+            .collect();
+        let urls: Vec<String> = remote
+            .iter()
+            .map(|&i| Self::record_proof_url(pds_endpoint, target_did, collection, &entries[i].0))
+            .collect();
+        let mut prefetched: Vec<Option<Result<PlatformHttpResponse, MLSError>>> =
+            (0..entries.len()).map(|_| None).collect();
+        for (i, answer) in remote.into_iter().zip(
+            transport.get_public_many(&urls, super::deletion_authority::MAX_REVOCATION_PROOF_BYTES),
+        ) {
+            prefetched[i] = Some(answer);
+        }
+        for ((device_id, pk, record), prefetched) in entries.iter().zip(prefetched) {
             let (car, root, rev) = Self::verified_device_record_proof(
                 transport,
                 pds_endpoint,
                 target_did,
-                super::deletion_authority::DEVICE_RECORD_COLLECTION,
+                collection,
                 device_id,
                 record,
                 atproto_key,
+                prefetched,
             )?;
             if let Some((expected, _)) = &snapshot {
                 if *expected != root {
