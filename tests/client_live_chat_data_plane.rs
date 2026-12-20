@@ -4301,6 +4301,9 @@ fn one_unusable_pds_device_record_does_not_hide_usable_siblings() {
             }
             _ => unreachable!(),
         }
+        // Entry sync reuses a directory proved within the last minute; these faults are
+        // about the read made once that window has passed.
+        f.alice.expire_verified_device_directories();
         let before = last_seq(&f.alice, &f.cid);
         let error = f
             .alice
@@ -4325,6 +4328,7 @@ fn one_unusable_pds_device_record_does_not_hide_usable_siblings() {
     f.bob
         .send_message(&f.cid, &refused_message, "refused directory refresh")
         .unwrap();
+    f.alice.expire_verified_device_directories();
     let before_refusal = last_seq(&f.alice, &f.cid);
     let refusal = f.alice.sync().expect_err("a refused refresh fails closed");
     assert!(refusal.to_string().contains("HTTP 503"), "{refusal}");
@@ -4361,6 +4365,7 @@ fn one_unusable_pds_device_record_does_not_hide_usable_siblings() {
     f.bob
         .send_message(&f.cid, &empty_message, "empty directory refresh")
         .unwrap();
+    f.alice.expire_verified_device_directories();
     let before_empty = last_seq(&f.alice, &f.cid);
     let empty = f.alice.sync().expect_err("an empty refresh fails closed");
     assert!(empty.to_string().contains("zero valid"), "{empty}");
@@ -11290,6 +11295,50 @@ fn group_creation_reuses_device_directories_verified_within_the_window() {
         .expect("second group");
     assert_eq!(
         directory_reads(&ds),
+        proved,
+        "directories proved within the last minute are reused"
+    );
+}
+
+/// Applying a conversation's entries reuses the sender directories proved within the reuse
+/// window instead of proving every account again for each batch.
+///
+/// Fail-before: every `sync()` that applied an entry listed and proved the PDS device
+/// directory of every account the batch named and of every group member.
+#[test]
+fn entry_sync_reuses_device_directories_verified_within_the_window() {
+    let f = send_order_fixture(false);
+    let (ds, cid) = (&f.ds, f.cid.as_str());
+    let directory_reads = |ds: &SharedMockDs| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(_, url, _)| {
+                url.contains("/xrpc/com.atproto.repo.listRecords")
+                    && url.contains("collection=blue.catbird.chat.device&")
+            })
+            .count()
+    };
+
+    f.alice.send_message(cid, &new_id(), "first").unwrap();
+    f.bob.sync().expect("bob applies the first message");
+    let proved = directory_reads(ds);
+
+    let second = new_id();
+    f.alice.send_message(cid, &second, "second").unwrap();
+    f.bob.sync().expect("bob applies the second message");
+    assert!(
+        f.bob
+            .list_messages(cid, None, 100)
+            .unwrap()
+            .iter()
+            .any(|message| message.message_id == second),
+        "the second message is verified and stored"
+    );
+    assert_eq!(
+        directory_reads(ds),
         proved,
         "directories proved within the last minute are reused"
     );

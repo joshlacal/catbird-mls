@@ -1809,6 +1809,13 @@ pub(crate) mod native_client {
             &self.transport
         }
 
+        /// Forget every reused PDS device directory, as if the reuse window had passed, so
+        /// the next `I4` read proves each account afresh. For tests of that fresh read.
+        #[doc(hidden)]
+        pub fn expire_verified_device_directories(&self) {
+            self.verified_device_directories.clear();
+        }
+
         pub fn sim_hooks(&self) -> &crate::sim_hooks::SimClientHooks {
             &self.hooks
         }

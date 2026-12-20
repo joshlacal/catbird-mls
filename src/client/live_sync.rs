@@ -721,7 +721,8 @@ impl CatbirdMlsClient {
     }
 
     /// The PDS-authorized key of exactly `(did, device)` (`I4`): from the batch's prefetched
-    /// keys, or fetched for a DID the batch does not name.
+    /// keys, or, for a DID the batch does not name, from a directory verified within the
+    /// reuse window that lists the device, else a fresh proof.
     pub(super) fn pds_device_key(
         &self,
         did: &str,
@@ -732,7 +733,7 @@ impl CatbirdMlsClient {
         let keys = match keys_by_did.get(did) {
             Some(keys) => keys,
             None => {
-                fetched = self.fetch_and_cache_authorized_pds_device_keys(did)?;
+                fetched = self.authorized_pds_device_keys_for_admission(did, &[device])?;
                 &fetched
             }
         };
@@ -6600,7 +6601,40 @@ impl CatbirdMlsClient {
         pass: &mut EntryPass,
         sorted_entries: &mut Vec<Value>,
         latest_state: &mut Option<Value>,
+        prefetched: Option<PrefetchedEntryPage>,
+    ) -> Result<(), MLSError> {
+        let mut reused_directories = BTreeSet::new();
+        let outcome = self.apply_conversation_entries_reusing_directories(
+            canonical_dev_id,
+            signer,
+            convo,
+            pass,
+            sorted_entries,
+            latest_state,
+            prefetched,
+            &mut reused_directories,
+        );
+        if outcome.is_err() {
+            // The entry that failed may have been checked against a directory proven up to a
+            // minute ago. Forget those, so the retry proves each account afresh.
+            for did in &reused_directories {
+                self.forget_verified_device_directory(did);
+            }
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_conversation_entries_reusing_directories(
+        &self,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        convo: &mut ConversationRow,
+        pass: &mut EntryPass,
+        sorted_entries: &mut Vec<Value>,
+        latest_state: &mut Option<Value>,
         mut prefetched: Option<PrefetchedEntryPage>,
+        reused_directories: &mut BTreeSet<String>,
     ) -> Result<(), MLSError> {
         let cid_owned = convo.conversation_id.clone();
         let cid = cid_owned.as_str();
@@ -6797,18 +6831,40 @@ impl CatbirdMlsClient {
         let mut auth_keys_by_did: BTreeMap<String, Vec<AuthorizedPeerDeviceKey>> = BTreeMap::new();
         // Each DID's directory read is independent, so they run concurrently; no transaction is
         // open here (`I6`). Results are taken in DID order, as the serial loop took them.
+        //
+        // A directory verified within the reuse window is taken as it is, provided it lists
+        // every device these entries name. A device it cannot name in advance (one a Commit
+        // adds) fails this pass; the caller then forgets the reused directories and the
+        // retry proves them afresh.
         let candidate_list = candidate_dids.keys().collect::<Vec<_>>();
+        let mut device_hints = BTreeMap::new();
+        for entry in sorted_entries.iter() {
+            chat_wire::collect_device_hints_from_json(entry, &mut device_hints);
+        }
         let fetched_keys = prefetch::bounded_parallel_map(
             &candidate_list,
             prefetch::READ_AHEAD_CONCURRENCY,
-            |did| self.fetch_and_cache_authorized_pds_device_keys(did),
+            |did| {
+                let devices: Vec<&str> = device_hints
+                    .get(did.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                self.authorized_pds_device_keys_within_window(did, &devices)
+            },
         );
         for (did, fetched) in candidate_list.into_iter().zip(fetched_keys) {
             // Deletion can arrive after the actor's PDS repository is gone. Its actorWrite
             // verifies through the self-contained keyProof below; a prior application entry
             // still has to prove its own sender key and will fail without one.
             let keys = match fetched {
-                Ok(keys) => keys,
+                Ok((keys, reused)) => {
+                    if reused {
+                        reused_directories.insert(did.clone());
+                    }
+                    keys
+                }
                 Err(error) if deleting_dids.contains(did) => {
                     tracing::warn!(%did, %error, "deleted account PDS keys unavailable; verifying deletion keyProof");
                     Vec::new()

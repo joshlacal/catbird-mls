@@ -4463,6 +4463,38 @@ pub fn build_aad_prior_coordinate(
 
 /// Extract unique participant `did:...` roots from a JSON value tree so `I4` PDS device keys
 /// can be prefetched outside SQLite `write_tx` without contacting peer DS authorities (`D1`).
+/// Every `(account, device)` a JSON value names through sibling `…Did` and `…DeviceId`
+/// fields, such as `actorDid`/`actorDeviceId` or `requesterDid`/`requesterDeviceId`. These
+/// are the devices an entry is about to be verified against, so a reused device directory
+/// has to list them.
+pub fn collect_device_hints_from_json(
+    val: &Value,
+    out: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                collect_device_hints_from_json(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                if let (Some(prefix), Some(device)) = (key.strip_suffix("DeviceId"), value.as_str())
+                {
+                    if let Some(did) = map.get(&format!("{prefix}Did")).and_then(Value::as_str) {
+                        let root = did.split('#').next().unwrap_or("").trim();
+                        out.entry(root.to_owned())
+                            .or_default()
+                            .insert(device.to_owned());
+                    }
+                }
+                collect_device_hints_from_json(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn collect_dids_from_json(val: &Value, out: &mut BTreeMap<String, ()>) {
     match val {
         Value::String(s) => {
@@ -4844,6 +4876,30 @@ pub fn build_space_apply_writes_for_queue_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_hints_pair_each_device_with_its_sibling_account() {
+        let entry = json!({
+            "seq": 4,
+            "signedRequest": {"body": {
+                "actorDid": "did:plc:alice#atproto_mls",
+                "actorDeviceId": "a1",
+                "authorization": {"requesterDid": "did:plc:bob", "requesterDeviceId": "b2"},
+                "orphanDeviceId": "x9",
+                "others": [{"actorDid": "did:plc:bob", "actorDeviceId": "b1"}]
+            }}
+        });
+        let mut hints = BTreeMap::new();
+        collect_device_hints_from_json(&entry, &mut hints);
+        let devices = |did: &str| -> Vec<&str> { hints[did].iter().map(String::as_str).collect() };
+        assert_eq!(devices("did:plc:alice"), ["a1"]);
+        assert_eq!(devices("did:plc:bob"), ["b1", "b2"]);
+        assert_eq!(
+            hints.len(),
+            2,
+            "a device without a sibling account names no one"
+        );
+    }
 
     #[test]
     fn last_device_requires_a_complete_positive_inventory() {

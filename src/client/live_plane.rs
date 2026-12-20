@@ -1263,8 +1263,10 @@ impl CatbirdMlsClient {
 
     /// The authorized devices of `target_did`, reusing a directory verified within
     /// [`super::caches::VERIFIED_DEVICE_DIRECTORY_TTL_MS`] (by any `I4` read, archive or
-    /// Circle check) before proving it afresh. For views such as the Devices screen; message
-    /// and membership verification proves the directory on every call.
+    /// Circle check) before proving it afresh. For views such as the Devices screen. Entry
+    /// verification in `sync()` and group admission use
+    /// [`Self::authorized_pds_device_keys_within_window`], which also requires the reused
+    /// directory to list the devices they rely on.
     pub(crate) fn authorized_pds_device_keys_reusing_verified_directory(
         &self,
         target_did: &str,
@@ -1295,6 +1297,18 @@ impl CatbirdMlsClient {
         target_did: &str,
         devices: &[&str],
     ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+        self.authorized_pds_device_keys_within_window(target_did, devices)
+            .map(|(authorized, _)| authorized)
+    }
+
+    /// The authorized devices of `target_did` and whether they came from a directory verified
+    /// within [`super::caches::VERIFIED_DEVICE_DIRECTORY_TTL_MS`] instead of a fresh proof.
+    /// A reused directory must list every one of `devices`.
+    pub(crate) fn authorized_pds_device_keys_within_window(
+        &self,
+        target_did: &str,
+        devices: &[&str],
+    ) -> Result<(Vec<AuthorizedPeerDeviceKey>, bool), MLSError> {
         if let Some(Some((authorized, _))) = self
             .verified_device_directories
             .get(target_did, self.hooks.now_ms())
@@ -1304,10 +1318,16 @@ impl CatbirdMlsClient {
                     .iter()
                     .all(|id| authorized.iter().any(|key| key.device_id == *id))
             {
-                return Ok(authorized);
+                return Ok((authorized, true));
             }
         }
         self.fetch_and_cache_authorized_pds_device_keys(target_did)
+            .map(|authorized| (authorized, false))
+    }
+
+    /// Forget `did`'s reused directory so the next read proves it afresh.
+    pub(crate) fn forget_verified_device_directory(&self, did: &str) {
+        self.verified_device_directories.invalidate(did);
     }
 
     /// [`Self::authorized_pds_device_keys_for_admission`] for several accounts at once.
