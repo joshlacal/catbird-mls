@@ -26,6 +26,8 @@ mod live_plane;
 mod live_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod message_erase;
+#[cfg(not(target_arch = "wasm32"))]
+mod own_device_trust;
 pub mod partridge_leaf_ext;
 pub mod qr_rendezvous;
 pub mod send_counter;
@@ -569,6 +571,16 @@ pub struct RegisteredDeviceInfo {
     pub is_current_device: bool,
     /// An active PDS/DS device not explicitly recognized on this client, or a directory mismatch.
     pub unrecognized: bool,
+    /// An active sibling whose DS and PDS keys agree and which was already in the account's
+    /// proved PDS device directory when this device enrolled. A UI hint: never recognition.
+    #[serde(default)]
+    #[cfg_attr(not(target_arch = "wasm32"), uniffi(default = false))]
+    pub predates_this_device: bool,
+    /// An active sibling whose DS and PDS keys agree and whose verified leaf-recovery
+    /// fulfillment admitted this device to a conversation. A UI hint: never recognition.
+    #[serde(default)]
+    #[cfg_attr(not(target_arch = "wasm32"), uniffi(default = false))]
+    pub admitted_this_device: bool,
 }
 
 /// Per-step result of unified `revoke_device`, including atomic recovery-method rotation outputs.

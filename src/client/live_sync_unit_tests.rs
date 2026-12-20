@@ -3884,3 +3884,275 @@ fn s2b_malicious_pds_fabricated_recovery_chain_fails_closed_for_peers_and_own_si
 
 #[path = "live_integrity_unit_tests.rs"]
 mod live_integrity_unit_tests;
+
+/// A device restored with the recovery code is admitted by an existing device of the same
+/// account. The existing device reports the new device once, not once per conversation and not
+/// again later; the restored device records which sibling admitted it, does not treat that
+/// sibling as recognized (which would widen automatic admission), and does not raise an
+/// unexpected-own-leaf alert for it.
+///
+/// Fail-before: no `OwnDeviceAddedWithRecoveryCode` event existed, no admitter marker was
+/// written, and the Welcome join alerted `UnexpectedOwnLeafAdded` for the admitting sibling.
+#[test]
+fn recovery_admitted_sibling_is_reported_once_and_marked_as_admitter_without_recognition() {
+    #[derive(Default)]
+    struct Events(Mutex<Vec<PlatformChangeEvent>>);
+    impl crate::client::traits::PlatformChangeObserver for Events {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+    let open_observed = |tmp: &tempfile::TempDir,
+                         label: &str,
+                         device_id: &str,
+                         transport: Arc<dyn PlatformTransport>,
+                         events: Arc<Events>| {
+        CatbirdMlsClient::open_with_hooks(
+            CatbirdMlsClientConfig {
+                storage_root: tmp.path().join(label).to_string_lossy().into_owned(),
+                account_did: ALICE_DID.to_string(),
+                device_id: device_id.to_string(),
+                home_ds_did: SEQUENCER_DID.to_string(),
+                home_ds_endpoint: DS_URL.to_string(),
+                pds_endpoint: PDS_URL.to_string(),
+            },
+            Arc::new(UnitMemKeyStore::new()),
+            transport,
+            Some(events),
+            crate::sim_hooks::SimClientHooks::system_default(),
+        )
+        .expect("open unit client")
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (transport, state) = SyncMockTransport::new();
+    let existing_events = Arc::new(Events::default());
+    let restored_events = Arc::new(Events::default());
+    let existing = open_observed(
+        &tmp,
+        "alice_existing",
+        DEV_A1,
+        transport.clone(),
+        existing_events.clone(),
+    );
+    let restored = open_observed(
+        &tmp,
+        "alice_restored",
+        DEV_A2,
+        transport,
+        restored_events.clone(),
+    );
+
+    let (existing_signer, _, prior_coords) =
+        seed_active_group(&existing, CONVO_ID, SEQUENCER_DID, 0, 1, &[]);
+    let (restored_signer, _, restored_kp_val) =
+        build_kp_value_and_bundle(&restored, ALICE_DID, DEV_A2);
+    {
+        let mut st = state.lock().unwrap();
+        st.pds_devices.insert(
+            ALICE_DID.to_string(),
+            vec![
+                (DEV_A1.to_string(), existing_signer.public().to_vec()),
+                (DEV_A2.to_string(), restored_signer.public().to_vec()),
+            ],
+        );
+        st.conversation_state = Some(json!({
+            "conversationKind": "group",
+            "sequencerDid": SEQUENCER_DID,
+            "coordinates": prior_coords,
+        }));
+    }
+    existing
+        .db
+        .write_tx(|tx| {
+            store_roster(
+                tx,
+                CONVO_ID,
+                &json!({ ALICE_DID: { "role": "admin", "status": "active" } }),
+                100,
+            )
+        })
+        .unwrap();
+
+    // The restored device proves continuity with the account's Partridge chain (the recovery
+    // code), anchored on the existing device's pinned epoch head for this account.
+    let prior_signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+    let (recovery_proof, ep0_head, _) = seed_recovery_chain_proof(
+        &state,
+        ALICE_DID,
+        "alice-prior-dev-0",
+        &prior_signer,
+        DEV_A2,
+        &restored_signer,
+    );
+    existing
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::partridge_epoch_anchor_key(ALICE_DID),
+                &chat_wire::encode_partridge_epoch_anchor(0, &ep0_head),
+                100,
+            )
+        })
+        .unwrap();
+
+    let req_id = "77777777-7777-4777-8777-777777777771";
+    let body = chat_wire::leaf_recovery_request_body_with_admission_proof(
+        req_id,
+        ALICE_DID,
+        DEV_A2,
+        &derive_key_id(restored_signer.public()),
+        1,
+        &prior_coords,
+        "add",
+        "2026-12-20T00:00:00.000Z",
+        Some(&recovery_proof),
+    )
+    .unwrap();
+    let prepared = sign_clean_chat_mutation(
+        ALICE_DID,
+        DEV_A2,
+        Some(1),
+        CanonicalOperation::RequestLeafRecovery,
+        &body,
+        &restored_signer,
+    )
+    .unwrap();
+    let req_json: Value = serde_json::from_slice(prepared.body.as_deref().unwrap()).unwrap();
+    state.lock().unwrap().pending_leaf_recoveries = vec![json!({
+        "conversationId": CONVO_ID,
+        "recoveryRequestId": req_id,
+        "requesterDid": ALICE_DID,
+        "requesterDeviceId": DEV_A2,
+        "recoveryKind": "add",
+        "boundCoordinate": prior_coords,
+        "status": "open",
+        "requestedAt": "2026-12-20T00:00:00.000Z",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "signedRequest": req_json["signedRequest"],
+        "reservation": {
+            "conversationId": CONVO_ID,
+            "recoveryRequestId": req_id,
+            "boundCoordinate": prior_coords,
+            "requesterDid": ALICE_DID,
+            "requesterDeviceId": DEV_A2,
+            "requesterKeyId": derive_key_id(restored_signer.public()),
+            "requesterAuthGeneration": 1,
+            "keyPackageRef": restored_kp_val["keyPackageRef"],
+            "cipherSuite": crate::CLEAN_CHAT_CIPHERSUITE_NAME,
+            "purpose": "leafRecovery",
+            "status": "active",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+            "keyPackage": restored_kp_val,
+        }
+    })];
+
+    assert_eq!(
+        existing
+            .fulfill_leaf_recovery(CONVO_ID, DEV_A1, &existing_signer, 1)
+            .unwrap(),
+        1,
+        "the recovery-code proof admits the restored device"
+    );
+    // The same device joining further conversations is not reported again, even once the
+    // in-memory session state is gone (the notice is persisted).
+    existing.notify_own_device_added_with_recovery_code(DEV_A2, restored_signer.public());
+    let recovery_notices = |events: &Events| {
+        events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    PlatformChangeEvent::OwnDeviceAddedWithRecoveryCode { device_id }
+                        if device_id == DEV_A2
+                )
+            })
+            .count()
+    };
+    assert_eq!(recovery_notices(&existing_events), 1);
+
+    // The restored device joins through the existing device's verified fulfillment.
+    let mut fulfillment = state
+        .lock()
+        .unwrap()
+        .submitted_transitions
+        .pop()
+        .expect("fulfillment transition");
+    let (_, f_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+        &fulfillment["signedRequest"],
+        SignedMutationKind::LeafRecoveryFulfillment,
+        existing_signer.public(),
+    )
+    .unwrap();
+    let sequencer_sk = state
+        .lock()
+        .unwrap()
+        .authority_keys
+        .get(SEQUENCER_DID)
+        .unwrap()
+        .clone();
+    let f_body = fulfillment["signedRequest"]["body"].clone();
+    let next_coords = f_body["next"].clone();
+    fulfillment["sequencerReceipt"] = sign_control_receipt(
+        &sequencer_sk,
+        SEQUENCER_DID,
+        &f_body,
+        &next_coords,
+        f_body["transitionId"].as_str().unwrap(),
+        2,
+        f_digest,
+    );
+    let welcome_bytes_val = f_body["manifest"]["welcomeBundle"]["opaqueWelcome"].clone();
+    {
+        let mut st = state.lock().unwrap();
+        st.entries_by_after.insert(1, vec![fulfillment]);
+        st.conversation_state = Some(json!({
+            "conversationKind": "group",
+            "sequencerDid": SEQUENCER_DID,
+            "coordinates": next_coords,
+        }));
+    }
+    let w_env = json!({
+        "welcomeId": "77777777-7777-4777-8777-777777777772",
+        "transitionSeq": 2,
+        "coordinates": next_coords,
+        "opaqueWelcome": welcome_bytes_val,
+    });
+    assert!(restored
+        .join_pending_welcome(DEV_A2, &restored_signer, 1, &w_env, CONVO_ID)
+        .unwrap());
+
+    let (admitter, recognized) = restored
+        .db
+        .read_tx(|tx| {
+            Ok((
+                tx.get_account_meta(&format!("admitted_this_device:{DEV_A1}"))?,
+                tx.get_account_meta(&format!("recognized_own_device:{DEV_A1}"))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        admitter.as_deref(),
+        Some(hex::encode(existing_signer.public()).as_str()),
+        "the admitting sibling and its exact key are recorded"
+    );
+    assert_eq!(
+        recognized, None,
+        "admission alone never makes the sibling recognized (that would widen auto-admission)"
+    );
+    assert!(
+        !restored_events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                event,
+                PlatformChangeEvent::UnexpectedOwnLeafAdded { device_id, .. } if device_id == DEV_A1
+            )),
+        "the sibling that admitted this device is not an unexpected leaf"
+    );
+}

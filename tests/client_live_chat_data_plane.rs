@@ -16674,3 +16674,185 @@ fn export_apple_push_receipt_fixture() {
 
 #[path = "client_live_chat_data_plane/mobile_peer.rs"]
 mod mobile_peer;
+
+/// A device that joins an account with existing devices (for example one restored with the
+/// recovery code) shows those siblings as not yet confirmed here, without the high-urgency
+/// alert, while a device that appears after it enrolled still raises the alert. Older
+/// devices see the newcomer as unrecognized and alert, as before.
+///
+/// Fail-before: `RegisteredDeviceInfo` had no `predates_this_device`, and every sibling the
+/// new device had not explicitly approved raised `UnrecognizedOwnDeviceDetected`, so the
+/// alert fired for every legitimate device right after a restore.
+#[test]
+fn siblings_predating_this_device_are_unconfirmed_not_alarming_but_later_ones_alert() {
+    use catbird_mls::client::{PlatformChangeEvent, PlatformChangeObserver};
+
+    #[derive(Default)]
+    struct OwnDeviceAlerts(Mutex<Vec<String>>);
+    impl PlatformChangeObserver for OwnDeviceAlerts {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            if let PlatformChangeEvent::UnrecognizedOwnDeviceDetected { device_id, .. } = event {
+                self.0.lock().unwrap().push(device_id);
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let open_observed = |name: &str, device_id: &str, alerts: Arc<OwnDeviceAlerts>| {
+        let client = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                storage_root: tmp.path().join(name).to_string_lossy().into_owned(),
+                account_did: ALICE_DID.to_string(),
+                device_id: device_id.to_string(),
+                home_ds_did: DS_DID.to_string(),
+                home_ds_endpoint: DS_URL.to_string(),
+                pds_endpoint: PDS_URL.to_string(),
+            },
+            Arc::new(MemKeyStore::new()),
+            ds.for_account(ALICE_DID),
+            Some(alerts),
+        )
+        .expect("open client");
+        client.enroll_device(&oauth_scopes()).expect("enroll");
+        client
+    };
+    let older_id = new_id();
+    let restored_id = new_id();
+    let later_id = new_id();
+    let older_alerts = Arc::new(OwnDeviceAlerts::default());
+    let restored_alerts = Arc::new(OwnDeviceAlerts::default());
+    let older = open_observed("predates-older", &older_id, older_alerts.clone());
+    let restored = open_observed("predates-restored", &restored_id, restored_alerts.clone());
+
+    let row = |devices: &[catbird_mls::client::RegisteredDeviceInfo], id: &str| {
+        devices
+            .iter()
+            .find(|device| device.device_id == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("device {id} listed"))
+    };
+    let alerted = |alerts: &OwnDeviceAlerts, id: &str| {
+        alerts
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|device_id| device_id == id)
+    };
+
+    // On the newly enrolled device, the older sibling predates it: not confirmed here (still
+    // `unrecognized`, so Confirm and Remove stay available), but no security alert.
+    let on_restored = restored.list_devices().expect("restored lists devices");
+    let older_row = row(&on_restored, &older_id);
+    assert!(
+        older_row.unrecognized,
+        "not explicitly confirmed on this device"
+    );
+    assert!(older_row.predates_this_device);
+    assert!(!older_row.admitted_this_device);
+    assert!(!alerted(&restored_alerts, &older_id));
+    assert!(!row(&on_restored, &restored_id).predates_this_device);
+
+    // On the older device, the newcomer appeared after it enrolled: unrecognized and alerted.
+    let on_older = older.list_devices().expect("older lists devices");
+    let newcomer = row(&on_older, &restored_id);
+    assert!(newcomer.unrecognized);
+    assert!(!newcomer.predates_this_device);
+    assert!(alerted(&older_alerts, &restored_id));
+
+    // A device that appears after the restored device enrolled still raises the alert there.
+    // Confirming the older sibling (which also drops the cached directory) is still what
+    // recognizes it.
+    let _later = enrolled(&tmp, &ds, "predates-later", ALICE_DID, &later_id);
+    ds.inner.lock().unwrap().http_log.clear();
+    restored
+        .approve_device(&older_id)
+        .expect("confirm the older device");
+    assert!(
+        !ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .any(|(_, url, _)| url.contains("/xrpc/blue.catbird.chat.approveDevice")),
+        "an active, verified sibling is confirmed locally; mls-ds refuses to approve it again"
+    );
+    let on_restored = restored
+        .list_devices()
+        .expect("restored lists devices again");
+    let later_row = row(&on_restored, &later_id);
+    assert!(later_row.unrecognized);
+    assert!(!later_row.predates_this_device);
+    assert!(alerted(&restored_alerts, &later_id));
+    assert!(!alerted(&restored_alerts, &older_id));
+    assert!(!row(&on_restored, &older_id).unrecognized);
+}
+
+/// Being in the enrollment snapshot never softens a directory mismatch: a PDS-only ghost
+/// device that was already published before this device enrolled still raises the alert.
+#[test]
+fn predating_pds_only_ghost_still_alerts_on_a_newly_enrolled_device() {
+    use catbird_mls::client::{PlatformChangeEvent, PlatformChangeObserver};
+
+    #[derive(Default)]
+    struct OwnDeviceAlerts(Mutex<Vec<String>>);
+    impl PlatformChangeObserver for OwnDeviceAlerts {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            if let PlatformChangeEvent::UnrecognizedOwnDeviceDetected { device_id, .. } = event {
+                self.0.lock().unwrap().push(device_id);
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let _older = enrolled(&tmp, &ds, "ghost-snap-older", ALICE_DID, &new_id());
+    let ghost_id = new_id();
+    let put: Value = serde_json::from_slice(
+        &chat_wire::build_pds_device_put_record_body_at(
+            ALICE_DID,
+            &ghost_id,
+            &[0x74u8; 32],
+            "2026-12-20T00:00:00.000Z",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    ds.inner.lock().unwrap().pds_records.insert(
+        (
+            ALICE_DID.to_owned(),
+            "blue.catbird.chat.device".to_owned(),
+            ghost_id.clone(),
+        ),
+        put["record"].clone(),
+    );
+    let alerts = Arc::new(OwnDeviceAlerts::default());
+    let restored = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp
+                .path()
+                .join("ghost-snap-restored")
+                .to_string_lossy()
+                .into_owned(),
+            account_did: ALICE_DID.to_string(),
+            device_id: new_id(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        Arc::new(MemKeyStore::new()),
+        ds.for_account(ALICE_DID),
+        Some(alerts.clone()),
+    )
+    .expect("open client");
+    restored.enroll_device(&oauth_scopes()).expect("enroll");
+
+    let devices = restored.list_devices().expect("list devices");
+    let ghost = devices
+        .iter()
+        .find(|device| device.device_id == ghost_id)
+        .expect("ghost listed");
+    assert_eq!(ghost.status, "pds_only");
+    assert!(ghost.unrecognized);
+    assert!(!ghost.predates_this_device && !ghost.admitted_this_device);
+    assert!(alerts.0.lock().unwrap().contains(&ghost_id));
+}

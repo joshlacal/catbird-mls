@@ -4424,6 +4424,7 @@ impl CatbirdMlsClient {
                 roster,
                 history_backup,
                 active_invite_links,
+                key,
             )))
         })?;
         let Some((
@@ -4434,6 +4435,7 @@ impl CatbirdMlsClient {
             roster,
             attested_history_backup,
             attested_invite_links,
+            fulfiller_key,
         )) = verified
         else {
             tracing::warn!(
@@ -4529,6 +4531,15 @@ impl CatbirdMlsClient {
                 .into_group(&provider)
                 .map_err(|e| MLSError::Cryptography(format!("into_group: {e:?}")))?;
             self.clear_cached_groups();
+            // UI hint only: the sibling whose verified fulfillment admitted this device. It
+            // is not `recognized_own_device:{id}`, which would also widen admission.
+            if fulfiller_did == self.normalized_did && fulfiller_device != canonical_dev_id {
+                tx.put_account_meta(
+                    &super::own_device_trust::admitted_this_device_key(fulfiller_device),
+                    &hex::encode(fulfiller_key.as_slice()),
+                    now_ms,
+                )?;
+            }
             let mut unexpected_own_leaves: Vec<String> = Vec::new();
             for m in group.members() {
                 chat_wire::verify_leaf_slice_i4(
@@ -4543,7 +4554,17 @@ impl CatbirdMlsClient {
                         let expected_hex = hex::encode(m.signature_key.as_slice());
                         let recognized =
                             tx.get_account_meta(&format!("recognized_own_device:{leaf_dev}"))?;
-                        if recognized.as_deref() != Some(expected_hex.as_str()) {
+                        // A sibling already in the account before this device enrolled, or
+                        // the one that admitted it, is expected in the groups it joins.
+                        let (predates, admitted) = super::own_device_trust::sibling_trust_hints(
+                            |key| tx.get_account_meta(key),
+                            &leaf_dev,
+                            &expected_hex,
+                        )?;
+                        if recognized.as_deref() != Some(expected_hex.as_str())
+                            && !predates
+                            && !admitted
+                        {
                             unexpected_own_leaves.push(leaf_dev);
                         }
                     }
@@ -5916,6 +5937,21 @@ impl CatbirdMlsClient {
                 )?;
                 Ok(())
             })?;
+            // A same-account `add` this device did not recognize passed only on a verified
+            // recovery-code proof: tell the user once that a device joined that way.
+            if target_did == self.normalized_did
+                && authorization["recoveryKind"] == "add"
+                && authorization["admissionProof"]["$type"].as_str()
+                    == Some("blue.catbird.chat.defs#recoveryChainProof")
+            {
+                let target_hex = hex::encode(&target_key);
+                let recognized = self.db.read_tx(|tx| {
+                    tx.get_account_meta(&format!("recognized_own_device:{target_device_id}"))
+                })?;
+                if !recognized.is_some_and(|stored| stored.eq_ignore_ascii_case(&target_hex)) {
+                    self.notify_own_device_added_with_recovery_code(target_device_id, &target_key);
+                }
+            }
             return Ok((1, false));
         }
         Ok((0, false))

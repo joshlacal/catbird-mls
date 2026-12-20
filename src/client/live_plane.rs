@@ -2131,6 +2131,10 @@ impl CatbirdMlsClient {
             Ok((signer, kps))
         })?;
 
+        // The Devices screen labels siblings that were already part of the account before this
+        // device joined it. Taken before this device's own records exist; best effort.
+        self.snapshot_own_directory_before_enrollment(canonical_device_id);
+
         let idem = self.hooks.uuid_v4().to_string();
         let enroll_body = json!({
             "$type": "blue.catbird.chat.defs#deviceEnrollmentBody",
@@ -2519,6 +2523,18 @@ impl CatbirdMlsClient {
             return Err(MLSError::Cryptography(format!(
                 "target device {canonical_target} signaturePublicKey mismatch between mls-ds and PDS"
             )));
+        }
+
+        // A sibling the home DS already holds as active and verified (for example the device
+        // that was in use before this one was restored with the recovery code) cannot be
+        // approved again: `mls-ds` answers `TargetAlreadyActive`. Confirming it is then a
+        // decision of this device alone, made on the same DS/PDS key match: record the
+        // recognition and the sibling certificate exactly as an approval would.
+        if dev_view["status"].as_str() == Some("active")
+            && dev_view["verificationTier"].as_str() == Some("verified")
+        {
+            self.sign_sibling_leaf_approval(&canonical_target, &ds_pub_key, target_auth_gen)?;
+            return Ok(());
         }
 
         self.approve_device_with_key(&canonical_target, &ds_pub_key, target_auth_gen)
