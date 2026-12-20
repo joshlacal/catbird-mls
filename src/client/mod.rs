@@ -1095,6 +1095,9 @@ pub(crate) mod native_client {
         /// Own device IDs already reported through `UnrecognizedOwnDeviceDetected` by this
         /// handle, so one device raises one security event per session.
         pub(super) reported_unrecognized_own_devices: Mutex<std::collections::BTreeSet<String>>,
+        /// Welcomes this process already joined or acknowledged, by `welcomeId`, so the event
+        /// that announces one of them fetches nothing.
+        pub(super) handled_welcomes: Mutex<std::collections::BTreeSet<String>>,
         /// Rollout gate for emitting the `0xFF02` `partridge_epoch_floor` `LeafNode` extension
         /// (`Workstream D §1a`). Enabled by default whenever a local `PartridgeEpochFloorExt`
         /// snapshot is present; can be disabled for pre-`0xFF02` server rollouts.
@@ -1344,6 +1347,7 @@ pub(crate) mod native_client {
                 space_auth_cache,
                 verified_device_directories,
                 reported_unrecognized_own_devices: Mutex::new(std::collections::BTreeSet::new()),
+                handled_welcomes: Mutex::new(std::collections::BTreeSet::new()),
                 emit_partridge_leaf_ext: AtomicBool::new(true),
                 wipe_report,
                 #[cfg(any(test, feature = "test-utils", feature = "sim"))]
@@ -2317,6 +2321,9 @@ pub(crate) mod native_client {
             self.verified_device_directories.clear();
             if let Ok(mut reported) = self.reported_unrecognized_own_devices.lock() {
                 reported.clear();
+            }
+            if let Ok(mut handled) = self.handled_welcomes.lock() {
+                handled.clear();
             }
             let _ = self.transport.disconnect_realtime_stream();
             let _ = self.db.prepare_for_background();

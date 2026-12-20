@@ -2453,6 +2453,7 @@ impl CatbirdMlsClient {
                 &signer,
                 auth_generation,
                 inventory_session_id.as_deref(),
+                None,
                 &mut welcomed,
                 &mut failures,
             )?);
@@ -4049,6 +4050,7 @@ impl CatbirdMlsClient {
         signer: &SignatureKeyPair,
         auth_generation: i64,
         inventory_session_id: Option<&str>,
+        only_conversation: Option<&str>,
         welcomed: &mut BTreeSet<String>,
         failures: &mut Vec<ConversationSyncFailure>,
     ) -> Result<u32, MLSError> {
@@ -4102,6 +4104,10 @@ impl CatbirdMlsClient {
                 else {
                     continue;
                 };
+                // A Welcome of another conversation stays pending for the next full sync.
+                if only_conversation.is_some_and(|only| only != cid) {
+                    continue;
+                }
                 welcomed.insert(cid.to_owned());
                 match self.join_pending_welcome(
                     canonical_dev_id,
@@ -4110,7 +4116,19 @@ impl CatbirdMlsClient {
                     w_env,
                     cid,
                 ) {
-                    Ok(joined_one) => joined = joined.saturating_add(u32::from(joined_one)),
+                    Ok(joined_one) => {
+                        joined = joined.saturating_add(u32::from(joined_one));
+                        if let (true, Some(welcome_id), Ok(mut handled)) = (
+                            joined_one,
+                            w_env.get("welcomeId").and_then(Value::as_str),
+                            self.handled_welcomes.lock(),
+                        ) {
+                            if handled.len() >= 512 {
+                                handled.clear();
+                            }
+                            handled.insert(welcome_id.to_owned());
+                        }
+                    }
                     Err(error) => failures.push(ConversationSyncFailure {
                         conversation_id: cid.to_owned(),
                         error: Box::new(error),
@@ -10116,7 +10134,7 @@ impl CatbirdMlsClient {
             return Ok(0);
         };
         let Some(convo) = self.db.read_tx(|tx| tx.get_conversation(&cid))? else {
-            return self.sync();
+            return self.sync_untracked_conversation(&cid, &canonical_dev_id);
         };
         let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
         let applied = self.sync_one_conversation(
@@ -10530,12 +10548,194 @@ impl CatbirdMlsClient {
                     Ok(1)
                 }
             }
+            "blue.catbird.chat.defs#welcomeAvailableEvent" => self.sync_available_welcome(
+                value.get("conversationId").and_then(Value::as_str),
+                value.get("welcomeId").and_then(Value::as_str),
+                &canonical_dev_id,
+            ),
             "blue.catbird.chat.defs#conversationClosedEvent"
-            | "blue.catbird.chat.defs#accessEndedEvent"
-            | "blue.catbird.chat.defs#welcomeAvailableEvent" => self.sync(),
+            | "blue.catbird.chat.defs#accessEndedEvent" => self.sync(),
             _ => Err(MLSError::invalid_input(format!(
                 "unknown realtime event $type: {event_type}"
             ))),
+        }
+    }
+
+    /// A conversation event for `cid`, which this device does not track yet. A full
+    /// [`Self::sync`] pages the whole inventory, reads every conversation and opens one of the
+    /// few inventory sessions mls-ds grants a device, so the two events of an ordinary group
+    /// invitation are answered from `cid`'s own state instead:
+    /// - this account's invitation is pending: it is accepted, exactly as the inventory item
+    ///   would be ([`Self::sync_inventory_item`]);
+    /// - this account is active and this device's own add request is still open at that
+    ///   coordinate: nothing is owed yet;
+    /// - this account is active and the coordinate moved past that request: its Welcome is
+    ///   fetched ([`Self::sync_available_welcome`]).
+    ///
+    /// Anything else (a direct conversation, a new device of an active participant, a state
+    /// this device may not read) takes the full sync.
+    fn sync_untracked_conversation(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+    ) -> Result<u32, MLSError> {
+        let Ok((signer, auth_generation)) = self.load_enrolled_signer_and_auth_gen() else {
+            return self.sync();
+        };
+        let Ok(resp) = self.query_signed_chat_ds(
+            "blue.catbird.chat.getConversationState",
+            &[("actorDeviceId", canonical_dev_id), ("conversationId", cid)],
+            canonical_dev_id,
+            &signer,
+        ) else {
+            return self.sync();
+        };
+        let state = &resp["state"];
+        let kind = state
+            .get("conversationKind")
+            .or_else(|| state.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("group");
+        if kind != "group" {
+            return self.sync();
+        }
+        let me = state["participants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["userDid"].as_str() == Some(self.normalized_did.as_str()));
+        match me.and_then(|p| p["status"].as_str()) {
+            Some("pending") if me.is_some_and(|p| p.get("invitationProvenance").is_some()) => {
+                let mut owed = Vec::new();
+                self.sync_inventory_item(
+                    canonical_dev_id,
+                    &signer,
+                    auth_generation,
+                    cid,
+                    state,
+                    &mut owed,
+                )?;
+                self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+                Ok(0)
+            }
+            Some("active") => {
+                let now_ms = self.hooks.now_ms();
+                let own_request = self
+                    .db
+                    .read_tx(|tx| tx.get_account_meta(&chat_wire::own_leaf_recovery_key(cid)))?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                let own_request_open = own_request.as_ref().is_some_and(|record| {
+                    chat_wire::own_leaf_recovery_open(record, &state["coordinates"], cid, now_ms)
+                });
+                if own_request_open {
+                    Ok(0)
+                } else if own_request.is_some_and(|record| {
+                    record["expiresAtMs"]
+                        .as_i64()
+                        .is_some_and(|expires| now_ms < expires)
+                }) {
+                    // The coordinate moved past this device's request: its Welcome is due.
+                    self.sync_available_welcome(Some(cid), None, canonical_dev_id)
+                } else {
+                    self.sync()
+                }
+            }
+            _ => self.sync(),
+        }
+    }
+
+    /// A Welcome announced for `raw_cid`. When this device already recorded that conversation's
+    /// kind (its invitation or an earlier inventory named it), only that conversation's pending
+    /// Welcome is fetched and joined, then its entries are read; no other conversation is acted
+    /// on or read. This still opens one inventory session. An unknown conversation takes the full [`Self::sync`]. A Welcome this process
+    /// already handled (`welcome_id`) fetches nothing.
+    fn sync_available_welcome(
+        &self,
+        raw_cid: Option<&str>,
+        welcome_id: Option<&str>,
+        canonical_dev_id: &str,
+    ) -> Result<u32, MLSError> {
+        if let (Some(welcome_id), Ok(handled)) = (welcome_id, self.handled_welcomes.lock()) {
+            if handled.contains(welcome_id) {
+                return Ok(0);
+            }
+        }
+        let Some(cid) = raw_cid
+            .and_then(|raw| crate::chat_v2::ids::CanonicalUuid::parse(raw.trim()).ok())
+            .map(|cid| cid.to_string())
+        else {
+            return self.sync();
+        };
+        let kind_known = self.db.read_tx(|tx| {
+            Ok(tx
+                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                .is_some())
+        })?;
+        if !kind_known {
+            return self.sync();
+        }
+        let Ok((signer, auth_generation)) = self.load_enrolled_signer_and_auth_gen() else {
+            return self.sync();
+        };
+        // mls-ds serves pending Welcomes only inside a conversation-inventory session, which
+        // the inventory's first page opens. That page's items are not acted on here.
+        let Some(page) = self.query_inventory_page(
+            &[
+                ("actorDeviceId", canonical_dev_id),
+                ("limit", "100"),
+                ("supportedProtocolVersions", "1"),
+                ("supportedProtocolVersions", "2"),
+            ],
+            canonical_dev_id,
+            &signer,
+        )?
+        else {
+            return Err(MLSError::InvalidState("RateLimited".into()));
+        };
+        let Some(inventory_session_id) = page
+            .get("inventorySessionId")
+            .and_then(Value::as_str)
+            .filter(|sid| !sid.is_empty())
+        else {
+            return self.sync();
+        };
+        let mut welcomed = BTreeSet::new();
+        let mut failures = Vec::new();
+        let mut applied = self.sync_pending_welcomes(
+            canonical_dev_id,
+            &signer,
+            auth_generation,
+            Some(inventory_session_id),
+            Some(&cid),
+            &mut welcomed,
+            &mut failures,
+        )?;
+        if failures.is_empty() && welcomed.contains(&cid) {
+            if let Some(convo) = self.db.read_tx(|tx| tx.get_conversation(&cid))? {
+                match self.sync_one_conversation(
+                    canonical_dev_id,
+                    &signer,
+                    auth_generation,
+                    &convo,
+                    true,
+                    None,
+                    false,
+                ) {
+                    Ok(count) => applied = applied.saturating_add(count),
+                    Err(error) => failures.push(ConversationSyncFailure {
+                        conversation_id: cid.clone(),
+                        error: Box::new(error),
+                    }),
+                }
+            }
+        }
+        if applied > 0 || !failures.is_empty() {
+            self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+        }
+        if failures.is_empty() {
+            Ok(applied)
+        } else {
+            Err(MLSError::SyncIncomplete { applied, failures })
         }
     }
 
