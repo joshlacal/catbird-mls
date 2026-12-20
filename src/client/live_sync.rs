@@ -4290,6 +4290,15 @@ impl CatbirdMlsClient {
         chat_wire::collect_dids_from_json(w_env, &mut candidate_dids);
         candidate_dids.insert(self.normalized_did.clone(), ());
         candidate_dids.insert(fulfiller_did.to_owned(), ());
+        // Directories that still need a fresh proof are read side by side; the loop below
+        // then reuses them. An invitee that accepted through its realtime stream proved
+        // them while it waited for this Welcome.
+        self.verify_admission_directories(
+            &candidate_dids
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )?;
         let mut all_auth_keys: Vec<AuthorizedPeerDeviceKey> = Vec::new();
         for did in candidate_dids.keys() {
             // The fulfiller's device is relied on before the roster is known; a reused
@@ -4494,6 +4503,13 @@ impl CatbirdMlsClient {
         let roster = roster
             .inspect_err(|error| tracing::warn!(cid, %error, "joining without a verified roster"))
             .ok();
+        self.verify_admission_directories(
+            &member_dids
+                .iter()
+                .filter(|did| !candidate_dids.contains_key(*did))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )?;
         for d in member_dids {
             if candidate_dids.insert(d.clone(), ()).is_none() {
                 let keys = self.authorized_pds_device_keys_for_admission(&d, &[])?;
@@ -10606,16 +10622,38 @@ impl CatbirdMlsClient {
             .find(|p| p["userDid"].as_str() == Some(self.normalized_did.as_str()));
         match me.and_then(|p| p["status"].as_str()) {
             Some("pending") if me.is_some_and(|p| p.get("invitationProvenance").is_some()) => {
-                let mut owed = Vec::new();
-                self.sync_inventory_item(
-                    canonical_dev_id,
-                    &signer,
-                    auth_generation,
-                    cid,
-                    state,
-                    &mut owed,
-                )?;
-                self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+                // The Welcome follows within seconds and its join needs every member's
+                // device directory. Prove them alongside the acceptance, while the
+                // fulfilment is still to come, so the join reuses them. A failure here
+                // decides nothing: the join proves whatever is missing and fails closed on
+                // its own read.
+                let mut members: BTreeSet<&str> = state["participants"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["status"].as_str() == Some("active"))
+                    .filter_map(|p| p["userDid"].as_str())
+                    .collect();
+                members.insert(self.normalized_did.as_str());
+                let members: Vec<&str> = members.into_iter().collect();
+                let accepted = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        if let Err(error) = self.verify_admission_directories(&members) {
+                            tracing::debug!(cid, %error, "early device directory proof failed");
+                        }
+                    });
+                    let mut owed = Vec::new();
+                    self.sync_inventory_item(
+                        canonical_dev_id,
+                        &signer,
+                        auth_generation,
+                        cid,
+                        state,
+                        &mut owed,
+                    )
+                    .map(|_| self.notify_change(PlatformChangeEvent::ConversationsUpdated))
+                });
+                accepted?;
                 Ok(0)
             }
             Some("active") => {

@@ -11335,6 +11335,20 @@ fn invitation_events_are_answered_without_a_full_account_sync() {
         )
         .expect("Alice creates the group");
 
+    let directory_reads = |ds: &SharedMockDs, did: &str| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(_, url, _)| {
+                url.contains("/xrpc/com.atproto.repo.listRecords")
+                    && url.contains("collection=blue.catbird.chat.device")
+                    && url.contains(&did.replace(':', "%3A"))
+            })
+            .count()
+    };
+    bob.expire_verified_device_directories();
     ds.inner.lock().unwrap().http_log.clear();
     bob.apply_realtime_event_json(
         &json!({
@@ -11344,6 +11358,10 @@ fn invitation_events_are_answered_without_a_full_account_sync() {
         .to_string(),
     )
     .expect("Bob answers the invitation event");
+    assert!(
+        directory_reads(&ds, ALICE_DID) >= 1 && directory_reads(&ds, BOB_DID) >= 1,
+        "accepting proves both members' device directories ahead of the Welcome"
+    );
     assert_eq!(
         calls(&ds, "chat.acceptConversation"),
         1,
@@ -11392,6 +11410,11 @@ fn invitation_events_are_answered_without_a_full_account_sync() {
         "the Welcome event opens one inventory session and pages no further"
     );
     assert_eq!(calls(&ds, "chat.getPendingWelcomes"), 1);
+    assert_eq!(
+        directory_reads(&ds, ALICE_DID) + directory_reads(&ds, BOB_DID),
+        0,
+        "the join reuses the directories proven at acceptance"
+    );
     assert!(
         bob.db()
             .read_tx(|tx| tx.get_conversation(&cid))
