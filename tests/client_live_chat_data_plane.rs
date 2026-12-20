@@ -2558,6 +2558,10 @@ impl SharedMockDs {
         }
 
         if url.contains("/xrpc/blue.catbird.chat.getPendingWelcomes") {
+            // mls-ds serves Welcomes only inside a conversation-inventory session.
+            if q.get("inventorySessionId").is_none_or(|sid| sid.is_empty()) {
+                return xrpc_error(400, "InvalidRequest", "missing inventorySessionId");
+            }
             let dev = q.get("actorDeviceId").cloned().unwrap_or_default();
             let found: Vec<Value> = g
                 .pending_welcomes
@@ -4301,6 +4305,9 @@ fn one_unusable_pds_device_record_does_not_hide_usable_siblings() {
             }
             _ => unreachable!(),
         }
+        // Entry sync reuses a directory proved within the last minute; these faults are
+        // about the read made once that window has passed.
+        f.alice.expire_verified_device_directories();
         let before = last_seq(&f.alice, &f.cid);
         let error = f
             .alice
@@ -4325,6 +4332,7 @@ fn one_unusable_pds_device_record_does_not_hide_usable_siblings() {
     f.bob
         .send_message(&f.cid, &refused_message, "refused directory refresh")
         .unwrap();
+    f.alice.expire_verified_device_directories();
     let before_refusal = last_seq(&f.alice, &f.cid);
     let refusal = f.alice.sync().expect_err("a refused refresh fails closed");
     assert!(refusal.to_string().contains("HTTP 503"), "{refusal}");
@@ -4361,6 +4369,7 @@ fn one_unusable_pds_device_record_does_not_hide_usable_siblings() {
     f.bob
         .send_message(&f.cid, &empty_message, "empty directory refresh")
         .unwrap();
+    f.alice.expire_verified_device_directories();
     let before_empty = last_seq(&f.alice, &f.cid);
     let empty = f.alice.sync().expect_err("an empty refresh fails closed");
     assert!(empty.to_string().contains("zero valid"), "{empty}");
@@ -11235,6 +11244,257 @@ fn own_device_list_reuses_the_verified_directory_and_alerts_once_per_device() {
             .count(),
         1,
         "one unrecognized device raises one alert per session"
+    );
+}
+
+/// Creating a group proves each account's PDS device directory once and reuses that proof
+/// for the next creation inside the reuse window.
+///
+/// Fail-before: every `create_group` re-listed and re-proved the creator's and every
+/// invitee's whole directory, one account after another, which cost several seconds each
+/// against a real PDS.
+#[test]
+fn group_creation_reuses_device_directories_verified_within_the_window() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "admission-reuse-alice", ALICE_DID, &new_id());
+    let _bob = enrolled(&tmp, &ds, "admission-reuse-bob", BOB_DID, &new_id());
+    let directory_reads = |ds: &SharedMockDs| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(_, url, _)| {
+                url.contains("/xrpc/com.atproto.repo.listRecords")
+                    && url.contains("collection=blue.catbird.chat.device&")
+            })
+            .count()
+    };
+
+    ds.inner.lock().unwrap().http_log.clear();
+    alice
+        .create_group(
+            &new_id(),
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("First".into()),
+            None,
+        )
+        .expect("first group");
+    let proved = directory_reads(&ds);
+    assert!(
+        (1..=2).contains(&proved),
+        "the first creation proves each account at most once, got {proved}"
+    );
+
+    alice
+        .create_group(
+            &new_id(),
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Second".into()),
+            None,
+        )
+        .expect("second group");
+    assert_eq!(
+        directory_reads(&ds),
+        proved,
+        "directories proved within the last minute are reused"
+    );
+}
+
+/// An invitee answers the invitation's own events from that conversation alone.
+///
+/// Fail-before: the invitation event and the Welcome event each ran a full `sync()`, which
+/// pages the conversation inventory (one of the few inventory sessions mls-ds grants a
+/// device) and reads every conversation on the account.
+#[test]
+fn invitation_events_are_answered_without_a_full_account_sync() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "invite-events-alice", ALICE_DID, &new_id());
+    let bob = enrolled(&tmp, &ds, "invite-events-bob", BOB_DID, &new_id());
+    let calls = |ds: &SharedMockDs, method: &str| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(_, url, _)| url.contains(method))
+            .count()
+    };
+    let cid = new_id();
+    alice
+        .create_group(
+            &cid,
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Events".into()),
+            None,
+        )
+        .expect("Alice creates the group");
+
+    ds.inner.lock().unwrap().http_log.clear();
+    bob.apply_realtime_event_json(
+        &json!({
+            "$type": "blue.catbird.chat.defs#conversationChangedEvent",
+            "conversationId": cid,
+        })
+        .to_string(),
+    )
+    .expect("Bob answers the invitation event");
+    assert_eq!(
+        calls(&ds, "chat.acceptConversation"),
+        1,
+        "the invitation is accepted from the event"
+    );
+    assert_eq!(
+        calls(&ds, "chat.getConversations"),
+        0,
+        "the invitation event opens no inventory session"
+    );
+    assert_eq!(calls(&ds, "chat.getPendingWelcomes"), 0);
+    assert_eq!(calls(&ds, "chat.getEntries"), 0);
+
+    // Bob's own acceptance is announced back to him while his add request is open.
+    ds.inner.lock().unwrap().http_log.clear();
+    bob.apply_realtime_event_json(
+        &json!({
+            "$type": "blue.catbird.chat.defs#leafRecoveryEvent",
+            "conversationId": cid,
+        })
+        .to_string(),
+    )
+    .expect("Bob waits for his Welcome");
+    assert_eq!(calls(&ds, "chat.getConversations"), 0);
+    assert_eq!(
+        calls(&ds, "chat.acceptConversation") + calls(&ds, "chat.submitTransition"),
+        0,
+        "an open add request is not repeated"
+    );
+
+    alice.sync().expect("Alice adds Bob's device");
+
+    ds.inner.lock().unwrap().http_log.clear();
+    bob.apply_realtime_event_json(
+        &json!({
+            "$type": "blue.catbird.chat.defs#welcomeAvailableEvent",
+            "welcomeId": new_id(),
+            "conversationId": cid,
+        })
+        .to_string(),
+    )
+    .expect("Bob joins from the Welcome event");
+    assert_eq!(
+        calls(&ds, "chat.getConversations"),
+        1,
+        "the Welcome event opens one inventory session and pages no further"
+    );
+    assert_eq!(calls(&ds, "chat.getPendingWelcomes"), 1);
+    assert!(
+        bob.db()
+            .read_tx(|tx| tx.get_conversation(&cid))
+            .unwrap()
+            .is_some(),
+        "Bob joined the group"
+    );
+    let message_id = new_id();
+    alice
+        .send_message(&cid, &message_id, "after the Welcome")
+        .expect("Alice sends");
+    bob.sync_conversation(&cid).expect("Bob reads the group");
+    assert!(bob
+        .list_messages(&cid, None, 100)
+        .unwrap()
+        .iter()
+        .any(|message| message.message_id == message_id));
+
+    // The fulfilment is also announced as a conversation change, which may arrive first.
+    let second = new_id();
+    alice
+        .create_group(
+            &second,
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Second".into()),
+            None,
+        )
+        .expect("Alice creates a second group");
+    let changed = json!({
+        "$type": "blue.catbird.chat.defs#conversationChangedEvent",
+        "conversationId": second,
+    })
+    .to_string();
+    bob.apply_realtime_event_json(&changed)
+        .expect("Bob accepts the second invitation");
+    alice.sync().expect("Alice adds Bob's device again");
+    ds.inner.lock().unwrap().http_log.clear();
+    bob.apply_realtime_event_json(&changed)
+        .expect("Bob joins from the change event");
+    assert_eq!(
+        calls(&ds, "chat.getConversations"),
+        1,
+        "a change past the open request fetches the Welcome in one inventory session"
+    );
+    assert_eq!(calls(&ds, "chat.getPendingWelcomes"), 1);
+    assert!(
+        !ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .any(|(_, url, _)| url.contains("chat.getEntries") && url.contains(cid.as_str())),
+        "the first group's entries are not read again"
+    );
+    assert!(bob
+        .db()
+        .read_tx(|tx| tx.get_conversation(&second))
+        .unwrap()
+        .is_some());
+}
+
+/// Applying a conversation's entries reuses the sender directories proved within the reuse
+/// window instead of proving every account again for each batch.
+///
+/// Fail-before: every `sync()` that applied an entry listed and proved the PDS device
+/// directory of every account the batch named and of every group member.
+#[test]
+fn entry_sync_reuses_device_directories_verified_within_the_window() {
+    let f = send_order_fixture(false);
+    let (ds, cid) = (&f.ds, f.cid.as_str());
+    let directory_reads = |ds: &SharedMockDs| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(_, url, _)| {
+                url.contains("/xrpc/com.atproto.repo.listRecords")
+                    && url.contains("collection=blue.catbird.chat.device&")
+            })
+            .count()
+    };
+
+    f.alice.send_message(cid, &new_id(), "first").unwrap();
+    f.bob.sync().expect("bob applies the first message");
+    let proved = directory_reads(ds);
+
+    let second = new_id();
+    f.alice.send_message(cid, &second, "second").unwrap();
+    f.bob.sync().expect("bob applies the second message");
+    assert!(
+        f.bob
+            .list_messages(cid, None, 100)
+            .unwrap()
+            .iter()
+            .any(|message| message.message_id == second),
+        "the second message is verified and stored"
+    );
+    assert_eq!(
+        directory_reads(ds),
+        proved,
+        "directories proved within the last minute are reused"
     );
 }
 
