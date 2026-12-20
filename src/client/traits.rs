@@ -94,6 +94,12 @@ pub enum PlatformChangeEvent {
     },
     Backgrounded,
     Resumed,
+    /// This device admitted a new device of this account whose only credential was a verified
+    /// recovery-code proof (`recoveryChainProof`). Raised once per new device, not per
+    /// conversation, and not again after a restart.
+    OwnDeviceAddedWithRecoveryCode {
+        device_id: String,
+    },
 }
 
 /// Platform key custody trait (`Spec §6.3`, `Gate 9`, `I8`).

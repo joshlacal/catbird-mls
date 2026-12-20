@@ -8830,6 +8830,24 @@ impl CatbirdMlsClient {
                             && recognized_key.as_deref()
                                 != Some(hex::encode(&pubkey_bytes).as_str()))
                 };
+            // Trust hints apply only to an active sibling whose DS key is the PDS-proved key and
+            // that the firehose witness does not dispute. Every other row keeps its alert.
+            let key_hex = hex::encode(&pubkey_bytes);
+            let (predates_this_device, admitted_this_device) = if !is_current
+                && status == "active"
+                && pds_key.as_deref() == Some(pubkey_bytes.as_slice())
+                && !witness_divergent.contains(device_id.as_str())
+            {
+                self.db.read_tx(|tx| {
+                    super::own_device_trust::sibling_trust_hints(
+                        |key| tx.get_account_meta(key),
+                        &device_id,
+                        &key_hex,
+                    )
+                })?
+            } else {
+                (false, false)
+            };
             out.push(RegisteredDeviceInfo {
                 device_id,
                 device_name: item["deviceName"].as_str().map(str::to_owned),
@@ -8843,6 +8861,8 @@ impl CatbirdMlsClient {
                 labyrinth_device_key_hex,
                 is_current_device: is_current,
                 unrecognized,
+                predates_this_device,
+                admitted_this_device,
             });
         }
         for (device_id, signature_public_key) in pds_by_device {
@@ -8875,6 +8895,8 @@ impl CatbirdMlsClient {
                 dormant_at: None,
                 labyrinth_device_key_hex: None,
                 unrecognized: ds_resp.is_some() || unrecognized,
+                predates_this_device: false,
+                admitted_this_device: false,
             });
         }
         // Surface any active device observed by the firehose witness that the PDS omitted
@@ -8894,14 +8916,20 @@ impl CatbirdMlsClient {
                     labyrinth_device_key_hex: None,
                     is_current_device: false,
                     unrecognized: true,
+                    predates_this_device: false,
+                    admitted_this_device: false,
                 });
             }
         }
         // P0 S4: proactively emit high-urgency own-device alerts whenever any unrecognized,
         // `pds_only`, `witness_only`, or `pending_approval` sibling device is observed.
         // Each device is reported once per session, however many reads observe it.
+        // A sibling that is only not yet confirmed here (active, keys agree, undisputed, and
+        // either in this device's enrollment snapshot or the device that admitted it) is
+        // shown without the alert; it can still be confirmed or removed.
         for dev in &out {
-            if dev.unrecognized || dev.status == "pending_approval" {
+            let only_unconfirmed_here = dev.predates_this_device || dev.admitted_this_device;
+            if (dev.unrecognized && !only_unconfirmed_here) || dev.status == "pending_approval" {
                 self.notify_unrecognized_own_device(&dev.device_id, &dev.status);
             }
         }
