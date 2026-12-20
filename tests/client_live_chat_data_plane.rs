@@ -11238,6 +11238,63 @@ fn own_device_list_reuses_the_verified_directory_and_alerts_once_per_device() {
     );
 }
 
+/// Creating a group proves each account's PDS device directory once and reuses that proof
+/// for the next creation inside the reuse window.
+///
+/// Fail-before: every `create_group` re-listed and re-proved the creator's and every
+/// invitee's whole directory, one account after another, which cost several seconds each
+/// against a real PDS.
+#[test]
+fn group_creation_reuses_device_directories_verified_within_the_window() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "admission-reuse-alice", ALICE_DID, &new_id());
+    let _bob = enrolled(&tmp, &ds, "admission-reuse-bob", BOB_DID, &new_id());
+    let directory_reads = |ds: &SharedMockDs| {
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .filter(|(_, url, _)| {
+                url.contains("/xrpc/com.atproto.repo.listRecords")
+                    && url.contains("collection=blue.catbird.chat.device&")
+            })
+            .count()
+    };
+
+    ds.inner.lock().unwrap().http_log.clear();
+    alice
+        .create_group(
+            &new_id(),
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("First".into()),
+            None,
+        )
+        .expect("first group");
+    let proved = directory_reads(&ds);
+    assert!(
+        (1..=2).contains(&proved),
+        "the first creation proves each account at most once, got {proved}"
+    );
+
+    alice
+        .create_group(
+            &new_id(),
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            Some("Second".into()),
+            None,
+        )
+        .expect("second group");
+    assert_eq!(
+        directory_reads(&ds),
+        proved,
+        "directories proved within the last minute are reused"
+    );
+}
+
 #[test]
 fn verified_own_pds_ghost_remains_visible_when_home_ds_inventory_fails() {
     let tmp = tempfile::tempdir().expect("tempdir");

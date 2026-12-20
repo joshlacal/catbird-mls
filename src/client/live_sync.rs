@@ -744,6 +744,23 @@ impl CatbirdMlsClient {
             })
     }
 
+    /// The PDS-authorized key of exactly `(did, device)` for admitting that device to a group
+    /// (`I4`), from a directory verified within the admission reuse window
+    /// ([`Self::authorized_pds_device_keys_for_admission`]).
+    pub(super) fn admission_device_key(
+        &self,
+        did: &str,
+        device: &str,
+    ) -> Result<Vec<u8>, MLSError> {
+        self.authorized_pds_device_keys_for_admission(did, &[device])?
+            .into_iter()
+            .find(|key| key.did == did && key.device_id == device)
+            .map(|key| key.signature_public_key)
+            .ok_or_else(|| {
+                MLSError::Cryptography("I4: signer is not a PDS-authorized device".into())
+            })
+    }
+
     /// `cid`'s current coordinate as this device last verified and recorded it, canonical; `None`
     /// before any was recorded.
     pub(super) fn local_coordinates(&self, cid: &str) -> Result<Option<Value>, MLSError> {
@@ -4256,7 +4273,14 @@ impl CatbirdMlsClient {
         candidate_dids.insert(fulfiller_did.to_owned(), ());
         let mut all_auth_keys: Vec<AuthorizedPeerDeviceKey> = Vec::new();
         for did in candidate_dids.keys() {
-            let keys = self.fetch_and_cache_authorized_pds_device_keys(did)?;
+            // The fulfiller's device is relied on before the roster is known; a reused
+            // directory must hold it.
+            let devices: &[&str] = if did == fulfiller_did {
+                &[fulfiller_device]
+            } else {
+                &[]
+            };
+            let keys = self.authorized_pds_device_keys_for_admission(did, devices)?;
             all_auth_keys.extend(keys);
         }
 
@@ -4312,6 +4336,7 @@ impl CatbirdMlsClient {
             )
             .map_err(|e| MLSError::Cryptography(format!("stage Welcome: {e:?}")))?;
             let mut member_dids = Vec::new();
+            let mut member_leaves = Vec::new();
             let mut fulfiller_key = None;
             for m in staged.members() {
                 let Ok((did, device)) =
@@ -4322,6 +4347,7 @@ impl CatbirdMlsClient {
                 if did == fulfiller_did && device == fulfiller_device {
                     fulfiller_key = Some(m.signature_key);
                 }
+                member_leaves.push((did.clone(), device));
                 member_dids.push(did);
             }
             let Some(key) = fulfiller_key.filter(|key| {
@@ -4418,6 +4444,7 @@ impl CatbirdMlsClient {
             }
             Ok(Some((
                 member_dids,
+                member_leaves,
                 body,
                 request_digest,
                 next,
@@ -4428,6 +4455,7 @@ impl CatbirdMlsClient {
         })?;
         let Some((
             member_dids,
+            member_leaves,
             fulfillment_body,
             request_digest,
             next,
@@ -4449,8 +4477,19 @@ impl CatbirdMlsClient {
             .ok();
         for d in member_dids {
             if candidate_dids.insert(d.clone(), ()).is_none() {
-                let keys = self.fetch_and_cache_authorized_pds_device_keys(&d)?;
+                let keys = self.authorized_pds_device_keys_for_admission(&d, &[])?;
                 all_auth_keys.extend(keys);
+            }
+        }
+        // Every member leaf is checked against these directories below. A reused directory
+        // can predate a member's newest device: prove that account afresh, once.
+        let mut proven_afresh = std::collections::BTreeSet::new();
+        for (did, device) in &member_leaves {
+            let listed = all_auth_keys
+                .iter()
+                .any(|key| key.did == *did && key.device_id == *device);
+            if !listed && proven_afresh.insert(did.as_str()) {
+                all_auth_keys.extend(self.fetch_and_cache_authorized_pds_device_keys(did)?);
             }
         }
         // A retired row's pinned authority (or an immutable per-generation 1:1 pair pin) remains
@@ -4669,7 +4708,9 @@ impl CatbirdMlsClient {
                 .map(|st| st.backup_enabled)
                 .unwrap_or(false)
         {
-            let _ = self.restore_conversation_from_owner_mailbox(cid);
+            // Earlier history is restored by the next archive flush, not while this sync
+            // holds the join.
+            let _ = self.defer_join_history_restore(cid);
         }
         Ok(true)
     }
@@ -5195,9 +5236,10 @@ impl CatbirdMlsClient {
                 ) else {
                     return Err(refused("the request names no requester device"));
                 };
-                // Fetch current PDS authorization even for a previously accepted request. This
-                // observes signing-key changes before any recovery Welcome can be produced.
-                let requester_key = self.pds_device_key(did, device, &BTreeMap::new())?;
+                // Check PDS authorization even for a previously accepted request, so a
+                // signing-key change is observed before any recovery Welcome is produced. The
+                // directory may be one verified within the admission reuse window.
+                let requester_key = self.admission_device_key(did, device)?;
                 if self
                     .db
                     .read_tx(|tx| {
@@ -5495,7 +5537,7 @@ impl CatbirdMlsClient {
         // `I4` (`ADR-009`): the requester device's PDS-authorized key.
         let target_key = match verified_key {
             Some(key) => key,
-            None => self.pds_device_key(target_did, target_device_id, &BTreeMap::new())?,
+            None => self.admission_device_key(target_did, target_device_id)?,
         };
         let target_identity = format!("{target_did}#{target_device_id}");
         let prior_sv = prior_coords

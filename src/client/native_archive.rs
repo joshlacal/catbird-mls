@@ -1826,6 +1826,18 @@ struct NativeRotationResult {
 }
 
 #[cfg(feature = "labyrinth")]
+/// `account_meta` key of the conversations whose history restore a join deferred, as a JSON
+/// object from conversation ID to failed attempts.
+const JOIN_RESTORE_PENDING_KEY: &str = "native.join_restore_pending";
+/// Failed attempts after which a deferred join restore is dropped. The history stays in the
+/// Space; an explicit restore can still fetch it.
+const JOIN_RESTORE_MAX_ATTEMPTS: u64 = 3;
+
+fn read_join_restores(raw: Option<String>) -> std::collections::BTreeMap<String, u64> {
+    raw.and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
 impl CatbirdMlsClient {
     /// Register an owner-authority conversation Space shard configuration (`CB-45`)
     /// so reads/writes target the writer's `#atproto_spaces` host directly with
@@ -3792,6 +3804,9 @@ impl CatbirdMlsClient {
     pub fn flush_labyrinth_queue_report(&self) -> Result<LabyrinthFlushReport, MLSError> {
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         if self.offline_archive_for_test {
+            self.run_deferred_join_restores(|cid| {
+                self.offline_restore_conversation_from_owner_mailbox(cid)
+            });
             return self.offline_flush_labyrinth_queue_report();
         }
         let _guard = self
@@ -3813,6 +3828,7 @@ impl CatbirdMlsClient {
         if has_missing_kem_marker && self.missing_atproto_kem_cooldown_active()? {
             return Err(missing_atproto_kem_error());
         }
+        self.run_deferred_join_restores(|cid| self.restore_conversation_under_archive_lock(cid));
         let conversations = self
             .db
             .read_tx(|tx| tx.list_labyrinth_queue_conversations())?;
@@ -5694,6 +5710,73 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+        self.restore_conversation_under_archive_lock(conversation_id)
+    }
+
+    /// Ask for `conversation_id`'s earlier history to be restored by the next archive flush.
+    ///
+    /// A Welcome join used to restore inline, which held the sync that joined for the whole
+    /// mailbox and Space read (seconds) before any message could arrive. The join records
+    /// the request instead and [`Self::flush_labyrinth_queue_report`], which the platform
+    /// already runs in the background after every change, performs it.
+    pub(super) fn defer_join_history_restore(&self, conversation_id: &str) -> Result<(), MLSError> {
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            let mut pending = read_join_restores(tx.get_account_meta(JOIN_RESTORE_PENDING_KEY)?);
+            pending.insert(conversation_id.to_owned(), 0);
+            tx.put_account_meta(
+                JOIN_RESTORE_PENDING_KEY,
+                &serde_json::to_string(&pending)?,
+                now_ms,
+            )
+        })
+    }
+
+    /// Run every restore a join deferred. A restore that fails stays requested for the next
+    /// flush, up to [`JOIN_RESTORE_MAX_ATTEMPTS`]; its failure never fails the flush, as the
+    /// inline restore's never failed the join.
+    fn run_deferred_join_restores(&self, restore: impl Fn(&str) -> Result<u32, MLSError>) {
+        let Ok(pending) = self
+            .db
+            .read_tx(|tx| Ok(read_join_restores(tx.get_account_meta(JOIN_RESTORE_PENDING_KEY)?)))
+        else {
+            return;
+        };
+        for conversation_id in pending.keys() {
+            if self.is_handle_closed() {
+                return;
+            }
+            let outcome = restore(conversation_id);
+            if let Err(error) = &outcome {
+                tracing::warn!(conversation_id, %error, "deferred join history restore failed");
+            }
+            let now_ms = self.hooks.now_ms();
+            let _ = self.db.write_tx(|tx| {
+                let mut pending =
+                    read_join_restores(tx.get_account_meta(JOIN_RESTORE_PENDING_KEY)?);
+                let attempts = pending.get(conversation_id).copied().unwrap_or(0) + 1;
+                if outcome.is_ok() || attempts >= JOIN_RESTORE_MAX_ATTEMPTS {
+                    pending.remove(conversation_id);
+                } else {
+                    pending.insert(conversation_id.clone(), attempts);
+                }
+                if pending.is_empty() {
+                    tx.delete_account_meta(JOIN_RESTORE_PENDING_KEY)
+                } else {
+                    tx.put_account_meta(
+                        JOIN_RESTORE_PENDING_KEY,
+                        &serde_json::to_string(&pending)?,
+                        now_ms,
+                    )
+                }
+            });
+        }
+    }
+
+    fn restore_conversation_under_archive_lock(
+        &self,
+        conversation_id: &str,
+    ) -> Result<u32, MLSError> {
         self.pin_native_conversation(conversation_id)?;
         let local_has_self = match self.list_members(conversation_id) {
             Ok(members) => Some(members.iter().any(|did| did == &self.normalized_did)),

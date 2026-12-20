@@ -535,7 +535,20 @@ fn multidevice_direct_onboarding_auto_history_restore_auto_ack_and_sibling_push_
     bob.sync().expect("bob applies add-sibling commit");
     alice_d2
         .sync()
-        .expect("alice_d2 joins Welcome and auto-restores history");
+        .expect("alice_d2 joins Welcome and requests its history");
+    assert!(
+        !alice_d2
+            .list_messages(&dm_cid, None, 20)
+            .expect("d2 messages right after the join")
+            .iter()
+            .any(|m| m.plaintext_json.contains("Historical DM message for d2")),
+        "the join itself must not wait for the history restore"
+    );
+    // The platform runs the archive flush in the background after every change; it performs
+    // the restore the join requested.
+    alice_d2
+        .flush_labyrinth_queue()
+        .expect("alice_d2 background archive flush");
 
     let d2_msgs = alice_d2
         .list_messages(&dm_cid, None, 20)
@@ -544,7 +557,15 @@ fn multidevice_direct_onboarding_auto_history_restore_auto_ack_and_sibling_push_
         d2_msgs
             .iter()
             .any(|m| m.plaintext_json.contains("Historical DM message for d2")),
-        "alice_d2 must auto-restore historical DM messages on Welcome join: {d2_msgs:?}"
+        "alice_d2 must auto-restore historical DM messages after a Welcome join: {d2_msgs:?}"
+    );
+    assert!(
+        alice_d2
+            .db()
+            .read_tx(|tx| tx.get_account_meta("native.join_restore_pending"))
+            .unwrap()
+            .is_none(),
+        "a completed restore is no longer requested"
     );
 
     // 3. Push wake on sibling device (alice_d2) vs peer device (bob):

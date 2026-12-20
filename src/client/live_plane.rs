@@ -1280,6 +1280,52 @@ impl CatbirdMlsClient {
         self.refresh_authorized_pds_device_keys(target_did)
     }
 
+    /// The authorized devices of `target_did` for admitting a device to a group: creating a
+    /// conversation, fulfilling a leaf recovery and joining from a Welcome. One invitation
+    /// asks for the same two or three accounts about nine times across those steps, and each
+    /// fresh proof costs seconds, so a directory verified within
+    /// [`super::caches::VERIFIED_DEVICE_DIRECTORY_TTL_MS`] is reused. A revocation is
+    /// therefore honoured within that window, as on the live-push path.
+    ///
+    /// `devices` names the devices the caller is about to rely on. A reused directory that
+    /// lacks one (enrolled after the directory was proven) is proven afresh instead of
+    /// refusing it.
+    pub(crate) fn authorized_pds_device_keys_for_admission(
+        &self,
+        target_did: &str,
+        devices: &[&str],
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+        if let Some(Some((authorized, _))) = self
+            .verified_device_directories
+            .get(target_did, self.hooks.now_ms())
+        {
+            if !authorized.is_empty()
+                && devices
+                    .iter()
+                    .all(|id| authorized.iter().any(|key| key.device_id == *id))
+            {
+                return Ok(authorized);
+            }
+        }
+        self.fetch_and_cache_authorized_pds_device_keys(target_did)
+    }
+
+    /// [`Self::authorized_pds_device_keys_for_admission`] for several accounts at once.
+    /// Directories that need a fresh proof are read concurrently; the first failure in
+    /// `dids` order is returned.
+    pub(crate) fn verify_admission_directories(&self, dids: &[&str]) -> Result<(), MLSError> {
+        super::live_sync::prefetch::bounded_parallel_map(
+            dids,
+            super::live_sync::prefetch::READ_AHEAD_CONCURRENCY,
+            |did| {
+                self.authorized_pds_device_keys_for_admission(did, &[])
+                    .map(|_| ())
+            },
+        )
+        .into_iter()
+        .collect()
+    }
+
     /// Forget this account's verified device directory at once, so the next read after an
     /// enrollment or revocation proves the changed directory instead of a cached one.
     pub(crate) fn invalidate_own_device_directory(&self) {
@@ -1585,50 +1631,82 @@ impl CatbirdMlsClient {
         if let Ok(inventory) = verify_revocation_inventory(proof, did, root, rev, key) {
             return Ok(inventory);
         }
-        let fetch = |method: &str, cid: Option<&str>| {
+        /// Blocks named in one `getBlocks` request; keeps the URL well under common limits.
+        const BLOCKS_PER_REQUEST: usize = 32;
+        let sync_url = |method: &str, cids: &[String]| {
             let mut url = format!(
                 "{}/xrpc/com.atproto.sync.{method}?did={}",
                 pds_endpoint.trim_end_matches('/'),
                 chat_wire::urlencode_form_component(did)
             );
-            if let Some(cid) = cid {
+            for cid in cids {
                 url.push_str("&cids=");
                 url.push_str(&chat_wire::urlencode_form_component(cid));
             }
-            transport.get_public(&url, crate::repo_proof::MAX_CAR_ARCHIVE_BYTES)
+            url
         };
-        let mut verifier =
-            RevocationInventory::new(did, root, rev, key).map_err(MLSError::Cryptography)?;
-        while let Some(cid) = verifier.next_block() {
-            let reply = fetch("getBlocks", Some(&cid))?;
-            let unsupported = matches!(reply.status, 404 | 405 | 501)
-                || reply.status == 400
-                    && serde_json::from_slice::<Value>(&reply.body)
-                        .ok()
-                        .is_some_and(|body| {
-                            matches!(
-                                body["error"].as_str(),
-                                Some("MethodNotImplemented" | "XRPCNotSupported")
-                            )
-                        });
-            if unsupported {
-                let repo = fetch("getRepo", None)?;
-                if repo.status != 200 {
+        let new_verifier =
+            || RevocationInventory::new(did, root, rev, key).map_err(MLSError::Cryptography);
+        // The record proof is under the same commit and already holds the signed commit and
+        // the tree path next to the revocation range, so only the blocks it lacks are fetched.
+        let mut verifier = new_verifier()?;
+        let seeded = crate::repo_proof::parse_verified_car_v1(proof)
+            .and_then(|(_, blocks)| verifier.offer(blocks));
+        if seeded.is_err() {
+            verifier = new_verifier()?;
+        }
+        loop {
+            let wanted = verifier.wanted_blocks();
+            if wanted.is_empty() {
+                break;
+            }
+            // One request per tree level: every subtree found so far is asked for together.
+            let urls: Vec<String> = wanted
+                .chunks(BLOCKS_PER_REQUEST)
+                .map(|cids| sync_url("getBlocks", cids))
+                .collect();
+            let mut used = 0;
+            for reply in transport.get_public_many(&urls, crate::repo_proof::MAX_CAR_ARCHIVE_BYTES)
+            {
+                let reply = reply?;
+                let unsupported = matches!(reply.status, 404 | 405 | 501)
+                    || reply.status == 400
+                        && serde_json::from_slice::<Value>(&reply.body)
+                            .ok()
+                            .is_some_and(|body| {
+                                matches!(
+                                    body["error"].as_str(),
+                                    Some("MethodNotImplemented" | "XRPCNotSupported")
+                                )
+                            });
+                if unsupported {
+                    let repo = transport.get_public(
+                        &sync_url("getRepo", &[]),
+                        crate::repo_proof::MAX_CAR_ARCHIVE_BYTES,
+                    )?;
+                    if repo.status != 200 {
+                        return Err(MLSError::Cryptography(
+                            "I4 repository snapshot unavailable".into(),
+                        ));
+                    }
+                    return verify_revocation_inventory(&repo.body, did, root, rev, key)
+                        .map_err(MLSError::Cryptography);
+                }
+                if reply.status != 200 {
                     return Err(MLSError::Cryptography(
-                        "I4 repository snapshot unavailable".into(),
+                        "I4 revocation inventory incomplete".into(),
                     ));
                 }
-                return verify_revocation_inventory(&repo.body, did, root, rev, key)
-                    .map_err(MLSError::Cryptography);
+                used += verifier
+                    .ingest_blocks(&reply.body)
+                    .map_err(MLSError::Cryptography)?;
             }
-            if reply.status != 200 {
+            if used == 0 {
+                // The PDS answered without any block the walk asked for.
                 return Err(MLSError::Cryptography(
                     "I4 revocation inventory incomplete".into(),
                 ));
             }
-            verifier
-                .ingest(&reply.body)
-                .map_err(MLSError::Cryptography)?;
         }
         verifier.finish().map_err(MLSError::Cryptography)
     }
@@ -3292,10 +3370,9 @@ impl CatbirdMlsClient {
         }
 
         // Verify PDS `blue.catbird.chat.device` keys (`I4`) for all peers up front.
-        self.fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)?;
-        for peer in &peers {
-            self.fetch_and_cache_authorized_pds_device_keys(peer)?;
-        }
+        let mut accounts = vec![self.normalized_did.as_str()];
+        accounts.extend(peers.iter().map(String::as_str));
+        self.verify_admission_directories(&accounts)?;
 
         self.create_group_conversation_live(
             &canonical_convo_id,

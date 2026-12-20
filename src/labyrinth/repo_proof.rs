@@ -581,6 +581,9 @@ pub struct RevocationInventory {
     visited: HashSet<Cid>,
     entries: Vec<(String, String)>,
     bytes: usize,
+    /// Verified blocks offered before the walk reached them.
+    held: HashMap<Cid, Vec<u8>>,
+    held_bytes: usize,
 }
 
 impl RevocationInventory {
@@ -607,6 +610,8 @@ impl RevocationInventory {
             visited: HashSet::new(),
             entries: vec![],
             bytes: 0,
+            held: HashMap::new(),
+            held_bytes: 0,
         })
     }
 
@@ -620,6 +625,62 @@ impl RevocationInventory {
 
     pub fn next_block(&self) -> Option<String> {
         self.expected().map(|cid| cid.to_string())
+    }
+
+    /// Every block the walk is waiting for and does not hold yet: the signed commit first,
+    /// then all subtrees found so far that overlap the revocation range. Asking for them
+    /// together costs one request per tree level instead of one per block.
+    pub fn wanted_blocks(&self) -> Vec<String> {
+        let waiting: Vec<Cid> = if self.awaiting_commit {
+            vec![self.head]
+        } else {
+            self.pending.iter().rev().map(|item| item.0).collect()
+        };
+        waiting
+            .into_iter()
+            .filter(|cid| !self.held.contains_key(cid))
+            .map(|cid| cid.to_string())
+            .collect()
+    }
+
+    /// Accept the rootless CAR returned by getBlocks for any of [`Self::wanted_blocks`],
+    /// then walk as far as the held blocks allow. Returns how many blocks the walk used.
+    pub fn ingest_blocks(&mut self, car: &[u8]) -> Result<usize, String> {
+        let (_, blocks) = verified_car_blocks(car, false)?;
+        self.offer(blocks)
+    }
+
+    /// Offer blocks whose bytes already match their identifiers, such as those of a record
+    /// proof under the same commit. Blocks the walk never reaches are ignored; every block
+    /// it uses is checked exactly as one fetched on its own.
+    pub fn offer(&mut self, blocks: HashMap<Cid, Vec<u8>>) -> Result<usize, String> {
+        if self.failed {
+            return Err("inventory verification has failed".into());
+        }
+        self.failed = true;
+        for (cid, raw) in blocks {
+            if self.visited.contains(&cid) || self.held.contains_key(&cid) {
+                continue;
+            }
+            self.held_bytes = self
+                .held_bytes
+                .checked_add(raw.len())
+                .ok_or("overflow in repository inventory")?;
+            if self.held_bytes > MAX_CAR_ARCHIVE_BYTES || self.held.len() >= MAX_CAR_SECTIONS {
+                return Err("repository inventory too large".into());
+            }
+            self.held.insert(cid, raw);
+        }
+        let mut used = 0;
+        while let Some(cid) = self.expected() {
+            let Some(raw) = self.held.remove(&cid) else {
+                break;
+            };
+            self.consume(cid, &raw)?;
+            used += 1;
+        }
+        self.failed = false;
+        Ok(used)
     }
 
     /// Accept the rootless CAR returned by getBlocks for exactly the requested identifier.
@@ -1224,6 +1285,15 @@ mod tests {
         );
         assert_eq!(
             partial.finish().unwrap(),
+            verify(&snapshot, &filled).unwrap()
+        );
+        let mut seeded =
+            RevocationInventory::new(did, &filled.to_string(), rev, &key.verifying_key()).unwrap();
+        assert_eq!(seeded.wanted_blocks(), vec![filled.to_string()]);
+        assert_eq!(seeded.offer(blocks.clone()).unwrap(), 2);
+        assert!(seeded.wanted_blocks().is_empty());
+        assert_eq!(
+            seeded.finish().unwrap(),
             verify(&snapshot, &filled).unwrap()
         );
         let commit = blocks.remove(&root_block).unwrap();
