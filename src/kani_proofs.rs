@@ -16,7 +16,7 @@
 //! | `kani_i13_receipt_key_generation_canonical_positive` | `labyrinth_protocol::receipt::receipt_key_generation` |
 //! | `kani_gf32_ecc_any_three_columns_independent` | `labyrinth::recovery_code::RecoveryCode::from_entropy_symbols` (MDS distance `>= 4`: every non-zero codeword of support `<= 3` has weight `>= 4`) |
 //! | `kani_gf32_recovery_code_encode_and_homoglyph_roundtrip` | `labyrinth::recovery_code::RecoveryCode::{parse, as_str, entropy_chars}` |
-//! | `kani_gf32_recovery_code_single_error_rejection` | `labyrinth::recovery_code::RecoveryCode::parse` |
+//! | `kani_gf32_recovery_code_rejects_{bad_version,bad_identifier,separator_shortened_length,ecc_tail_substitution,erasure}` | `labyrinth::recovery_code::RecoveryCode::parse` (one concrete rejection case per harness) |
 //! | `kani_gf32_ecc_triple_erasure_and_ecc_tail_uniqueness` | `labyrinth::recovery_code::RecoveryCode::from_entropy_symbols` (MDS triple-erasure uniqueness across `C(38, 3)` column triples + 4-symbol ECC tail collision-freedom) |
 //! | `kani_padme_len_overflow_and_overhead_bounds` | `labyrinth::padding::padme_len` (`MIN_LEN = 10`, monotonicity, idempotence, `<= 12.5%` overhead) |
 //! | `kani_pad_unpad_roundtrip` | `labyrinth::padding::{pad, unpad, padme_len}` |
@@ -1054,41 +1054,98 @@ mod proofs {
         }
     }
 
+    /// Valid-length, valid-alphabet baseline; each rejection harness below mutates one position.
+    #[cfg(feature = "labyrinth")]
+    const GF32_REJECTION_BASE: [u8; 40] = *b"20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[cfg(feature = "labyrinth")]
+    fn parse_ascii_recovery_input(
+        buf: &[u8; 40],
+    ) -> labyrinth::Result<labyrinth::recovery_code::RecoveryCode> {
+        // SAFETY: Every harness only writes ASCII bytes (`-`, `0`..`2`, `?`, `A`, `C`).
+        let input = unsafe { core::str::from_utf8_unchecked(buf) };
+        labyrinth::recovery_code::RecoveryCode::parse(input)
+    }
+
+    // `RecoveryCode::parse` rejection, split into one harness per mutation case. Each harness has
+    // a fully concrete input: a symbolic `case` selector made CBMC explore the `Vec`/`zeroize`
+    // paths in `Raw::parse` for every separator/length combination and exceeded the 600s harness
+    // timeout. Exhaustive 38x31 single-error rejection across all codeword columns and alphabet
+    // symbols is verified in `kani_proofs::tests`.
+
     #[cfg(feature = "labyrinth")]
     #[kani::proof]
     #[kani::unwind(42)]
     #[kani::stub(core::str::from_utf8, kani_str_from_utf8)]
     #[kani::stub(core::ptr::write_volatile, kani_write_volatile)]
-    fn kani_gf32_recovery_code_single_error_rejection() {
-        // Directly exercises `labyrinth::recovery_code::RecoveryCode::parse` across bad version,
-        // bad identifier, separator-shortened length, single-symbol GF(32) ECC-tail substitution,
-        // and '?' erasure rejection via a single stack buffer mutated at only indices 0, 1, 39
-        // and a single `RecoveryCode::parse(input)` call. Exhaustive 38x31 single-error rejection
-        // across all codeword columns and alphabet symbols is verified in `kani_proofs::tests`.
-        use labyrinth::recovery_code::RecoveryCode;
-
-        let case: u8 = kani::any();
-        kani::assume(case < 5);
-
-        let mut buf = *b"20AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        match case {
-            0 => buf[0] = b'1',
-            1 => buf[1] = b'1',
-            2 => buf[39] = b'-',
-            3 => buf[39] = b'C',
-            _ => buf[39] = b'?',
-        }
-        // SAFETY: Every byte in `buf` is valid ASCII (`b'-'`, `b'0'..=b'2'`, `b'?'`, `b'A'`, `b'C'`).
-        let input = unsafe { core::str::from_utf8_unchecked(&buf) };
-        let parsed = RecoveryCode::parse(input);
+    fn kani_gf32_recovery_code_rejects_bad_version() {
+        // Version symbol `1` is not a supported code version: parse must reject.
+        let mut buf = GF32_REJECTION_BASE;
+        buf[0] = b'1';
+        let parsed = parse_ascii_recovery_input(&buf);
         assert!(parsed.is_err());
+        core::mem::forget(parsed);
+    }
 
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(42)]
+    #[kani::stub(core::str::from_utf8, kani_str_from_utf8)]
+    #[kani::stub(core::ptr::write_volatile, kani_write_volatile)]
+    fn kani_gf32_recovery_code_rejects_bad_identifier() {
+        // Identifier symbol `1` (expected `0`): parse must reject.
+        let mut buf = GF32_REJECTION_BASE;
+        buf[1] = b'1';
+        let parsed = parse_ascii_recovery_input(&buf);
+        assert!(parsed.is_err());
+        core::mem::forget(parsed);
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(42)]
+    #[kani::stub(core::str::from_utf8, kani_str_from_utf8)]
+    #[kani::stub(core::ptr::write_volatile, kani_write_volatile)]
+    fn kani_gf32_recovery_code_rejects_separator_shortened_length() {
+        // Trailing `-` is stripped as a separator, leaving 39 symbols: parse must reject on length.
+        let mut buf = GF32_REJECTION_BASE;
+        buf[39] = b'-';
+        let parsed = parse_ascii_recovery_input(&buf);
+        assert!(parsed.is_err());
+        core::mem::forget(parsed);
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(42)]
+    #[kani::stub(core::str::from_utf8, kani_str_from_utf8)]
+    #[kani::stub(core::ptr::write_volatile, kani_write_volatile)]
+    fn kani_gf32_recovery_code_rejects_ecc_tail_substitution() {
+        // Single-symbol GF(32) substitution in the ECC tail breaks the syndrome: parse must reject.
+        let mut buf = GF32_REJECTION_BASE;
+        buf[39] = b'C';
+        let parsed = parse_ascii_recovery_input(&buf);
+        assert!(parsed.is_err());
         kani::cover!(
-            case == 3,
+            parsed.is_err(),
             "ECC-tail single-symbol alphabet substitution rejected by RecoveryCode::parse"
         );
+        core::mem::forget(parsed);
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[kani::proof]
+    #[kani::unwind(42)]
+    #[kani::stub(core::str::from_utf8, kani_str_from_utf8)]
+    #[kani::stub(core::ptr::write_volatile, kani_write_volatile)]
+    fn kani_gf32_recovery_code_rejects_erasure() {
+        // Non-alphabet `?` is an erasure; exact parse must reject.
+        let mut buf = GF32_REJECTION_BASE;
+        buf[39] = b'?';
+        let parsed = parse_ascii_recovery_input(&buf);
+        assert!(parsed.is_err());
         kani::cover!(
-            case == 4,
+            parsed.is_err(),
             "erasure/non-alphabet character rejected by exact RecoveryCode::parse"
         );
         core::mem::forget(parsed);
