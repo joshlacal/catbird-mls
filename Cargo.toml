@@ -487,3 +487,10 @@ getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [profile.release]
 debug = true  # Generate debug symbols for dSYM creation
+
+# cargo-mutants builds the crate once per mutant (`.cargo/mutants.toml` selects
+# this profile). Leaving out debug info shortens every rebuild and link; debug
+# assertions and overflow checks still come from the test profile.
+[profile.mutants]
+inherits = "test"
+debug = "none"
