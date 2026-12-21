@@ -18,6 +18,9 @@ additional_cargo_args = [
 additional_cargo_test_args = ["--", "chat_wire"]
 minimum_test_timeout = 120
 
+# Build with the debug-info-free profile defined in Cargo.toml.
+profile = "mutants"
+
 # Provably equivalent / non-functional mutants documented with 1-line justifications:
 exclude_re = [
     # `STATIC_PREFIX_LEN` only sizes `Vec::with_capacity(...)` before extending AAD bytes, so arithmetic mutations cannot alter output bytes.

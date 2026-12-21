@@ -87,7 +87,7 @@ jobs:
   miri:
     name: Miri strict provenance & aliasing
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -153,13 +153,13 @@ jobs:
             kani_proofs::tests::openmls_kv_codec_v2_and_welcome_admission_parity_properties
 
   mutants:
-    name: cargo-mutants security gate (shard ${{ matrix.shard }}/4)
+    name: cargo-mutants security gate (shard ${{ matrix.shard }}/16)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -202,13 +202,18 @@ jobs:
         uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: cargo-mutants@27.1.0
-      - name: Run cargo-mutants shard ${{ matrix.shard }}/4 and enforce 0 missed/timeout
+      - name: Run cargo-mutants shard ${{ matrix.shard }}/16 and enforce 0 missed/timeout
         working-directory: catbird-mls
+        env:
+          # rust-cache exports CARGO_INCREMENTAL=0. Every in-place mutant rebuilds
+          # the same crate, so incremental compilation is what keeps a shard
+          # inside its time limit.
+          CARGO_INCREMENTAL: '1'
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/mutants-catbird-mls-shard-${{ matrix.shard }}"
           mkdir -p "${OUT_DIR}"
-          cargo mutants --manifest-path "${PWD}/Cargo.toml" --shard "${{ matrix.shard }}/4" --in-place --output "${OUT_DIR}" --no-times
+          cargo mutants --manifest-path "${PWD}/Cargo.toml" --shard "${{ matrix.shard }}/16" --in-place --output "${OUT_DIR}" --no-times
           python3 - "${OUT_DIR}/mutants.out/outcomes.json" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -232,6 +237,13 @@ jobs:
           print(counts)
           assert counts["caught"] > 0 and counts["missed"] == 0 and counts["timeout"] == 0
           PY
+      - name: Upload cargo-mutants results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mutants-catbird-mls-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mutants-catbird-mls-shard-${{ matrix.shard }}/mutants.out
+          if-no-files-found: ignore
 
   fuzz:
     name: cargo-fuzz (60s/target)
