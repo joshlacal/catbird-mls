@@ -206,6 +206,14 @@ async fn native_get_many(
         .collect()
 }
 
+/// Whether every public read, single or batched, is answered by the caller's transport
+/// instead of `native_get`. Unit tests use in-process callbacks. Integration fixtures
+/// explicitly install their in-memory reader when linking the ordinary SDK build. The
+/// `fixture-public-reads` Cargo feature is the build-time equivalent for host-language test
+/// harnesses (the Swift nightly FFI suite) that cannot call `in_memory_public_reads`; it is
+/// never a default or release feature, so shipped binaries always use `native_get`.
+const TRANSPORT_ANSWERS_PUBLIC_READS: bool = cfg!(any(test, feature = "fixture-public-reads"));
+
 impl dyn PlatformTransport + '_ {
     pub(crate) fn get_public(
         &self,
@@ -216,12 +224,7 @@ impl dyn PlatformTransport + '_ {
         if let Some(fixture) = (self as &dyn std::any::Any).downcast_ref::<InMemoryPublicReads>() {
             return fixture_get(fixture.0.as_ref(), url, limit);
         }
-        // Unit tests use in-process callbacks. Integration fixtures explicitly install
-        // their in-memory reader when linking the ordinary SDK build. The `fixture-public-reads`
-        // Cargo feature is the build-time equivalent for host-language test harnesses (the Swift
-        // nightly FFI suite) that cannot call `in_memory_public_reads`; it is never a default or
-        // release feature, so shipped binaries always use `native_get`.
-        if cfg!(any(test, feature = "fixture-public-reads")) {
+        if TRANSPORT_ANSWERS_PUBLIC_READS {
             return fixture_get(self, url, limit);
         }
         crate::async_runtime::block_on(native_get_bounded(parsed, limit))
@@ -239,7 +242,7 @@ impl dyn PlatformTransport + '_ {
         limit: usize,
     ) -> Vec<Result<PlatformHttpResponse, MLSError>> {
         let fixture = (self as &dyn std::any::Any).downcast_ref::<InMemoryPublicReads>();
-        if fixture.is_some() || cfg!(test) {
+        if fixture.is_some() || TRANSPORT_ANSWERS_PUBLIC_READS {
             let transport: &dyn PlatformTransport = match fixture {
                 Some(fixture) => fixture.0.as_ref(),
                 None => self,
