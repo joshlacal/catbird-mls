@@ -1,6 +1,8 @@
 //! The witness refuses a custodian binding signed for an epoch older than the newest
-//! it has recorded (`StaleEpoch`). The client syncs, signs again and retries once.
-//! The witness here is a fake: the pinned labyrinth does not return `StaleEpoch` yet.
+//! it has recorded (`StaleEpoch`), and it checks the signature against the key of the
+//! device that attested the named epoch. So before publishing, the client syncs and,
+//! if another device attested the newest epoch, rotates so that this device attests
+//! one. A `StaleEpoch` refusal repeats that once. The witness here is a fake.
 #![cfg(all(feature = "labyrinth", not(target_arch = "wasm32")))]
 
 use std::collections::BTreeMap;
@@ -70,6 +72,8 @@ struct FakeServices {
     minted: Mutex<usize>,
     /// The `authorization` header of each publish.
     publish_auth: Mutex<Vec<String>>,
+    /// Another device of the account that rotates while a publish is in flight.
+    rival: tokio::sync::Mutex<Option<Labyrinth>>,
 }
 
 impl PlatformTransport for FakeServices {
@@ -123,6 +127,11 @@ impl HttpTransport for FakeServices {
             .push(req.url.split('?').next().unwrap_or_default().to_owned());
         let (status, body) = match method.split('?').next().unwrap_or_default() {
             "publishCustodianBinding" => {
+                // The rival gets in ahead of each publish the witness will refuse.
+                let refusing = self.published.lock().unwrap().len() < self.stale_answers;
+                if let (true, Some(rival)) = (refusing, self.rival.lock().await.as_mut()) {
+                    rival.rotate_epoch().await.map_err(|e| e.to_string())?;
+                }
                 self.publish_auth.lock().unwrap().extend(
                     req.headers
                         .iter()
@@ -208,7 +217,7 @@ fn register(net: &MemoryBackend, seed: u8) {
 
 /// A second device enrols, which rotates the account to the next epoch while
 /// `phone` still sees the old one.
-async fn advance_epoch_elsewhere(net: &MemoryBackend, phone: &mut Labyrinth) {
+async fn advance_epoch_elsewhere(net: &MemoryBackend, phone: &mut Labyrinth) -> Labyrinth {
     register(net, 2);
     let mut responder = phone.otc_offer().expect("offer");
     let typed = responder.code().as_str().to_owned();
@@ -217,7 +226,7 @@ async fn advance_epoch_elsewhere(net: &MemoryBackend, phone: &mut Labyrinth) {
         .otc_respond(&mut responder, &hello)
         .await
         .expect("respond");
-    Labyrinth::enroll_via_otc(
+    let (mut second, _) = Labyrinth::enroll_via_otc(
         DID,
         initiator,
         &reply.message,
@@ -227,6 +236,8 @@ async fn advance_epoch_elsewhere(net: &MemoryBackend, phone: &mut Labyrinth) {
     )
     .await
     .expect("enroll second device");
+    second.rotate_epoch().await.expect("second device rotates");
+    second
 }
 
 fn witness_client(services: &Arc<FakeServices>) -> WitnessDirectoryClient {
@@ -256,7 +267,8 @@ impl Rotation {
         let phone = Labyrinth::initialize(DID, Box::new(signer(1)), backends(&net))
             .await
             .expect("initialize");
-        let device_key = EdSigningKey::from_bytes(&[9; 32]);
+        // The witness checks bindings against the epoch attester's transport key.
+        let device_key = EdSigningKey::from_bytes(&[1; 32]);
         let mut pinned = RecoveryCustodianBinding {
             account_did: DID.to_owned(),
             custodian_did: OLD_CUSTODIAN.to_owned(),
@@ -312,6 +324,20 @@ impl Rotation {
         .map(|_| ())
     }
 
+    /// Whether the newest epoch `phone` reached carries its own attestation.
+    fn phone_attested_latest(&self) -> bool {
+        self.phone
+            .latest_public()
+            .expect("latest epoch")
+            .attestation
+            .transport_public_key
+            == self.phone.transport_public_key()
+    }
+
+    fn published(&self) -> Vec<RecoveryCustodianBinding> {
+        self.services.published.lock().unwrap().clone()
+    }
+
     fn assert_nothing_changed(&self) {
         let pinned = load_pinned_custodian_binding(&*self.vault, DID).expect("load pin");
         assert_eq!(pinned.as_ref(), Some(&self.pinned));
@@ -335,24 +361,51 @@ async fn stale_epoch_is_told_apart_from_other_conflicts() {
 }
 
 #[tokio::test]
-async fn rotation_signs_again_with_the_synced_epoch() {
+async fn a_device_that_is_behind_attests_the_newest_epoch_before_publishing() {
+    let mut rotation = Rotation::new(0).await;
+    let second = advance_epoch_elsewhere(&rotation.net, &mut rotation.phone).await;
+
+    rotation.run().await.expect("rotation succeeds");
+
+    let published = rotation.published();
+    assert_eq!(published.len(), 1, "no refused publish along the way");
+    assert!(published[0].epoch_number > second.latest_epoch());
+    assert_eq!(published[0].epoch_number, rotation.phone.latest_epoch());
+    assert!(rotation.phone_attested_latest());
+    published[0]
+        .verify(&rotation.device_key.verifying_key())
+        .expect("binding is signed by the device that attested its epoch");
+    let pinned = load_pinned_custodian_binding(&*rotation.vault, DID).expect("load pin");
+    assert_eq!(pinned.as_ref(), Some(&published[0]));
+    assert_eq!(rotation.services.calls_to("putRecoveryShare"), 1);
+    assert_eq!(rotation.services.calls_to("deleteRecoveryShare"), 1);
+}
+
+#[tokio::test]
+async fn a_device_that_attested_the_newest_epoch_does_not_rotate() {
+    let mut rotation = Rotation::new(0).await;
+    let before = rotation.phone.latest_epoch();
+
+    rotation.run().await.expect("rotation succeeds");
+
+    assert_eq!(rotation.published()[0].epoch_number, before);
+}
+
+#[tokio::test]
+async fn rotation_catches_up_when_another_device_rotates_during_publish() {
     let mut rotation = Rotation::new(1).await;
-    advance_epoch_elsewhere(&rotation.net, &mut rotation.phone).await;
-    let stale_epoch = rotation.phone.latest_epoch();
+    let second = advance_epoch_elsewhere(&rotation.net, &mut rotation.phone).await;
+    *rotation.services.rival.lock().await = Some(second);
 
     rotation.run().await.expect("rotation succeeds on retry");
 
-    let published = rotation.services.published.lock().unwrap().clone();
+    let published = rotation.published();
     assert_eq!(published.len(), 2);
-    assert_eq!(published[0].epoch_number, stale_epoch);
-    assert!(published[1].epoch_number > stale_epoch);
+    assert!(published[1].epoch_number > published[0].epoch_number);
+    assert!(rotation.phone_attested_latest());
     published[1]
         .verify(&rotation.device_key.verifying_key())
         .expect("second binding is signed over the newer epoch");
-    let pinned = load_pinned_custodian_binding(&*rotation.vault, DID).expect("load pin");
-    assert_eq!(pinned.as_ref(), Some(&published[1]));
-    assert_eq!(rotation.services.calls_to("putRecoveryShare"), 1);
-    assert_eq!(rotation.services.calls_to("deleteRecoveryShare"), 1);
     // The witness accepts each service token once, so the retry needs its own.
     let auth = rotation.services.publish_auth.lock().unwrap();
     assert_eq!(auth.len(), 2);
@@ -366,18 +419,38 @@ async fn rotation_gives_up_when_the_epoch_does_not_advance() {
     let err = rotation.run().await.expect_err("nothing newer to sign for");
 
     assert!(is_stale_epoch(&err), "got {err:?}");
-    assert_eq!(rotation.services.published.lock().unwrap().len(), 1);
+    assert_eq!(rotation.published().len(), 1);
     rotation.assert_nothing_changed();
 }
 
 #[tokio::test]
 async fn rotation_retries_only_once() {
     let mut rotation = Rotation::new(2).await;
-    advance_epoch_elsewhere(&rotation.net, &mut rotation.phone).await;
+    let second = advance_epoch_elsewhere(&rotation.net, &mut rotation.phone).await;
+    *rotation.services.rival.lock().await = Some(second);
 
     let err = rotation.run().await.expect_err("second refusal is final");
 
     assert!(is_stale_epoch(&err), "got {err:?}");
-    assert_eq!(rotation.services.published.lock().unwrap().len(), 2);
+    assert_eq!(rotation.published().len(), 2);
+    rotation.assert_nothing_changed();
+}
+
+#[tokio::test]
+async fn a_removed_device_cannot_catch_up_and_publishes_nothing() {
+    let mut rotation = Rotation::new(0).await;
+    let _second = advance_epoch_elsewhere(&rotation.net, &mut rotation.phone).await;
+    let phone_key = rotation.phone.transport_public_key();
+    rotation
+        .net
+        .remove_chat_device(DID, phone_key, 1_800_000_000_000);
+
+    let err = rotation.run().await.expect_err("cannot attest an epoch");
+
+    assert!(
+        matches!(err, Error::Unattested | Error::NotEpochMember),
+        "got {err:?}"
+    );
+    assert!(rotation.published().is_empty());
     rotation.assert_nothing_changed();
 }

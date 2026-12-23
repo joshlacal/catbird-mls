@@ -3034,7 +3034,29 @@ pub struct CustodianRotationOutcome {
     pub new_recovery: CreatedV3Recovery,
 }
 
+/// Syncs, then makes this device the attester of the newest epoch. The witness
+/// verifies a custodian binding against the key that attested its epoch, so a
+/// device that another one has moved past rotates first.
+///
+/// Fails with a typed error when this device cannot do that: it was removed from
+/// the account, it has unflushed writes, or `device_signing_key` is not its
+/// transport key.
+async fn attest_newest_epoch(lab: &mut Labyrinth, device_signing_key: &EdSigningKey) -> Result<()> {
+    lab.sync_epochs().await?;
+    let mine = device_signing_key.verifying_key().to_bytes();
+    if lab.latest_public()?.attestation.transport_public_key == mine {
+        return Ok(());
+    }
+    if lab.transport_public_key() != mine {
+        return Err(Error::Unattested);
+    }
+    lab.rotate_epoch().await?;
+    Ok(())
+}
+
 /// Authenticated recovery custodian rotation (`recovery_1 -> recovery_2`, `CB-48`):
+/// 0. Syncs and, if another device attested the newest epoch, rotates so that this
+///    one attests the next (this needs an empty outbox).
 /// 1. Signs a new [`RecoveryCustodianBinding`] (`share_generation = prev + 1`,
 ///    `prev_custodian_did = Some(old_custodian)`).
 /// 2. Witnesses it on `#labyrinth_witness`.
@@ -3066,6 +3088,7 @@ pub async fn rotate_recovery_custodian(
         .checked_add(1)
         .ok_or(Error::Malformed("custodian share_generation overflow"))?;
     let pinned_epoch = prev.epoch_number;
+    attest_newest_epoch(lab, device_signing_key).await?;
     let mut next_binding = RecoveryCustodianBinding {
         account_did: did,
         custodian_did: new_store.custodian_did().to_owned(),
@@ -3081,9 +3104,9 @@ pub async fn rotate_recovery_custodian(
 
     let witnessed = match witness.publish_custodian_binding(&next_binding).await {
         Err(stale) if is_stale_epoch(&stale) => {
-            // Another device recorded a newer epoch. Sync, sign for it and try
-            // once more. If the sync finds nothing newer, a retry cannot succeed.
-            lab.sync_epochs().await?;
+            // Another device recorded a newer epoch meanwhile. Catch up, sign and
+            // try once more. If there is nothing newer, a retry cannot succeed.
+            attest_newest_epoch(lab, device_signing_key).await?;
             let epoch = lab.latest_epoch().max(pinned_epoch);
             if epoch <= next_binding.epoch_number {
                 return Err(stale);
