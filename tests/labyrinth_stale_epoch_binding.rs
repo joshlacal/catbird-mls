@@ -454,3 +454,45 @@ async fn a_removed_device_cannot_catch_up_and_publishes_nothing() {
     assert!(rotation.published().is_empty());
     rotation.assert_nothing_changed();
 }
+
+#[tokio::test]
+async fn queued_writes_refuse_the_catch_up_rotation_until_flushed() {
+    let mut rotation = Rotation::new(0).await;
+    let second = advance_epoch_elsewhere(&rotation.net, &mut rotation.phone).await;
+    let written = rotation
+        .phone
+        .archive_owner("thread", "message", 1, b"not yet written")
+        .await
+        .expect("queue an archive write");
+    assert!(written.is_none(), "the write stays in the outbox");
+
+    let err = rotation
+        .run()
+        .await
+        .expect_err("queued writes block rotation");
+
+    assert!(matches!(err, Error::PendingWrites), "got {err:?}");
+    assert!(rotation.published().is_empty());
+    rotation.assert_nothing_changed();
+    assert_eq!(rotation.phone.pending("thread"), 1);
+    assert_eq!(rotation.phone.latest_epoch(), second.latest_epoch());
+
+    rotation
+        .phone
+        .flush()
+        .await
+        .expect("write the queued batch");
+    assert_eq!(rotation.phone.pending("thread"), 0);
+
+    rotation
+        .run()
+        .await
+        .expect("rotation succeeds once flushed");
+
+    let published = rotation.published();
+    assert_eq!(published.len(), 1);
+    assert!(published[0].epoch_number > second.latest_epoch());
+    assert!(rotation.phone_attested_latest());
+    assert_eq!(rotation.services.calls_to("putRecoveryShare"), 1);
+    assert_eq!(rotation.services.calls_to("deleteRecoveryShare"), 1);
+}
