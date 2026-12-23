@@ -28,7 +28,9 @@ use crate::client::traits::{
     PlatformChangeEvent, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse,
     PlatformTransport,
 };
-use crate::client::{LeaveConversationOutcome, QueuedLabyrinthArchivePayload};
+use crate::client::{
+    ConversationMemberInfo, LeaveConversationOutcome, QueuedLabyrinthArchivePayload,
+};
 use crate::error::MLSError;
 use crate::groups::lifecycle::{enforce_admin_removal_policy, MemberRole};
 use crate::groups::metadata_v1::{validate_metadata_snapshot_size, SpaceAvatarPointer};
@@ -8379,6 +8381,12 @@ impl CatbirdMlsClient {
                     .ok_or_else(|| MLSError::GroupNotFound {
                         message: format!("conversation {conversation_id} not found"),
                     })?;
+            let stored_roster = super::live_sync::stored_roster(tx, conversation_id)?;
+            chat_wire::require_active_admin(
+                stored_roster.as_ref(),
+                &self.normalized_did,
+                conversation_id,
+            )?;
             let existing_meta = tx.get_group_metadata(conversation_id)?;
             let next_ver = existing_meta
                 .as_ref()
@@ -9988,6 +9996,279 @@ impl CatbirdMlsClient {
             }
             Ok(roster.active_dids)
         })
+    }
+
+    /// List conversation participants joined with their verified role and status from
+    /// `account_meta["conversation_roster:{cid}"]`, defaulting unrostered active MLS leaves
+    /// to `MemberRole::Member` / `"active"`.
+    pub fn list_members_with_roles(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<ConversationMemberInfo>, MLSError> {
+        self.db.read_tx(|tx| {
+            let Some(convo) = tx.get_conversation(conversation_id)? else {
+                return Err(MLSError::group_not_found(conversation_id));
+            };
+            let Some(roster) = self.load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
+            else {
+                return Err(MLSError::group_not_found(conversation_id));
+            };
+            if roster.active_dids.is_empty() {
+                return Err(MLSError::Cryptography(
+                    "MLS group has no authenticated members".into(),
+                ));
+            }
+            let stored_roster = super::live_sync::stored_roster(tx, conversation_id)?;
+            let mut members: BTreeMap<String, ConversationMemberInfo> = BTreeMap::new();
+            if let Some(roster_obj) = stored_roster.as_ref().and_then(Value::as_object) {
+                for (did, row) in roster_obj {
+                    let role = match row.get("role").and_then(Value::as_str) {
+                        Some("admin") => MemberRole::Admin,
+                        _ => MemberRole::Member,
+                    };
+                    let status = row
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("active")
+                        .to_string();
+                    members.insert(
+                        did.clone(),
+                        ConversationMemberInfo {
+                            did: did.clone(),
+                            role,
+                            status,
+                        },
+                    );
+                }
+            }
+            for did in roster.active_dids {
+                members
+                    .entry(did.clone())
+                    .or_insert_with(|| ConversationMemberInfo {
+                        did,
+                        role: MemberRole::Member,
+                        status: "active".to_string(),
+                    });
+            }
+            Ok(members.into_values().collect())
+        })
+    }
+
+    /// Publish an ephemeral signed typing indicator (`blue.catbird.chat.publishTyping`) for
+    /// `conversation_id`, minting a fresh UUIDv4 `typingId` on every call.
+    pub fn publish_typing(&self, conversation_id: &str, is_typing: bool) -> Result<(), MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        if self.is_conversation_closed(&cid)? {
+            return Err(MLSError::InvalidState("conversation is closed".into()));
+        }
+        let canonical_dev_id = self.live_device_id()?;
+        let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
+        let coords = self.load_or_build_conversation_coords(&cid)?;
+        let typing_id = self.hooks.uuid_v4().to_string();
+        let body = json!({
+            "$type": "blue.catbird.chat.defs#typingBody",
+            "signatureDomain": "CATBIRD-CHAT-TYPING\0",
+            "typingId": typing_id,
+            "actorDid": self.normalized_did,
+            "actorDeviceId": canonical_dev_id,
+            "keyId": derive_key_id(signer.public()),
+            "authGeneration": auth_generation,
+            "coordinates": coords,
+            "isTyping": is_typing,
+            "signedAt": self.hooks.now_rfc3339_millis(),
+        });
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            &self.normalized_did,
+            &canonical_dev_id,
+            Some(auth_generation),
+            CanonicalOperation::PublishTyping,
+            &body,
+            &signer,
+        )?;
+        let wire = prepared.body.unwrap_or_default();
+        let resp = self.post_json_raw(&format!("{}{}", self.ds_base(), prepared.path), wire)?;
+        if resp.status >= 400 {
+            return Err(chat_response_error("publish typing", &resp));
+        }
+        Ok(())
+    }
+
+    /// Promote or demote an active group participant (`blue.catbird.chat.defs#changeParticipantRole`)
+    /// via a signed `#policyTransitionBody` (`CATBIRD-CHAT-POLICY\0`). Enforces group-only,
+    /// active-admin caller, active target participant, and last-active-admin retention locally
+    /// before any HTTP call.
+    pub fn change_participant_role(
+        &self,
+        conversation_id: &str,
+        target_did: &str,
+        role: MemberRole,
+    ) -> Result<(), MLSError> {
+        if self.is_handle_closed() {
+            return Err(MLSError::ContextClosed);
+        }
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let trimmed_target = target_did.trim();
+        if trimmed_target.is_empty() {
+            return Err(MLSError::invalid_input("target_did must not be empty"));
+        }
+        let target_did = super::normalize_account_did(trimmed_target)?;
+        let canonical_dev_id = self.live_device_id()?;
+
+        let (kind_meta, stored_roster) = self.db.read_tx(|tx| {
+            tx.get_conversation(&cid)?
+                .ok_or_else(|| MLSError::group_not_found(&cid))?;
+            let kind = tx.get_account_meta(&format!("conversation_kind:{cid}"))?;
+            let roster = super::live_sync::stored_roster(tx, &cid)?;
+            Ok((kind, roster))
+        })?;
+        if self.is_conversation_closed(&cid)? {
+            return Err(MLSError::InvalidState("conversation is closed".into()));
+        }
+        if kind_meta.as_deref() == Some("direct") {
+            return Err(MLSError::InvalidState(
+                "DirectParticipantMutationForbidden".into(),
+            ));
+        }
+        chat_wire::require_active_admin(stored_roster.as_ref(), &self.normalized_did, &cid)?;
+        let roster_obj = stored_roster
+            .as_ref()
+            .and_then(Value::as_object)
+            .ok_or_else(|| MLSError::RosterUnverified {
+                conversation_id: cid.clone(),
+            })?;
+        let target_row = roster_obj.get(&target_did).ok_or_else(|| {
+            MLSError::InvalidState(format!("NotParticipant: {target_did} is not in {cid}"))
+        })?;
+        if target_row["status"].as_str() != Some("active") {
+            return Err(MLSError::InvalidState(format!(
+                "LastAdminRequired: target participant {target_did} is not active in {cid}"
+            )));
+        }
+        if role == MemberRole::Member && target_row["role"].as_str() == Some("admin") {
+            let active_admin_count = roster_obj
+                .values()
+                .filter(|row| {
+                    row["status"].as_str() == Some("active")
+                        && row["role"].as_str() == Some("admin")
+                })
+                .count();
+            if active_admin_count <= 1 {
+                return Err(MLSError::InvalidState(
+                    "LastAdminRequired: cannot demote the last active admin".into(),
+                ));
+            }
+        }
+
+        let prior = self.load_or_build_conversation_coords(&cid)?;
+        let mut next = prior.clone();
+        next["stateVersion"] = json!(prior["stateVersion"].as_i64().unwrap_or(0) + 1);
+        let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
+        let transition_id = self.hooks.uuid_v4().to_string();
+        let role_str = match role {
+            MemberRole::Admin => "admin",
+            MemberRole::Member => "member",
+        };
+        let body = json!({
+            "$type": "blue.catbird.chat.defs#policyTransitionBody",
+            "signatureDomain": "CATBIRD-CHAT-POLICY\0",
+            "transitionId": transition_id,
+            "idempotencyKey": transition_id,
+            "actorDid": self.normalized_did,
+            "actorDeviceId": canonical_dev_id,
+            "keyId": derive_key_id(signer.public()),
+            "authGeneration": auth_generation,
+            "prior": prior,
+            "next": next,
+            "participantChanges": [{
+                "$type": "blue.catbird.chat.defs#changeParticipantRole",
+                "userDid": target_did,
+                "role": role_str,
+            }],
+            "signedAt": self.hooks.now_rfc3339_millis(),
+        });
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            &self.normalized_did,
+            &canonical_dev_id,
+            Some(auth_generation),
+            CanonicalOperation::SubmitTransition,
+            &body,
+            &signer,
+        )?;
+        let wire = prepared.body.unwrap_or_default();
+        let sent: Value = serde_json::from_slice(&wire)?;
+        let resp = self.post_json_raw(&format!("{}{}", self.ds_base(), prepared.path), wire)?;
+        if resp.status >= 400 {
+            if serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body)
+                .is_ok_and(|failure| failure.error == "StaleCoordinates")
+            {
+                return Err(MLSError::InvalidState("StaleCoordinates".into()));
+            }
+            return Err(chat_response_error("change participant role", &resp));
+        }
+        let resp_val: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| MLSError::Internal(format!("parse role policy response: {e}")))?;
+        let new_seq =
+            verify_own_answer(&resp_val, &sent["signedRequest"], &cid, POLICY_ENTRY_KIND)?;
+        let entry = resp_val
+            .get("result")
+            .unwrap_or(&resp_val)
+            .get("entry")
+            .ok_or_else(|| MLSError::Cryptography("own policy answer missing entry".into()))?;
+        let (verified_body, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+            &entry["signedRequest"],
+            SignedMutationKind::PolicyTransition,
+            signer.public(),
+        )?;
+        let sequencer_did = self
+            .db
+            .read_tx(|tx| tx.get_conversation(&cid))?
+            .map(|conversation| conversation.sequencer_did)
+            .unwrap_or_else(|| self.config.home_ds_did.clone());
+        let verified_ctrl = self.verify_control_entry_receipt(
+            &sequencer_did,
+            &cid,
+            entry,
+            new_seq,
+            &verified_body,
+            &request_digest,
+        )?;
+        let coords_str =
+            serde_json::to_string(&next).map_err(|e| MLSError::Internal(e.to_string()))?;
+        let now_ms = self.hooks.now_ms();
+        let needs_gap_sync = self.db.write_tx(|tx| {
+            let Some(mut c) = tx.get_conversation(&cid)? else {
+                return Ok(false);
+            };
+            // Behind unseen entries, let `sync` apply them and this policy echo in order.
+            if new_seq != c.last_seq.saturating_add(1) {
+                return Ok(new_seq > c.last_seq);
+            }
+            c.last_seq = new_seq;
+            c.updated_at_ms = now_ms;
+            tx.upsert_conversation(&c)?;
+            tx.put_account_meta(&format!("conversation_coords:{cid}"), &coords_str, now_ms)?;
+            super::live_sync::apply_verified_roster_effects(
+                tx,
+                &cid,
+                SignedMutationKind::PolicyTransition,
+                &sent["signedRequest"]["body"],
+                now_ms,
+            )?;
+            self.enqueue_control_marker_in_tx(tx, &cid, verified_ctrl.as_ref(), now_ms);
+            Ok(false)
+        })?;
+        if needs_gap_sync {
+            if let Some(convo_now) = self.db.read_tx(|tx| tx.get_conversation(&cid))? {
+                self.sync_conversation_entries(&canonical_dev_id, &signer, &convo_now)?;
+            }
+        }
+        self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+        Ok(())
     }
 
     /// Remove a specific sibling device leaf (`{own_did}#{target_device_id}`) from every active

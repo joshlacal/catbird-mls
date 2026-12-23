@@ -3882,6 +3882,108 @@ fn s2b_malicious_pds_fabricated_recovery_chain_fails_closed_for_peers_and_own_si
     );
 }
 
+#[test]
+fn apply_reset_activation_clears_fork_detected_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (transport, _state) = SyncMockTransport::new();
+    let (client, _) = open_unit_client(
+        &tmp,
+        "alice-reset-fork",
+        ALICE_DID,
+        DEV_A1,
+        transport,
+        crate::sim_hooks::SimClientHooks::default(),
+    );
+
+    let old_group_id = vec![0x11u8; 32];
+    let new_group_id = vec![0x22u8; 32];
+    let fork_marker = json!({
+        "entrySeq": 7,
+        "generation": 0,
+        "epoch": 3,
+        "localGroupContextHash": STANDARD.encode([0xAAu8; 32]),
+        "localConfirmationTag": STANDARD.encode([0xBBu8; 32]),
+    })
+    .to_string();
+
+    client
+        .db
+        .write_tx(|tx| {
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: CONVO_ID.to_string(),
+                group_id: old_group_id.clone(),
+                generation: 0,
+                epoch: 3,
+                last_seq: 7,
+                sequencer_did: SEQUENCER_DID.to_string(),
+                space_uri: Some(conversation_space_uri(SEQUENCER_DID, CONVO_ID, 0)),
+                title: Some("Forked Room".into()),
+                unread_count: 0,
+                updated_at_ms: 100,
+            })?;
+            tx.put_account_meta(&chat_wire::fork_detected_key(CONVO_ID), &fork_marker, 100)?;
+            tx.put_account_meta(
+                &chat_wire::verified_reset_request_key(CONVO_ID),
+                r#"{"resetRequestId":"req-1"}"#,
+                100,
+            )?;
+            tx.put_account_meta(
+                &chat_wire::leaf_recovery_authorization_key(CONVO_ID),
+                r#"{"recoveryRequestId":"rec-1"}"#,
+                100,
+            )
+        })
+        .unwrap();
+
+    assert!(client
+        .db
+        .read_tx(|tx| tx.get_account_meta(&chat_wire::fork_detected_key(CONVO_ID)))
+        .unwrap()
+        .is_some());
+
+    let successor = json!({
+        "conversationId": CONVO_ID,
+        "generation": 1,
+        "groupId": { "$bytes": STANDARD.encode(&new_group_id) },
+        "epoch": 0,
+        "stateVersion": 0,
+        "groupContextHash": { "$bytes": STANDARD.encode([0x33u8; 32]) },
+        "confirmationTag": { "$bytes": STANDARD.encode([0x44u8; 32]) },
+        "lifecycle": "active",
+    });
+    let roster = json!({
+        ALICE_DID: { "role": "admin", "status": "active" },
+        BOB_DID: { "role": "member", "status": "active" },
+    });
+
+    client
+        .apply_reset_activation(CONVO_ID, &successor, &roster, Some(10), None)
+        .unwrap();
+
+    client
+        .db
+        .read_tx(|tx| {
+            assert!(
+                tx.get_account_meta(&chat_wire::fork_detected_key(CONVO_ID))?
+                    .is_none(),
+                "apply_reset_activation must clear fork_detected_key(cid)"
+            );
+            assert!(tx
+                .get_account_meta(&chat_wire::verified_reset_request_key(CONVO_ID))?
+                .is_none());
+            assert!(tx
+                .get_account_meta(&chat_wire::leaf_recovery_authorization_key(CONVO_ID))?
+                .is_none());
+            let convo = tx.get_conversation(CONVO_ID)?.unwrap();
+            assert_eq!(convo.generation, 1);
+            assert_eq!(convo.epoch, 0);
+            assert_eq!(convo.last_seq, 10);
+            assert_eq!(convo.group_id, new_group_id);
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[path = "live_integrity_unit_tests.rs"]
 mod live_integrity_unit_tests;
 

@@ -53,6 +53,11 @@ fn unknown_group_settings_survive_retitle_and_membership_commits() {
     };
     unknown(bob, "bob after alice's re-title");
 
+    alice
+        .change_participant_role(cid, BOB_DID, MemberRole::Admin)
+        .expect("alice promotes bob to admin");
+    bob.sync().expect("bob applies admin promotion");
+
     bob.update_group_metadata(cid, "Bob's title".into(), String::new(), None)
         .expect("bob re-titles");
     alice.sync().expect("alice applies bob's re-title");

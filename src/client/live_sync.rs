@@ -1763,6 +1763,7 @@ impl CatbirdMlsClient {
             )?;
             store_roster(tx, cid, roster, now_ms)?;
             tx.delete_account_meta(&chat_wire::verified_reset_request_key(cid))?;
+            tx.delete_account_meta(&chat_wire::fork_detected_key(cid))?;
             clear_invite_links(tx, cid)?;
             tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))
         })
