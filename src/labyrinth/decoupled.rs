@@ -124,6 +124,15 @@ fn now_unix_ms() -> u64 {
 // Transport abstraction (WASM-safe + reqwest on native)
 // ---------------------------------------------------------------------------
 
+/// Marks the witness `StaleEpoch` refusal inside [`Error::Backend`], so callers
+/// can tell it apart without a new variant in the labyrinth crate.
+const STALE_EPOCH_PREFIX: &str = "witness StaleEpoch";
+
+/// Whether the witness refused a custodian binding because a newer epoch is recorded.
+pub fn is_stale_epoch(err: &Error) -> bool {
+    matches!(err, Error::Backend(msg) if msg.starts_with(STALE_EPOCH_PREFIX))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpRequest {
     pub method: String,
@@ -2096,6 +2105,7 @@ impl WitnessDirectoryClient {
             Some("EpochNotFound" | "CustodianBindingNotFound") => Error::NotFound("epoch"),
             Some("EpochHeadConflict" | "EpochRollback" | "InvalidEpochChain") => Error::Conflict,
             Some("InvalidSignature") => Error::BadSignature,
+            Some("StaleEpoch") => Error::Backend(format!("{STALE_EPOCH_PREFIX}: {msg}")),
             _ => Error::Backend(format!(
                 "witness HTTP {status}: {}: {msg}",
                 code.unwrap_or("unknown")
@@ -3055,12 +3065,13 @@ pub async fn rotate_recovery_custodian(
         .share_generation
         .checked_add(1)
         .ok_or(Error::Malformed("custodian share_generation overflow"))?;
+    let pinned_epoch = prev.epoch_number;
     let mut next_binding = RecoveryCustodianBinding {
         account_did: did,
         custodian_did: new_store.custodian_did().to_owned(),
         share_generation: next_gen,
         prev_custodian_did: Some(prev.custodian_did),
-        epoch_number: lab.latest_epoch().max(prev.epoch_number),
+        epoch_number: lab.latest_epoch().max(pinned_epoch),
         signer_device_id: signer_device_id.into(),
         signature: Vec::new(),
     };
@@ -3068,7 +3079,24 @@ pub async fn rotate_recovery_custodian(
         .sign(device_signing_key)
         .map_err(|_| Error::BadSignature)?;
 
-    let witnessed = witness.publish_custodian_binding(&next_binding).await?;
+    let witnessed = match witness.publish_custodian_binding(&next_binding).await {
+        Err(stale) if is_stale_epoch(&stale) => {
+            // Another device recorded a newer epoch. Sync, sign for it and try
+            // once more. If the sync finds nothing newer, a retry cannot succeed.
+            lab.sync_epochs().await?;
+            let epoch = lab.latest_epoch().max(pinned_epoch);
+            if epoch <= next_binding.epoch_number {
+                return Err(stale);
+            }
+            next_binding.epoch_number = epoch;
+            next_binding
+                .sign(device_signing_key)
+                .map_err(|_| Error::BadSignature)?;
+            witness.publish_custodian_binding(&next_binding).await?
+        }
+        other => other?,
+    };
+
     let verified = verify_and_pin_custodian_binding(
         placements,
         &next_binding,
