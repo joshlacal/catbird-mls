@@ -82,6 +82,7 @@ use super::recovery_shares::{
     load_pinned_custodian_binding, open_hpke_sealed_share, prepare_hpke_ephemeral,
     validate_and_cache_capability, verify_and_pin_custodian_binding, WitnessedCustodianBinding,
 };
+use super::service_auth::PdsServiceAuth;
 use super::state::StateVault;
 use crate::orchestrator::canonical_transport::encode_query;
 
@@ -1998,12 +1999,16 @@ pub fn witness_epoch_signing_bytes(
 
 /// Independent `#labyrinth_witness` HTTP client implementing [`MailboxDirectory`]
 /// and [`KeyPublisher`] (`CB-47`). Talks ONLY to `labyrinth-witness`, never `mls-ds`.
+///
+/// Calls that change the account's record carry a service token from `auth`, addressed to
+/// `witness_did`. That must be the DID the service runs as, or it refuses the token.
 pub struct WitnessDirectoryClient {
     owner_did: String,
     witness_did: String,
     endpoint: String,
     witness_verifying_key: Option<[u8; 32]>,
     http: Arc<dyn HttpTransport>,
+    auth: Arc<PdsServiceAuth>,
     /// Optional non-witness resolver for chat device / member device keys (e.g.
     /// local/PDS device-key directory). Never required for offline own-chain restore.
     device_directory: Option<Arc<dyn MailboxDirectory>>,
@@ -2016,6 +2021,7 @@ impl WitnessDirectoryClient {
         endpoint: impl Into<String>,
         witness_verifying_key: Option<[u8; 32]>,
         http: Arc<dyn HttpTransport>,
+        auth: Arc<PdsServiceAuth>,
     ) -> Self {
         Self {
             owner_did: owner_did.into(),
@@ -2023,6 +2029,7 @@ impl WitnessDirectoryClient {
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
             witness_verifying_key,
             http,
+            auth,
             device_directory: None,
         }
     }
@@ -2033,6 +2040,7 @@ impl WitnessDirectoryClient {
         witness_did: impl Into<String>,
         endpoint: impl Into<String>,
         witness_verifying_key: Option<[u8; 32]>,
+        auth: Arc<PdsServiceAuth>,
     ) -> Self {
         Self::with_transport(
             owner_did,
@@ -2040,6 +2048,7 @@ impl WitnessDirectoryClient {
             endpoint,
             witness_verifying_key,
             Arc::new(ReqwestHttpTransport::default()),
+            auth,
         )
     }
 
@@ -2136,7 +2145,9 @@ impl WitnessDirectoryClient {
             .send(HttpRequest {
                 method: "POST".into(),
                 url: format!("{}/xrpc/{PUBLISH_CUSTODIAN_NSID}", self.endpoint),
-                headers: vec![("x-catbird-did".into(), binding.account_did.clone())],
+                headers: vec![self
+                    .auth
+                    .authorization(&self.witness_did, PUBLISH_CUSTODIAN_NSID)?],
                 body: Some(payload),
             })
             .await
@@ -2345,7 +2356,9 @@ impl KeyPublisher for WitnessDirectoryClient {
             .send(HttpRequest {
                 method: "POST".into(),
                 url: format!("{}/xrpc/{PUBLISH_EPOCH_HEAD_NSID}", self.endpoint),
-                headers: vec![("x-catbird-did".into(), self.owner_did.clone())],
+                headers: vec![self
+                    .auth
+                    .authorization(&self.witness_did, PUBLISH_EPOCH_HEAD_NSID)?],
                 body: Some(payload),
             })
             .await
@@ -2371,7 +2384,9 @@ impl KeyPublisher for WitnessDirectoryClient {
             .send(HttpRequest {
                 method: "POST".into(),
                 url: format!("{}/xrpc/{PURGE_MAILBOX_NSID}", self.endpoint),
-                headers: vec![("x-catbird-did".into(), self.owner_did.clone())],
+                headers: vec![self
+                    .auth
+                    .authorization(&self.witness_did, PURGE_MAILBOX_NSID)?],
                 body: Some(payload),
             })
             .await
@@ -2604,12 +2619,16 @@ pub struct ListedRecoveryShare {
 /// Enforces a verified [`RecoveryCustodianBinding`] (signed by the account's enrolled
 /// device key and optionally witnessed by `#labyrinth_witness`) and explicit HPKE capability
 /// checks BEFORE ever transmitting `fetchToken`, with RFC 9180 HPKE unsealing.
+///
+/// Every share call carries a service token from `auth`, addressed to `custodian_did`. That must
+/// be the DID the service runs as, or it refuses the token.
 pub struct HttpRecoveryShareStore {
     did: String,
     custodian_did: String,
     endpoint: String,
     placements: Arc<dyn StateVault>,
     http: Arc<dyn HttpTransport>,
+    auth: Arc<PdsServiceAuth>,
     verify_vids: Mutex<BTreeSet<[u8; 16]>>,
 }
 
@@ -2620,6 +2639,7 @@ impl HttpRecoveryShareStore {
         endpoint: impl Into<String>,
         placements: Arc<dyn StateVault>,
         http: Arc<dyn HttpTransport>,
+        auth: Arc<PdsServiceAuth>,
     ) -> Self {
         Self {
             did: did.into(),
@@ -2627,6 +2647,7 @@ impl HttpRecoveryShareStore {
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
             placements,
             http,
+            auth,
             verify_vids: Mutex::new(BTreeSet::new()),
         }
     }
@@ -2637,6 +2658,7 @@ impl HttpRecoveryShareStore {
         custodian_did: impl Into<String>,
         endpoint: impl Into<String>,
         placements: Arc<dyn StateVault>,
+        auth: Arc<PdsServiceAuth>,
     ) -> Self {
         Self::with_transport(
             did,
@@ -2644,6 +2666,7 @@ impl HttpRecoveryShareStore {
             endpoint,
             placements,
             Arc::new(ReqwestHttpTransport::default()),
+            auth,
         )
     }
 
@@ -2678,7 +2701,7 @@ impl HttpRecoveryShareStore {
             .send(HttpRequest {
                 method: "GET".into(),
                 url: format!("{}/xrpc/{GET_RECOVERY_CAP_NSID}", self.endpoint),
-                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                headers: Vec::new(),
                 body: None,
             })
             .await
@@ -2719,7 +2742,9 @@ impl HttpRecoveryShareStore {
                     self.endpoint,
                     encode_query(&self.did)
                 ),
-                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                headers: vec![self
+                    .auth
+                    .authorization(&self.custodian_did, LIST_RECOVERY_SHARES_NSID)?],
                 body: None,
             })
             .await
@@ -2779,7 +2804,9 @@ impl HttpRecoveryShareStore {
             .send(HttpRequest {
                 method: "POST".into(),
                 url: format!("{}/xrpc/{DELETE_RECOVERY_SHARE_NSID}", self.endpoint),
-                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                headers: vec![self
+                    .auth
+                    .authorization(&self.custodian_did, DELETE_RECOVERY_SHARE_NSID)?],
                 body: Some(payload),
             })
             .await
@@ -2829,7 +2856,9 @@ impl ShareStore for HttpRecoveryShareStore {
             .send(HttpRequest {
                 method: "POST".into(),
                 url: format!("{}/xrpc/{PUT_RECOVERY_SHARE_NSID}", self.endpoint),
-                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                headers: vec![self
+                    .auth
+                    .authorization(&self.custodian_did, PUT_RECOVERY_SHARE_NSID)?],
                 body: Some(payload.to_vec()),
             })
             .await
@@ -2853,6 +2882,10 @@ impl ShareStore for HttpRecoveryShareStore {
         self.check_capability().await?;
         let (keypair, recipient_key) = prepare_hpke_ephemeral()?;
         let token_b64 = Zeroizing::new(STANDARD_NO_PAD.encode(fetch_token));
+        // Before the "verify" marker is spent, so a failed mint leaves it for the retry.
+        let authorization = self
+            .auth
+            .authorization(&self.custodian_did, GET_RECOVERY_SHARE_NSID)?;
         let purpose = if self
             .verify_vids
             .lock()
@@ -2878,7 +2911,7 @@ impl ShareStore for HttpRecoveryShareStore {
             .send(HttpRequest {
                 method: "POST".into(),
                 url: format!("{}/xrpc/{GET_RECOVERY_SHARE_NSID}", self.endpoint),
-                headers: vec![("x-catbird-did".into(), self.did.clone())],
+                headers: vec![authorization],
                 body: Some(payload.to_vec()),
             })
             .await

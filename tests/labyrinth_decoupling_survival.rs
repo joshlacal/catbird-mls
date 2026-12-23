@@ -2,17 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
 use catbird_mls::labyrinth::decoupled::{
-    create_v3_recovery_code, fetch_space_host_info, load_resilient_sharded_history,
-    migrate_conversation_sequencer, parse_did_doc_ed25519_key,
+    create_v3_recovery_code, load_resilient_sharded_history, migrate_conversation_sequencer,
     persist_custodian_binding_to_mailbox, persist_thread_metadata_to_mailbox,
     record_and_persist_sequencer_binding, restore_custodian_binding_from_mailbox,
     restore_thread_metadata_from_mailbox, rotate_recovery_custodian, HttpRecoveryShareStore,
@@ -46,78 +43,20 @@ use labyrinth::store::{
 use labyrinth::Error;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+#[path = "support/labyrinth_services/mod.rs"]
+mod labyrinth_services;
+use labyrinth_services::{
+    service_auth, RecoveryConfigFiles, RecoveryProc, SpacesdProc, WitnessProc,
+};
+
 // ---------------------------------------------------------------------------
-// Workspace binary discovery & process harnesses
+// Loopback HTTP client
 // ---------------------------------------------------------------------------
-
-struct BinPaths {
-    spacesd: PathBuf,
-    witness: PathBuf,
-    recovery: PathBuf,
-}
-
-static WORKSPACE_BINS: LazyLock<BinPaths> = LazyLock::new(|| {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("catbird-mls parent workspace");
-    let spacesd = root.join("catbird-atproto/target/debug/atproto-spacesd");
-    let witness = root.join("labyrinth/target/debug/labyrinth-witness");
-    let recovery = root.join("labyrinth/target/debug/labyrinth-recovery");
-
-    if !spacesd.exists() {
-        let status = Command::new("cargo")
-            .args(["build", "--manifest-path"])
-            .arg(root.join("catbird-atproto/Cargo.toml"))
-            .args(["--bin", "atproto-spacesd"])
-            .status()
-            .expect("build atproto-spacesd");
-        assert!(status.success(), "cargo build atproto-spacesd failed");
-    }
-    if !witness.exists() || !recovery.exists() {
-        let status = Command::new("cargo")
-            .args(["build", "--manifest-path"])
-            .arg(root.join("labyrinth/Cargo.toml"))
-            .args([
-                "-p",
-                "labyrinth-witness",
-                "-p",
-                "labyrinth-recovery",
-                "--bin",
-                "labyrinth-witness",
-                "--bin",
-                "labyrinth-recovery",
-            ])
-            .status()
-            .expect("build labyrinth-witness and labyrinth-recovery");
-        assert!(
-            status.success(),
-            "cargo build labyrinth-witness/labyrinth-recovery failed"
-        );
-    }
-    assert!(spacesd.exists(), "missing {}", spacesd.display());
-    assert!(witness.exists(), "missing {}", witness.display());
-    assert!(recovery.exists(), "missing {}", recovery.display());
-    BinPaths {
-        spacesd,
-        witness,
-        recovery,
-    }
-});
-
-fn ensure_binaries() -> &'static BinPaths {
-    &WORKSPACE_BINS
-}
-
-fn reserve_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local_addr").port()
-}
 
 fn loopback_http_transport() -> ReqwestHttpTransport {
     ReqwestHttpTransport::with_client(
@@ -127,238 +66,6 @@ fn loopback_http_transport() -> ReqwestHttpTransport {
             .build()
             .expect("loopback reqwest client"),
     )
-}
-
-async fn wait_did_ready(base_url: &str) -> Vec<u8> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    let url = format!("{base_url}/.well-known/did.json");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                return resp.bytes().await.expect("did.json body").to_vec();
-            }
-            _ if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            Err(e) => panic!("service at {url} failed readiness: {e:?}"),
-            Ok(r) => panic!("service at {url} returned HTTP {}", r.status()),
-        }
-    }
-}
-
-struct ChildProcessGuard {
-    child: Option<Child>,
-    name: &'static str,
-}
-
-impl ChildProcessGuard {
-    fn shutdown(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-impl Drop for ChildProcessGuard {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        let _ = self.name;
-    }
-}
-
-struct SpacesdProc {
-    guard: ChildProcessGuard,
-    base_url: String,
-    host_info: SpaceHostInfo,
-    _dir: TempDir,
-}
-
-impl SpacesdProc {
-    async fn start() -> Self {
-        let bins = ensure_binaries();
-        let port = reserve_free_port();
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("spacesd.db");
-        let base_url = format!("http://127.0.0.1:{port}");
-        let service_did = format!("did:web:127.0.0.1%3A{port}");
-        let child = Command::new(&bins.spacesd)
-            .env("SPACESD_BIND", format!("127.0.0.1:{port}"))
-            .env("SPACESD_SERVICE_DID", &service_did)
-            .env("SPACESD_ENDPOINT", &base_url)
-            .env("SPACESD_DB_PATH", &db_path)
-            .env("SPACESD_ALLOW_HTTP_DID_WEB", "1")
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn atproto-spacesd");
-        let guard = ChildProcessGuard {
-            child: Some(child),
-            name: "atproto-spacesd",
-        };
-        let _did_bytes = wait_did_ready(&base_url).await;
-        let http = loopback_http_transport();
-        let host_info = fetch_space_host_info(&http, &base_url, Some(&service_did))
-            .await
-            .expect("parse spacesd DID doc");
-        Self {
-            guard,
-            base_url,
-            host_info,
-            _dir: dir,
-        }
-    }
-
-    async fn shutdown(&mut self) {
-        self.guard.shutdown();
-        // Wait until port is closed.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if TcpStream::connect(self.base_url.trim_start_matches("http://"))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-struct WitnessProc {
-    _guard: ChildProcessGuard,
-    base_url: String,
-    service_did: String,
-    verifying_key: [u8; 32],
-    _dir: TempDir,
-}
-
-impl WitnessProc {
-    async fn start(tag: &str, seed_byte: u8) -> Self {
-        let bins = ensure_binaries();
-        let port = reserve_free_port();
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("witness.db");
-        let base_url = format!("http://127.0.0.1:{port}");
-        let service_did = format!("did:web:labyrinth-witness-{tag}.test");
-        let key_hex = hex::encode([seed_byte; 32]);
-        let child = Command::new(&bins.witness)
-            .env("LABYRINTH_WITNESS_BIND", format!("127.0.0.1:{port}"))
-            .env("LABYRINTH_WITNESS_DID", &service_did)
-            .env("LABYRINTH_WITNESS_DB", &db_path)
-            .env("LABYRINTH_WITNESS_SIGNING_KEY_HEX", &key_hex)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn labyrinth-witness");
-        let guard = ChildProcessGuard {
-            child: Some(child),
-            name: "labyrinth-witness",
-        };
-        let doc = wait_did_ready(&base_url).await;
-        let verifying_key = parse_did_doc_ed25519_key(&doc, Some(&service_did), None)
-            .expect("witness verifying key");
-        Self {
-            _guard: guard,
-            base_url,
-            service_did,
-            verifying_key,
-            _dir: dir,
-        }
-    }
-}
-
-struct RecoveryConfigFiles {
-    service_did: String,
-    db_path: PathBuf,
-    tombstone_path: PathBuf,
-    kek_path: PathBuf,
-    _dir: TempDir,
-}
-
-impl RecoveryConfigFiles {
-    fn new(service_did: impl Into<String>, kek_seed: u8) -> Self {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("recovery.db");
-        let tombstone_path = dir.path().join("tombstones.log");
-        let kek_path = dir.path().join("kek.bin");
-        std::fs::write(&kek_path, [kek_seed; 32]).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&kek_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        Self {
-            service_did: service_did.into(),
-            db_path,
-            tombstone_path,
-            kek_path,
-            _dir: dir,
-        }
-    }
-}
-
-struct RecoveryProc {
-    guard: ChildProcessGuard,
-    base_url: String,
-    service_did: String,
-}
-
-impl RecoveryProc {
-    async fn start(cfg: &RecoveryConfigFiles) -> Self {
-        let bins = ensure_binaries();
-        let port = reserve_free_port();
-        let base_url = format!("http://127.0.0.1:{port}");
-        let child = Command::new(&bins.recovery)
-            .env("LABYRINTH_RECOVERY_BIND", format!("127.0.0.1:{port}"))
-            .env("LABYRINTH_RECOVERY_DID", &cfg.service_did)
-            .env("LABYRINTH_RECOVERY_DB", &cfg.db_path)
-            .env("LABYRINTH_RECOVERY_TOMBSTONE_FILE", &cfg.tombstone_path)
-            .env("LABYRINTH_RECOVERY_SHARE_KEK_ID", "kek-test-1")
-            .env("LABYRINTH_RECOVERY_SHARE_KEK_FILE", &cfg.kek_path)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn labyrinth-recovery");
-        let guard = ChildProcessGuard {
-            child: Some(child),
-            name: "labyrinth-recovery",
-        };
-        let _ = wait_did_ready(&base_url).await;
-        Self {
-            guard,
-            base_url,
-            service_did: cfg.service_did.clone(),
-        }
-    }
-
-    async fn shutdown(&mut self) {
-        self.guard.shutdown();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if TcpStream::connect(self.base_url.trim_start_matches("http://"))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +244,15 @@ struct PdsState {
     rogue_self_mailbox_keys: Option<Value>,
 }
 
+/// An account DID unique to the port. Service tokens refuse loopback `did:web` DIDs.
+fn plc_did(port: u16) -> String {
+    let id: String = format!("{port:0>24}")
+        .bytes()
+        .map(|digit| char::from(b'a' + digit - b'0'))
+        .collect();
+    format!("did:plc:{id}")
+}
+
 struct MockPdsServer {
     did: String,
     url: String,
@@ -680,7 +396,7 @@ impl MockPdsServer {
             }
         });
         let url = format!("http://{addr}");
-        let did = format!("did:web:127.0.0.1%3A{}", addr.port());
+        let did = plc_did(addr.port());
         {
             let mut g = state.lock().unwrap();
             g.did = did.clone();
@@ -1116,6 +832,7 @@ fn build_decoupled_backends(
             &witness.base_url,
             Some(witness.verifying_key),
             Arc::clone(&http),
+            service_auth(did),
         )
         .with_device_directory(device_dir),
     );
@@ -1130,6 +847,7 @@ fn build_decoupled_backends(
         &witness.base_url,
         Some(witness.verifying_key),
         http,
+        service_auth(did),
     ));
     Backends {
         mailbox,
@@ -1332,7 +1050,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
     let mut alice_spacesd = SpacesdProc::start().await;
     let mut bob_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t1", 0x41).await;
-    let rec_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-t1.test", 0x51);
+    let rec_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-t1.catbird.blue", 0x51);
     let recovery = RecoveryProc::start(&rec_cfg).await;
     let mut ds_1 = MockSequencerServer::start("ds1-t1", 1, 1);
 
@@ -1352,7 +1070,13 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
     );
 
     let alice_did = alice_pds.did.clone();
+    alice_spacesd
+        .register_owner(&alice_did, &alice_owner_key.verifying_key())
+        .await;
     let bob_did = bob_pds.did.clone();
+    bob_spacesd
+        .register_owner(&bob_did, &bob_owner_key.verifying_key())
+        .await;
     let conv_id = "conv-survival-1";
     let group_id = [0x33u8; 32];
     let gen_secret = b"shared-mls-gen-secret-for-t1-000";
@@ -1438,6 +1162,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
             &witness.base_url,
             Some(witness.verifying_key),
             Arc::clone(&http),
+            service_auth(&alice_did),
         )),
     )
     .latest(&alice_did)
@@ -1452,6 +1177,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
             &witness.base_url,
             Some(witness.verifying_key),
             Arc::clone(&http),
+            service_auth(&bob_did),
         )),
     )
     .latest(&bob_did)
@@ -1611,6 +1337,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         &witness.base_url,
         Some(witness.verifying_key),
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let custodian_binding = make_custodian_binding(
         &alice_did,
@@ -1639,6 +1366,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         &recovery.base_url,
         Arc::clone(&alice_placements) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let alice_mailbox_rpc: Arc<dyn SpaceRpc> = Arc::new(SpacesdOwnerSpaceRpc::with_transport(
         &alice_did,
@@ -1723,6 +1451,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         &witness.base_url,
         Some(witness.verifying_key),
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let fetched_witnessed = wiped_witness
         .get_custodian_binding(&alice_did)
@@ -1743,6 +1472,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         &recovery.base_url,
         Arc::clone(&wiped_placements) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let wiped_shards = Arc::new(ShardedCapabilityThreadStore::with_transport(
         &alice_did,
@@ -1896,7 +1626,7 @@ async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdo
     let mut alice_spacesd = SpacesdProc::start().await;
     let mut bob_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t2", 0x42).await;
-    let rec_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-t2.test", 0x52);
+    let rec_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-t2.catbird.blue", 0x52);
     let recovery = RecoveryProc::start(&rec_cfg).await;
     let mut ds_1 = MockSequencerServer::start("ds1-t2", 1, 1);
     let ds_2 = MockSequencerServer::start("ds2-t2", 2, 4);
@@ -1917,7 +1647,13 @@ async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdo
     );
 
     let alice_did = alice_pds.did.clone();
+    alice_spacesd
+        .register_owner(&alice_did, &alice_owner_key.verifying_key())
+        .await;
     let bob_did = bob_pds.did.clone();
+    bob_spacesd
+        .register_owner(&bob_did, &bob_owner_key.verifying_key())
+        .await;
     let conv_id = "conv-migration-2";
     let group_id = [0x44u8; 32];
     let gen_secret = b"shared-mls-gen-secret-for-t2-000";
@@ -2195,6 +1931,7 @@ async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdo
         &witness.base_url,
         Some(witness.verifying_key),
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let w = alice_witness
         .publish_custodian_binding(&cust)
@@ -2213,6 +1950,7 @@ async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdo
         &recovery.base_url,
         Arc::clone(&placements) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let mb_rpc: Arc<dyn SpaceRpc> = Arc::new(SpacesdOwnerSpaceRpc::with_transport(
         &alice_did,
@@ -2249,6 +1987,7 @@ async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdo
         &recovery.base_url,
         Arc::clone(&wiped_placements) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let cold_shards = Arc::new(ShardedCapabilityThreadStore::with_transport(
         &alice_did,
@@ -2328,8 +2067,8 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
     let http: Arc<dyn HttpTransport> = Arc::new(loopback_http_transport());
     let mut alice_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t3", 0x43).await;
-    let rec1_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-1-t3.test", 0x61);
-    let rec2_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-2-t3.test", 0x62);
+    let rec1_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-1-t3.catbird.blue", 0x61);
+    let rec2_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-2-t3.catbird.blue", 0x62);
     let mut recovery_1 = RecoveryProc::start(&rec1_cfg).await;
     let recovery_2 = RecoveryProc::start(&rec2_cfg).await;
 
@@ -2343,6 +2082,9 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         recovery_1.base_url.clone(),
     );
     let alice_did = alice_pds.did.clone();
+    alice_spacesd
+        .register_owner(&alice_did, &alice_owner_key.verifying_key())
+        .await;
     let pds_repo = Arc::new(PdsPublicRepoClient::with_transport(
         &alice_did,
         &alice_pds.url,
@@ -2391,7 +2133,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
     // Configure initial CatbirdMlsClientConfig with home_ds_did = ds_1_did, and witness
     // RecoveryCustodianBinding pointing to recovery_1.
     let mut client_cfg = CatbirdMlsClientConfig {
-        storage_root: alice_spacesd._dir.path().to_string_lossy().into_owned(),
+        storage_root: alice_spacesd.dir.path().to_string_lossy().into_owned(),
         account_did: alice_did.clone(),
         device_id: "alice-dev-1".to_owned(),
         home_ds_did: ds_1_did.to_owned(),
@@ -2405,6 +2147,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         &witness.base_url,
         Some(witness.verifying_key),
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let b1 = make_custodian_binding(
         &alice_did,
@@ -2431,6 +2174,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         &recovery_1.base_url,
         Arc::clone(&placements) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let mb_rpc: Arc<dyn SpaceRpc> = Arc::new(SpacesdOwnerSpaceRpc::with_transport(
         &alice_did,
@@ -2475,6 +2219,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         &recovery_1.base_url,
         Arc::clone(&wiped_1) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let (mut restored_after_ds_switch, _) = Labyrinth::restore_with_recovery_code_shared(
         &alice_did,
@@ -2503,6 +2248,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         &recovery_2.base_url,
         Arc::clone(&placements) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let rotation = rotate_recovery_custodian(
         &mut alice_lab,
@@ -2543,6 +2289,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         &recovery_1_restarted.base_url,
         rec1_probe_vault,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let derived_old = v3_1.code.derive_v3(&alice_did).unwrap();
     let old_fetch = rec1_restarted_store
@@ -2580,6 +2327,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         &recovery_2.base_url,
         Arc::clone(&wiped_2) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let _ = &mut restored_after_ds_switch;
     let (_restored_new, _) = Labyrinth::restore_with_recovery_code_shared(
@@ -2615,7 +2363,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
     let http: Arc<dyn HttpTransport> = Arc::new(loopback_http_transport());
     let mut alice_spacesd = SpacesdProc::start().await;
     let witness = WitnessProc::start("t4", 0x44).await;
-    let rec_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-t4.test", 0x71);
+    let rec_cfg = RecoveryConfigFiles::new("did:web:labyrinth-recovery-t4.catbird.blue", 0x71);
     let recovery = RecoveryProc::start(&rec_cfg).await;
     let evil_custodian = MockEvilCustodianServer::start();
 
@@ -2628,6 +2376,9 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
         recovery.base_url.clone(),
     );
     let alice_did = alice_pds.did.clone();
+    alice_spacesd
+        .register_owner(&alice_did, &alice_owner_key.verifying_key())
+        .await;
     let pds_repo = Arc::new(PdsPublicRepoClient::with_transport(
         &alice_did,
         &alice_pds.url,
@@ -2682,6 +2433,9 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
         fork_witness.base_url.clone(),
         recovery.base_url.clone(),
     );
+    fork_spacesd
+        .register_owner(&alice_did, &alice_owner_key.verifying_key())
+        .await;
     let fork_repo = Arc::new(PdsPublicRepoClient::with_transport(
         &alice_did,
         &fork_pds.url,
@@ -2726,6 +2480,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
             &witness.base_url,
             Some(witness.verifying_key),
             Arc::clone(&http),
+            service_auth(&alice_did),
         )),
     )
     .with_offline_own_chain_fallback(&alice_did, Some(trusted_epoch1.clone()));
@@ -2753,6 +2508,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
             "http://127.0.0.1:9",
             Some(witness.verifying_key),
             Arc::clone(&http),
+            service_auth(&alice_did),
         )),
     )
     .with_offline_own_chain_fallback(&alice_did, Some(trusted_epoch1));
@@ -2775,6 +2531,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
         &witness.base_url,
         Some(witness.verifying_key),
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let legit_binding = make_custodian_binding(
         &alice_did,
@@ -2859,6 +2616,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
         &evil_custodian.url,
         Arc::clone(&placements) as Arc<dyn StateVault>,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     let res = evil_store.get_share(&[0xaa; 16], &[0xbb; 32]).await;
     assert!(
@@ -2879,6 +2637,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
         &evil_custodian.url,
         empty_vault,
         Arc::clone(&http),
+        service_auth(&alice_did),
     );
     assert!(unpinned_store
         .get_share(&[0xaa; 16], &[0xbb; 32])
