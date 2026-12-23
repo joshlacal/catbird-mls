@@ -61,7 +61,11 @@ The production archive's verified restore, witness copies, account-deletion hidi
 ```bash
 cargo test --lib native_restore_tests
 cargo test --lib native_archive_space_auth
+cargo test --test labyrinth_service_auth
+cargo test --test labyrinth_decoupling_survival
 ```
+
+The last two run the real `atproto-spacesd`, `labyrinth-witness` and `labyrinth-recovery` servers from the sibling checkouts. Cargo builds the servers as a separate program, `tests/support/labyrinth-services`, because they link plain SQLite and this crate links SQLCipher. The servers verify every caller's service token, so the `labyrinth` checkout must be at the revision pinned in `.github/workflows/ci.yml`.
 
 ## Historical OpenMLS diagnostics
 

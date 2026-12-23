@@ -16,6 +16,7 @@ pub mod mac_gate;
 pub mod queue;
 pub mod recovery_shares;
 pub mod repo_proof;
+pub mod service_auth;
 pub mod session;
 pub mod signer;
 pub mod space;

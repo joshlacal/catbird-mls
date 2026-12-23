@@ -1969,6 +1969,10 @@ impl CatbirdMlsClient {
                 "did:web:labyrinth-witness",
                 ep,
                 None,
+                Arc::new(crate::labyrinth::service_auth::PdsServiceAuth::new(
+                    self.transport.clone(),
+                    self.config.pds_endpoint.clone(),
+                )),
             );
             if let Ok(Some(witnessed)) =
                 self.native_archive_run(witness_client.get_custodian_binding(&self.normalized_did))

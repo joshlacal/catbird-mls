@@ -1,0 +1,23 @@
+# Test-only program that runs the real Labyrinth services for catbird-mls tests.
+#
+# It is a separate workspace because the services and catbird-mls link different SQLite builds
+# (`libsqlite3-sys` 0.30 and 0.39), which Cargo does not allow in one dependency graph.
+[workspace]
+
+[package]
+name = "labyrinth-services"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+atproto-spacesd = { path = "../../../../catbird-atproto/atproto-spacesd" }
+axum = "0.8"
+ed25519-dalek = "2"
+labyrinth-recovery = { path = "../../../../labyrinth/labyrinth-recovery" }
+labyrinth-service-auth = { path = "../../../../labyrinth/labyrinth-service-auth", features = ["test-support"] }
+labyrinth-witness = { path = "../../../../labyrinth/labyrinth-witness" }
+petrel-crypto = { path = "../../../../Petrel/rust/petrel-crypto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread"] }
