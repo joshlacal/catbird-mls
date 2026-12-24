@@ -185,10 +185,12 @@ impl CatbirdMlsClient {
         if self.is_handle_closed() {
             return Ok(());
         }
+        let missed = self.db.read_tx(missed_entries)?;
+        if missed.is_empty() {
+            return Ok(());
+        }
         let now_ms = self.hooks.now_ms();
-        let Some((cid, wanted)) = self
-            .db
-            .read_tx(missed_entries)?
+        let Some((cid, wanted)) = missed
             .into_iter()
             .filter(|(_, wanted)| wanted.due(now_ms))
             .min_by_key(|(_, wanted)| wanted.looked_ms)
