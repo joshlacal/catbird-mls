@@ -94,6 +94,29 @@ fn settle(creator: &CatbirdMlsClient, invitees: &[&CatbirdMlsClient]) {
     creator.sync().expect("creator reaches the head");
 }
 
+/// `inviter` invites `did`. The mock sequences an invitation but, unlike mls-ds, does not list the
+/// invitee, so this does.
+fn invite(ds: &SharedMockDs, inviter: &CatbirdMlsClient, cid: &str, did: &str) {
+    inviter
+        .add_group_members(cid, vec![did.to_owned()])
+        .expect("invite");
+    let mut g = ds.inner.lock().unwrap();
+    let provenance = g.entries[cid].last().unwrap()["signedRequest"]["body"]["participantChanges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["userDid"] == did)
+        .expect("the invitation names the invitee")["invitationProvenance"]
+        .clone();
+    g.conversations.get_mut(cid).unwrap()["participants"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "userDid": did, "role": "member", "status": "pending",
+            "leafCount": 0, "invitationProvenance": provenance,
+        }));
+}
+
 fn has_message(client: &CatbirdMlsClient, cid: &str, id: &str) -> bool {
     client
         .list_messages(cid, None, 200)
@@ -567,9 +590,7 @@ fn an_acceptance_after_the_inviting_device_was_removed_still_applies() {
     let phone = new_id();
     let (second, _) = world.device("gone-a2", ALICE_DID, &phone, Some(&code));
     settle(&alice, &[&second]);
-    second
-        .add_group_members(&cid, vec![CAROL_DID.into()])
-        .expect("the phone invites carol");
+    invite(&world.ds, &second, &cid, CAROL_DID);
     alice.sync().expect("alice reads the invitation");
     world.clock.advance_ms(60_000);
     alice
@@ -579,9 +600,11 @@ fn an_acceptance_after_the_inviting_device_was_removed_still_applies() {
 
     world.pass_directory_reuse();
     bob.sync().expect("bob catches up");
-    assert_eq!(leaf_devices(&bob, &cid), leaf_devices(&alice, &cid));
+    let leaves = leaf_devices(&alice, &cid);
+    assert!(leaves.iter().any(|leaf| leaf.starts_with(CAROL_DID)));
+    assert_eq!(leaf_devices(&bob, &cid), leaves);
     let message = new_id();
-    alice.send_message(&cid, &message, "hello").unwrap();
+    carol.send_message(&cid, &message, "hello").unwrap();
     bob.sync().unwrap();
     assert!(has_message(&bob, &cid, &message));
 }
