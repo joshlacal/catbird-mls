@@ -4799,6 +4799,10 @@ impl CatbirdMlsClient {
             let had_tracked_recovery = tx.get_account_meta(&own_recovery_key)?.is_some();
             tx.delete_account_meta(&own_recovery_key)?;
             repair::clear_stalled_entry(tx, cid)?;
+            #[cfg(feature = "labyrinth")]
+            if let Some(stopped) = retired.as_ref().filter(|_| repairs) {
+                super::missed_history::record(tx, cid, stopped.last_seq, transition_seq, now_ms)?;
+            }
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
             Ok((had_tracked_recovery, unexpected_own_leaves))
