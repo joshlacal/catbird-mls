@@ -355,7 +355,7 @@ impl std::fmt::Debug for CirclePostOpenRequest {
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CircleFfiError {
     /// Authentic-looking input that does not open for this key: AEAD tag,
-    /// signature, or wrap failure.
+    /// signature, or wrap failure, or a story that has ended.
     #[error("not openable: {reason}")]
     NotOpenable { reason: String },
     /// The sender/author or its epoch chain failed verification
@@ -395,9 +395,10 @@ impl From<CircleError> for CircleFfiError {
     fn from(e: CircleError) -> Self {
         let reason = e.to_string();
         match e {
-            CircleError::BadSignature | CircleError::Crypto(_) => {
-                CircleFfiError::NotOpenable { reason }
-            }
+            CircleError::BadSignature
+            | CircleError::Crypto(_)
+            | CircleError::StoryExpired
+            | CircleError::WrongServiceHalf => CircleFfiError::NotOpenable { reason },
             CircleError::UntrustedSender { .. } | CircleError::UnverifiedRecipient { .. } => {
                 CircleFfiError::Untrusted { reason }
             }
