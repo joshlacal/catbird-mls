@@ -329,21 +329,24 @@ impl MailboxDirectory for LocallyCheckedDirectory {
     }
 
     async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
-        match self.checked_device_transport_keys(did).await? {
-            CheckedDeviceKeys::Keys(keys) => Ok(keys),
-            // The PDS directory may be a reused proof from before the peer published a
-            // revocation or enrolled a device. Prove it again once before failing closed.
-            CheckedDeviceKeys::SharedLeafMismatch(error)
-                if !self.authority.forget_cached_chat_device_directory(did) =>
-            {
-                Err(error)
+        // The PDS directory may be a reused proof from before the account enrolled a device or
+        // published a revocation. Prove it again once before failing closed on a shared leaf or
+        // leaving out a live device: that device may attest the account's newest epoch, and a
+        // sender that cannot see it drops the account from the archive roster.
+        let first = self.checked_device_transport_keys(did).await?;
+        let checked = match first {
+            CheckedDeviceKeys::Keys {
+                unlisted_device: false,
+                ..
+            } => first,
+            _ if self.authority.forget_cached_chat_device_directory(did) => {
+                self.checked_device_transport_keys(did).await?
             }
-            CheckedDeviceKeys::SharedLeafMismatch(_) => {
-                match self.checked_device_transport_keys(did).await? {
-                    CheckedDeviceKeys::Keys(keys) => Ok(keys),
-                    CheckedDeviceKeys::SharedLeafMismatch(error) => Err(error),
-                }
-            }
+            _ => first,
+        };
+        match checked {
+            CheckedDeviceKeys::Keys { keys, .. } => Ok(keys),
+            CheckedDeviceKeys::SharedLeafMismatch(error) => Err(error),
         }
     }
 
@@ -405,7 +408,12 @@ impl MailboxDirectory for LocallyCheckedDirectory {
 
 /// The DS device keys for one DID after the PDS and local MLS cross-checks.
 enum CheckedDeviceKeys {
-    Keys(Vec<ChatDeviceKey>),
+    Keys {
+        keys: Vec<ChatDeviceKey>,
+        /// `mls-ds` reports a live device that the PDS directory neither lists nor revokes.
+        /// It is left out of `keys`.
+        unlisted_device: bool,
+    },
     /// A live shared MLS leaf is missing or revoked without a PDS revocation.
     SharedLeafMismatch(labyrinth::Error),
 }
@@ -447,11 +455,15 @@ impl LocallyCheckedDirectory {
             }
         }
         let mut had_pds_device_list = false;
+        let mut unlisted_device = false;
         if let Some(allowed) = allowed {
             had_pds_device_list = true;
             let allowed_set: std::collections::BTreeSet<[u8; 32]> = allowed.into_iter().collect();
             reported.retain(|entry| {
-                allowed_set.contains(&entry.key) || revoked_times.contains_key(&entry.key)
+                let listed =
+                    allowed_set.contains(&entry.key) || revoked_times.contains_key(&entry.key);
+                unlisted_device |= !listed && entry.is_current();
+                listed
             });
             for entry in &mut reported {
                 if !allowed_set.contains(&entry.key) {
@@ -530,7 +542,10 @@ impl LocallyCheckedDirectory {
                 }
             }
         }
-        Ok(CheckedDeviceKeys::Keys(reported))
+        Ok(CheckedDeviceKeys::Keys {
+            keys: reported,
+            unlisted_device,
+        })
     }
 }
 
@@ -4507,6 +4522,87 @@ mod history_error_tests {
             err.contains("kind=revoked_on_ds_without_pds_revocation"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn reused_directory_is_proven_again_when_it_lacks_a_live_device() {
+        use super::{
+            LocalConversationAuthority, LocalGroupSnapshot, LocallyCheckedDirectory, Result,
+        };
+        use labyrinth::store::{memory::MemoryBackend, MailboxDirectory};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const PEER: &str = "did:plc:peer7nmnou7umkr46rp7u2hbd3nb";
+        const OLD: [u8; 32] = [0x51; 32];
+        const LINKED: [u8; 32] = [0x52; 32];
+
+        /// Serves a directory from before `LINKED` was enrolled until it is forgotten.
+        struct Authority {
+            reused: AtomicBool,
+            linked_is_published: bool,
+            forgets: AtomicUsize,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl LocalConversationAuthority for Authority {
+            async fn current_group_snapshot(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<LocalGroupSnapshot>> {
+                Ok(None)
+            }
+            async fn chat_device_authorization(
+                &self,
+                _: &str,
+            ) -> Result<(Option<Vec<[u8; 32]>>, Vec<([u8; 32], u64)>)> {
+                let fresh = !self.reused.load(Ordering::SeqCst);
+                Ok(if fresh && self.linked_is_published {
+                    (Some(vec![OLD, LINKED]), Vec::new())
+                } else {
+                    (Some(vec![OLD]), Vec::new())
+                })
+            }
+            fn forget_cached_chat_device_directory(&self, _: &str) -> bool {
+                self.forgets.fetch_add(1, Ordering::SeqCst);
+                self.reused.swap(false, Ordering::SeqCst)
+            }
+        }
+
+        async fn keys_and_forgets(
+            ds_reports_linked: bool,
+            linked_is_published: bool,
+        ) -> (Vec<[u8; 32]>, usize) {
+            let backend = MemoryBackend::new();
+            backend.register_chat_device(PEER, OLD);
+            if ds_reports_linked {
+                backend.register_chat_device(PEER, LINKED);
+            }
+            let authority = std::sync::Arc::new(Authority {
+                reused: AtomicBool::new(true),
+                linked_is_published,
+                forgets: AtomicUsize::new(0),
+            });
+            let directory = LocallyCheckedDirectory {
+                inner: Box::new(backend.directory()),
+                authority: authority.clone(),
+            };
+            let mut keys: Vec<[u8; 32]> = directory
+                .device_transport_keys(PEER)
+                .await
+                .expect("device keys")
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort_unstable();
+            (keys, authority.forgets.load(Ordering::SeqCst))
+        }
+
+        assert_eq!(keys_and_forgets(true, true).await, (vec![OLD, LINKED], 1));
+        // A device the account never published stays out, after one fresh proof.
+        assert_eq!(keys_and_forgets(true, false).await, (vec![OLD], 1));
+        // A directory covering every reported device is reused as is.
+        assert_eq!(keys_and_forgets(false, true).await, (vec![OLD], 0));
     }
 
     #[test]
