@@ -9352,7 +9352,7 @@ impl CatbirdMlsClient {
     }
 
     /// Resets `conversation_id` to a successor generation this device activates (`CHAT_PROTOCOL`
-    /// §6). Rust-only: never UniFFI-exported. Only an active admin by this device's verified
+    /// §6). Exported as `reset_conversation`. Only an active admin by this device's verified
     /// roster may ([`chat_wire::require_active_admin`]); anyone else requests nothing. mls-ds must
     /// hold the conversation exactly as this device verified it (its coordinate, and its roster's
     /// DIDs, roles and statuses). The ordinary sync path first verifies and contiguously applies
