@@ -38,6 +38,10 @@ pub(crate) const LABYRINTH_MISSING_ATPROTO_KEM_REASON: &str =
 /// normal 60-second DID-document cache.
 #[cfg(feature = "labyrinth")]
 const MISSING_ATPROTO_KEM_RECHECK_INTERVAL_MS: i64 = 10 * 60 * 1000;
+/// `account_meta` key: device removals that were published but whose backup key change is not known
+/// to be done.
+#[cfg(feature = "labyrinth")]
+const UNFINISHED_DEVICE_REMOVALS: &str = "native.unfinished_device_removals";
 /// `labyrinth_state` key recording when background outbox drain observed that this fresh device
 /// requires restoring an existing remote archive before backing up.
 #[cfg(feature = "labyrinth")]
@@ -3227,26 +3231,78 @@ impl CatbirdMlsClient {
         })
     }
 
-    /// Finish a device removal whose backup key change was interrupted. The caller holds the
-    /// recovery receipt lock. The replacement code is not shown here, so the reminder to create
+    /// Removals that were published but whose backup key change is not known to be done, as
+    /// device ID to chat public key.
+    fn unfinished_device_removals(&self) -> Result<std::collections::BTreeMap<String, String>, MLSError> {
+        self.db
+            .read_tx(|tx| tx.get_account_meta(UNFINISHED_DEVICE_REMOVALS))?
+            .map(|raw| serde_json::from_str(&raw).map_err(MLSError::from))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    fn update_unfinished_device_removals(
+        &self,
+        edit: impl FnOnce(&mut std::collections::BTreeMap<String, String>),
+    ) -> Result<(), MLSError> {
+        self.db.write_tx(|tx| {
+            let mut removals: std::collections::BTreeMap<String, String> = tx
+                .get_account_meta(UNFINISHED_DEVICE_REMOVALS)?
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?
+                .unwrap_or_default();
+            edit(&mut removals);
+            if removals.is_empty() {
+                tx.delete_account_meta(UNFINISHED_DEVICE_REMOVALS)
+            } else {
+                tx.put_account_meta(
+                    UNFINISHED_DEVICE_REMOVALS,
+                    &serde_json::to_string(&removals)?,
+                    self.hooks.now_ms(),
+                )
+            }
+        })
+    }
+
+    /// Finish a device removal whose backup key change was interrupted, or never started after
+    /// the removal was published. The caller holds the recovery receipt lock. The replacement code is not shown here, so the reminder to create
     /// one stays set; it is written before the key change so that no crash can lose it.
     async fn finish_pending_removals(
         &self,
         session: &mut crate::labyrinth::LabyrinthSession,
     ) -> Result<(), MLSError> {
-        if !session.has_pending_removals() {
+        let unfinished = self.unfinished_device_removals()?;
+        if unfinished.is_empty() && !session.has_pending_removals() {
             return Ok(());
         }
         let (prior_needs_attention, _) = self.begin_recovery_generation()?;
-        let report = session
+        let mut reports: Vec<_> = session
             .finish_pending_removals()
             .await
-            .map_err(native_archive_error)?;
-        let code_replaced = report
-            .as_ref()
-            .is_some_and(|report| report.rekeyed_recovery_code.is_some());
+            .map_err(native_archive_error)?
+            .into_iter()
+            .collect();
+        for key in unfinished.values() {
+            let key = hex::decode(key)
+                .ok()
+                .and_then(|key| <[u8; 32]>::try_from(key).ok())
+                .ok_or_else(|| MLSError::Internal("unfinished device removal key".into()))?;
+            // Returns nothing for a device that is already out.
+            reports.extend(
+                session
+                    .revoke_chat_device(key)
+                    .await
+                    .map_err(native_archive_error)?,
+            );
+        }
+        let code_replaced = reports
+            .iter()
+            .any(|report| report.rekeyed_recovery_code.is_some());
         self.save_native_archive_status(session, code_replaced)?;
-        let exclusions: Vec<_> = report
+        self.update_unfinished_device_removals(|removals| {
+            removals.retain(|device, _| !unfinished.contains_key(device));
+        })?;
+        let exclusions: Vec<_> = reports
             .into_iter()
             .flat_map(|report| report.exclusions)
             .map(|excluded| LabyrinthRotationExclusion {
@@ -3963,7 +4019,9 @@ impl CatbirdMlsClient {
             let mut first_error = None;
             // Finish a removal that stopped partway before writing more, but never hold the backup up for it: a failure is
             // retried on the archive refresh backoff.
-            if session.has_pending_removals() && !self.idle_archive_refresh_backoff_active()? {
+            let removal_unfinished =
+                session.has_pending_removals() || !self.unfinished_device_removals()?.is_empty();
+            if removal_unfinished && !self.idle_archive_refresh_backoff_active()? {
                 // A recovery action in progress elsewhere finishes the removal itself.
                 if let Ok(_receipt_guard) = self.lock_recovery_receipts() {
                     let finished = match self.ensure_recovery_share_home_service_pin() {
@@ -6191,6 +6249,7 @@ impl CatbirdMlsClient {
             return Err(MLSError::ContextClosed);
         }
         self.ensure_recovery_share_home_service_pin()?;
+        let _receipt_guard = self.lock_recovery_receipts()?;
         let _guard = self
             .outbox_flush_lock
             .lock()
@@ -6209,6 +6268,7 @@ impl CatbirdMlsClient {
                 Some(g) => Some(g),
                 None => session.resolve_own_genesis_id().await.ok(),
             };
+            self.finish_pending_removals(&mut session).await?;
             let report = session
                 .hard_shred_partridge_vault(table)
                 .await
@@ -8886,15 +8946,21 @@ impl CatbirdMlsClient {
                 None => {
                     let directory =
                         self.fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)?;
-                    let record = directory
-                        .iter()
-                        .find(|r| r.device_id == target_trimmed)
-                        .ok_or_else(|| {
-                            MLSError::invalid_input(
-                                "target_device_id is neither on the home DS nor an authorized PDS device",
-                            )
-                        })?;
-                    let pubkey = <[u8; 32]>::try_from(record.signature_public_key.as_slice()).ok();
+                    let pubkey = match directory.iter().find(|r| r.device_id == target_trimmed) {
+                        Some(record) => record.signature_public_key.clone(),
+                        // An earlier attempt published the revocation, which takes the device
+                        // out of the directory, but did not finish.
+                        None => self
+                            .unfinished_device_removals()?
+                            .get(target_trimmed)
+                            .and_then(|key| hex::decode(key).ok())
+                            .ok_or_else(|| {
+                                MLSError::invalid_input(
+                                    "target_device_id is neither on the home DS nor an authorized PDS device",
+                                )
+                            })?,
+                    };
+                    let pubkey = <[u8; 32]>::try_from(pubkey.as_slice()).ok();
                     pds_directory = Some(directory);
                     (1, pubkey, false, true)
                 }
@@ -8943,6 +9009,13 @@ impl CatbirdMlsClient {
         }
         // For a PDS-only device the home DS lists nothing, so nothing is left to revoke there.
         let ds_revoked = true;
+        // Save the removal before anything else can fail. Once its record is published, a
+        // PDS-only device is listed nowhere, so nothing else could finish it.
+        if let Some(key) = rotate_pubkey_opt {
+            self.update_unfinished_device_removals(|removals| {
+                removals.insert(target_trimmed.to_owned(), hex::encode(key));
+            })?;
+        }
 
         let groups_updated = self
             .remove_specific_device_from_active_groups(target_trimmed)
@@ -9034,6 +9107,11 @@ impl CatbirdMlsClient {
                 // device as removed.
                 self.record_idle_archive_refresh(false);
             })?;
+            if let Err(error) = self.update_unfinished_device_removals(|removals| {
+                removals.remove(target_trimmed);
+            }) {
+                tracing::warn!(%error, "finished device removal stays queued for a harmless recheck");
+            }
             for rep in reports {
                 labyrinth_rotated = true;
                 new_epoch_seq = Some(rep.new_epoch);
