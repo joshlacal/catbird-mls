@@ -2351,6 +2351,7 @@ impl CatbirdMlsClient {
                 auth_generation,
                 1,
                 INITIAL_ENROLLMENT_REQUEST_KEY_COUNT,
+                now_secs,
             )?;
         }
 
@@ -2883,8 +2884,8 @@ impl CatbirdMlsClient {
         auth_generation: i64,
         revision: i64,
         count: u32,
+        now_secs: u64,
     ) -> Result<(), MLSError> {
-        let now_secs = self.hooks.now_secs();
         let exact_request = self.db.write_tx(|tx| {
             let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
             let provider = self.hooks.openmls_provider(storage);

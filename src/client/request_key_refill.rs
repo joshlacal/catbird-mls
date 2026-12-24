@@ -117,6 +117,7 @@ impl CatbirdMlsClient {
             auth_generation,
             revision,
             (REQUEST_KEY_TARGET_POOL - usable) as u32,
+            self.hooks.now_secs(),
         )
     }
 }
