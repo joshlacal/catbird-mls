@@ -25,9 +25,7 @@ struct RetainedRetiredKey {
     cutoff_ms: u64,
 }
 
-fn retired_key_prefix(did: &str) -> String {
-    format!("native.verified_retired_device_key:{did}:")
-}
+const RETIRED_KEY_PREFIX: &str = "native.verified_retired_device_key:";
 
 /// Retain a revoked device's enrolled key and its cutoff, from the directory verification that
 /// proved both.
@@ -40,7 +38,7 @@ pub(in crate::client) fn retain_retired_device_key(
     now_ms: i64,
 ) -> Result<(), MLSError> {
     tx.put_account_meta(
-        &format!("{}{device_id}", retired_key_prefix(did)),
+        &format!("{RETIRED_KEY_PREFIX}{did}:{device_id}"),
         &serde_json::to_string(&RetainedRetiredKey {
             key: hex::encode(key),
             cutoff_ms,
@@ -103,12 +101,43 @@ impl RetiredDeviceKeys {
 }
 
 impl RetiredDeviceKeys {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether this exact device was revoked.
     pub(super) fn holds(&self, did: &str, device_id: &str) -> bool {
         self.0
             .iter()
             .any(|(key, _)| key.did == did && key.device_id == device_id)
     }
+
+    /// Whether this is the leaf of a device its account enrolled with exactly this key and has
+    /// since revoked. Such a leaf stays in a group until a Commit removes it. It proves whose
+    /// leaf it is and nothing else: the key authorizes no request, Welcome or Commit.
+    pub(super) fn holds_leaf(&self, did: &str, device_id: &str, signature_key: &[u8]) -> bool {
+        self.0.iter().any(|(key, _)| {
+            key.did == did
+                && key.device_id == device_id
+                && key.signature_public_key == signature_key
+        })
+    }
+}
+
+/// Verify one member leaf of a group this device is joining: under its account's current keys,
+/// or as the leaf of a device the account revoked. Returns whether the device is revoked.
+pub(super) fn verify_joined_leaf(
+    member: &openmls::prelude::Member,
+    keys: &[AuthorizedPeerDeviceKey],
+    retired: &RetiredDeviceKeys,
+) -> Result<bool, MLSError> {
+    let identity = member.credential.serialized_content();
+    let is_retired = crate::push::root_did_from_credential_bytes(identity)
+        .is_ok_and(|(did, device)| retired.holds_leaf(&did, &device, &member.signature_key));
+    if !is_retired {
+        chat_wire::verify_leaf_slice_i4(identity, &member.signature_key, keys)?;
+    }
+    Ok(is_retired)
 }
 
 impl CatbirdMlsClient {
@@ -117,31 +146,38 @@ impl CatbirdMlsClient {
         &self,
         dids: impl IntoIterator<Item = &'a str>,
     ) -> Result<RetiredDeviceKeys, MLSError> {
-        self.db.read_tx(|tx| {
-            let mut retired = Vec::new();
-            for did in dids {
-                let prefix = retired_key_prefix(did);
-                for (name, raw) in tx.list_account_meta_prefix(&prefix)? {
-                    // The listing treats `_` and `%` in a DID as wildcards.
-                    let Some(device_id) = name.strip_prefix(&prefix) else {
-                        continue;
-                    };
-                    let retained: RetainedRetiredKey = serde_json::from_str(&raw)?;
-                    let signature_public_key = hex::decode(&retained.key).map_err(|_| {
-                        MLSError::Cryptography("corrupt retained retired device key".into())
-                    })?;
-                    retired.push((
-                        AuthorizedPeerDeviceKey {
-                            did: did.to_owned(),
-                            device_id: device_id.to_owned(),
-                            signature_public_key,
-                        },
-                        retained.cutoff_ms,
-                    ));
-                }
-            }
-            Ok(RetiredDeviceKeys(retired))
-        })
+        let dids: BTreeSet<&str> = dids.into_iter().collect();
+        let mut retired = self.all_retired_device_keys()?;
+        retired.0.retain(|(key, _)| dids.contains(key.did.as_str()));
+        Ok(retired)
+    }
+
+    /// Every revoked device's key this device retains.
+    pub(super) fn all_retired_device_keys(&self) -> Result<RetiredDeviceKeys, MLSError> {
+        self.db
+            .read_tx(|tx| tx.list_account_meta_prefix(RETIRED_KEY_PREFIX))?
+            .into_iter()
+            .filter_map(|(name, raw)| {
+                // The listing treats `_` as a wildcard. A device ID holds no colon.
+                let (did, device_id) = name.strip_prefix(RETIRED_KEY_PREFIX)?.rsplit_once(':')?;
+                Some((did.to_owned(), device_id.to_owned(), raw))
+            })
+            .map(|(did, device_id, raw)| {
+                let retained: RetainedRetiredKey = serde_json::from_str(&raw)?;
+                let signature_public_key = hex::decode(&retained.key).map_err(|_| {
+                    MLSError::Cryptography("corrupt retained retired device key".into())
+                })?;
+                Ok((
+                    AuthorizedPeerDeviceKey {
+                        did,
+                        device_id,
+                        signature_public_key,
+                    },
+                    retained.cutoff_ms,
+                ))
+            })
+            .collect::<Result<_, _>>()
+            .map(RetiredDeviceKeys)
     }
 }
 
