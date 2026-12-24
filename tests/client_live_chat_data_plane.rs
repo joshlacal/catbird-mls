@@ -10390,6 +10390,21 @@ fn unsent_queued_message_is_never_archived_by_a_later_flush_or_kick_rescue() {
         .iter()
         .all(|message| message.message_id != id));
 
+    // The room's control-entry markers (creation, acceptance, Bob's admission) are still pending
+    // and ride the next flush. Archive them first, so every later write would be the message.
+    let archived = || {
+        alice
+            .load_labyrinth_history_page(cid)
+            .expect("read the archive")
+            .messages
+            .iter()
+            .any(|message| message.message_id == id)
+    };
+    let writes = ds.archive_auth.committed_space_write_count();
+    alice.flush_labyrinth_queue().expect("flush the markers");
+    assert!(ds.archive_auth.committed_space_write_count() > writes);
+    assert!(!archived(), "the marker flush carries no unsent message");
+
     // A replayed send journal queues it again; its cached evidence stays.
     alice
         .db()
@@ -10404,6 +10419,7 @@ fn unsent_queued_message_is_never_archived_by_a_later_flush_or_kick_rescue() {
         writes,
         "neither the conversation Space nor the owner mailbox gets a copy"
     );
+    assert!(!archived());
     assert!(labyrinth_state(alice, &format!("native.owner:{cid}:{id}")).is_none());
 }
 
@@ -17150,4 +17166,35 @@ fn predating_pds_only_ghost_still_alerts_on_a_newly_enrolled_device() {
     assert!(ghost.unrecognized);
     assert!(!ghost.predates_this_device && !ghost.admitted_this_device);
     assert!(alerts.0.lock().unwrap().contains(&ghost_id));
+}
+
+/// A contact links a device, which opens a new backup epoch, while this client still reuses the
+/// contact's older device directory. The next archive write must reach that epoch: a contact left
+/// out of a flush that reports success never gets those messages back.
+#[test]
+fn archive_reaches_a_contact_whose_new_epoch_was_opened_by_a_device_linked_moments_ago() {
+    let f = send_order_fixture(false);
+    let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
+    let code = bob.setup_recovery_code().expect("recovery code");
+    let first = new_id();
+    alice.send_message(cid, &first, "one").expect("send");
+    assert_eq!(alice.flush_labyrinth_queue().expect("first flush"), 1);
+
+    let bob2 = enrolled(&f.tmp, &f.ds, "bob-two", BOB_DID, &new_id());
+    let restored = bob2.restore_with_recovery_code(&code).expect("restore");
+    assert_eq!(restored.epoch_seq, 1, "the new device opened an epoch");
+
+    let second = new_id();
+    alice.send_message(cid, &second, "two").expect("send");
+    assert_eq!(alice.flush_labyrinth_queue().expect("second flush"), 1);
+
+    let page = bob2.load_labyrinth_history_page(cid).expect("history");
+    let ids: Vec<&str> = page
+        .messages
+        .iter()
+        .map(|message| message.message_id.as_str())
+        .collect();
+    assert_eq!(ids, [first.as_str(), second.as_str()]);
+    assert_eq!(page.undecryptable, 0);
+    assert!(page.missing_receipt_seqs.is_empty());
 }
