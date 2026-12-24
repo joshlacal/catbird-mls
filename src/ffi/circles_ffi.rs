@@ -369,9 +369,9 @@ pub enum CircleFfiError {
     #[error("unavailable: {reason}")]
     Unavailable { reason: String },
     /// The owner has to confirm the member list first.
-    #[error("the member list needs the owner's confirmation: {cause:?}")]
+    #[error("the member list needs the owner's confirmation: {confirmation:?}")]
     NeedsConfirmation {
-        cause: super::circle_roster_ffi::CircleConfirmationReason,
+        confirmation: super::circle_roster_ffi::CircleConfirmationReason,
     },
     /// Key version `version` exists but no verified member list mentions it.
     /// Try again later; once `ask_owner`, offer `replace_circle_key`.

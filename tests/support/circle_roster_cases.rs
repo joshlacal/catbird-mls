@@ -145,7 +145,7 @@ async fn nothing_is_wrapped_before_the_owner_confirmed_a_list() {
         matches!(
             e,
             CircleFfiError::NeedsConfirmation {
-                cause: CircleConfirmationReason::NoList
+                confirmation: CircleConfirmationReason::NoList
             }
         )
     };

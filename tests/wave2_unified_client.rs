@@ -519,6 +519,25 @@ fn read_state_monotonic_max_crdt_and_circle_roster_sync() {
         assert_eq!(approved, [(BOB, false), (CAROL, true)]);
         assert!(roster.needs_new_key_version);
         assert!(roster.unapproved[0].previously_removed);
+        // Carol's addition has not reached the server yet, so she is not missing.
+        assert!(roster.missing.is_empty());
+    }
+
+    // Once it has, a server list without her is worth telling the owner about.
+    let added = alice_d2
+        .circle_roster(CIRCLE_ID.to_owned(), vec![BOB.to_owned()], 0)
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.did == CAROL)
+        .unwrap();
+    alice_d2
+        .settle_circle_member(CIRCLE_ID.to_owned(), CAROL.to_owned(), added.seq)
+        .unwrap();
+    for device in [&alice_d1, &alice_d2] {
+        let roster = device
+            .circle_roster(CIRCLE_ID.to_owned(), vec![BOB.to_owned()], 0)
+            .unwrap();
         assert_eq!(roster.missing, [CAROL]);
     }
     assert_eq!(alice_d1.circle_ids_with_roster().unwrap(), [CIRCLE_ID]);
@@ -566,7 +585,7 @@ fn a_restored_device_wraps_nothing_until_the_owner_confirms_again() {
     assert!(matches!(
         refused,
         Err(CircleFfiError::NeedsConfirmation {
-            cause: CircleConfirmationReason::Restored
+            confirmation: CircleConfirmationReason::Restored
         })
     ));
 

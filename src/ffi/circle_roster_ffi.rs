@@ -47,8 +47,8 @@ impl From<ConfirmationReason> for CircleConfirmationReason {
 impl From<CircleRosterError> for CircleFfiError {
     fn from(error: CircleRosterError) -> Self {
         match error {
-            CircleRosterError::NeedsConfirmation(cause) => Self::NeedsConfirmation {
-                cause: cause.into(),
+            CircleRosterError::NeedsConfirmation(why) => Self::NeedsConfirmation {
+                confirmation: why.into(),
             },
             CircleRosterError::UnrecordedKeyVersion { version, ask_owner } => {
                 Self::UnrecordedKeyVersion { version, ask_owner }

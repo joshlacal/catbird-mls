@@ -2901,7 +2901,17 @@ fn accept_conversation_and_leaf_recovery_self_heal_on_key_package_unavailable() 
         None,
     )
     .expect("open bob2");
-    bob2.enroll_device(&scopes).expect("enroll bob2");
+    let bob2_signature_key = bob2
+        .enroll_device(&scopes)
+        .expect("enroll bob2")
+        .signature_public_key;
+    // `P0 S2b`: a member admits an account's new device only with a verified `admissionProof`,
+    // here the approval signed by Bob's first device.
+    let bob2_approval = bob1
+        .sign_sibling_leaf_approval(bob_dev2, &bob2_signature_key, 1)
+        .expect("bob1 signs siblingLeafApproval for bob2");
+    bob2.store_own_admission_proof(&bob2_approval)
+        .expect("bob2 stores siblingLeafApproval");
 
     let bob2_key = (BOB_DID.to_string(), bob_dev2.to_string());
     {

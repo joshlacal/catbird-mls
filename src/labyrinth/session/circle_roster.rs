@@ -744,7 +744,13 @@ impl LabyrinthSession {
         }
     }
 
+    /// While a device removal is unfinished the mailbox secret has not changed
+    /// yet: a Circle key made now could still be read by the removed device. The
+    /// work stays noted until the removal is finished.
     async fn finish_rotation_work(&mut self, circle_id: &str) -> Result<(), OrchestratorError> {
+        if self.has_pending_removals() {
+            return Ok(());
+        }
         let (_, cached) = self.cached_circle(circle_id)?;
         let (Some(mut work), Some(accepted)) = (cached.after_rotation, cached.accepted) else {
             return Ok(());

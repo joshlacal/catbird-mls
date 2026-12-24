@@ -2301,6 +2301,9 @@ impl CatbirdMlsClient {
             status.epoch_seq = session.latest_epoch();
             status.recovery_method_stale |= session.recovery_method_stale();
             status.has_recovery_code |= recovery_code;
+            if session.passkeys_replaced() {
+                status.has_passkey_prf = false;
+            }
             status.pending_directory_epoch = session.pending_directory_epoch();
             if session.directory_publish_attempted() {
                 status.directory_publication_retry_count =
@@ -3224,6 +3227,54 @@ impl CatbirdMlsClient {
         })
     }
 
+    /// Finish a device removal whose backup key change was interrupted. The caller holds the
+    /// recovery receipt lock. The replacement code is not shown here, so the reminder to create
+    /// one stays set; it is written before the key change so that no crash can lose it.
+    async fn finish_pending_removals(
+        &self,
+        session: &mut crate::labyrinth::LabyrinthSession,
+    ) -> Result<(), MLSError> {
+        if !session.has_pending_removals() {
+            return Ok(());
+        }
+        let (prior_needs_attention, _) = self.begin_recovery_generation()?;
+        let report = session
+            .finish_pending_removals()
+            .await
+            .map_err(native_archive_error)?;
+        let code_replaced = report
+            .as_ref()
+            .is_some_and(|report| report.rekeyed_recovery_code.is_some());
+        self.save_native_archive_status(session, code_replaced)?;
+        let exclusions: Vec<_> = report
+            .into_iter()
+            .flat_map(|report| report.exclusions)
+            .map(|excluded| LabyrinthRotationExclusion {
+                device_key_hex: excluded.device_key.map(hex::encode),
+                reason: excluded.reason,
+                recovery_method: excluded.recovery_method.map(|m| m.as_str().to_owned()),
+            })
+            .collect();
+        let epoch_seq = self.db.write_tx(|tx| {
+            let raw = tx
+                .get_labyrinth_state("status_json")?
+                .ok_or_else(|| MLSError::InvalidState("Labyrinth status not initialized".into()))?;
+            let mut status: LabyrinthBackupStatus = serde_json::from_slice(&raw)?;
+            status.recovery_needs_attention = prior_needs_attention || code_replaced;
+            if !exclusions.is_empty() {
+                status.rotation_exclusions = exclusions;
+            }
+            tx.put_labyrinth_state(
+                "status_json",
+                &serde_json::to_vec(&status)?,
+                self.hooks.now_ms(),
+            )?;
+            Ok(status.epoch_seq)
+        })?;
+        self.notify(PlatformChangeEvent::LabyrinthStatusChanged { epoch_seq });
+        Ok(())
+    }
+
     /// Retained for callers using pre-generation receipts. A versioned receipt must be
     /// acknowledged using its expected generation.
     pub fn acknowledge_recovery_attention(&self) -> Result<LabyrinthBackupStatus, MLSError> {
@@ -3280,6 +3331,7 @@ impl CatbirdMlsClient {
         if self.offline_archive_for_test {
             return self.offline_register_passkey_recovery(credential_id, prf_output);
         }
+        let _receipt_guard = self.lock_recovery_receipts()?;
         let _guard = self
             .outbox_flush_lock
             .lock()
@@ -3291,6 +3343,7 @@ impl CatbirdMlsClient {
                 .enable()
                 .await
                 .map_err(native_archive_error)?;
+            self.finish_pending_removals(&mut session).await?;
             session
                 .create_passkey_recovery_with_rp_id(prf_output, credential_id, rp_id)
                 .await
@@ -3908,6 +3961,27 @@ impl CatbirdMlsClient {
             };
             let mut count = 0;
             let mut first_error = None;
+            // Finish a removal that stopped partway before writing more, but never hold the backup up for it: a failure is
+            // retried on the archive refresh backoff.
+            if session.has_pending_removals() && !self.idle_archive_refresh_backoff_active()? {
+                // A recovery action in progress elsewhere finishes the removal itself.
+                if let Ok(_receipt_guard) = self.lock_recovery_receipts() {
+                    let finished = match self.ensure_recovery_share_home_service_pin() {
+                        Ok(_) => self.finish_pending_removals(&mut session).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = finished {
+                        tracing::warn!(%error, "could not finish an interrupted device removal");
+                        first_error = Some(error);
+                    }
+                }
+            }
+            if conversations.is_empty() {
+                // Only on idle passes: it costs a mailbox listing.
+                if let Err(error) = session.finish_revoked_recovery_deletions().await {
+                    tracing::warn!(%error, "could not delete a replaced recovery share");
+                }
+            }
             for cid in conversations {
                 let result: Result<u32, MLSError> = async {
                     self.pin_native_conversation(&cid)?;
@@ -8874,53 +8948,8 @@ impl CatbirdMlsClient {
             .remove_specific_device_from_active_groups(target_trimmed)
             .unwrap_or(0);
 
-        let mut labyrinth_rotated = false;
-        let mut new_epoch_seq = None;
-        let mut rekeyed_recovery_code = None;
-        let mut rekeyed_passkey_ids = Vec::new();
-        let mut collected_exclusions = Vec::new();
-        if let Some(chat_pubkey) = rotate_pubkey_opt {
-            let _guard = self
-                .outbox_flush_lock
-                .lock()
-                .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-            let reports = self.native_archive_run(async {
-                let mut session = self
-                    .native_archive_deps()?
-                    .enable()
-                    .await
-                    .map_err(native_archive_error)?;
-                let out = session
-                    .revoke_chat_device(chat_pubkey)
-                    .await
-                    .map_err(native_archive_error)?;
-                if let Err(error) = self.save_native_archive_status(
-                    &session,
-                    out.iter().any(|r| r.rekeyed_recovery_code.is_some()),
-                ) {
-                    tracing::warn!(%error, "chat device revocation committed but archive status refresh failed");
-                }
-                Ok::<_, MLSError>(out)
-            })?;
-            for rep in reports {
-                labyrinth_rotated = true;
-                new_epoch_seq = Some(rep.new_epoch);
-                if rep.rekeyed_recovery_code.is_some() {
-                    rekeyed_recovery_code = rep.rekeyed_recovery_code;
-                }
-                for pk_id in rep.rekeyed_passkeys {
-                    rekeyed_passkey_ids.push(pk_id.to_vec());
-                }
-                for excluded in rep.exclusions {
-                    collected_exclusions.push(LabyrinthRotationExclusion {
-                        device_key_hex: excluded.device_key.map(hex::encode),
-                        reason: excluded.reason,
-                        recovery_method: excluded.recovery_method.map(|m| m.as_str().to_owned()),
-                    });
-                }
-            }
-        }
-
+        // Before the backup key change: that can fail partway, and peers must stop trusting the
+        // removed device either way.
         let mut pds_record_deleted = false;
         {
             let mut enrolled_map = std::collections::BTreeMap::new();
@@ -8969,6 +8998,59 @@ impl CatbirdMlsClient {
             let _ = self
                 .db
                 .write_tx(|tx| tx.delete_account_meta(&own_cache_key));
+        }
+
+        let mut labyrinth_rotated = false;
+        let mut new_epoch_seq = None;
+        let mut rekeyed_recovery_code = None;
+        let mut rekeyed_passkey_ids = Vec::new();
+        let mut collected_exclusions = Vec::new();
+        if let Some(chat_pubkey) = rotate_pubkey_opt {
+            let _guard = self
+                .outbox_flush_lock
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
+            let reports = self.native_archive_run(async {
+                let mut session = self
+                    .native_archive_deps()?
+                    .enable()
+                    .await
+                    .map_err(native_archive_error)?;
+                let out = session
+                    .revoke_chat_device(chat_pubkey)
+                    .await
+                    .map_err(native_archive_error)?;
+                if let Err(error) = self.save_native_archive_status(
+                    &session,
+                    out.iter().any(|r| r.rekeyed_recovery_code.is_some()),
+                ) {
+                    tracing::warn!(%error, "chat device revocation committed but archive status refresh failed");
+                }
+                Ok::<_, MLSError>(out)
+            })
+            .inspect_err(|_| {
+                // The removal is saved but unfinished. Do not let a recent successful refresh
+                // delay the background retry, which is the only one once the app lists the
+                // device as removed.
+                self.record_idle_archive_refresh(false);
+            })?;
+            for rep in reports {
+                labyrinth_rotated = true;
+                new_epoch_seq = Some(rep.new_epoch);
+                if rep.rekeyed_recovery_code.is_some() {
+                    rekeyed_recovery_code = rep.rekeyed_recovery_code;
+                }
+                for pk_id in rep.rekeyed_passkeys {
+                    rekeyed_passkey_ids.push(pk_id.to_vec());
+                }
+                for excluded in rep.exclusions {
+                    collected_exclusions.push(LabyrinthRotationExclusion {
+                        device_key_hex: excluded.device_key.map(hex::encode),
+                        reason: excluded.reason,
+                        recovery_method: excluded.recovery_method.map(|m| m.as_str().to_owned()),
+                    });
+                }
+            }
         }
 
         let now_ms = self.hooks.now_ms();
