@@ -29,6 +29,7 @@ Free functions: `account_did_hash_hex`, `wipe_pre_cutover_local_artifacts`, `eva
 | `update_group_metadata(...)` | Changes the title, description or avatar |
 | `add_group_members`, `remove_group_member` | Membership |
 | `leave_conversation`, `close_conversation`, `fulfill_pending_group_leaves` | Leaving and closing |
+| `reset_conversation` | An admin starting the conversation over in a new MLS group |
 | `export_conversation_integrity_evidence_json` | The receipts and evidence the client holds for a conversation, for diagnosis |
 
 ## Group invite links and join requests
