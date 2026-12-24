@@ -1249,9 +1249,11 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Re-pinned 2026-12-24 (four processes agree, with and without `--features sim`): CI did not
     // run this target, and recovery setup now mints v3 shares through the custodian routes this
     // mock lacked.
+    // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 45 draws
+    // the `promotionSig` nonce from the seeded entropy, which shifts every later draw.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "9fdac9496078805cef5b03659032887900ac3e1ee2367a2de20c2897dda8b827",
+        "b8dc02b3f6f831d081160a4c7d66414c9b72cc1dc6b12d56931a6bfa8e66babc",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }
