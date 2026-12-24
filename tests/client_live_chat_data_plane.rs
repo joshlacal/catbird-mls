@@ -23,6 +23,8 @@ mod archive_policy;
 mod delete_scrub;
 #[path = "fixtures/direct_request_i13.rs"]
 mod direct_request_i13;
+#[path = "client_live_chat_data_plane/gone_devices.rs"]
+mod gone_devices;
 #[path = "client_live_chat_data_plane/idle_flush.rs"]
 mod idle_flush;
 #[path = "client_live_chat_data_plane/interrupted_removal.rs"]
@@ -38,6 +40,8 @@ mod leaf_recovery_signed;
 mod native_archive_auth;
 #[path = "client_live_chat_data_plane/quint_delivery.rs"]
 mod quint_delivery;
+#[path = "client_live_chat_data_plane/request_key_refill.rs"]
+mod request_key_refill;
 #[path = "client_live_chat_data_plane/reset_activation.rs"]
 mod reset_activation;
 #[path = "client_live_chat_data_plane/verified_roster.rs"]
@@ -204,6 +208,10 @@ struct MockDsState {
     device_keys: BTreeMap<(String, String), [u8; 32]>,
     // Published request-key revisions: (account DID, device ID) -> revision (`prior + 1` only).
     dr_revisions: BTreeMap<(String, String), i64>,
+    // The request-key pool is switched off: `getOwnDevices` reports `enabled: false`.
+    dr_pool_disabled: bool,
+    // The DS time at which `getOwnDevices` counts usable request keys (default: wall clock).
+    dr_pool_now_ms: Option<i64>,
     // Apply the next `enrollDevice` / `publishDirectRequestKeys`, then lose its response.
     lose_next_enroll_response: bool,
     lose_next_dr_keys_response: bool,
@@ -352,6 +360,8 @@ impl SharedMockDs {
                 labyrinth_epochs: BTreeMap::new(),
                 device_keys: BTreeMap::new(),
                 dr_revisions: BTreeMap::new(),
+                dr_pool_disabled: false,
+                dr_pool_now_ms: None,
                 lose_next_enroll_response: false,
                 lose_next_dr_keys_response: false,
                 lose_next_create_response: false,
@@ -680,6 +690,14 @@ impl SharedMockDs {
             .unwrap_or_else(|| json!({}));
 
         if url.ends_with("/.well-known/did.json") {
+            let mut state = self.inner.lock().unwrap();
+            if state.transport_error_next_resolve_for.as_deref() == Some(DS_DID) {
+                state.transport_error_next_resolve_for = None;
+                return Err(MLSError::Internal(
+                    "injected DID resolution transport error".into(),
+                ));
+            }
+            drop(state);
             return ok_json(self.receipt_did_doc());
         }
         if let Some(raw_did) = url.strip_prefix("https://plc.directory/") {
@@ -1528,10 +1546,28 @@ impl SharedMockDs {
                     // Present only for the authenticated device once its request capability exists.
                     if let Some(revision) = g.dr_revisions.get(&(owner.clone(), dev.clone())) {
                         if *dev == device {
+                            // `read_direct_request_pool_hint`: a key counts only while its grant
+                            // is good for a week and ten minutes more.
+                            let horizon_ms = g
+                                .dr_pool_now_ms
+                                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+                                + 605_400_000;
+                            let usable = g.dr_keys.get(owner).map_or(0, |keys| {
+                                keys.iter()
+                                    .filter(|(d, _, _)| d == dev)
+                                    .filter(|(_, _, grant)| {
+                                        let expires = grant["body"]["expiresAt"].as_str().unwrap();
+                                        chrono::DateTime::parse_from_rfc3339(expires)
+                                            .unwrap()
+                                            .timestamp_millis()
+                                            >= horizon_ms
+                                    })
+                                    .count()
+                            });
                             item["directRequestKeyPool"] = json!({
-                                "enabled": true,
+                                "enabled": !g.dr_pool_disabled,
                                 "revision": revision,
-                                "usableCount": 8,
+                                "usableCount": usable,
                                 "reservedCount": 0,
                                 "asOf": "2026-11-03T00:00:00.000Z",
                                 "usableUntil": "2026-11-10T00:10:00.000Z",
@@ -1595,7 +1631,8 @@ impl SharedMockDs {
                     item["grant"].clone(),
                 ));
             }
-            g.dr_keys.insert(did, list);
+            // A publication adds keys; the earlier unused ones stay available.
+            g.dr_keys.entry(did).or_default().extend(list);
             if std::mem::take(&mut g.lose_next_dr_keys_response) {
                 return Err(MLSError::Internal(
                     "publishDirectRequestKeys response lost after publication".into(),
