@@ -288,7 +288,7 @@ fn non_admin_reset_activation_is_refused_before_any_effect() {
         .unwrap();
     let sent = requests_from(ds, BOB_DID);
     let error = bob
-        .reset_conversation(cid)
+        .ffi_reset_conversation(cid.to_owned())
         .expect_err("a member never resets");
     assert!(
         matches!(error, MLSError::InsufficientPermissions { .. }),
@@ -411,7 +411,9 @@ fn admin_reset_activates_and_its_echo_is_idempotent() {
     let before = conversation(alice, cid);
     let verified_roster = roster(alice, cid).expect("alice's creation roster");
 
-    let reset = alice.reset_conversation(cid).expect("alice resets");
+    let reset = alice
+        .ffi_reset_conversation(cid.to_owned())
+        .expect("alice resets");
     let (reset_seq, transition_id, successor) = last_activation(ds, cid);
     assert_eq!(
         reset_seq,
