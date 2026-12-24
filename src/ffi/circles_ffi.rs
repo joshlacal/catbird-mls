@@ -37,16 +37,36 @@ use crate::labyrinth::{LabyrinthSession, PeerEpochTrust};
 /// Most plaintext `attachments` a post may carry (spec §4.2).
 pub const MAX_ATTACHMENTS: usize = 4;
 
-/// Inputs for wrapping a Circle key version to its members.
+/// Why an account without published keys gets no wrap.
+pub(crate) const NO_PUBLISHED_EPOCH: &str = "no published Labyrinth epoch";
+
+/// Inputs for wrapping a Circle key version. Who receives it is decided from
+/// the owner-approved member list, not by the caller.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CircleKeyWrapRequest {
     pub circle_id: String,
-    pub key_version: u64,
+    /// A recorded version to wrap again, or `None` to create the next one. The
+    /// result says which version that is.
+    pub key_version: Option<u64>,
     pub space_uri: String,
     pub reason: String,
-    /// Members other than the owner; the owner's self-wrap is always added.
-    pub member_dids: Vec<String>,
+    /// The server's member list, unverified. It can leave accounts out but
+    /// never bring one in.
+    pub server_member_dids: Vec<String>,
+    /// Newest key version the server lists, 0 if none. Nothing is wrapped if
+    /// it is one the member list does not mention.
+    pub server_highest_key_version: u64,
     pub created_at: String,
+}
+
+/// An account on the server's list that the owner did not approve.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CircleUnapprovedAccount {
+    pub did: String,
+    /// The owner removed this account earlier.
+    pub previously_removed: bool,
+    /// When, if so.
+    pub removed_at: Option<String>,
 }
 
 /// A `blue.catbird.circle.key` record ready to write at `rkey`.
@@ -54,9 +74,19 @@ pub struct CircleKeyWrapRequest {
 pub struct CircleKeyWrapResult {
     pub record_json: String,
     pub rkey: String,
-    /// Members left out of the record because their epoch failed
-    /// verification or they have none (D15); `excluded_reasons[i]` explains
-    /// `excluded_dids[i]`.
+    pub key_version: u64,
+    /// A new version: write the record, read it back and pass that to
+    /// `record_circle_key_version`.
+    pub creates_version: bool,
+    /// Members the record is wrapped to, without the owner.
+    pub recipient_dids: Vec<String>,
+    /// Listed by the server without the owner's approval. Never a recipient.
+    pub unapproved: Vec<CircleUnapprovedAccount>,
+    /// Approved, but no longer on the server's list. Not a recipient.
+    pub missing: Vec<String>,
+    /// Approved members left out of this record: their epoch failed
+    /// verification, they have none (D15), or this version is not for them.
+    /// `excluded_reasons[i]` explains `excluded_dids[i]`.
     pub excluded_dids: Vec<String>,
     pub excluded_reasons: Vec<String>,
 }
@@ -338,9 +368,18 @@ pub enum CircleFfiError {
     /// I/O, directory reachability, session or lock state; may succeed later.
     #[error("unavailable: {reason}")]
     Unavailable { reason: String },
+    /// The owner has to confirm the member list first.
+    #[error("the member list needs the owner's confirmation: {cause:?}")]
+    NeedsConfirmation {
+        cause: super::circle_roster_ffi::CircleConfirmationReason,
+    },
+    /// Key version `version` exists but no verified member list mentions it.
+    /// Try again later; once `ask_owner`, offer `replace_circle_key`.
+    #[error("key version {version} was not recorded by the device that created it")]
+    UnrecordedKeyVersion { version: u64, ask_owner: bool },
 }
 
-fn malformed(reason: impl Into<String>) -> CircleFfiError {
+pub(super) fn malformed(reason: impl Into<String>) -> CircleFfiError {
     CircleFfiError::Malformed {
         reason: reason.into(),
     }
@@ -433,11 +472,11 @@ pub fn circle_post_key_bytes(
 }
 
 /// Members' verified epochs (owner excluded) plus this account's own.
-struct ResolvedMembers {
-    roster: Vec<(String, EpochPublic)>,
+pub(super) struct ResolvedMembers {
+    pub(super) roster: Vec<(String, EpochPublic)>,
     own: EpochPublic,
     /// `(did, reason)` for members left out.
-    excluded: Vec<(String, String)>,
+    pub(super) excluded: Vec<(String, String)>,
 }
 
 /// [`LabyrinthSession::resolve_roster_report`] that tolerates per-member
@@ -446,7 +485,7 @@ struct ResolvedMembers {
 /// wrapped), then each member separately, and a member whose resolution
 /// fails (e.g. a newer epoch that does not link to its pin, or a missing
 /// intermediate epoch) is excluded with the error text.
-async fn resolve_members(
+pub(super) async fn resolve_members(
     session: &mut LabyrinthSession,
     members: &[&str],
 ) -> Result<ResolvedMembers, CircleFfiError> {
@@ -497,43 +536,55 @@ async fn resolve_members(
     Ok(out)
 }
 
-/// Wrap `circle_key` to the owner (this account) and every member whose
-/// latest epoch passes Labyrinth's roster checks (`[CB-18]`, `[CB-29]`).
-/// Members that fail, or have no epoch, are reported, not wrapped (D15).
+/// Key version and digest of a key record, whatever codec it went through.
+pub(super) fn key_record_identity(record_json: &str) -> Result<(u64, String), CircleFfiError> {
+    let record: CircleKeyRecord = parse_json("circle key record", record_json)?;
+    let body = record.to_body()?;
+    let canonical = to_json(&CircleKeyRecord::from_body(&body))?;
+    Ok((
+        body.key_version,
+        hex::encode(Sha256::digest(canonical.as_bytes())),
+    ))
+}
+
+/// Wrap `circle_key` to the owner (this account) and to every account the
+/// owner approved for this version, the server lists, and whose latest epoch
+/// passes Labyrinth's roster checks (`[CB-18]`, `[CB-29]`). Everyone else is
+/// reported, not wrapped (D15).
 pub async fn wrap_circle_key_for_session(
     session: &mut LabyrinthSession,
     req: CircleKeyWrapRequest,
     circle_key: Vec<u8>,
 ) -> Result<CircleKeyWrapResult, CircleFfiError> {
     let key = key32(&circle_key)?;
-    if req.key_version < 1 {
-        return Err(malformed("key_version must be at least 1"));
-    }
     let me = session.did().to_owned();
-    let mut members: Vec<&str> = req
-        .member_dids
-        .iter()
-        .map(String::as_str)
-        .filter(|d| *d != me)
-        .collect();
-    members.sort_unstable();
-    members.dedup();
+    let plan = session
+        .plan_circle_key_wrap(
+            &req.circle_id,
+            &req.space_uri,
+            req.key_version,
+            &req.server_member_dids,
+            req.server_highest_key_version,
+        )
+        .await?;
+    let members: Vec<&str> = plan.recipients.iter().map(String::as_str).collect();
 
-    let resolved = resolve_members(session, &members).await?;
-    let mut excluded_dids = Vec::new();
-    let mut excluded_reasons = Vec::new();
-    for (did, reason) in resolved.excluded {
-        excluded_dids.push(did);
-        excluded_reasons.push(reason);
-    }
+    let mut resolved = resolve_members(session, &members).await?;
+    // The plan alone decides who may receive the key.
+    resolved
+        .roster
+        .retain(|(did, _)| members.contains(&did.as_str()));
+    let (mut excluded_dids, mut excluded_reasons): (Vec<_>, Vec<_>) =
+        plan.excluded.into_iter().chain(resolved.excluded).unzip();
     for did in &members {
         let present =
             resolved.roster.iter().any(|(d, _)| d == did) || excluded_dids.iter().any(|d| d == did);
         if !present {
             excluded_dids.push((*did).to_owned());
-            excluded_reasons.push("no published Labyrinth epoch".to_owned());
+            excluded_reasons.push(NO_PUBLISHED_EPOCH.to_owned());
         }
     }
+    let recipient_dids: Vec<String> = resolved.roster.iter().map(|(d, _)| d.clone()).collect();
 
     let owner_epoch = resolved.own;
     let recipients: Vec<VerifiedRecipient> = resolved
@@ -553,8 +604,8 @@ pub async fn wrap_circle_key_for_session(
         .ok_or_else(|| unavailable("own mailbox keys for the latest epoch are unavailable"))?;
 
     let params = CircleKeyParams {
-        circle_id: req.circle_id,
-        key_version: req.key_version,
+        circle_id: req.circle_id.clone(),
+        key_version: plan.key_version,
         space_uri: req.space_uri,
         reason: req.reason,
     };
@@ -567,9 +618,24 @@ pub async fn wrap_circle_key_for_session(
         &recipients,
         &req.created_at,
     )?;
+    let record_json = to_json(&CircleKeyRecord::from_body(&body))?;
+    if plan.creates_version {
+        // Before the record can reach a server, so that this device recognizes
+        // its own version whatever happens next.
+        let (version, digest) = key_record_identity(&record_json)?;
+        session.note_created_key_version(&req.circle_id, version, &digest)?;
+    }
     Ok(CircleKeyWrapResult {
-        record_json: to_json(&CircleKeyRecord::from_body(&body))?,
+        record_json,
         rkey: key_record_rkey(body.key_version),
+        key_version: body.key_version,
+        creates_version: plan.creates_version,
+        recipient_dids,
+        unapproved: super::circle_roster_ffi::unapproved_accounts(
+            Some(&plan.state),
+            plan.unapproved,
+        ),
+        missing: plan.missing,
         excluded_dids,
         excluded_reasons,
     })
@@ -884,6 +950,7 @@ mod tests {
             E::MemberTampered { seq: 4 },
             E::NotSupported("x"),
             E::ReceiptCommitmentMismatch,
+            E::RosterUnconfirmed,
         ];
         for e in all {
             let typed = crate::labyrinth::is_trust_failure(&e);

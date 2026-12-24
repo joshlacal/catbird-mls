@@ -14,6 +14,11 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
 use catbird_mls::canonical_transport::{GatewayResponse, PreparedRequest};
+use catbird_mls::ffi::circle_roster_ffi::{
+    confirm_circle_roster_for_session, record_circle_key_version_for_session,
+    CircleRosterConfirmRequest,
+};
+use catbird_mls::ffi::circles_ffi::CircleKeyWrapResult;
 use catbird_mls::ffi::circles_ffi::{
     circle_key_generate_bytes, circle_post_key_bytes, open_circle_key_for_session,
     open_circle_post_for_session, seal_circle_post_for_session, wrap_circle_key_for_session,
@@ -273,15 +278,51 @@ impl World {
     }
 }
 
-fn wrap_request(members: &[&str]) -> CircleKeyWrapRequest {
+fn owned(dids: &[&str]) -> Vec<String> {
+    dids.iter().map(|d| (*d).to_owned()).collect()
+}
+
+fn wrap_request(listed: &[&str], highest: u64) -> CircleKeyWrapRequest {
     CircleKeyWrapRequest {
         circle_id: CIRCLE_ID.into(),
-        key_version: 1,
+        key_version: None,
         space_uri: SPACE.into(),
         reason: "created".into(),
-        member_dids: members.iter().map(|d| (*d).to_owned()).collect(),
+        server_member_dids: owned(listed),
+        server_highest_key_version: highest,
         created_at: CREATED.into(),
     }
+}
+
+fn confirm_request(approved: &[&str], highest: u64) -> CircleRosterConfirmRequest {
+    CircleRosterConfirmRequest {
+        circle_id: CIRCLE_ID.into(),
+        space_uri: SPACE.into(),
+        approved_dids: owned(approved),
+        rejected_dids: vec![],
+        server_member_dids: owned(approved),
+        new_members_see_history: false,
+        server_highest_key_version: highest,
+    }
+}
+
+/// The owner confirms `members`, then creates and records the next version.
+async fn confirm_and_wrap(
+    owner: &mut LabyrinthSession,
+    members: &[&str],
+    highest: u64,
+    key: Vec<u8>,
+) -> CircleKeyWrapResult {
+    confirm_circle_roster_for_session(owner, confirm_request(members, highest))
+        .await
+        .expect("confirm");
+    let wrapped = wrap_circle_key_for_session(owner, wrap_request(members, highest), key)
+        .await
+        .expect("wrap");
+    record_circle_key_version_for_session(owner, CIRCLE_ID, &wrapped.record_json)
+        .await
+        .expect("record");
+    wrapped
 }
 
 fn post_uri() -> String {
@@ -327,13 +368,13 @@ async fn two_clients_wrap_and_open() {
 
     let key = circle_key_generate_bytes();
     assert_eq!(key.len(), 32);
-    let wrapped = wrap_circle_key_for_session(
+    let wrapped = confirm_and_wrap(
         &mut owner,
-        wrap_request(&[MEMBER, "did:plc:notenrolled000000000000"]),
+        &[MEMBER, "did:plc:notenrolled000000000000"],
+        0,
         key.clone(),
     )
-    .await
-    .expect("wrap");
+    .await;
     assert_eq!(wrapped.rkey, "000001");
     assert_eq!(
         wrapped.excluded_dids,
@@ -758,9 +799,7 @@ async fn wrap_excludes_member_with_broken_chain_and_still_writes() {
 
     // First wrap pins both members at epoch 0.
     let key = circle_key_generate_bytes();
-    wrap_circle_key_for_session(&mut owner, wrap_request(&[MEMBER, OUTSIDER]), key.clone())
-        .await
-        .expect("first wrap");
+    confirm_and_wrap(&mut owner, &[MEMBER, OUTSIDER], 0, key.clone()).await;
 
     // MEMBER rotates twice, and the directory then loses epoch 1: the pin
     // cannot be advanced to epoch 2 (missing intermediate / broken chain).
@@ -783,11 +822,7 @@ async fn wrap_excludes_member_with_broken_chain_and_still_writes() {
 
     // ...but the wrap still writes the record for the verifiable subset.
     let key2 = circle_key_generate_bytes();
-    let mut req = wrap_request(&[MEMBER, OUTSIDER]);
-    req.key_version = 2;
-    let wrapped = wrap_circle_key_for_session(&mut owner, req, key2.clone())
-        .await
-        .expect("wrap tolerates a faulty member");
+    let wrapped = confirm_and_wrap(&mut owner, &[MEMBER, OUTSIDER], 1, key2.clone()).await;
     assert_eq!(wrapped.excluded_dids, vec![MEMBER.to_owned()]);
     assert_eq!(wrapped.excluded_reasons.len(), 1);
     assert!(!wrapped.excluded_reasons[0].is_empty());
@@ -814,9 +849,7 @@ async fn open_refuses_unchained_later_owner_epoch() {
     let mut member = world.enroll(MEMBER, 22).await;
 
     let key = circle_key_generate_bytes();
-    let genuine = wrap_circle_key_for_session(&mut owner, wrap_request(&[MEMBER]), key.clone())
-        .await
-        .expect("wrap");
+    let genuine = confirm_and_wrap(&mut owner, &[MEMBER], 0, key.clone()).await;
     // Opening pins the owner at its genuine epoch 0.
     assert_eq!(
         open_circle_key_for_session(&mut member, &genuine.record_json, SPACE, OWNER)
@@ -886,21 +919,41 @@ async fn open_refuses_unchained_later_owner_epoch() {
     );
 }
 
+#[path = "support/circle_roster_cases.rs"]
+mod circle_roster_cases;
 #[path = "support/circles_live_platform.rs"]
 mod circles_live_platform;
 
 const LIVE_OWNER: &str = "did:plc:ownerlivecirclesaaaaaaaa";
 const LIVE_MEMBER: &str = "did:plc:memberlivecirclesbbbbbbb";
 
-fn live_wrap_request(version: u64, members: &[&str]) -> CircleKeyWrapRequest {
-    CircleKeyWrapRequest {
-        circle_id: CIRCLE_ID.into(),
-        key_version: version,
-        space_uri: format!("at://{LIVE_OWNER}/blue.catbird.circle.encrypted/3kcircle"),
-        reason: "created".into(),
-        member_dids: members.iter().map(|d| (*d).to_owned()).collect(),
-        created_at: CREATED.into(),
-    }
+/// The owner confirms the member, then creates and records the next version.
+fn live_wrap(
+    owner: &catbird_mls::client::CatbirdMlsClient,
+    highest: u64,
+    key: Vec<u8>,
+) -> CircleKeyWrapResult {
+    let members = vec![LIVE_MEMBER.to_owned()];
+    owner
+        .confirm_circle_roster(CircleRosterConfirmRequest {
+            space_uri: live_space(),
+            ..confirm_request(&[LIVE_MEMBER], highest)
+        })
+        .expect("confirm");
+    let wrapped = owner
+        .circle_key_wrap(
+            CircleKeyWrapRequest {
+                space_uri: live_space(),
+                server_member_dids: members,
+                ..wrap_request(&[], highest)
+            },
+            key,
+        )
+        .expect("wrap");
+    owner
+        .record_circle_key_version(CIRCLE_ID.into(), wrapped.record_json.clone())
+        .expect("record");
+    wrapped
 }
 
 /// C1: the production Circles session (`CatbirdMlsClient::circles_open_session`,
@@ -930,9 +983,7 @@ fn production_circles_session_has_pds_backend_and_composite_directory() {
     world.clear_mailbox_keys(LIVE_MEMBER);
 
     let key = owner.circle_key_generate();
-    let first = owner
-        .circle_key_wrap(live_wrap_request(1, &[LIVE_MEMBER]), key.clone())
-        .expect("wrap v1");
+    let first = live_wrap(&owner, 0, key.clone());
 
     // (b) The owner's epoch is published to the PDS (`mailboxKeys/self` + immutable copy).
     let own = world
@@ -967,9 +1018,7 @@ fn production_circles_session_has_pds_backend_and_composite_directory() {
         None
     );
     assert!(world.mailbox_keys(LIVE_MEMBER, "self").is_some());
-    let second = owner
-        .circle_key_wrap(live_wrap_request(2, &[LIVE_MEMBER]), key.clone())
-        .expect("wrap v2");
+    let second = live_wrap(&owner, 1, key.clone());
     assert!(
         second.excluded_dids.is_empty(),
         "{:?}",
@@ -998,12 +1047,7 @@ fn member_device_directory_failure_excludes_member_not_wrap() {
         .unwrap()
         .fail_device_keys_for
         .insert(LIVE_MEMBER.to_owned());
-    let wrapped = owner
-        .circle_key_wrap(
-            live_wrap_request(1, &[LIVE_MEMBER]),
-            owner.circle_key_generate(),
-        )
-        .expect("a member's directory failure must not fail the owner's wrap");
+    let wrapped = live_wrap(&owner, 0, owner.circle_key_generate());
     assert_eq!(wrapped.excluded_dids, vec![LIVE_MEMBER.to_owned()]);
     assert_eq!(wrapped.excluded_reasons.len(), 1);
 }
@@ -1017,12 +1061,7 @@ fn wrap_after_owner_start_fresh() {
     let (owner, _member) = live_pair(&world, tmp.path());
     let status = owner.start_fresh_labyrinth_backup().expect("start fresh");
     eprintln!("after start fresh: {status:?}");
-    let wrapped = owner
-        .circle_key_wrap(
-            live_wrap_request(1, &[LIVE_MEMBER]),
-            owner.circle_key_generate(),
-        )
-        .expect("wrap after start fresh");
+    let wrapped = live_wrap(&owner, 0, owner.circle_key_generate());
     assert!(
         wrapped.excluded_dids.is_empty(),
         "{:?}",
@@ -1066,9 +1105,7 @@ fn foreign_pds_reads_fall_back_when_transport_refuses_resolve_did() {
     let (owner, member) = live_pair(&world, tmp.path());
     world.clear_mailbox_keys(LIVE_MEMBER);
     let key = owner.circle_key_generate();
-    let first = owner
-        .circle_key_wrap(live_wrap_request(1, &[LIVE_MEMBER]), key.clone())
-        .expect("wrap v1");
+    let first = live_wrap(&owner, 0, key.clone());
     // The member reads the owner's foreign PDS record to verify the sender.
     assert_eq!(
         member
@@ -1078,9 +1115,7 @@ fn foreign_pds_reads_fall_back_when_transport_refuses_resolve_did() {
         None
     );
     // The owner reads the member's foreign PDS record to wrap to it.
-    let second = owner
-        .circle_key_wrap(live_wrap_request(2, &[LIVE_MEMBER]), key.clone())
-        .expect("wrap v2");
+    let second = live_wrap(&owner, 1, key.clone());
     assert!(
         second.excluded_dids.is_empty(),
         "{:?}",
@@ -1109,12 +1144,7 @@ fn bogus_owner_is_refused_before_any_directory_lookup() {
     let tmp = tempfile::tempdir().unwrap();
     let world = circles_live_platform::LiveWorld::default();
     let (owner, member) = live_pair(&world, tmp.path());
-    let wrapped = owner
-        .circle_key_wrap(
-            live_wrap_request(1, &[LIVE_MEMBER]),
-            owner.circle_key_generate(),
-        )
-        .expect("wrap");
+    let wrapped = live_wrap(&owner, 0, owner.circle_key_generate());
     let before = world.state.lock().unwrap().log.len();
     let bogus = "did:plc:bogusownerzzzzzzzzzzzzzz";
     let err = member
@@ -1139,15 +1169,11 @@ fn owner_with_incomplete_directory_evidence_is_unavailable() {
     let world = circles_live_platform::LiveWorld::default();
     let (owner, member) = live_pair(&world, tmp.path());
     let key = owner.circle_key_generate();
-    let first = owner
-        .circle_key_wrap(live_wrap_request(1, &[LIVE_MEMBER]), key.clone())
-        .expect("wrap v1");
+    let first = live_wrap(&owner, 0, key.clone());
     member
         .circle_key_open(first.record_json, live_space(), LIVE_OWNER.into())
         .expect("member backfills");
-    let second = owner
-        .circle_key_wrap(live_wrap_request(2, &[LIVE_MEMBER]), key)
-        .expect("wrap v2");
+    let second = live_wrap(&owner, 1, key);
     world
         .state
         .lock()
@@ -1239,9 +1265,7 @@ async fn ffi_errors_are_typed() {
     assert!(matches!(err, CircleFfiError::Malformed { .. }), "{err:?}");
 
     // A key record whose sender is not the owner → Untrusted.
-    let wrapped = wrap_circle_key_for_session(&mut owner, wrap_request(&[MEMBER]), key.clone())
-        .await
-        .unwrap();
+    let wrapped = confirm_and_wrap(&mut owner, &[MEMBER], 0, key.clone()).await;
     let err = open_circle_key_for_session(&mut member, &wrapped.record_json, SPACE, MEMBER)
         .await
         .unwrap_err();

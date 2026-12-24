@@ -67,10 +67,7 @@ struct OwnerStateTrace: Codable {
     let space_uri: String
     let member_did: String
     let carol_did: String
-    let v1_updated_at: String
-    let v2_updated_at: String
-    let v3_updated_at: String
-    let rotate_acl: Bool
+    let see_history: Bool
 }
 
 struct CirclesTrace: Codable {
@@ -98,7 +95,7 @@ struct TraceOutcome: Codable {
     let spaces_missing_count: Int
     let lifecycle: LifecycleOutcome
     let push_0x0010: PushOutcome
-    let crdt_owner_state: OwnerStateOutcome
+    let owner_state: OwnerStateOutcome
     let circles: CirclesOutcome
 }
 
@@ -129,11 +126,10 @@ struct PushOutcome: Codable {
 
 struct OwnerStateOutcome: Codable {
     let circle_id: String
-    let space_uri: String
     let current_key_version: UInt64
-    let joined_at_version_json: String
-    let pending_ops_json: String
-    let updated_at: String
+    let needs_new_key_version: Bool
+    let new_members_see_history: Bool
+    let members: [String]
 }
 
 struct CirclesOutcome: Codable {
@@ -525,7 +521,7 @@ func runTrace(_ trace: DiffTrace, proxyBaseUrl: String) throws -> TraceOutcome {
     let convo = convos.first { $0.conversationId == trace.push_fixture.conversation_id }!
     let groupIdHex = hexEncode(convo.groupId)
 
-    // 6 & 7. CircleOwnerState CRDT merges + Circles wrap/open + post seal/open
+    // 6 & 7. Circles: approved member list, key wrap/open and post seal/open
     let ownerRoot = tmpRoot.appendingPathComponent("c-owner")
     let memberRoot = tmpRoot.appendingPathComponent("c-member")
     try fm.createDirectory(at: ownerRoot, withIntermediateDirectories: true)
@@ -563,71 +559,64 @@ func runTrace(_ trace: DiffTrace, proxyBaseUrl: String) throws -> TraceOutcome {
     _ = try member.enrollDevice(grantedOauthScopes: requiredScopes)
     _ = try member.setupRecoveryCode()
 
+    let ownSpace = "at://\(trace.circles.member_did)/blue.catbird.circle.encrypted/3kinit"
+    _ = try member.confirmCircleRoster(request: CircleRosterConfirmRequest(
+        circleId: "3kinit0000001",
+        spaceUri: ownSpace,
+        approvedDids: [],
+        rejectedDids: [],
+        serverMemberDids: [],
+        newMembersSeeHistory: false,
+        serverHighestKeyVersion: 0
+    ))
     let dummyKey = member.circleKeyGenerate()
     _ = try member.circleKeyWrap(
         req: CircleKeyWrapRequest(
             circleId: "3kinit0000001",
-            keyVersion: 1,
-            spaceUri: "at://\(trace.circles.member_did)/blue.catbird.circle.encrypted/3kinit",
+            keyVersion: nil,
+            spaceUri: ownSpace,
             reason: "created",
-            memberDids: [],
+            serverMemberDids: [],
+            serverHighestKeyVersion: 0,
             createdAt: trace.circles.created_at
         ),
         circleKey: dummyKey
     )
 
-    let joinedInitData = try JSONSerialization.data(
-        withJSONObject: [trace.owner_state.member_did: 1, trace.owner_state.carol_did: 1],
-        options: [.sortedKeys, .withoutEscapingSlashes]
-    )
-    let initDto = CircleOwnerStateDto(
+    let listed = [trace.owner_state.member_did, trace.owner_state.carol_did]
+    _ = try owner.confirmCircleRoster(request: CircleRosterConfirmRequest(
         circleId: trace.owner_state.circle_id,
         spaceUri: trace.owner_state.space_uri,
-        currentKeyVersion: 1,
-        joinedAtVersionJson: String(data: joinedInitData, encoding: .utf8)!,
-        pendingOpsJson: "{}",
-        updatedAt: trace.owner_state.v1_updated_at,
-        recordCid: nil
-    )
-    _ = try owner.putCircleOwnerState(state: initDto, swapRecordCid: nil)
-
-    let aclKey = "__acl__:\(trace.owner_state.member_did)"
-    let aclVal = trace.owner_state.rotate_acl ? "aclRemovePending:rotated" : "aclRemovePending"
-    let aclVerKey = "__acl_ver__:\(trace.owner_state.member_did)"
-    let merge1Joined = String(data: try JSONSerialization.data(withJSONObject: [trace.owner_state.carol_did: 2], options: [.sortedKeys, .withoutEscapingSlashes]), encoding: .utf8)!
-    let merge1Ops = String(data: try JSONSerialization.data(withJSONObject: [aclKey: aclVal, aclVerKey: "2"], options: [.sortedKeys, .withoutEscapingSlashes]), encoding: .utf8)!
-    _ = try owner.mergeCircleOwnerState(update: CircleOwnerStateDto(
-        circleId: trace.owner_state.circle_id,
-        spaceUri: trace.owner_state.space_uri,
-        currentKeyVersion: 2,
-        joinedAtVersionJson: merge1Joined,
-        pendingOpsJson: merge1Ops,
-        updatedAt: trace.owner_state.v2_updated_at,
-        recordCid: nil
+        approvedDids: listed,
+        rejectedDids: [],
+        serverMemberDids: listed,
+        newMembersSeeHistory: false,
+        serverHighestKeyVersion: 0
     ))
-
-    let merge2Joined = String(data: try JSONSerialization.data(withJSONObject: [trace.owner_state.member_did: 1, trace.owner_state.carol_did: 3], options: [.sortedKeys, .withoutEscapingSlashes]), encoding: .utf8)!
-    let finalState = try owner.mergeCircleOwnerState(update: CircleOwnerStateDto(
-        circleId: trace.owner_state.circle_id,
-        spaceUri: trace.owner_state.space_uri,
-        currentKeyVersion: 3,
-        joinedAtVersionJson: merge2Joined,
-        pendingOpsJson: "{}",
-        updatedAt: trace.owner_state.v3_updated_at,
-        recordCid: nil
-    ))
-
     let circleKey = hexDecode(trace.circles.circle_key_hex)
     let wrapped = try owner.circleKeyWrap(
         req: CircleKeyWrapRequest(
             circleId: trace.circles.circle_id,
-            keyVersion: 1,
+            keyVersion: nil,
             spaceUri: trace.circles.space_uri,
             reason: "created",
-            memberDids: [trace.circles.member_did],
+            serverMemberDids: listed,
+            serverHighestKeyVersion: 0,
             createdAt: trace.circles.created_at
         ),
         circleKey: circleKey
+    )
+    _ = try owner.recordCircleKeyVersion(
+        circleId: trace.circles.circle_id,
+        recordJson: wrapped.recordJson
+    )
+    _ = try owner.setCircleHistoryPolicy(
+        circleId: trace.owner_state.circle_id,
+        newMembersSeeHistory: trace.owner_state.see_history
+    )
+    let finalState = try owner.removeCircleMember(
+        circleId: trace.owner_state.circle_id,
+        did: trace.owner_state.carol_did
     )
     let openedKey = try member.circleKeyOpen(
         recordJson: wrapped.recordJson,
@@ -711,13 +700,12 @@ func runTrace(_ trace: DiffTrace, proxyBaseUrl: String) throws -> TraceOutcome {
             seq: preview.seq,
             darwin_notification_name: preview.darwinNotificationName
         ),
-        crdt_owner_state: OwnerStateOutcome(
+        owner_state: OwnerStateOutcome(
             circle_id: finalState.circleId,
-            space_uri: finalState.spaceUri,
             current_key_version: finalState.currentKeyVersion,
-            joined_at_version_json: finalState.joinedAtVersionJson,
-            pending_ops_json: finalState.pendingOpsJson,
-            updated_at: finalState.updatedAt
+            needs_new_key_version: finalState.needsNewKeyVersion,
+            new_members_see_history: finalState.newMembersSeeHistory,
+            members: finalState.members.map { "\($0.did)|\($0.approved)|\($0.historyFrom)|\($0.settled)" }
         ),
         circles: CirclesOutcome(
             wrapped_rkey: wrapped.rkey,

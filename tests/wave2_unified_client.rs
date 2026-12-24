@@ -3,7 +3,7 @@
 //! - Live 2-device hybrid PQ CPace + ML-KEM-768 OTC pairing over `OwnerMailbox` `otcSession`,
 //!   3-attempt lockout, 5-minute TTL expiry, and zero plaintext digits in SQLCipher;
 //! - WebAuthn passkey PRF registration and second-device restore round-trip;
-//! - Monotonic `MAX` CRDT `readState` and CAS-protected `circleOwnerState` synchronization;
+//! - Monotonic `MAX` CRDT `readState` and the approved Circle member list across devices;
 //! - 72-hour peer full-chain reset (`propose_peer_repin` / `repin_peer`) hold enforcement;
 //! - Native UniFFI Opus voice encode/seal/decrypt/decode PCM round-trip and malformed input rejection.
 
@@ -16,10 +16,11 @@ use std::sync::Arc;
 
 use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
-    account_db_path, CircleOwnerStateDto, SpacesEligibilityInput, SpacesUnavailableReason,
+    account_db_path, SpacesEligibilityInput, SpacesUnavailableReason,
     REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
-use catbird_mls::ffi::circles_ffi::CircleKeyWrapRequest;
+use catbird_mls::ffi::circle_roster_ffi::{CircleConfirmationReason, CircleRosterConfirmRequest};
+use catbird_mls::ffi::circles_ffi::{CircleFfiError, CircleKeyWrapRequest, CircleKeyWrapResult};
 use catbird_mls::ffi::uniffi_exports::{
     ffi_decode_opus_to_pcm, ffi_evaluate_spaces_eligibility, ffi_prepare_voice_message,
 };
@@ -40,6 +41,46 @@ fn all_scopes() -> Vec<String> {
         .iter()
         .map(|s| (*s).to_owned())
         .collect()
+}
+
+/// The owner confirms `members`, then creates and records the next version.
+fn confirm_and_wrap(
+    owner: &catbird_mls::client::CatbirdMlsClient,
+    circle_id: &str,
+    space_uri: &str,
+    members: Vec<String>,
+    highest: u64,
+    key: Vec<u8>,
+) -> CircleKeyWrapResult {
+    owner
+        .confirm_circle_roster(CircleRosterConfirmRequest {
+            circle_id: circle_id.to_owned(),
+            space_uri: space_uri.to_owned(),
+            approved_dids: members.clone(),
+            rejected_dids: vec![],
+            server_member_dids: members.clone(),
+            new_members_see_history: false,
+            server_highest_key_version: highest,
+        })
+        .expect("confirm");
+    let wrapped = owner
+        .ffi_circle_key_wrap(
+            CircleKeyWrapRequest {
+                circle_id: circle_id.to_owned(),
+                key_version: None,
+                space_uri: space_uri.to_owned(),
+                reason: "created".to_owned(),
+                server_member_dids: members,
+                server_highest_key_version: highest,
+                created_at: "2026-11-14T00:00:00.000Z".to_owned(),
+            },
+            key,
+        )
+        .expect("wrap");
+    owner
+        .record_circle_key_version(circle_id.to_owned(), wrapped.record_json.clone())
+        .expect("record");
+    wrapped
 }
 
 fn hooks_with_clock(clock: Arc<FixedStepClock>) -> SimClientHooks {
@@ -386,7 +427,7 @@ fn passkey_prf_registration_and_second_device_restore_roundtrip() {
 }
 
 #[test]
-fn read_state_monotonic_max_crdt_and_circle_owner_state_cas_sync() {
+fn read_state_monotonic_max_crdt_and_circle_roster_sync() {
     let world = LiveWorld::default();
     let d1_dir = tempfile::tempdir().unwrap();
     let d2_dir = tempfile::tempdir().unwrap();
@@ -432,89 +473,120 @@ fn read_state_monotonic_max_crdt_and_circle_owner_state_cas_sync() {
     let all_reads = alice_d2.ffi_list_read_states().unwrap();
     assert_eq!(all_reads.len(), 2);
 
-    // `circleOwnerState` CAS + deterministic merge + tombstone clear across sibling devices.
-    let initial = CircleOwnerStateDto {
+    // The approved member list is shared by the account's devices.
+    let confirm = |highest| CircleRosterConfirmRequest {
         circle_id: CIRCLE_ID.to_owned(),
         space_uri: CIRCLE_SPACE.to_owned(),
-        current_key_version: 1,
-        joined_at_version_json: serde_json::json!({ BOB: 1 }).to_string(),
-        pending_ops_json: "{}".to_owned(),
-        updated_at: String::new(),
-        record_cid: None,
+        approved_dids: vec![BOB.to_owned()],
+        rejected_dids: vec![],
+        server_member_dids: vec![BOB.to_owned()],
+        new_members_see_history: false,
+        server_highest_key_version: highest,
     };
-    let cid_v1 = alice_d1
-        .ffi_put_circle_owner_state(initial, None)
-        .expect("initial circleOwnerState write");
-    assert!(!cid_v1.is_empty());
+    alice_d1.confirm_circle_roster(confirm(0)).unwrap();
 
-    let loaded_d2 = alice_d2
-        .ffi_get_circle_owner_state(CIRCLE_ID.to_owned())
-        .unwrap()
-        .expect("d2 loads circleOwnerState");
-    assert_eq!(loaded_d2.current_key_version, 1);
-    assert_eq!(loaded_d2.record_cid.as_deref(), Some(cid_v1.as_str()));
-
-    let mut v2 = loaded_d2.clone();
-    v2.current_key_version = 2;
-    let cid_v2 = alice_d2
-        .ffi_put_circle_owner_state(v2, Some(cid_v1.clone()))
-        .expect("CAS update with current CID succeeds");
-    assert_ne!(cid_v1, cid_v2);
-
-    // Stale `swap_record_cid` on `d1` must fail closed instead of clobbering `d2`'s write.
-    let stale_attempt = CircleOwnerStateDto {
-        circle_id: CIRCLE_ID.to_owned(),
-        space_uri: CIRCLE_SPACE.to_owned(),
-        current_key_version: 2,
-        joined_at_version_json: serde_json::json!({ BOB: 1, CAROL: 2 }).to_string(),
-        pending_ops_json: "{}".to_owned(),
-        updated_at: String::new(),
-        record_cid: None,
-    };
-    assert!(
-        alice_d1
-            .ffi_put_circle_owner_state(stale_attempt, Some(cid_v1))
-            .is_err(),
-        "stale swapRecord CID must be rejected"
+    // `d2` was restored with a recovery method, so it asks the owner once.
+    let offered = alice_d2
+        .circle_roster(CIRCLE_ID.to_owned(), vec![BOB.to_owned()], 0)
+        .unwrap();
+    assert_eq!(
+        offered.needs_confirmation,
+        Some(CircleConfirmationReason::Restored)
     );
+    assert_eq!(offered.members[0].did, BOB);
+    assert!(alice_d2
+        .approve_circle_member(CIRCLE_ID.to_owned(), CAROL.to_owned(), false)
+        .is_err());
+    alice_d2.confirm_circle_roster(confirm(0)).unwrap();
+    alice_d2
+        .approve_circle_member(CIRCLE_ID.to_owned(), CAROL.to_owned(), false)
+        .unwrap();
 
-    // `merge_circle_owner_state` reconciles concurrent updates and records ACL tombstones.
-    let acl_key = format!("__acl__:{BOB}");
-    let merge_input = CircleOwnerStateDto {
-        circle_id: CIRCLE_ID.to_owned(),
-        space_uri: CIRCLE_SPACE.to_owned(),
-        current_key_version: 3,
-        joined_at_version_json: serde_json::json!({ CAROL: 2 }).to_string(),
-        pending_ops_json: serde_json::json!({
-            acl_key.clone(): "aclRemovePending"
-        })
-        .to_string(),
-        updated_at: String::new(),
-        record_cid: None,
+    // `d1` builds on the change made by `d2`; neither change is lost.
+    alice_d1
+        .remove_circle_member(CIRCLE_ID.to_owned(), BOB.to_owned())
+        .unwrap();
+    for device in [&alice_d1, &alice_d2] {
+        let roster = device
+            .circle_roster(CIRCLE_ID.to_owned(), vec![BOB.to_owned()], 0)
+            .unwrap();
+        assert_eq!(roster.needs_confirmation, None);
+        let approved: Vec<_> = roster
+            .members
+            .iter()
+            .map(|m| (m.did.as_str(), m.approved))
+            .collect();
+        assert_eq!(approved, [(BOB, false), (CAROL, true)]);
+        assert!(roster.needs_new_key_version);
+        assert!(roster.unapproved[0].previously_removed);
+        assert_eq!(roster.missing, [CAROL]);
+    }
+    assert_eq!(alice_d1.circle_ids_with_roster().unwrap(), [CIRCLE_ID]);
+}
+
+#[test]
+fn a_restored_device_wraps_nothing_until_the_owner_confirms_again() {
+    let world = LiveWorld::default();
+    let d1_dir = tempfile::tempdir().unwrap();
+    let d2_dir = tempfile::tempdir().unwrap();
+    let alice_d1 = world.client(ALICE, d1_dir.path());
+    alice_d1.enroll_device(&all_scopes()).unwrap();
+    let credential = b"cred-roster-restore".to_vec();
+    let prf = vec![0x52_u8; 32];
+    alice_d1
+        .register_passkey_prf(credential.clone(), prf.clone())
+        .unwrap();
+    let key = alice_d1.ffi_circle_key_generate();
+    confirm_and_wrap(&alice_d1, CIRCLE_ID, CIRCLE_SPACE, vec![], 0, key);
+    drop(alice_d1);
+
+    let alice_d2 = world.client(ALICE, d2_dir.path());
+    alice_d2
+        .ffi_restore_with_passkey_prf(credential, prf)
+        .unwrap();
+    let read = |client: &catbird_mls::client::CatbirdMlsClient| {
+        client
+            .circle_roster(CIRCLE_ID.to_owned(), vec![], 1)
+            .unwrap()
     };
-    let merged = alice_d1
-        .ffi_merge_circle_owner_state(merge_input)
-        .expect("CAS merge succeeds");
-    assert_eq!(merged.current_key_version, 3);
-    let joined_map: serde_json::Value =
-        serde_json::from_str(&merged.joined_at_version_json).unwrap();
-    // Tombstone-wins merge evicts BOB from joined_at_version_by_did while keeping CAROL!
-    assert!(joined_map.get(BOB).is_none());
-    assert_eq!(joined_map[CAROL].as_u64(), Some(2));
-    let pending_map: serde_json::Value = serde_json::from_str(&merged.pending_ops_json).unwrap();
-    assert_eq!(pending_map[&acl_key].as_str(), Some("aclRemovePending"));
+    assert_eq!(
+        read(&alice_d2).needs_confirmation,
+        Some(CircleConfirmationReason::Restored)
+    );
+    let request = || CircleKeyWrapRequest {
+        circle_id: CIRCLE_ID.to_owned(),
+        key_version: None,
+        space_uri: CIRCLE_SPACE.to_owned(),
+        reason: "rotate".to_owned(),
+        server_member_dids: vec![],
+        server_highest_key_version: 1,
+        created_at: "2026-12-24T10:00:00.000Z".to_owned(),
+    };
+    let refused = alice_d2.circle_key_wrap(request(), alice_d2.ffi_circle_key_generate());
+    assert!(matches!(
+        refused,
+        Err(CircleFfiError::NeedsConfirmation {
+            cause: CircleConfirmationReason::Restored
+        })
+    ));
 
-    // `clear_circle_acl_tombstone` removes the settled ACL removal entry.
-    let cleared = alice_d2
-        .ffi_clear_circle_acl_tombstone(CIRCLE_ID.to_owned(), BOB.to_owned())
-        .expect("clear ACL tombstone")
-        .expect("circleOwnerState exists");
-    let cleared_ops: serde_json::Value = serde_json::from_str(&cleared.pending_ops_json).unwrap();
-    assert!(cleared_ops.get(&acl_key).is_none());
-
-    let listed = alice_d1.ffi_list_circle_owner_states().unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].circle_id, CIRCLE_ID);
+    alice_d2
+        .confirm_circle_roster(CircleRosterConfirmRequest {
+            circle_id: CIRCLE_ID.to_owned(),
+            space_uri: CIRCLE_SPACE.to_owned(),
+            approved_dids: vec![],
+            rejected_dids: vec![],
+            server_member_dids: vec![],
+            new_members_see_history: false,
+            server_highest_key_version: 1,
+        })
+        .unwrap();
+    assert_eq!(read(&alice_d2).needs_confirmation, None);
+    let wrapped = alice_d2
+        .circle_key_wrap(request(), alice_d2.ffi_circle_key_generate())
+        .unwrap();
+    assert_eq!(wrapped.key_version, 2);
+    assert!(wrapped.creates_version);
 }
 
 #[test]
@@ -549,19 +621,14 @@ fn peer_repin_enforces_72h_hold_and_rejects_unproposed_or_early_confirmation() {
 
     // Alice wraps a Circle key to Bob, pinning Bob's initial epoch-0 chain head.
     let ck1 = alice.ffi_circle_key_generate();
-    let initial_wrap = alice
-        .ffi_circle_key_wrap(
-            CircleKeyWrapRequest {
-                circle_id: CIRCLE_ID.to_owned(),
-                key_version: 1,
-                space_uri: CIRCLE_SPACE.to_owned(),
-                reason: "initial".to_owned(),
-                member_dids: vec![BOB.to_owned()],
-                created_at: "2026-11-14T00:00:00.000Z".to_owned(),
-            },
-            ck1,
-        )
-        .expect("initial wrap pins Bob's epoch-0 chain");
+    let initial_wrap = confirm_and_wrap(
+        &alice,
+        CIRCLE_ID,
+        CIRCLE_SPACE,
+        vec![BOB.to_owned()],
+        0,
+        ck1,
+    );
     assert!(
         initial_wrap.excluded_dids.is_empty(),
         "Bob must be wrapped cleanly before chain reset: {initial_wrap:?}"
@@ -578,37 +645,18 @@ fn peer_repin_enforces_72h_hold_and_rejects_unproposed_or_early_confirmation() {
     bob_new.enroll_device(&all_scopes()).unwrap();
     bob_new.advance_read_state("init", 1).unwrap();
     let ck_bob_init = bob_new.ffi_circle_key_generate();
-    bob_new
-        .ffi_circle_key_wrap(
-            CircleKeyWrapRequest {
-                circle_id: "01982b6e-a200-7000-8000-000000000002".to_owned(),
-                key_version: 1,
-                space_uri:
-                    "at:space/did:plc:waveabobbbbbbbbbbbbbbbbb/app.bsky.circle/01982b6e-a200-7000-8000-000000000002"
-                        .to_owned(),
-                reason: "initial".to_owned(),
-                member_dids: Vec::new(),
-                created_at: "2026-11-14T00:01:00.000Z".to_owned(),
-            },
-            ck_bob_init,
-        )
-        .expect("bob_new publishes fresh epoch-0 chain");
+    confirm_and_wrap(&bob_new, "01982b6e-a200-7000-8000-000000000002", "at:space/did:plc:waveabobbbbbbbbbbbbbbbbb/app.bsky.circle/01982b6e-a200-7000-8000-000000000002", Vec::new(), 0, ck_bob_init);
 
     // Alice's next wrap to Bob refuses to wrap to Bob's unchained epoch-0 reset (`excluded_dids`).
     let ck2 = alice.ffi_circle_key_generate();
-    let excluded_wrap = alice
-        .ffi_circle_key_wrap(
-            CircleKeyWrapRequest {
-                circle_id: CIRCLE_ID.to_owned(),
-                key_version: 2,
-                space_uri: CIRCLE_SPACE.to_owned(),
-                reason: "rotation".to_owned(),
-                member_dids: vec![BOB.to_owned()],
-                created_at: "2026-11-14T00:02:00.000Z".to_owned(),
-            },
-            ck2.clone(),
-        )
-        .expect("circle_key_wrap soft-excludes unverified peer");
+    let excluded_wrap = confirm_and_wrap(
+        &alice,
+        CIRCLE_ID,
+        CIRCLE_SPACE,
+        vec![BOB.to_owned()],
+        1,
+        ck2.clone(),
+    );
     assert_eq!(
         excluded_wrap.excluded_dids,
         vec![BOB.to_owned()],
@@ -660,19 +708,14 @@ fn peer_repin_enforces_72h_hold_and_rejects_unproposed_or_early_confirmation() {
         .ffi_repin_peer(BOB.to_owned(), offered_head)
         .expect("repin succeeds once 72h hold has elapsed");
 
-    let wrapped = alice
-        .ffi_circle_key_wrap(
-            CircleKeyWrapRequest {
-                circle_id: CIRCLE_ID.to_owned(),
-                key_version: 2,
-                space_uri: CIRCLE_SPACE.to_owned(),
-                reason: "rotation".to_owned(),
-                member_dids: vec![BOB.to_owned()],
-                created_at: "2026-11-17T00:05:00.000Z".to_owned(),
-            },
-            ck2.clone(),
-        )
-        .expect("wrap succeeds after confirmed peer repin");
+    let wrapped = confirm_and_wrap(
+        &alice,
+        CIRCLE_ID,
+        CIRCLE_SPACE,
+        vec![BOB.to_owned()],
+        1,
+        ck2.clone(),
+    );
     assert!(wrapped.excluded_dids.is_empty(), "{wrapped:?}");
     let opened = bob_new
         .ffi_circle_key_open(
@@ -763,8 +806,7 @@ fn ffi_voice_opus_prepare_and_decode_pcm_roundtrip_and_invalid_rejection() {
 }
 
 #[test]
-fn concurrent_two_device_circle_owner_state_create_cas_preserves_acl_tombstone_and_read_state_max()
-{
+fn concurrent_circle_roster_changes_from_two_devices_both_survive() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let world = LiveWorld::default();
@@ -780,56 +822,40 @@ fn concurrent_two_device_circle_owner_state_create_cas_preserves_acl_tombstone_a
     let alice_d2 = world.client(ALICE, d2_dir.path());
     alice_d2.ffi_restore_with_passkey_prf(cred_id, prf).unwrap();
 
-    // Seed initial version `000000000001` with BOB at key version 1.
-    let initial = CircleOwnerStateDto {
+    // Version 1 is `d1`'s answer, version 2 the one the restored `d2` asks for.
+    let confirm = || CircleRosterConfirmRequest {
         circle_id: CIRCLE_ID.to_owned(),
         space_uri: CIRCLE_SPACE.to_owned(),
-        current_key_version: 1,
-        joined_at_version_json: serde_json::json!({ BOB: 1 }).to_string(),
-        pending_ops_json: "{}".to_owned(),
-        updated_at: String::new(),
-        record_cid: None,
+        approved_dids: vec![BOB.to_owned()],
+        rejected_dids: vec![],
+        server_member_dids: vec![BOB.to_owned()],
+        new_members_see_history: false,
+        server_highest_key_version: 0,
     };
-    alice_d1.ffi_put_circle_owner_state(initial, None).unwrap();
+    alice_d1.confirm_circle_roster(confirm()).unwrap();
+    alice_d2.confirm_circle_roster(confirm()).unwrap();
 
-    // Pre-compute d2's genuine encrypted version-2 `applyWrites` calls, then restore Space
-    // state back to version 1 so d2's writes are replayed mid-flight right as d1 submits
-    // `#create` `<CIRCLE_ID>-000000000002`.
-    let target_v2_rkey = format!("{CIRCLE_ID}-000000000002");
-    let acl_key = format!("__acl__:{BOB}");
-    let v1_snap = world.archive_auth.snapshot_space_state();
+    // Capture `d2`'s encrypted write of version 3, then restore the Space to
+    // version 2 so that the write lands right as `d1` submits its own version 3.
+    let target_rkey = format!("{CIRCLE_ID}-000000000003");
+    let v2_snap = world.archive_auth.snapshot_space_state();
     let _ = world.archive_auth.drain_apply_calls();
-    let d2_evict_bob = CircleOwnerStateDto {
-        circle_id: CIRCLE_ID.to_owned(),
-        space_uri: CIRCLE_SPACE.to_owned(),
-        current_key_version: 2,
-        joined_at_version_json: "{}".to_owned(),
-        pending_ops_json: serde_json::json!({
-            acl_key.clone(): "aclRemovePending:rotated"
-        })
-        .to_string(),
-        updated_at: String::new(),
-        record_cid: None,
-    };
     alice_d2
-        .ffi_merge_circle_owner_state(d2_evict_bob)
-        .expect("d2 produces encrypted #create version 2 with __acl__ tombstone");
-    let d2_v2_calls = world.archive_auth.drain_apply_calls();
-    assert!(
-        !d2_v2_calls.is_empty(),
-        "d2 must emit applyWrites for version 2"
-    );
-    world.archive_auth.restore_space_state(v1_snap);
+        .remove_circle_member(CIRCLE_ID.to_owned(), BOB.to_owned())
+        .unwrap();
+    let d2_calls = world.archive_auth.drain_apply_calls();
+    assert!(!d2_calls.is_empty(), "d2 must emit applyWrites");
+    world.archive_auth.restore_space_state(v2_snap);
 
     let conflict_injected = Arc::new(AtomicBool::new(false));
     {
         let world_for_hook = world.clone();
-        let target_rkey_for_hook = target_v2_rkey.clone();
+        let target_rkey_for_hook = target_rkey.clone();
         let fired = conflict_injected.clone();
         world
             .archive_auth
             .set_before_apply_hook(Some(Arc::new(move |_account, body| {
-                let is_v2_create = body["writes"].as_array().is_some_and(|writes| {
+                let is_create = body["writes"].as_array().is_some_and(|writes| {
                     writes.iter().any(|w| {
                         w["$type"].as_str() == Some("com.atproto.space.applyWrites#create")
                             && w["collection"].as_str()
@@ -837,57 +863,39 @@ fn concurrent_two_device_circle_owner_state_create_cas_preserves_acl_tombstone_a
                             && w["rkey"].as_str() == Some(target_rkey_for_hook.as_str())
                     })
                 });
-                if is_v2_create && !fired.swap(true, Ordering::SeqCst) {
+                if is_create && !fired.swap(true, Ordering::SeqCst) {
                     world_for_hook.archive_auth.set_before_apply_hook(None);
-                    for (acct, call_body) in &d2_v2_calls {
+                    for (acct, call_body) in &d2_calls {
                         let resp = world_for_hook
                             .archive_auth
                             .replay_apply(acct, call_body)
-                            .expect("d2 version 2 replay succeeds");
+                            .expect("d2 replay succeeds");
                         assert_eq!(resp.status, 200);
                     }
                 }
             })));
     }
 
-    // d1 attempts to merge a stale view `{ BOB: 1, CAROL: 2 }`:
-    // d2 wins `<CIRCLE_ID>-000000000002`, d1 receives `400 RecordAlreadyExists` on `#create`,
-    // re-reads d2's version 2, preserves `__acl__:<BOB>`, keeps BOB evicted, and commits version 3!
-    let d1_add_carol_with_stale_bob = CircleOwnerStateDto {
-        circle_id: CIRCLE_ID.to_owned(),
-        space_uri: CIRCLE_SPACE.to_owned(),
-        current_key_version: 2,
-        joined_at_version_json: serde_json::json!({ BOB: 1, CAROL: 2 }).to_string(),
-        pending_ops_json: serde_json::json!({ BOB: "stalePendingAdd" }).to_string(),
-        updated_at: String::new(),
-        record_cid: None,
-    };
-    let merged = alice_d1
-        .ffi_merge_circle_owner_state(d1_add_carol_with_stale_bob)
-        .expect("d1 retries after #create RecordAlreadyExists and merges cleanly");
+    // `d2` wins version 3, so `d1` reads again and applies its change on top.
+    alice_d1
+        .approve_circle_member(CIRCLE_ID.to_owned(), CAROL.to_owned(), false)
+        .expect("d1 retries after RecordAlreadyExists");
     assert!(
         conflict_injected.load(Ordering::SeqCst),
-        "interleaved #create conflict hook must fire on version 2"
+        "the conflicting write must land"
     );
 
-    for snapshot in [
-        merged,
-        alice_d2
-            .ffi_get_circle_owner_state(CIRCLE_ID.to_owned())
-            .unwrap()
-            .expect("d2 reads settled version 3"),
-    ] {
-        assert_eq!(snapshot.current_key_version, 2);
-        let joined: serde_json::Value =
-            serde_json::from_str(&snapshot.joined_at_version_json).unwrap();
-        assert!(
-            joined.get(BOB).is_none(),
-            "__acl__ tombstone must keep BOB evicted across #create CAS retry: {joined}"
-        );
-        assert_eq!(joined[CAROL].as_u64(), Some(2));
-        let ops: serde_json::Value = serde_json::from_str(&snapshot.pending_ops_json).unwrap();
-        assert!(ops.get(BOB).is_none(), "stale non-tombstone op suppressed");
-        assert_eq!(ops[&acl_key].as_str(), Some("aclRemovePending:rotated"));
+    for device in [&alice_d1, &alice_d2] {
+        let roster = device
+            .circle_roster(CIRCLE_ID.to_owned(), vec![], 0)
+            .unwrap();
+        assert_eq!(roster.needs_confirmation, None);
+        let members: Vec<_> = roster
+            .members
+            .iter()
+            .map(|m| (m.did.as_str(), m.approved))
+            .collect();
+        assert_eq!(members, [(BOB, false), (CAROL, true)]);
     }
 
     let mailbox_space = format!("at:space/{ALICE}/blue.catbird.partridge.mailbox/self");
@@ -902,6 +910,7 @@ fn concurrent_two_device_circle_owner_state_create_cas_preserves_acl_tombstone_a
             format!("{CIRCLE_ID}-000000000001"),
             format!("{CIRCLE_ID}-000000000002"),
             format!("{CIRCLE_ID}-000000000003"),
+            format!("{CIRCLE_ID}-000000000004"),
         ],
         "append-only versioned CAS retains prior version rows without deleting history"
     );

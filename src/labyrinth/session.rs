@@ -21,6 +21,8 @@ use labyrinth::store::{
 use labyrinth::virtual_device::Mechanism;
 use zeroize::Zeroizing;
 
+pub mod circle_roster;
+
 use super::map_error;
 use super::recovery_shares::GatewayRecoveryShareStore;
 use super::signer::{ChatKeySigner, LatchedTransportSigner, SignerFault};
@@ -1581,6 +1583,7 @@ impl SessionDeps {
                 .delete(&self.did)
                 .map_err(OrchestratorError::Mls)?;
             self.clear_mailbox_writer_rev_floors()?;
+            circle_roster::clear_cache(&*self.placements, &self.did)?;
             if let Some(hook) = on_destructive_boundary.take() {
                 hook()?;
             }
@@ -1694,6 +1697,7 @@ impl SessionDeps {
             .vault
             .load_zeroizing(&self.did)
             .map_err(OrchestratorError::Mls)?;
+        circle_roster::mark_restored(&*self.placements, &self.did)?;
         let mut s = self.session(lab, fault, existing);
         s.recovery_method_stale = enrollment.stale_recovery_method;
         // The enrolled head may still be pending; saving the state keeps the
@@ -1729,6 +1733,7 @@ impl SessionDeps {
             .vault
             .load_zeroizing(&self.did)
             .map_err(OrchestratorError::Mls)?;
+        circle_roster::mark_restored(&*self.placements, &self.did)?;
         let mut s = self.session(lab, fault, existing);
         s.recovery_method_stale = enrollment.stale_recovery_method;
         if let Some(error) = enrollment.unfinished {
@@ -2390,6 +2395,16 @@ impl LabyrinthSession {
         &mut self,
         table: &labyrinth::vault_key_table::VaultKeyTable,
     ) -> Result<SessionRotationReport> {
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self.hard_shred_partridge_vault_only(table).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn hard_shred_partridge_vault_only(
+        &mut self,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+    ) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.hard_shred_compaction_cut_with_report(table).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2651,6 +2666,7 @@ impl LabyrinthSession {
         self.placements
             .delete(&SessionDeps::writer_rev_floors_key(&self.did))
             .map_err(OrchestratorError::Mls)?;
+        circle_roster::clear_cache(&*self.placements, &self.did)?;
         *self.persisted.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
@@ -2759,6 +2775,16 @@ impl LabyrinthSession {
         &mut self,
         chat_key: [u8; 32],
     ) -> Result<Vec<SessionRotationReport>> {
+        self.prepare_rosters_for_rotation(true).await?;
+        let out = self.revoke_chat_device_only(chat_key).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn revoke_chat_device_only(
+        &mut self,
+        chat_key: [u8; 32],
+    ) -> Result<Vec<SessionRotationReport>> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.revoke_chat_device(&chat_key).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2863,6 +2889,13 @@ impl LabyrinthSession {
     }
 
     pub async fn create_recovery_code(&mut self) -> Result<String> {
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self.create_recovery_code_only().await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn create_recovery_code_only(&mut self) -> Result<String> {
         let out = match self.lab.create_recovery_code(Mechanism::Code).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
@@ -2887,6 +2920,20 @@ impl LabyrinthSession {
     }
 
     pub async fn create_passkey_recovery_with_rp_id(
+        &mut self,
+        prf_output: &[u8],
+        credential_id: &[u8],
+        rp_id: Option<&str>,
+    ) -> Result<()> {
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self
+            .create_passkey_recovery_with_rp_id_only(prf_output, credential_id, rp_id)
+            .await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn create_passkey_recovery_with_rp_id_only(
         &mut self,
         prf_output: &[u8],
         credential_id: &[u8],
@@ -3695,6 +3742,13 @@ impl LabyrinthSession {
     }
 
     pub async fn rotate_epoch(&mut self) -> Result<SessionRotationReport> {
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self.rotate_epoch_only().await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn rotate_epoch_only(&mut self) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.rotate_epoch().await {
             Err(labyrinth::Error::EpochSquatted { seq, reason: _ })
@@ -3708,6 +3762,13 @@ impl LabyrinthSession {
     }
 
     pub async fn revoke_device(&mut self, device_key: [u8; 32]) -> Result<SessionRotationReport> {
+        self.prepare_rosters_for_rotation(true).await?;
+        let out = self.revoke_device_only(device_key).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn revoke_device_only(&mut self, device_key: [u8; 32]) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.revoke_device(&XVerifyingKey(device_key)).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -3723,6 +3784,16 @@ impl LabyrinthSession {
     }
 
     pub async fn remove_recovery_method(
+        &mut self,
+        vdevice_id: [u8; 16],
+    ) -> Result<SessionRotationReport> {
+        self.prepare_rosters_for_rotation(true).await?;
+        let out = self.remove_recovery_method_only(vdevice_id).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn remove_recovery_method_only(
         &mut self,
         vdevice_id: [u8; 16],
     ) -> Result<SessionRotationReport> {
@@ -3873,53 +3944,6 @@ impl LabyrinthSession {
 
     pub async fn list_read_states(&mut self) -> Result<Vec<labyrinth::client::ReadState>> {
         let out = self.lab.list_read_states().await;
-        self.finish(out)
-    }
-
-    pub async fn get_circle_owner_state(
-        &mut self,
-        circle_id: &str,
-    ) -> Result<Option<(labyrinth::client::CircleOwnerState, Option<String>)>> {
-        let out = self.lab.get_circle_owner_state(circle_id).await;
-        self.finish(out)
-    }
-
-    pub async fn put_circle_owner_state(
-        &mut self,
-        state: &labyrinth::client::CircleOwnerState,
-        swap_record_cid: Option<&str>,
-    ) -> Result<String> {
-        let out = self
-            .lab
-            .put_circle_owner_state(state, swap_record_cid)
-            .await;
-        self.finish(out)
-    }
-
-    pub async fn merge_circle_owner_state(
-        &mut self,
-        update: &labyrinth::client::CircleOwnerState,
-    ) -> Result<(labyrinth::client::CircleOwnerState, String)> {
-        let out = self.lab.merge_circle_owner_state(update).await;
-        self.finish(out)
-    }
-
-    pub async fn clear_circle_acl_tombstone(
-        &mut self,
-        circle_id: &str,
-        member_did: &str,
-    ) -> Result<Option<(labyrinth::client::CircleOwnerState, String)>> {
-        let out = self
-            .lab
-            .clear_circle_acl_tombstone(circle_id, member_did)
-            .await;
-        self.finish(out)
-    }
-
-    pub async fn list_circle_owner_states(
-        &mut self,
-    ) -> Result<Vec<labyrinth::client::CircleOwnerState>> {
-        let out = self.lab.list_circle_owner_states().await;
         self.finish(out)
     }
 

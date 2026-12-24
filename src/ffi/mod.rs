@@ -1,12 +1,19 @@
 //! UniFFI bindings for [`crate::client::CatbirdMlsClient`] and [`crate::push::process_push_notification`] (`Spec §6.3`).
 
 #[cfg(feature = "labyrinth")]
+pub mod circle_roster_ffi;
+#[cfg(feature = "labyrinth")]
 pub mod circles_ffi;
 pub mod uniffi_exports;
 
 #[cfg(feature = "labyrinth")]
+pub use circle_roster_ffi::{
+    CircleApproval, CircleConfirmationReason, CircleRecipientCheck, CircleRoster,
+    CircleRosterConfirmRequest, CircleRosterMember,
+};
+#[cfg(feature = "labyrinth")]
 pub use circles_ffi::{
     CircleFfiError, CircleKeyWrapRequest, CircleKeyWrapResult, CirclePostOpenRequest,
-    CirclePostSealRequest,
+    CirclePostSealRequest, CircleUnapprovedAccount,
 };
 pub use uniffi_exports::*;
