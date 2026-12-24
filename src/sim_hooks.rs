@@ -346,7 +346,8 @@ impl SimClientHooks {
         validate_key_package_at(kp_in, crypto, version, self.now_secs())
     }
 
-    /// Stage an MLS `Welcome` and validate all `KeyPackage` leaf lifetimes against `self.now_secs()`.
+    /// Stage an MLS `Welcome` and validate the joiner's own `KeyPackage` leaf lifetime against
+    /// `self.now_secs()`.
     pub fn build_staged_welcome<P: openmls::storage::OpenMlsProvider>(
         &self,
         provider: &P,
@@ -387,8 +388,14 @@ pub fn validate_key_package_at(
 }
 
 /// Stage an MLS `Welcome` via `JoinBuilder::skip_lifetime_validation()` (preserving full GroupInfo
-/// signature, tree hash, parent hash, and leaf signature verification) and validate every
-/// `LeafNodeSource::KeyPackage(lifetime)` leaf in the ratchet tree against `now_secs`.
+/// signature, tree hash, parent hash, and leaf signature verification) and validate the joiner's
+/// own `LeafNodeSource::KeyPackage(lifetime)` leaf against `now_secs`.
+///
+/// The other members' leaves are not held to `now_secs`. A leaf keeps its key package's lifetime
+/// until that device itself commits, so a member that has only sent and received messages for
+/// longer than a key package lives would otherwise keep every new device out of the group. RFC
+/// 9420 Section 7.3 makes this check optional for "a ratchet tree of the group the client is
+/// joining"; each such key package was checked when its Add was created and sequenced.
 pub fn build_staged_welcome_at<P: openmls::storage::OpenMlsProvider>(
     provider: &P,
     join_config: &MlsGroupJoinConfig,
@@ -429,41 +436,17 @@ pub fn build_staged_welcome_with_extension_at<P: openmls::storage::OpenMlsProvid
             .unknown(extension_type)
             .map(|extension| extension.0.clone())
     });
-    let ciphersuite = builder
-        .processed_welcome()
-        .unverified_group_info()
-        .ciphersuite();
-    let group_id = builder
-        .processed_welcome()
-        .unverified_group_info()
-        .group_id()
-        .clone();
-    let rt_from_ext = builder
-        .processed_welcome()
-        .unverified_group_info()
-        .extensions()
-        .ratchet_tree()
-        .map(|ext| ext.ratchet_tree().clone());
-    let rt_for_lifetimes = match rt_from_ext {
-        Some(rt) => rt,
-        None => match ratchet_tree.clone() {
-            Some(rt) => rt,
-            None => return Err(WelcomeError::MissingRatchetTree),
-        },
-    };
     if let Some(rt) = ratchet_tree {
         builder = builder.with_ratchet_tree(rt);
     }
     let staged = builder.skip_lifetime_validation().build()?;
-    let verified_tree = rt_for_lifetimes
-        .into_verified(ciphersuite, provider.crypto(), &group_id)
-        .map_err(|_| WelcomeError::PublicTreeError(PublicTreeError::MalformedTree))?;
-    for leaf in verified_tree.leaves() {
-        if let LeafNodeSource::KeyPackage(lifetime) = leaf.leaf_node_source() {
-            lifetime
-                .validate_with_time(sim_time)
-                .map_err(LeafNodeValidationError::Lifetime)?;
-        }
+    let own_leaf = staged.own_leaf_node().ok_or(WelcomeError::PublicTreeError(
+        PublicTreeError::MalformedTree,
+    ))?;
+    if let LeafNodeSource::KeyPackage(lifetime) = own_leaf.leaf_node_source() {
+        lifetime
+            .validate_with_time(sim_time)
+            .map_err(LeafNodeValidationError::Lifetime)?;
     }
     Ok((staged, extension))
 }

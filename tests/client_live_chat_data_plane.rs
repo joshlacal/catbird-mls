@@ -27,6 +27,8 @@ mod direct_request_i13;
 mod idle_flush;
 #[path = "client_live_chat_data_plane/invite_links.rs"]
 mod invite_links;
+#[path = "client_live_chat_data_plane/key_package_lifetime.rs"]
+mod key_package_lifetime;
 #[path = "client_live_chat_data_plane/leaf_recovery_signed.rs"]
 mod leaf_recovery_signed;
 #[allow(dead_code)]
