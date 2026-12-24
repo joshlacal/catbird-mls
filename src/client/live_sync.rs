@@ -8262,12 +8262,22 @@ impl CatbirdMlsClient {
                         ) && group.pending_commit().is_some();
                         let mut metadata_carry = None;
                         if !retain_loser {
+                            // An added KeyPackage's lifetime is checked at the time the
+                            // sequencer accepted this Commit (its I13 receipt, verified above),
+                            // not on this device's clock. RFC 9420 Section 7.3 leaves the
+                            // receiver's check optional because "the LeafNode might have expired
+                            // in the time between when the message was sent and when it was
+                            // received"; mls-ds keeps the entry, so a device syncing after the
+                            // expiry would otherwise fail here on every sync.
+                            let sequenced_at_ms = entry["sequencerReceipt"]["issuedAtMs"]
+                                .as_i64()
+                                .ok_or_else(|| refused("receipt has no issuance time"))?;
                             let processed = group
                                 .process_message_with_lifetime_policy(
                                     &provider,
                                     proto,
                                     LeafNodeLifetimePolicy::VerifyAt(
-                                        (now_ms.max(0) as u64) / 1_000,
+                                        (sequenced_at_ms.max(0) as u64) / 1_000,
                                     ),
                                 )
                                 .map_err(|e| {
@@ -8298,9 +8308,7 @@ impl CatbirdMlsClient {
                                 &group,
                                 &staged,
                                 &provider,
-                                entry["sequencerReceipt"]["issuedAtMs"]
-                                    .as_i64()
-                                    .ok_or_else(|| refused("receipt has no issuance time"))?,
+                                sequenced_at_ms,
                             )?;
                             removed_self = staged.self_removed();
                             if !removed_self {
