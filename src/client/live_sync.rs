@@ -119,11 +119,14 @@ pub(crate) mod live_integrity;
 
 #[path = "live_sync_directories.rs"]
 pub(in crate::client) mod directories;
-use directories::PassDirectories;
+use directories::{verify_joined_leaf, PassDirectories};
 
 #[path = "live_sync_repair.rs"]
 mod repair;
 use repair::known_leaves_of;
+
+#[path = "live_sync_retired_leaves.rs"]
+mod retired_leaves;
 
 #[path = "live_sync_prefetch.rs"]
 pub(crate) mod prefetch;
@@ -2538,6 +2541,7 @@ impl CatbirdMlsClient {
         // Keyset pagination includes the conversation-id tiebreaker, so more than 200 rows
         // sharing one timestamp cannot disappear between pages.
         let mut local_cursor: Option<(i64, String)> = None;
+        let retired_keys = self.all_retired_device_keys()?;
         loop {
             let cursor = local_cursor
                 .as_ref()
@@ -2600,8 +2604,11 @@ impl CatbirdMlsClient {
                         continue;
                     }
                     if idle.contains(convo.conversation_id.as_str()) {
-                        // Only the local self-update policy can still have work here.
-                        if let Err(error) = self.maybe_auto_self_update(&convo.conversation_id) {
+                        // Only what this device decides from its own records can still be due.
+                        if let Err(error) = self
+                            .remove_retired_leaves(&convo.conversation_id, &retired_keys)
+                            .and_then(|_| self.maybe_auto_self_update(&convo.conversation_id))
+                        {
                             failures.push(ConversationSyncFailure {
                                 conversation_id: convo.conversation_id.clone(),
                                 error: Box::new(error),
@@ -2775,6 +2782,8 @@ impl CatbirdMlsClient {
                     auth_generation,
                     state_for_recovery,
                 )?);
+                // After the recovery above: a request is bound to the coordinate this moves.
+                self.remove_retired_leaves(cid, &self.all_retired_device_keys()?)?;
                 self.maybe_auto_self_update(cid)?;
                 return Ok(applied);
             }
@@ -3626,6 +3635,7 @@ impl CatbirdMlsClient {
         let is_incoming = sender_did != self.normalized_did;
         let mut all_auth_keys = sender_pds_keys;
         all_auth_keys.extend(self.fetch_and_cache_authorized_pds_device_keys(recipient_did)?);
+        let retired_keys = self.retired_device_keys([sender_did, recipient_did])?;
 
         let peer_did = if is_incoming {
             sender_did
@@ -3776,11 +3786,9 @@ impl CatbirdMlsClient {
             self.clear_cached_groups();
             let mut unexpected_own_leaves: Vec<String> = Vec::new();
             for m in group.members() {
-                chat_wire::verify_leaf_slice_i4(
-                    m.credential.serialized_content(),
-                    m.signature_key.as_slice(),
-                    &all_auth_keys,
-                )?;
+                if verify_joined_leaf(&m, &all_auth_keys, &retired_keys)? {
+                    continue;
+                }
                 if let Ok((leaf_did, leaf_dev)) =
                     crate::push::root_did_from_credential_bytes(m.credential.serialized_content())
                 {
@@ -4307,16 +4315,15 @@ impl CatbirdMlsClient {
         // Directories that still need a fresh proof are read side by side; the loop below
         // then reuses them. An invitee that accepted through its realtime stream proved
         // them while it waited for this Welcome.
-        let admitted = self.verify_admission_directories(
+        // An account whose proof fails is read again there, and may still be vouched for.
+        let _ = self.verify_admission_directories(
             &candidate_dids
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
         );
-        if known_leaves.is_empty() {
-            admitted?;
-        }
         let mut all_auth_keys: Vec<AuthorizedPeerDeviceKey> = Vec::new();
+        let mut unproven = BTreeMap::new();
         for did in candidate_dids.keys() {
             // The fulfiller's device is relied on before the roster is known; a reused
             // directory must hold it.
@@ -4331,7 +4338,9 @@ impl CatbirdMlsClient {
                 Err(error) if *did == self.normalized_did || did == fulfiller_did => {
                     return Err(error)
                 }
-                Err(error) => all_auth_keys.extend(known_leaves_of(&known_leaves, did, error)?),
+                Err(error) => {
+                    unproven.insert(did.clone(), error);
+                }
             }
         }
 
@@ -4396,9 +4405,9 @@ impl CatbirdMlsClient {
                     continue;
                 };
                 if did == fulfiller_did && device == fulfiller_device {
-                    fulfiller_key = Some(m.signature_key);
+                    fulfiller_key = Some(m.signature_key.clone());
                 }
-                member_leaves.push((did.clone(), device));
+                member_leaves.push((did.clone(), device, m.signature_key));
                 member_dids.push(did);
             }
             let Some(key) = fulfiller_key.filter(|key| {
@@ -4528,35 +4537,47 @@ impl CatbirdMlsClient {
         let roster = roster
             .inspect_err(|error| tracing::warn!(cid, %error, "joining without a verified roster"))
             .ok();
-        let admitted = self.verify_admission_directories(
+        let _ = self.verify_admission_directories(
             &member_dids
                 .iter()
                 .filter(|did| !candidate_dids.contains_key(*did))
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
         );
-        if known_leaves.is_empty() {
-            admitted?;
-        }
-        for d in member_dids {
+        for d in &member_dids {
             if candidate_dids.insert(d.clone(), ()).is_none() {
-                match self.authorized_pds_device_keys_for_admission(&d, &[]) {
+                match self.authorized_pds_device_keys_for_admission(d, &[]) {
                     Ok(keys) => all_auth_keys.extend(keys),
                     Err(error) => {
-                        all_auth_keys.extend(known_leaves_of(&known_leaves, &d, error)?);
+                        unproven.insert(d.clone(), error);
                     }
                 }
+            }
+        }
+        // An account without a current directory is vouched for by the leaves this device
+        // already verified in the group it repairs, or by nothing but revoked leaves. An account
+        // whose every device is revoked has no current directory.
+        for (did, error) in unproven {
+            let retired = self.retired_device_keys([did.as_str()])?;
+            let mut leaves = member_leaves.iter().filter(|(d, _, _)| *d == did);
+            if !leaves.all(|(did, device, key)| retired.holds_leaf(did, device, key)) {
+                all_auth_keys.extend(known_leaves_of(&known_leaves, &did, error)?);
             }
         }
         // Every member leaf is checked against these directories below. A reused directory
         // can predate a member's newest device: prove that account afresh, once.
         let mut proven_afresh = std::collections::BTreeSet::new();
-        for (did, device) in &member_leaves {
+        let mut retired_keys = self.retired_device_keys(member_dids.iter().map(String::as_str))?;
+        for (did, device, key) in &member_leaves {
             let listed = all_auth_keys
                 .iter()
                 .any(|key| key.did == *did && key.device_id == *device);
-            if !listed && proven_afresh.insert(did.as_str()) {
+            if !listed
+                && !retired_keys.holds_leaf(did, device, key)
+                && proven_afresh.insert(did.as_str())
+            {
                 all_auth_keys.extend(self.fetch_and_cache_authorized_pds_device_keys(did)?);
+                retired_keys = self.retired_device_keys(member_dids.iter().map(String::as_str))?;
             }
         }
         // A retired row's pinned authority (or an immutable per-generation 1:1 pair pin) remains
@@ -4646,11 +4667,9 @@ impl CatbirdMlsClient {
             }
             let mut unexpected_own_leaves: Vec<String> = Vec::new();
             for m in group.members() {
-                chat_wire::verify_leaf_slice_i4(
-                    m.credential.serialized_content(),
-                    m.signature_key.as_slice(),
-                    &all_auth_keys,
-                )?;
+                if verify_joined_leaf(&m, &all_auth_keys, &retired_keys)? {
+                    continue;
+                }
                 if let Ok((leaf_did, leaf_dev)) =
                     crate::push::root_did_from_credential_bytes(m.credential.serialized_content())
                 {

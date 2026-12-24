@@ -608,3 +608,273 @@ fn an_acceptance_after_the_inviting_device_was_removed_still_applies() {
     bob.sync().unwrap();
     assert!(has_message(&bob, &cid, &message));
 }
+
+/// Alice's phone and Bob's two phones share a group, and Bob erases the second one while
+/// nobody else is syncing: its leaf is still in everybody's group.
+struct ErasedPhone {
+    world: World,
+    alice: Arc<CatbirdMlsClient>,
+    bob: Arc<CatbirdMlsClient>,
+    cid: String,
+    erased: String,
+}
+
+fn erased_phone() -> ErasedPhone {
+    let world = World::new();
+    let (alice, _) = world.device("gone-a", ALICE_DID, &new_id(), None);
+    let (bob, code) = world.device("gone-b1", BOB_DID, &new_id(), None);
+    let cid = new_id();
+    alice
+        .create_group(
+            &cid,
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Chat".into()),
+            Some("group".into()),
+        )
+        .expect("create group");
+    settle(&alice, &[&bob]);
+    let device = new_id();
+    let (second, _) = world.device("gone-b2", BOB_DID, &device, Some(&code));
+    settle(&alice, &[&second]);
+    bob.sync().expect("bob reaches the head");
+    second.retire_current_device().expect("bob erases it");
+    world.pass_directory_reuse();
+    let erased = format!("{BOB_DID}#{device}");
+    assert!(leaf_devices(&alice, &cid).contains(&erased));
+    ErasedPhone {
+        world,
+        alice,
+        bob,
+        cid,
+        erased,
+    }
+}
+
+impl ErasedPhone {
+    /// Carol is invited and accepts, and Alice adds her next to the erased phone's leaf.
+    fn carol_is_added(&self) -> Arc<CatbirdMlsClient> {
+        let (carol, _) = self.world.device("gone-c", CAROL_DID, &new_id(), None);
+        invite(&self.world.ds, &self.alice, &self.cid, CAROL_DID);
+        carol.sync().expect("carol accepts");
+        self.alice.sync().expect("alice adds carol");
+        carol
+    }
+}
+
+#[test]
+fn a_new_member_joins_a_group_an_erased_phone_was_in() {
+    let f = erased_phone();
+    let carol = f.carol_is_added();
+    carol.sync().expect("carol joins");
+    let message = new_id();
+    carol
+        .send_message(&f.cid, &message, "hello from carol")
+        .expect("carol sends");
+    for client in [&f.alice, &f.bob, &carol] {
+        client.sync().expect("everyone reads on");
+    }
+    f.bob.sync().expect("bob reaches the head");
+    carol.sync().expect("carol reaches the head");
+    for (name, client) in [("alice", &f.alice), ("bob", &f.bob), ("carol", &carol)] {
+        assert!(has_message(client, &f.cid, &message), "{name}");
+        let leaves = leaf_devices(client, &f.cid);
+        assert!(!leaves.contains(&f.erased), "{name}: nobody had to act");
+        assert_eq!(leaves.len(), 3, "{name}");
+    }
+}
+
+/// The leaf is accepted for the revocation its account signed. Without one, a leaf its account
+/// does not list is refused as before.
+#[test]
+fn a_new_member_still_refuses_a_leaf_nobody_vouches_for() {
+    let f = erased_phone();
+    let device = f.erased.split_once('#').unwrap().1.to_owned();
+    // Carol sees neither the phone's enrollment nor its revocation.
+    {
+        let mut g = f.world.ds.inner.lock().unwrap();
+        for collection in [
+            "blue.catbird.chat.device",
+            "blue.catbird.chat.deviceRevocation",
+        ] {
+            g.pds_records
+                .remove(&(BOB_DID.into(), collection.into(), device.clone()))
+                .expect("the phone's record");
+        }
+    }
+    let carol = f.carol_is_added();
+    carol
+        .sync()
+        .expect_err("carol cannot tell whose leaf that is");
+    assert!(carol
+        .db()
+        .read_tx(|tx| tx.get_conversation(&f.cid))
+        .unwrap()
+        .is_none());
+}
+
+/// How many leaf-removing Commits `device` submitted.
+fn leaf_removals(ds: &SharedMockDs, device: &str) -> usize {
+    ds.inner
+        .lock()
+        .unwrap()
+        .http_log
+        .iter()
+        .filter(|(_, url, _)| url.ends_with("/xrpc/blue.catbird.chat.submitTransition"))
+        .map(|(_, _, body)| {
+            serde_json::from_slice::<Value>(body).unwrap()["signedRequest"]["body"].take()
+        })
+        .filter(|body| {
+            body["actorDeviceId"] == device
+                && body["$type"] == "blue.catbird.chat.defs#commitTransitionBody"
+                && body["manifest"]["leafChanges"]
+                    .as_array()
+                    .is_some_and(|changes| !changes.is_empty())
+        })
+        .count()
+}
+
+fn device_of(client: &CatbirdMlsClient) -> String {
+    client
+        .list_devices()
+        .expect("own devices")
+        .into_iter()
+        .find(|device| device.is_current_device)
+        .expect("this device")
+        .device_id
+}
+
+/// Bob is no admin, but the erased phone was his own.
+#[test]
+fn the_same_accounts_other_phone_removes_an_erased_phones_leaf() {
+    let f = erased_phone();
+    let message = new_id();
+    f.bob.list_devices().expect("bob's phone sees the erasure");
+    f.bob.send_message(&f.cid, &message, "still here").unwrap();
+    f.bob.sync().expect("bob's phone removes the leaf");
+    assert!(!leaf_devices(&f.bob, &f.cid).contains(&f.erased));
+    assert_eq!(leaf_removals(&f.world.ds, &device_of(&f.bob)), 1);
+    f.bob.sync().expect("nothing is left to remove");
+    assert_eq!(leaf_removals(&f.world.ds, &device_of(&f.bob)), 1);
+    f.alice.sync().expect("alice applies the removal");
+    assert!(has_message(&f.alice, &f.cid, &message));
+    assert_eq!(leaf_devices(&f.alice, &f.cid), leaf_devices(&f.bob, &f.cid));
+    assert_eq!(leaf_removals(&f.world.ds, &device_of(&f.alice)), 0);
+}
+
+/// The chat is idle, and the server refuses the first removal: the sync still succeeds, and the
+/// next try waits an hour.
+#[test]
+fn a_refused_removal_waits_and_never_fails_a_sync() {
+    let f = erased_phone();
+    let device = device_of(&f.bob);
+    f.world.ds.inner.lock().unwrap().xrpc_failures.push((
+        "/xrpc/blue.catbird.chat.submitTransition",
+        403,
+        "NotAuthorized",
+        None,
+    ));
+    for _ in 0..3 {
+        f.bob.sync().expect("a refused removal is not an error");
+        assert!(leaf_devices(&f.bob, &f.cid).contains(&f.erased));
+        assert_eq!(leaf_removals(&f.world.ds, &device), 1);
+    }
+    f.world.clock.advance_ms(3_600_000);
+    f.bob.sync().expect("bob's phone tries again");
+    assert!(!leaf_devices(&f.bob, &f.cid).contains(&f.erased));
+    assert_eq!(leaf_removals(&f.world.ds, &device), 2);
+}
+
+/// Carol, a member, learns that the phone was erased. Only an admin or the phone's own account
+/// removes its leaf, so she leaves it to Alice.
+#[test]
+fn a_member_who_is_no_admin_leaves_another_accounts_leaf_alone() {
+    let f = erased_phone();
+    let (carol, _) = f.world.device("gone-c", CAROL_DID, &new_id(), None);
+    invite(&f.world.ds, &f.alice, &f.cid, CAROL_DID);
+    // Alice adds Carol while her own removal of the leaf is refused.
+    carol.sync().expect("carol accepts");
+    f.alice
+        .db()
+        .write_tx(|tx| {
+            let now_ms = f.world.clock.peek_ms();
+            tx.put_account_meta(
+                &format!("retired_leaf_removal_retry_at:{}", f.cid),
+                &(now_ms + 3_000_000).to_string(),
+                now_ms,
+            )
+        })
+        .unwrap();
+    f.alice.sync().expect("alice adds carol");
+    carol.sync().expect("carol joins");
+    for _ in 0..2 {
+        carol
+            .send_message(&f.cid, &new_id(), "hello")
+            .expect("carol sends");
+        carol.sync().expect("carol syncs");
+    }
+    assert!(leaf_devices(&carol, &f.cid).contains(&f.erased));
+    assert_eq!(leaf_removals(&f.world.ds, &device_of(&carol)), 0);
+
+    f.world.clock.advance_ms(3_600_000);
+    f.alice.sync().expect("alice removes the leaf");
+    carol.sync().expect("carol applies the removal");
+    assert!(!leaf_devices(&carol, &f.cid).contains(&f.erased));
+}
+
+/// Bob's only phone is erased without leaving the group. New members join next to its leaf, and
+/// it stays until his next phone is in: it is what lets that phone back in.
+#[test]
+fn an_erased_only_phone_keeps_its_place_until_the_next_one_joins() {
+    let world = World::new();
+    let (alice, _) = world.device("gone-a", ALICE_DID, &new_id(), None);
+    let old = new_id();
+    let (bob, code) = world.device("gone-b1", BOB_DID, &old, None);
+    let cid = new_id();
+    alice
+        .create_group(
+            &cid,
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Chat".into()),
+            Some("group".into()),
+        )
+        .expect("create group");
+    settle(&alice, &[&bob]);
+    // The phone cannot tell that it is the only one, so it does not leave its groups first.
+    world.ds.inner.lock().unwrap().xrpc_failures.push((
+        "/xrpc/blue.catbird.chat.getOwnDevices",
+        503,
+        "ServiceUnavailable",
+        None,
+    ));
+    bob.retire_current_device().expect("bob erases it");
+    world.pass_directory_reuse();
+    let erased = format!("{BOB_DID}#{old}");
+
+    let (carol, _) = world.device("gone-c", CAROL_DID, &new_id(), None);
+    invite(&world.ds, &alice, &cid, CAROL_DID);
+    settle(&alice, &[&carol]);
+    let message = new_id();
+    carol.send_message(&cid, &message, "hello").unwrap();
+    alice.sync().unwrap();
+    assert!(has_message(&alice, &cid, &message));
+    assert!(leaf_devices(&alice, &cid).contains(&erased));
+
+    let new = new_id();
+    let (bob, _) = world.device("gone-b2", BOB_DID, &new, Some(&code));
+    settle(&alice, &[&bob]);
+    for client in [&alice, &carol, &bob] {
+        client.sync().expect("everyone reads on");
+    }
+    let leaves = leaf_devices(&alice, &cid);
+    assert!(leaves.contains(&format!("{BOB_DID}#{new}")));
+    assert!(!leaves.contains(&erased));
+    assert_eq!(leaf_devices(&carol, &cid), leaves);
+    assert_eq!(leaf_devices(&bob, &cid), leaves);
+    let reply = new_id();
+    bob.send_message(&cid, &reply, "back on a new phone")
+        .unwrap();
+    carol.sync().unwrap();
+    assert!(has_message(&carol, &cid, &reply));
+}

@@ -7195,7 +7195,7 @@ impl CatbirdMlsClient {
     /// Returns `false` without any network call when there is nothing to commit (no target
     /// leaves, or no enrolled signer).
     #[cfg_attr(not(feature = "sim"), allow(clippy::never_loop))]
-    fn commit_generic_transition(
+    pub(super) fn commit_generic_transition(
         &self,
         conversation_id: &str,
         canonical_dev_id: &str,
