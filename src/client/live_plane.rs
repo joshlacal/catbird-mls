@@ -49,7 +49,7 @@ use crate::orchestrator::direct_request_bootstrap::{self, DirectRequestBootstrap
 use crate::orchestrator::direct_request_keys::{
     DirectRequestKeyPublication, DirectRequestKeyPublicationInput,
 };
-use crate::orchestrator::direct_request_shared_crypto::build_request_key_publication;
+use crate::orchestrator::direct_request_shared_crypto::build_request_key_publication_with_partridge_ext;
 use crate::push::{AuthorizedPeerDeviceKey, NSE_DEFERRED_CONTROL_OP};
 const ORDINARY_KP_LIFETIME_SECS: u64 = 29 * 86_400;
 /// Number of ordinary recovery KeyPackages uploaded right after device enrollment (in addition to
@@ -2893,7 +2893,8 @@ impl CatbirdMlsClient {
         let exact_request = self.db.write_tx(|tx| {
             let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
             let provider = self.hooks.openmls_provider(storage);
-            let (raw_pub_rec, _) = build_request_key_publication(
+            let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+            let (raw_pub_rec, _) = build_request_key_publication_with_partridge_ext(
                 &provider,
                 signer,
                 &DirectRequestKeyPublicationInput {
@@ -2905,6 +2906,7 @@ impl CatbirdMlsClient {
                     count,
                 },
                 now_secs as i64,
+                own_partridge_ext.as_ref(),
             )?;
             let parsed_rec: DirectRequestKeyPublication = serde_json::from_slice(&raw_pub_rec)
                 .map_err(|e| {

@@ -303,6 +303,10 @@ struct MockDsState {
     aged_pending_notices: BTreeSet<(String, String)>,
     dormant_devices: BTreeSet<(String, String)>,
     revoked_device_at: BTreeMap<(String, String), String>,
+    /// Devices revoked while still `pending_approval`.
+    never_approved_devices: BTreeSet<(String, String)>,
+    /// Serve pending devices as active from `getChatDeviceKeys`, which the real `mls-ds` never does.
+    directory_lists_pending_as_active: bool,
     leave_requests: BTreeMap<String, Vec<Value>>,
     invite_links: BTreeMap<String, Value>,
     join_requests: BTreeMap<String, Value>,
@@ -406,6 +410,8 @@ impl SharedMockDs {
                 aged_pending_notices: BTreeSet::new(),
                 dormant_devices: BTreeSet::new(),
                 revoked_device_at: BTreeMap::new(),
+                never_approved_devices: BTreeSet::new(),
+                directory_lists_pending_as_active: false,
                 leave_requests: BTreeMap::new(),
                 invite_links: BTreeMap::new(),
                 join_requests: BTreeMap::new(),
@@ -1319,15 +1325,28 @@ impl SharedMockDs {
                 .device_keys
                 .iter()
                 .filter(|((owner, _), _)| *owner == did)
-                .map(|((owner, dev), key)| {
+                .filter_map(|(slot, key)| {
+                    // `mls-ds` serves active devices, and revoked devices that were once
+                    // approved. It never serves a device that was only ever pending.
+                    let status = match g.device_statuses.get(slot).map_or("active", String::as_str)
+                    {
+                        "pending_approval" if g.directory_lists_pending_as_active => "active",
+                        "pending_approval" => return None,
+                        "revoked" if g.never_approved_devices.contains(slot) => return None,
+                        status => status,
+                    };
                     let mut item = json!({
+                        "deviceId": slot.1,
                         "keyId": derive_key_id(key),
                         "signingPublicKey": { "$bytes": STANDARD.encode(key) },
+                        "createdAt": "2026-11-03T00:00:00.000Z",
+                        "status": status,
+                        "verificationTier": "verified",
                     });
-                    if let Some(rev_ts) = g.revoked_device_at.get(&(owner.clone(), dev.clone())) {
+                    if let Some(rev_ts) = g.revoked_device_at.get(slot) {
                         item["revokedAt"] = json!(rev_ts);
                     }
-                    item
+                    Some(item)
                 })
                 .collect();
             return ok_json(json!({ "items": items }));
@@ -1493,8 +1512,13 @@ impl SharedMockDs {
                 .as_str()
                 .unwrap_or("2026-11-12T00:00:00.000Z")
                 .to_string();
-            g.device_statuses
+            let previous_status = g
+                .device_statuses
                 .insert((actor_did.clone(), target_dev.clone()), "revoked".into());
+            if previous_status.as_deref() == Some("pending_approval") {
+                g.never_approved_devices
+                    .insert((actor_did.clone(), target_dev.clone()));
+            }
             g.revoked_device_at
                 .insert((actor_did.clone(), target_dev.clone()), signed_at);
             g.convo_kps.remove(&(actor_did.clone(), target_dev.clone()));

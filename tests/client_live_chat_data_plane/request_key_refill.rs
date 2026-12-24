@@ -3,7 +3,9 @@
 //! Every clock here is injected: no test sleeps.
 
 use super::*;
+use catbird_mls::client::{extract_leaf_partridge_epoch_floor, PartridgeEpochFloorExt};
 use catbird_mls::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks, SimClock as _};
+use openmls::prelude::tls_codec::Deserialize as _;
 
 const PUBLISH_KEYS: &str = "/xrpc/blue.catbird.chat.publishDirectRequestKeys";
 const MINUTE_MS: i64 = 60_000;
@@ -237,4 +239,43 @@ fn a_refused_refill_waits_longer_each_time() {
     f.bob.sync().expect("the third attempt lands");
     assert_eq!(f.publications(), 4);
     assert_eq!(f.keys_left(), REFILLED);
+}
+
+/// The `0xFF02` leaf extension of every key the DS holds for Bob.
+fn leaf_exts(f: &Fixture) -> Vec<Option<PartridgeEpochFloorExt>> {
+    f.ds.inner.lock().unwrap().dr_keys[BOB_DID]
+        .iter()
+        .map(|(_, package, _)| {
+            let bytes = STANDARD.decode(package["bytes"].as_str().unwrap()).unwrap();
+            let message = MlsMessageIn::tls_deserialize(&mut bytes.as_slice()).unwrap();
+            let MlsMessageBodyIn::KeyPackage(package) = message.extract() else {
+                panic!("not a KeyPackage");
+            };
+            let package = package
+                .validate(
+                    openmls_rust_crypto::OpenMlsRustCrypto::default().crypto(),
+                    ProtocolVersion::Mls10,
+                )
+                .unwrap();
+            extract_leaf_partridge_epoch_floor(package.leaf_node()).unwrap()
+        })
+        .collect()
+}
+
+/// Bob set up his backup after he enrolled. The keys a refill adds carry his epoch floor, like
+/// every other leaf of his, and an opening made with one still reaches him.
+#[test]
+fn refilled_keys_carry_the_epoch_floor() {
+    let f = fixture();
+    let ext = PartridgeEpochFloorExt::from_epoch_material(&[0x5a; 32], 7, &[0xa5; 1216]).unwrap();
+    f.bob
+        .set_own_partridge_epoch_floor_ext(&ext)
+        .expect("bob's backup epoch");
+    f.use_up(ENROLLED);
+    f.bob.sync().expect("sync");
+    assert_eq!(leaf_exts(&f), vec![Some(ext); REFILLED]);
+
+    let cid = f.stranger_writes(0);
+    f.bob.sync().expect("bob imports the opening");
+    assert!(!f.bob.list_messages(&cid, None, 20).unwrap().is_empty());
 }

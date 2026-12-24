@@ -1250,9 +1250,12 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // mock lacked.
     // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 45 draws
     // the `promotionSig` nonce from the seeded entropy, which shifts every later draw.
+    // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 46 and the
+    // signed Circle member list, which owner-key rotation now reads and carries forward. Every other
+    // change merged with it reproduces the previous digest on the previous labyrinth.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "b8dc02b3f6f831d081160a4c7d66414c9b72cc1dc6b12d56931a6bfa8e66babc",
+        "02c0d454a1c60c7e3b41393e6fcc4ec38c100df16073d0078471242523425fa2",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }
