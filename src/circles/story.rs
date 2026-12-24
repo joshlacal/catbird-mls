@@ -382,11 +382,26 @@ pub fn seal_story(
     Ok((sealed, service_half))
 }
 
+/// Check that a story's header is well-formed, and that the story has started
+/// and not ended. Returns when it ends, in Unix milliseconds. `now_ms` is as
+/// for [`verify_story`], which runs this too.
+pub fn check_times(h: &StoryHeader, now_ms: u64) -> Result<u64, CircleError> {
+    let (starts, ends) = validate_header(h)?;
+    if now_ms >= ends {
+        return Err(CircleError::StoryExpired);
+    }
+    if starts > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+        return Err(malformed("story starts in the future"));
+    }
+    Ok(ends)
+}
+
 /// Check a story without opening it: that it has started and not ended, that
 /// its sizes are right, and that the Circle's owner signed it with their
 /// current epoch. Returns when it ends, in Unix milliseconds.
 ///
-/// Run this before asking the service for its half. `now_ms` must be server
+/// [`open_story`] runs this too; run it earlier to avoid asking the service
+/// for a half that can't be used. `now_ms` must be server
 /// time, because a member controls the clock of their own device. An owner can
 /// date a story up to [`MAX_CLOCK_SKEW_MS`] ahead, and it ends that much later.
 /// See [`StoryReader`] for `owner_current_head`.
@@ -396,13 +411,7 @@ pub fn verify_story(
     owner_current_head: &[u8; 32],
     now_ms: u64,
 ) -> Result<u64, CircleError> {
-    let (starts, ends) = validate_header(h)?;
-    if now_ms >= ends {
-        return Err(CircleError::StoryExpired);
-    }
-    if starts > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
-        return Err(malformed("story starts in the future"));
-    }
+    let ends = check_times(h, now_ms)?;
     validate_shape(sealed)?;
     let author_epoch = &sealed.author_epoch;
     // The owner is the authority of the Space, which validate_header checked.
@@ -429,13 +438,18 @@ pub fn verify_story(
     Ok(ends)
 }
 
-/// The Circle service's check before it stores a half. A story the service
-/// can't verify, or a half that isn't the one the owner signed for, is refused
-/// while the owner can still retry.
+/// [`verify_story`], and also that `half` is the one the owner signed for.
 ///
-/// Returns when the service must destroy the half, in Unix milliseconds.
-/// The service must:
-/// - take halves only from the signed-in owner;
+/// Returns when the half must be destroyed, in Unix milliseconds. Every reader
+/// runs this check, because the Circle service can't: it gets the half before
+/// the story is published, so it sees no signature. The owner sends the Circle ID,
+/// Space URI, story URI, times, epoch head and commitment along, and with those
+/// the service can only check that the half matches the commitment. Apart from
+/// that, the service must:
+/// - take halves only from the signed-in owner of the Space, for a story in the
+///   owner's own repo;
+/// - check the times as [`check_times`] does: the story hasn't ended, doesn't
+///   start in the future and lasts a day at most;
 /// - destroy the half earlier if the owner deletes the story;
 /// - remember a story URI as used until the story ends, also after an early
 ///   deletion. Otherwise a member who kept the half could send it back and

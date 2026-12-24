@@ -14,7 +14,7 @@
 //! The `CatbirdMlsClient` methods open a session per call and delegate to the
 //! `*_for_session` functions, which tests drive directly.
 
-use labyrinth::mailbox::EpochPublic;
+use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::records::{EpochPublicDef, MailboxKeysRecord};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,13 +32,16 @@ use crate::circles::records::{
 };
 use crate::client::CatbirdMlsClient;
 use crate::error::MLSError;
-use crate::labyrinth::{LabyrinthSession, PeerEpochTrust};
+use crate::labyrinth::session::circle_roster::CircleWrapPlan;
+use crate::labyrinth::{is_operational_failure, map_error, LabyrinthSession, PeerEpochTrust};
 
 /// Most plaintext `attachments` a post may carry (spec §4.2).
 pub const MAX_ATTACHMENTS: usize = 4;
 
 /// Why an account without published keys gets no wrap.
 pub(crate) const NO_PUBLISHED_EPOCH: &str = "no published Labyrinth epoch";
+/// Nothing can be encrypted to them.
+pub(crate) const UNUSABLE_KEYS: &str = "published keys that nothing can be encrypted to";
 
 /// Inputs for wrapping a Circle key version. Who receives it is decided from
 /// the owner-approved member list, not by the caller.
@@ -159,6 +162,8 @@ macro_rules! impl_zeroizing_uniffi_record {
         pub static $static_ident: [u8; $const_ident.size] = $const_ident.into_array();
     };
 }
+
+pub(super) use impl_zeroizing_uniffi_record;
 
 /// An opened Circle key and the identity its wrap authenticated
 /// (`circle_id`/`key_version` from the verified AAD, never from the record's
@@ -385,7 +390,7 @@ pub(super) fn malformed(reason: impl Into<String>) -> CircleFfiError {
     }
 }
 
-fn unavailable(reason: impl Into<String>) -> CircleFfiError {
+pub(super) fn unavailable(reason: impl Into<String>) -> CircleFfiError {
     CircleFfiError::Unavailable {
         reason: reason.into(),
     }
@@ -437,7 +442,7 @@ impl From<crate::orchestrator::error::OrchestratorError> for CircleFfiError {
     }
 }
 
-fn untrusted(reason: String) -> CircleFfiError {
+pub(super) fn untrusted(reason: String) -> CircleFfiError {
     CircleError::UntrustedSender { reason }.into()
 }
 
@@ -448,11 +453,14 @@ fn key32(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, CircleFfiError> {
     Ok(Zeroizing::new(key))
 }
 
-fn parse_json<T: serde::de::DeserializeOwned>(what: &str, json: &str) -> Result<T, CircleFfiError> {
+pub(super) fn parse_json<T: serde::de::DeserializeOwned>(
+    what: &str,
+    json: &str,
+) -> Result<T, CircleFfiError> {
     serde_json::from_str(json).map_err(|e| CircleError::Malformed(format!("{what}: {e}")).into())
 }
 
-fn to_json<T: serde::Serialize>(value: &T) -> Result<String, CircleFfiError> {
+pub(super) fn to_json<T: serde::Serialize>(value: &T) -> Result<String, CircleFfiError> {
     // A serde error could quote the (plaintext) value being serialized.
     serde_json::to_string(value).map_err(|_| malformed(crate::circles::post::PAYLOAD_MALFORMED))
 }
@@ -478,14 +486,17 @@ pub(super) struct ResolvedMembers {
     own: EpochPublic,
     /// `(did, reason)` for members left out.
     pub(super) excluded: Vec<(String, String)>,
+    /// Those of `excluded` whose keys could not be looked up, rather than
+    /// failed a check. A later lookup may work.
+    unreachable: Vec<String>,
 }
 
 /// [`LabyrinthSession::resolve_roster_report`] that tolerates per-member
-/// directory faults (D15): when the batched call fails, this account's own
-/// epoch is resolved alone (its failure aborts, since nothing could be
-/// wrapped), then each member separately, and a member whose resolution
-/// fails (e.g. a newer epoch that does not link to its pin, or a missing
-/// intermediate epoch) is excluded with the error text.
+/// directory faults (D15): when the batched call fails, each member is
+/// resolved separately, and a member whose resolution fails (e.g. a newer
+/// epoch that does not link to its pin, or a missing intermediate epoch) is
+/// excluded with the error text. A failure of this account's own epoch
+/// aborts, since nothing could be wrapped.
 pub(super) async fn resolve_members(
     session: &mut LabyrinthSession,
     members: &[&str],
@@ -514,27 +525,121 @@ pub(super) async fn resolve_members(
                 .into_iter()
                 .map(|x| (x.did, x.error.to_string()))
                 .collect(),
+            unreachable: Vec::new(),
         });
     }
-    let (own, _) = split(session.resolve_roster_report(&[]).await?.roster);
-    let own = own.ok_or_else(missing_own)?;
-    let mut out = ResolvedMembers {
-        roster: Vec::new(),
-        own,
-        excluded: Vec::new(),
-    };
+    let (mut roster, mut excluded, mut unreachable) = (Vec::new(), Vec::new(), Vec::new());
     for did in members {
-        match session.resolve_roster_report(&[did]).await {
+        match session.resolve_member_report(did).await? {
             Ok(r) => {
-                let (_, roster) = split(r.roster);
-                out.roster.extend(roster);
-                out.excluded
-                    .extend(r.excluded.into_iter().map(|x| (x.did, x.error.to_string())));
+                roster.extend(split(r.roster).1);
+                excluded.extend(r.excluded.into_iter().map(|x| (x.did, x.error.to_string())));
             }
-            Err(e) => out.excluded.push(((*did).to_owned(), e.to_string())),
+            Err(e) => {
+                if is_operational_failure(&e) {
+                    unreachable.push((*did).to_owned());
+                }
+                excluded.push(((*did).to_owned(), map_error(e).to_string()));
+            }
         }
     }
-    Ok(out)
+    // Last, as each lookup above can move this account to a newer epoch.
+    let (own, _) = split(session.resolve_roster_report(&[]).await?.roster);
+    Ok(ResolvedMembers {
+        roster,
+        own: own.ok_or_else(missing_own)?,
+        excluded,
+        unreachable,
+    })
+}
+
+/// Whether anything can be encrypted to a member's keys. They are the member's
+/// own choice, and a signature over them says nothing about that: a key that
+/// takes part in no key agreement would otherwise stop the wrap for everyone.
+fn accepts_encryption(epoch: &EpochPublic, owner: &MailboxKeys) -> Result<bool, CircleFfiError> {
+    let (enc, secret, public) = (&epoch.keys.enc, &owner.auth_secret, &owner.auth_public);
+    match labyrinth::hpke::hawk::hawk_encrypt(enc, secret, public, &[], &[]) {
+        Ok(_) => Ok(true),
+        Err(labyrinth::Error::BadPublicKey) => Ok(false),
+        Err(e) => Err(map_error(e).into()),
+    }
+}
+
+/// Everyone a plan lets in, ready to wrap for.
+pub(super) struct ResolvedRecipients {
+    /// The planned members with a verified epoch, then the owner.
+    pub(super) verified: Vec<VerifiedRecipient>,
+    /// The members in `verified`, without the owner.
+    pub(super) member_dids: Vec<String>,
+    pub(super) owner_epoch: EpochPublic,
+    pub(super) owner_keys: MailboxKeys,
+    /// Approved members left out; `excluded_reasons[i]` explains
+    /// `excluded_dids[i]`.
+    pub(super) excluded_dids: Vec<String>,
+    pub(super) excluded_reasons: Vec<String>,
+    /// Those of `excluded_dids` whose lookup failed and may work later.
+    pub(super) unreachable_dids: Vec<String>,
+}
+
+/// Look up the verified epochs of the plan's recipients and of the owner,
+/// which is this account. The plan alone decides who may be in the result.
+pub(super) async fn resolve_recipients(
+    session: &mut LabyrinthSession,
+    plan: &CircleWrapPlan,
+) -> Result<ResolvedRecipients, CircleFfiError> {
+    let me = session.did().to_owned();
+    let members: Vec<&str> = plan.recipients.iter().map(String::as_str).collect();
+    let mut resolved = resolve_members(session, &members).await?;
+    resolved
+        .roster
+        .retain(|(did, _)| members.contains(&did.as_str()));
+    let (mut excluded_dids, mut excluded_reasons): (Vec<_>, Vec<_>) = plan
+        .excluded
+        .iter()
+        .cloned()
+        .chain(resolved.excluded)
+        .unzip();
+    for did in &members {
+        let present =
+            resolved.roster.iter().any(|(d, _)| d == did) || excluded_dids.iter().any(|d| d == did);
+        if !present {
+            excluded_dids.push((*did).to_owned());
+            excluded_reasons.push(NO_PUBLISHED_EPOCH.to_owned());
+        }
+    }
+
+    let owner_epoch = resolved.own;
+    let (_, _, owner_keys) = session
+        .mailbox_keys_current_and_previous()
+        .await?
+        .into_iter()
+        .find(|(seq, head, _)| *seq == owner_epoch.seq && *head == owner_epoch.head)
+        .ok_or_else(|| unavailable("own mailbox keys for the latest epoch are unavailable"))?;
+    let mut roster = Vec::with_capacity(resolved.roster.len());
+    for (did, epoch) in resolved.roster {
+        if accepts_encryption(&epoch, &owner_keys)? {
+            roster.push((did, epoch));
+        } else {
+            excluded_dids.push(did);
+            excluded_reasons.push(UNUSABLE_KEYS.to_owned());
+        }
+    }
+    Ok(ResolvedRecipients {
+        member_dids: roster.iter().map(|(did, _)| did.clone()).collect(),
+        verified: roster
+            .into_iter()
+            .map(|(did, epoch)| VerifiedRecipient { did, epoch })
+            .chain(std::iter::once(VerifiedRecipient {
+                did: me,
+                epoch: owner_epoch.clone(),
+            }))
+            .collect(),
+        owner_epoch,
+        owner_keys,
+        excluded_dids,
+        excluded_reasons,
+        unreachable_dids: resolved.unreachable,
+    })
 }
 
 /// Key version and digest of a key record, whatever codec it went through.
@@ -568,41 +673,7 @@ pub async fn wrap_circle_key_for_session(
             req.server_highest_key_version,
         )
         .await?;
-    let members: Vec<&str> = plan.recipients.iter().map(String::as_str).collect();
-
-    let mut resolved = resolve_members(session, &members).await?;
-    // The plan alone decides who may receive the key.
-    resolved
-        .roster
-        .retain(|(did, _)| members.contains(&did.as_str()));
-    let (mut excluded_dids, mut excluded_reasons): (Vec<_>, Vec<_>) =
-        plan.excluded.into_iter().chain(resolved.excluded).unzip();
-    for did in &members {
-        let present =
-            resolved.roster.iter().any(|(d, _)| d == did) || excluded_dids.iter().any(|d| d == did);
-        if !present {
-            excluded_dids.push((*did).to_owned());
-            excluded_reasons.push(NO_PUBLISHED_EPOCH.to_owned());
-        }
-    }
-    let recipient_dids: Vec<String> = resolved.roster.iter().map(|(d, _)| d.clone()).collect();
-
-    let owner_epoch = resolved.own;
-    let recipients: Vec<VerifiedRecipient> = resolved
-        .roster
-        .into_iter()
-        .map(|(did, epoch)| VerifiedRecipient { did, epoch })
-        .chain(std::iter::once(VerifiedRecipient {
-            did: me.clone(),
-            epoch: owner_epoch.clone(),
-        }))
-        .collect();
-
-    let mine = session.mailbox_keys_current_and_previous().await?;
-    let (_, _, owner_keys) = mine
-        .iter()
-        .find(|(seq, head, _)| *seq == owner_epoch.seq && *head == owner_epoch.head)
-        .ok_or_else(|| unavailable("own mailbox keys for the latest epoch are unavailable"))?;
+    let recipients = resolve_recipients(session, &plan).await?;
 
     let params = CircleKeyParams {
         circle_id: req.circle_id.clone(),
@@ -614,9 +685,9 @@ pub async fn wrap_circle_key_for_session(
         &key,
         &params,
         &me,
-        owner_keys,
-        &owner_epoch,
-        &recipients,
+        &recipients.owner_keys,
+        &recipients.owner_epoch,
+        &recipients.verified,
         &req.created_at,
     )?;
     let record_json = to_json(&CircleKeyRecord::from_body(&body))?;
@@ -631,14 +702,14 @@ pub async fn wrap_circle_key_for_session(
         rkey: key_record_rkey(body.key_version),
         key_version: body.key_version,
         creates_version: plan.creates_version,
-        recipient_dids,
+        recipient_dids: recipients.member_dids,
         unapproved: super::circle_roster_ffi::unapproved_accounts(
             Some(&plan.state),
             plan.unapproved,
         ),
         missing: plan.missing,
-        excluded_dids,
-        excluded_reasons,
+        excluded_dids: recipients.excluded_dids,
+        excluded_reasons: recipients.excluded_reasons,
     })
 }
 

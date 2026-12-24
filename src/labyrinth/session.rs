@@ -2485,6 +2485,53 @@ impl LabyrinthSession {
         self.finish(out)
     }
 
+    /// [`resolve_roster_report`](Self::resolve_roster_report) for one other
+    /// account. The inner error is about that account alone: this account's
+    /// own epoch was read without trouble, or the outer error says so.
+    pub(crate) async fn resolve_member_report(
+        &mut self,
+        did: &str,
+    ) -> Result<labyrinth::Result<ResolvedRoster>> {
+        let out = self.lab.resolve_roster_report(&[did]).await;
+        if out.is_err() {
+            self.resolve_roster_report(&[]).await?;
+            // As in `finish`: the next open catches up with the mailbox.
+            mark_epoch_sync(&self.epoch_sync_mark, false);
+        }
+        self.try_finish(out)
+    }
+
+    /// `did`'s latest epoch as [`resolve_roster_report`](Self::resolve_roster_report)
+    /// verifies it, or why it can't be trusted. The outer error is for
+    /// failures that may pass, such as an unreachable directory.
+    pub async fn latest_peer_epoch(
+        &mut self,
+        did: &str,
+    ) -> Result<std::result::Result<EpochPublic, String>> {
+        let mut roster = match self.resolve_member_report(did).await? {
+            Ok(roster) => roster,
+            Err(error) => ResolvedRoster {
+                excluded: vec![RosterExclusion {
+                    did: did.to_owned(),
+                    error,
+                }],
+                ..Default::default()
+            },
+        };
+        if let Some(at) = roster.excluded.iter().position(|x| x.did == did) {
+            let error = roster.excluded.swap_remove(at).error;
+            if super::is_operational_failure(&error) {
+                return Err(map_error(error));
+            }
+            return Ok(Err(format!("{did} failed directory verification: {error}")));
+        }
+        Ok(roster
+            .roster
+            .into_iter()
+            .find_map(|(d, latest)| (d == did).then_some(latest))
+            .ok_or_else(|| format!("{did} has no published Labyrinth epoch")))
+    }
+
     /// Whether `offered` is a genuine epoch of `did`: it must chain by
     /// `prev_head`/`prev_sig` links, through epochs fetched from the
     /// directory, to `did`'s latest epoch as [`resolve_roster_report`](Self::resolve_roster_report)
@@ -2496,15 +2543,9 @@ impl LabyrinthSession {
         offered: &EpochPublic,
     ) -> Result<PeerEpochTrust> {
         let untrusted = |r: String| Ok(PeerEpochTrust::Untrusted(r));
-        let roster = self.resolve_roster_report(&[did]).await?;
-        if let Some(x) = roster.excluded.iter().find(|x| x.did == did) {
-            if super::is_operational_failure(&x.error) {
-                return Err(map_error(x.error.clone()));
-            }
-            return untrusted(format!("{did} failed directory verification: {}", x.error));
-        }
-        let Some((_, latest)) = roster.roster.into_iter().find(|(d, _)| d == did) else {
-            return untrusted(format!("{did} has no published Labyrinth epoch"));
+        let latest = match self.latest_peer_epoch(did).await? {
+            Ok(latest) => latest,
+            Err(reason) => return untrusted(reason),
         };
         if let Err(e) = offered.verify(did, None) {
             return untrusted(format!("epoch failed verification: {e}"));

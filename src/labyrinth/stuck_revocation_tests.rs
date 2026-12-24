@@ -573,3 +573,86 @@ async fn finishing_a_removal_through_a_new_code_owes_circles_a_new_key() {
     let mut s = world.actor.clone().enable().await.unwrap();
     assert!(owes_circle_key(&mut s, version).await);
 }
+
+const STORY_SPACE: &str =
+    "at:space/did:plc:stuckrevocation00000000000/blue.catbird.circle.encrypted/3kcircle";
+
+async fn confirm_empty_circle(s: &mut LabyrinthSession) {
+    let request = crate::ffi::circle_roster_ffi::CircleRosterConfirmRequest {
+        circle_id: "3kcircle".into(),
+        space_uri: STORY_SPACE.into(),
+        approved_dids: vec![],
+        rejected_dids: vec![],
+        server_member_dids: vec![],
+        new_members_see_history: false,
+        server_highest_key_version: 0,
+    };
+    crate::ffi::circle_roster_ffi::confirm_circle_roster_for_session(s, request)
+        .await
+        .expect("confirm");
+}
+
+async fn seal_a_story(s: &mut LabyrinthSession) -> Result<(), String> {
+    use crate::ffi::circle_story_ffi as story;
+    let request = story::CircleStorySealRequest {
+        circle_id: "3kcircle".into(),
+        space_uri: STORY_SPACE.into(),
+        story_uri: format!("at://{DID}/example.test.story/3kstory000001"),
+        created_at: "2026-11-07T12:00:00.000Z".into(),
+        expires_at: "2026-11-08T12:00:00.000Z".into(),
+        picture: story::CircleStoryPicture {
+            cid: "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            key: vec![0xa7; 32],
+            iv: vec![0xb8; 12],
+            sha256: "11".repeat(32),
+            mime_type: "image/jpeg".into(),
+            alt: None,
+            width: None,
+            height: None,
+        },
+        server_member_dids: vec![],
+        server_highest_key_version: 0,
+        now_ms: 1_794_052_800_000,
+    };
+    story::seal_circle_story_for_session(s, request)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The owner's copy of a story would still open on the lost device.
+#[tokio::test]
+async fn no_story_is_sealed_while_a_device_is_being_removed() {
+    let world = World::new().await;
+    let mut s = world.actor.clone().enable().await.unwrap();
+    confirm_empty_circle(&mut s).await;
+    seal_a_story(&mut s).await.expect("seal");
+    drop(s);
+
+    world.interrupt_removal().await;
+    let mut s = world.actor.clone().enable().await.unwrap();
+    let err = seal_a_story(&mut s).await.expect_err("removal unfinished");
+    assert!(err.contains("still being removed"), "{err}");
+    drop(s);
+
+    assert_eq!(world.remove().await, Ok(true));
+    let mut s = world.actor.clone().enable().await.unwrap();
+    confirm_empty_circle(&mut s).await;
+    seal_a_story(&mut s).await.expect("seal after the removal");
+}
+
+/// Readers would refuse a story from an epoch that they can't look up.
+#[tokio::test]
+async fn no_story_is_sealed_before_the_new_epoch_is_published() {
+    let world = World::new().await;
+    let mut s = world.actor.clone().enable().await.unwrap();
+    confirm_empty_circle(&mut s).await;
+    world.faults.arm(None, Some("ds:publishEpochHead"));
+    let _ = s.rotate_epoch().await;
+    assert!(s.pending_directory_epoch().is_some());
+    let err = seal_a_story(&mut s).await.expect_err("not published");
+    assert!(err.contains("aren't published yet"), "{err}");
+
+    world.faults.arm(None, None);
+    seal_a_story(&mut s).await.expect("seal once published");
+}
