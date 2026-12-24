@@ -1115,10 +1115,6 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     let t2 = run_transcript(99_101);
     let t3 = run_transcript(99_102);
     assert!(!t1.is_empty());
-    // KNOWN FAILURE, skipped by name in CI: `publishEpochHead.promotionSig` differs between runs
-    // of one seed, because labyrinth-protocol `sign_promotion_sig` takes its XEdDSA nonce from the
-    // OS instead of the seeded `labyrinth::encoding::random`. Once labyrinth is fixed, re-pin the
-    // digest below: it also predates the current wire format.
     assert_eq!(t1, t2);
     assert_ne!(t1, t3);
     // Moved in Task 4 R1 (two separate processes agree; seed 99_102 gives 96be9104…): the flush
@@ -1145,9 +1141,12 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // device directory with signed revocation inventory, strict public DID reads).
     // Re-pinned for the chat-latency review fixes (four processes agree, with and without
     // `--features sim`; main reproduces the same digest, so the old pin was already stale).
+    // Re-pinned 2026-12-24 (four processes agree, with and without `--features sim`): labyrinth
+    // PR 45 draws the `promotionSig` nonce from the seeded entropy. The old pin also predated the
+    // current wire format, because CI did not run this target.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "9e311a9041e8e16f4b47b5b4333d7427e5ed3c93380ece6909e2a3542352d4cc",
+        "bb89d7cca1b234c0c3555668473ce1ac91d56f491192b90abe563bf8b0c3ce04",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
