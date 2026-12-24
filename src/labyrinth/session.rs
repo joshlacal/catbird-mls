@@ -1329,6 +1329,7 @@ impl SessionDeps {
             placements: self.placements,
             persisted,
             recovery_method_stale: false,
+            passkeys_replaced: false,
             directory_publish_attempted: false,
             directory_publish_error: None,
             epoch_sync_mark: self.epoch_sync_mark.clone(),
@@ -2086,6 +2087,7 @@ pub struct LabyrinthSession {
     placements: Arc<dyn StateVault>,
     persisted: Arc<std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>>,
     recovery_method_stale: bool,
+    passkeys_replaced: bool,
     directory_publish_attempted: bool,
     directory_publish_error: Option<String>,
     epoch_sync_mark: Option<EpochSyncMark>,
@@ -2390,6 +2392,8 @@ impl LabyrinthSession {
         &mut self,
         table: &labyrinth::vault_key_table::VaultKeyTable,
     ) -> Result<SessionRotationReport> {
+        // The cut replaces every recovery method again, so its own report has the live code.
+        self.finish_pending_removals().await?;
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.hard_shred_compaction_cut_with_report(table).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2686,18 +2690,32 @@ impl LabyrinthSession {
             self.note_directory_publication(&retry);
             retry?;
         }
+        // A removal this device decided but could not finish leaves the removed device in the
+        // current epoch. The strict `sync_epochs` refuses that state, which would lock the
+        // session out of the very operations that finish the removal. This sync accepts it only
+        // up to the epoch where the removal was decided; a later re-admission is still refused.
         for _ in 0..8 {
-            match self.lab.sync_epochs().await {
+            match self.lab.sync_epochs_for_archive().await {
                 Ok(_) => return Ok(()),
                 Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
-                    if !self.try_heal_squat(seq).await {
+                    if self.try_heal_squat(seq).await {
+                        continue;
+                    }
+                    if !self.has_pending_removals() {
                         return Err(labyrinth::Error::EpochSquatted { seq, reason });
                     }
+                    // Another device opened an anchored epoch before it could learn of the
+                    // removal pending here. Refusing it would block finishing the removal.
+                    return self
+                        .lab
+                        .sync_epochs_to_finish_revocations()
+                        .await
+                        .map(|_| ());
                 }
                 Err(e) => return Err(e),
             }
         }
-        self.lab.sync_epochs().await.map(|_| ())
+        self.lab.sync_epochs_for_archive().await.map(|_| ())
     }
 
     pub async fn purge_account(&mut self) -> Result<PurgeReport> {
@@ -2862,7 +2880,59 @@ impl LabyrinthSession {
         Ok(())
     }
 
+    /// Whether a device removal was decided here but its backup key change never committed.
+    pub fn has_pending_removals(&self) -> bool {
+        self.lab.pending_revocation_devices().next().is_some()
+    }
+
+    /// Whether this session replaced the account's passkey recovery methods while finishing an
+    /// earlier removal.
+    pub fn passkeys_replaced(&self) -> bool {
+        self.passkeys_replaced
+    }
+
+    /// Finishes device removals that were interrupted before their backup key change committed.
+    /// `None` when there was nothing left to finish. The report can hold a replacement recovery
+    /// code nobody has seen: show it, or remind the user to create one.
+    pub async fn finish_pending_removals(&mut self) -> Result<Option<SessionRotationReport>> {
+        if !self.has_pending_removals() {
+            return Ok(None);
+        }
+        let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
+        let out = match self.lab.finish_pending_revocations().await {
+            Err(labyrinth::Error::EpochSquatted { seq, reason: _ })
+                if self.try_heal_squat(seq).await =>
+            {
+                self.lab.finish_pending_revocations().await
+            }
+            other => other,
+        };
+        let report = match out {
+            Ok(None) => return self.finish(Ok(None)),
+            Ok(Some(report)) => self.finish_rotation(Ok(report), &recovery_methods)?,
+            Err(error) => self.finish_rotation(Err(error), &recovery_methods)?,
+        };
+        self.passkeys_replaced |= !report.rekeyed_passkeys.is_empty();
+        Ok(Some(report))
+    }
+
+    /// Deletes recovery shares that outlived a committed key change because an earlier deletion
+    /// failed or the app stopped first.
+    pub async fn finish_revoked_recovery_deletions(&mut self) -> Result<usize> {
+        let out = self.lab.finish_revoked_recovery_deletions().await;
+        self.finish(out)
+    }
+
     pub async fn create_recovery_code(&mut self) -> Result<String> {
+        // Finishing an interrupted removal mints a fresh code that nobody has seen: that is the
+        // code being asked for.
+        if let Some(code) = self
+            .finish_pending_removals()
+            .await?
+            .and_then(|report| report.rekeyed_recovery_code)
+        {
+            return Ok(code);
+        }
         let out = match self.lab.create_recovery_code(Mechanism::Code).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
@@ -2892,6 +2962,8 @@ impl LabyrinthSession {
         credential_id: &[u8],
         rp_id: Option<&str>,
     ) -> Result<()> {
+        // Finishing an interrupted removal later would revoke a passkey made before it.
+        self.finish_pending_removals().await?;
         let out = async {
             self.sync_epochs_healing_squats().await?;
             match self
@@ -3695,6 +3767,9 @@ impl LabyrinthSession {
     }
 
     pub async fn rotate_epoch(&mut self) -> Result<SessionRotationReport> {
+        if let Some(report) = self.finish_pending_removals().await? {
+            return Ok(report);
+        }
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.rotate_epoch().await {
             Err(labyrinth::Error::EpochSquatted { seq, reason: _ })

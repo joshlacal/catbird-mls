@@ -2864,3 +2864,6 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
         "punctured slot 1 ciphertext must remain permanently uncomputable (NotRecipient)"
     );
 }
+
+#[path = "stuck_revocation_tests.rs"]
+mod stuck_revocation;

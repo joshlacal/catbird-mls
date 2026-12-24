@@ -25,6 +25,8 @@ mod delete_scrub;
 mod direct_request_i13;
 #[path = "client_live_chat_data_plane/idle_flush.rs"]
 mod idle_flush;
+#[path = "client_live_chat_data_plane/interrupted_removal.rs"]
+mod interrupted_removal;
 #[path = "client_live_chat_data_plane/invite_links.rs"]
 mod invite_links;
 #[path = "client_live_chat_data_plane/key_package_lifetime.rs"]
