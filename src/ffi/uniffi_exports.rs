@@ -366,6 +366,19 @@ impl CatbirdMlsClient {
         self.close_conversation(&conversation_id)
     }
 
+    /// Resets a conversation this account administers to a successor generation, in a new MLS
+    /// group that this device alone starts in; the others ask to rejoin on their next sync. A
+    /// member who is not an active admin is refused with `InsufficientPermissions` and nothing is
+    /// requested. While this device cannot read the conversation's entries to their end, the
+    /// reset fails and requests nothing.
+    #[uniffi::method(name = "reset_conversation")]
+    pub fn ffi_reset_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<ConversationRow, MLSError> {
+        self.reset_conversation(&conversation_id)
+    }
+
     #[uniffi::method(name = "mark_conversation_read")]
     pub fn ffi_mark_conversation_read(
         &self,
