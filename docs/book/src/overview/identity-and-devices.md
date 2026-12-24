@@ -37,6 +37,8 @@ Before a client trusts any MLS leaf (a message sender, a Commit's author, a memb
 
 `revoke_device` is signed by the device itself or another active device of the account. The delivery service records the revocation and marks the device's KeyPackages unusable; the client publishes `blue.catbird.chat.deviceRevocation` on the PDS. The device's leaves are then removed from its groups by Commits. Revoking a device also rotates the account's Partridge mailbox epoch (`CB-11`) and revokes its Space credentials.
 
+Removing a device also changes the backup keys and replaces the recovery code and passkey. The device revocation is published first, so peers stop trusting the device even if the key change fails. The old code and passkey keep working until the new keys are stored. An interrupted key change is saved: retrying the removal, creating a recovery code or passkey, or a later `flush_labyrinth_queue` finishes it. When the flush finishes it, `recovery_needs_attention` is set, because nobody has seen the replacement code.
+
 A device that has been inactive for 60 days is treated as dormant: it no longer holds back message deletion on the server (see [Messages](messages.md)).
 
 ## KeyPackages

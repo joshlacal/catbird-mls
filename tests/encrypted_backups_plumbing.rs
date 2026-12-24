@@ -2465,7 +2465,7 @@ fn failed_idle_flush_backs_off_instead_of_reopening_every_drain() {
 }
 
 #[test]
-fn circle_owner_state_calls_reuse_one_archive_session() {
+fn circle_roster_calls_reuse_one_archive_session() {
     let (world, clock) = PlumbingWorld::new();
     let dir = tempfile::tempdir().unwrap();
     let (alice, _, _) = world.client(ALICE, dir.path(), clock.clone());
@@ -2479,11 +2479,15 @@ fn circle_owner_state_calls_reuse_one_archive_session() {
     let mut per_call = Vec::new();
     for _ in 0..3 {
         let start = request_log_len(&world);
-        assert!(alice.get_circle_owner_state(circle_id).unwrap().is_none());
+        assert!(alice
+            .circle_roster(circle_id.to_owned(), vec![], 0)
+            .unwrap()
+            .members
+            .is_empty());
         per_call.push(requests_since(&world, start));
     }
     let counts: Vec<usize> = per_call.iter().map(Vec::len).collect();
-    println!("get_circle_owner_state x3 requests per call: {counts:?}");
+    println!("circle_roster x3 requests per call: {counts:?}");
     let mailbox_key_reads = |requests: &[String]| {
         requests
             .iter()
@@ -2494,12 +2498,10 @@ fn circle_owner_state_calls_reuse_one_archive_session() {
         mailbox_key_reads(&per_call[0]) > 0,
         "the first call opens the archive"
     );
+    // Every read still asks for the newest mailbox epoch, so that a removed
+    // device is noticed, but the archive is not opened again.
     for later in &per_call[1..] {
-        assert_eq!(
-            mailbox_key_reads(later),
-            0,
-            "a reused session does not re-read the directory: {later:?}"
-        );
+        assert!(mailbox_key_reads(later) <= mailbox_key_reads(&per_call[0]));
         assert!(later.len() < per_call[0].len());
     }
 }

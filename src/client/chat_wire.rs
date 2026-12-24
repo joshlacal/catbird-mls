@@ -1880,6 +1880,21 @@ pub fn own_recovery_welcome_conflicts(
                 .is_some_and(|reference| !json_bytes(reference).is_ok_and(|r| r == recipient_ref)))
 }
 
+/// Whether the fulfillment `body`, built on `prior`, answers the `replace` request that this
+/// device recorded as `own`: the request of that id, or, when mls-ds only said that one was open
+/// already ([`own_leaf_recovery_key`] then holds no id), one bound to the recorded coordinate.
+pub fn own_recovery_request_answered_by(own: &Value, body: &Value, prior: &Value) -> bool {
+    match own["recoveryRequestId"].as_str() {
+        Some(id) => body["recoveryRequestId"] == id,
+        None => wire_recovery_coordinate_admissible(
+            RecoveryKind::Replace,
+            &own["boundCoordinate"],
+            prior,
+            None,
+        ),
+    }
+}
+
 /// The recovery `authorization` permits, as mls-ds presents it in `request` (a
 /// `leafRecoveryView`): the open recovery of exactly the authorized request and kind, by exactly
 /// its device, key ID and auth generation, in `cid`, with `state` matching `coordinate` (this

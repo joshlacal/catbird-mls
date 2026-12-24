@@ -117,6 +117,17 @@ struct EntryPass {
 #[path = "live_integrity.rs"]
 pub(crate) mod live_integrity;
 
+#[path = "live_sync_directories.rs"]
+pub(in crate::client) mod directories;
+use directories::{verify_joined_leaf, PassDirectories};
+
+#[path = "live_sync_repair.rs"]
+mod repair;
+use repair::known_leaves_of;
+
+#[path = "live_sync_retired_leaves.rs"]
+mod retired_leaves;
+
 #[path = "live_sync_prefetch.rs"]
 pub(crate) mod prefetch;
 use prefetch::{InventoryHint, PrefetchedEntryPage};
@@ -609,27 +620,31 @@ impl CatbirdMlsClient {
         let actor_dev = signed_request
             .pointer("/body/actorDeviceId")
             .and_then(Value::as_str);
-        self.current_leaves(cid)?
-            .into_iter()
-            .find(|(did, device, key)| {
-                actor_did == Some(did.as_str())
-                    && actor_dev == Some(device.as_str())
-                    && ((*did == self.normalized_did
-                        && device == canonical_dev_id
-                        && key.as_slice() == signer.public())
-                        || keys.iter().any(|authorized| {
-                            authorized.did == *did
-                                && authorized.device_id == *device
-                                && authorized.signature_public_key == *key
-                        }))
-            })
-            .map(|(_, _, key)| key)
-            .ok_or_else(|| {
-                MLSError::Cryptography(
-                    "I4: control entry signer is not an authorized active participant device"
-                        .into(),
-                )
-            })
+        const REFUSED: &str =
+            "I4: control entry signer is not an authorized active participant device";
+        let mut signer_leaf = None;
+        for (did, device, key) in self.current_leaves(cid)? {
+            if actor_did != Some(did.as_str()) || actor_dev != Some(device.as_str()) {
+                continue;
+            }
+            let is_own = did == self.normalized_did
+                && device == canonical_dev_id
+                && key.as_slice() == signer.public();
+            if is_own
+                || keys.iter().any(|authorized| {
+                    authorized.did == did
+                        && authorized.device_id == device
+                        && authorized.signature_public_key == key
+                })
+            {
+                return Ok(key);
+            }
+            signer_leaf = Some((did, device));
+        }
+        Err(match signer_leaf {
+            Some((did, device)) => directories::missing_device_key(REFUSED, &did, &device),
+            None => MLSError::Cryptography(REFUSED.into()),
+        })
     }
 
     /// Older clients retained message receipts but no leave controls. Read at most one page.
@@ -703,7 +718,9 @@ impl CatbirdMlsClient {
             return Ok(None);
         }
         let signed = &entry["signedRequest"];
-        let leaf_key = self.participant_leaf_key(cid, signed, keys, device, signer)?;
+        let retired = self.retired_device_keys([target])?;
+        let leaf_key =
+            self.participant_leaf_key(cid, signed, &retired.with(entry, keys), device, signer)?;
         let (mut consent, digest) = chat_wire::verify_signed_mutation_body_and_digest(
             signed,
             SignedMutationKind::LeaveRequest,
@@ -741,7 +758,11 @@ impl CatbirdMlsClient {
             .find(|key| key.did == did && key.device_id == device)
             .map(|key| key.signature_public_key.clone())
             .ok_or_else(|| {
-                MLSError::Cryptography("I4: signer is not a PDS-authorized device".into())
+                directories::missing_device_key(
+                    "I4: signer is not a PDS-authorized device",
+                    did,
+                    device,
+                )
             })
     }
 
@@ -1908,10 +1929,17 @@ impl CatbirdMlsClient {
         else {
             return Err(refused("no inviter device"));
         };
+        // The inviter's device may have been removed since: its key is judged at the time the
+        // sequencer accepted the invitation, not this participant's control.
+        let retired = self.retired_device_keys([inviter_did])?;
         let (verified, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
             &invitation["signedRequest"],
             kind,
-            &self.pds_device_key(inviter_did, inviter_device, keys_by_did)?,
+            &self.pds_device_key(
+                inviter_did,
+                inviter_device,
+                &retired.with_by_did(&invitation, keys_by_did),
+            )?,
         )?;
         let invitation_seq = invitation["seq"]
             .as_i64()
@@ -2521,6 +2549,7 @@ impl CatbirdMlsClient {
         // Keyset pagination includes the conversation-id tiebreaker, so more than 200 rows
         // sharing one timestamp cannot disappear between pages.
         let mut local_cursor: Option<(i64, String)> = None;
+        let retired_keys = self.all_retired_device_keys()?;
         loop {
             let cursor = local_cursor
                 .as_ref()
@@ -2583,8 +2612,11 @@ impl CatbirdMlsClient {
                         continue;
                     }
                     if idle.contains(convo.conversation_id.as_str()) {
-                        // Only the local self-update policy can still have work here.
-                        if let Err(error) = self.maybe_auto_self_update(&convo.conversation_id) {
+                        // Only what this device decides from its own records can still be due.
+                        if let Err(error) = self
+                            .remove_retired_leaves(&convo.conversation_id, &retired_keys)
+                            .and_then(|_| self.maybe_auto_self_update(&convo.conversation_id))
+                        {
                             failures.push(ConversationSyncFailure {
                                 conversation_id: convo.conversation_id.clone(),
                                 error: Box::new(error),
@@ -2637,6 +2669,7 @@ impl CatbirdMlsClient {
         drop(deferred_entries);
         if !entries_only {
             self.maybe_replenish_key_packages(failures.is_empty());
+            self.maybe_refill_request_keys();
         }
         if let Err(error) = self.retry_pending_invite_secret_uploads() {
             tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
@@ -2716,12 +2749,17 @@ impl CatbirdMlsClient {
         let mut applied = 0;
         if !self.is_retired(convo)? {
             let (entry_applied, inline_state, not_found_on_server) = self
-                .sync_conversation_entries_with_outcome(
-                    canonical_dev_id,
-                    signer,
-                    convo,
-                    prefetched,
-                )?;
+                .sync_conversation_entries_with_outcome(canonical_dev_id, signer, convo, prefetched)
+                .inspect_err(|_| {
+                    if welcome_pending {
+                        return;
+                    }
+                    if let Err(error) =
+                        self.request_repair_if_due(canonical_dev_id, signer, auth_generation, cid)
+                    {
+                        tracing::warn!(cid, %error, "could not ask for a new leaf");
+                    }
+                })?;
             applied = entry_applied;
             if not_found_on_server {
                 if allow_mark_server_missing {
@@ -2753,6 +2791,8 @@ impl CatbirdMlsClient {
                     auth_generation,
                     state_for_recovery,
                 )?);
+                // After the recovery above: a request is bound to the coordinate this moves.
+                self.remove_retired_leaves(cid, &self.all_retired_device_keys()?)?;
                 self.maybe_auto_self_update(cid)?;
                 return Ok(applied);
             }
@@ -2763,33 +2803,11 @@ impl CatbirdMlsClient {
         // A device retired by removal (whose verified roster no longer lists this account as
         // active) does not owe own-leaf recovery; it waits for a re-invitation and verified
         // acceptance/Welcome rather than acting on an unverified `getConversationState` view.
-        let locally_inactive_participant = self.db.read_tx(|tx| {
-            Ok(stored_roster(tx, cid)?.is_some_and(|roster| {
-                roster
-                    .get(&self.normalized_did)
-                    .and_then(|entry| entry["status"].as_str())
-                    != Some("active")
-            }))
-        })?;
-        if locally_inactive_participant {
+        if !self.is_own_participation_active(cid)? {
             return Ok(applied);
         }
-        let state = match self.query_signed_chat_ds(
-            "blue.catbird.chat.getConversationState",
-            &[("actorDeviceId", canonical_dev_id), ("conversationId", cid)],
-            canonical_dev_id,
-            signer,
-        ) {
-            Ok(state) => state,
-            Err(MLSError::InvalidState(code))
-                if matches!(
-                    code.as_str(),
-                    "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
-                ) =>
-            {
-                return Ok(applied)
-            }
-            Err(error) => return Err(error),
+        let Some(state) = self.own_recovery_state(canonical_dev_id, signer, cid)? else {
+            return Ok(applied);
         };
         self.ensure_own_leaf_recovery(
             canonical_dev_id,
@@ -3084,7 +3102,10 @@ impl CatbirdMlsClient {
                 return Ok(0);
             }
             return match self.import_incoming_c33_direct_request(canonical_dev_id, signer, cid) {
-                Ok(true) => Ok(1),
+                Ok(true) => {
+                    self.note_request_key_used();
+                    Ok(1)
+                }
                 Ok(false) => {
                     if active_in_direct {
                         owed.push((cid.to_owned(), state.clone()));
@@ -3626,6 +3647,7 @@ impl CatbirdMlsClient {
         let is_incoming = sender_did != self.normalized_did;
         let mut all_auth_keys = sender_pds_keys;
         all_auth_keys.extend(self.fetch_and_cache_authorized_pds_device_keys(recipient_did)?);
+        let retired_keys = self.retired_device_keys([sender_did, recipient_did])?;
 
         let peer_did = if is_incoming {
             sender_did
@@ -3776,11 +3798,9 @@ impl CatbirdMlsClient {
             self.clear_cached_groups();
             let mut unexpected_own_leaves: Vec<String> = Vec::new();
             for m in group.members() {
-                chat_wire::verify_leaf_slice_i4(
-                    m.credential.serialized_content(),
-                    m.signature_key.as_slice(),
-                    &all_auth_keys,
-                )?;
+                if verify_joined_leaf(&m, &all_auth_keys, &retired_keys)? {
+                    continue;
+                }
                 if let Ok((leaf_did, leaf_dev)) =
                     crate::push::root_did_from_credential_bytes(m.credential.serialized_content())
                 {
@@ -4175,9 +4195,19 @@ impl CatbirdMlsClient {
             == Some("blue.catbird.chat.defs#directRequestWelcomeView");
 
         // Already joined: the local row and its MLS group. A row whose group a verified reset
-        // retired joins again like a new device, only through a verified recovery Welcome.
-        let retired = match self.db.read_tx(|tx| tx.get_conversation(cid))? {
-            Some(row) if self.is_retired(&row)? => Some(row),
+        // retired joins again like a new device, only through a verified recovery Welcome. So
+        // does a row whose entry pass is stopped, through the Welcome that replaces its leaf.
+        let mut row = self.db.read_tx(|tx| tx.get_conversation(cid))?;
+        let mut repairs = false;
+        if let Some(active) = row.as_ref().filter(|_| !is_dr_welcome) {
+            if !self.is_retired(active)? {
+                repairs =
+                    self.repairs_stalled_row(canonical_dev_id, signer, active, transition_seq)?;
+                row = self.db.read_tx(|tx| tx.get_conversation(cid))?;
+            }
+        }
+        let retired = match row {
+            Some(row) if repairs || self.is_retired(&row)? => Some(row),
             Some(_) => {
                 let has_pending_request = self.db.read_tx(|tx| {
                     Ok(tx
@@ -4215,6 +4245,10 @@ impl CatbirdMlsClient {
                 return Ok(false);
             }
             None => None,
+        };
+        let known_leaves = match retired.as_ref().filter(|_| repairs) {
+            Some(row) => self.known_unrevoked_leaves(row)?,
+            None => Vec::new(),
         };
 
         let welcome_bytes_res = w_env
@@ -4293,13 +4327,15 @@ impl CatbirdMlsClient {
         // Directories that still need a fresh proof are read side by side; the loop below
         // then reuses them. An invitee that accepted through its realtime stream proved
         // them while it waited for this Welcome.
-        self.verify_admission_directories(
+        // An account whose proof fails is read again there, and may still be vouched for.
+        let _ = self.verify_admission_directories(
             &candidate_dids
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-        )?;
+        );
         let mut all_auth_keys: Vec<AuthorizedPeerDeviceKey> = Vec::new();
+        let mut unproven = BTreeMap::new();
         for did in candidate_dids.keys() {
             // The fulfiller's device is relied on before the roster is known; a reused
             // directory must hold it.
@@ -4308,8 +4344,16 @@ impl CatbirdMlsClient {
             } else {
                 &[]
             };
-            let keys = self.authorized_pds_device_keys_for_admission(did, devices)?;
-            all_auth_keys.extend(keys);
+            match self.authorized_pds_device_keys_for_admission(did, devices) {
+                Ok(keys) => all_auth_keys.extend(keys),
+                // Neither this account nor the fulfiller is ever taken from the old group.
+                Err(error) if *did == self.normalized_did || did == fulfiller_did => {
+                    return Err(error)
+                }
+                Err(error) => {
+                    unproven.insert(did.clone(), error);
+                }
+            }
         }
 
         let now_ms = self.hooks.now_ms();
@@ -4325,6 +4369,7 @@ impl CatbirdMlsClient {
         // exactly the verified fulfillment actor and the attestation names the joined coordinate.
         // An older, missing, or malformed policy is conservatively OFF: carried metadata may
         // predate an opt-out and is not evidence of the effective policy at this recovery.
+        let mut answers_no_request = false;
         let verified = self.db.read_tx(|tx| {
             let overlay = KvWriteOverlay::new(RusqliteKvBackend(tx.conn()));
             let storage = OpenMlsKvStorage::new(overlay);
@@ -4373,9 +4418,9 @@ impl CatbirdMlsClient {
                     continue;
                 };
                 if did == fulfiller_did && device == fulfiller_device {
-                    fulfiller_key = Some(m.signature_key);
+                    fulfiller_key = Some(m.signature_key.clone());
                 }
-                member_leaves.push((did.clone(), device));
+                member_leaves.push((did.clone(), device, m.signature_key));
                 member_dids.push(did);
             }
             let Some(key) = fulfiller_key.filter(|key| {
@@ -4410,8 +4455,21 @@ impl CatbirdMlsClient {
                 recipient_ref.as_slice(),
             )?;
             let prior = chat_wire::canonicalize_wire_coordinate(&body["prior"], None)?;
-            if let Some(raw) = tx.get_account_meta(&chat_wire::own_leaf_recovery_key(cid))? {
-                let own: Value = serde_json::from_str(&raw)?;
+            let own = tx
+                .get_account_meta(&chat_wire::own_leaf_recovery_key(cid))?
+                .map(|raw| serde_json::from_str::<Value>(&raw))
+                .transpose()?;
+            // A Welcome replaces a group this device still has only as the answer to the request
+            // it recorded.
+            if repairs
+                && !own.as_ref().is_some_and(|own| {
+                    chat_wire::own_recovery_request_answered_by(own, &body, &prior)
+                })
+            {
+                answers_no_request = true;
+                return Ok(None);
+            }
+            if let Some(own) = own {
                 // A joinAdd binds only its generation (Spec §5.5): it survives the
                 // state-version/epoch steps of sibling fulfillments in that generation.
                 if chat_wire::own_recovery_welcome_conflicts(
@@ -4499,34 +4557,57 @@ impl CatbirdMlsClient {
                 transition_seq,
                 "Welcome is not its verified fulfillment's"
             );
+            // It stays pending, and a pending Welcome otherwise keeps this device from asking.
+            if answers_no_request {
+                self.request_repair_if_due(canonical_dev_id, signer, auth_generation, cid)?;
+            }
             return Ok(false);
         };
         let recovery_history_backup = attested_history_backup.unwrap_or(false);
         let roster = roster
             .inspect_err(|error| tracing::warn!(cid, %error, "joining without a verified roster"))
             .ok();
-        self.verify_admission_directories(
+        let _ = self.verify_admission_directories(
             &member_dids
                 .iter()
                 .filter(|did| !candidate_dids.contains_key(*did))
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-        )?;
-        for d in member_dids {
+        );
+        for d in &member_dids {
             if candidate_dids.insert(d.clone(), ()).is_none() {
-                let keys = self.authorized_pds_device_keys_for_admission(&d, &[])?;
-                all_auth_keys.extend(keys);
+                match self.authorized_pds_device_keys_for_admission(d, &[]) {
+                    Ok(keys) => all_auth_keys.extend(keys),
+                    Err(error) => {
+                        unproven.insert(d.clone(), error);
+                    }
+                }
+            }
+        }
+        // An account without a current directory is vouched for by the leaves this device
+        // already verified in the group it repairs, or by nothing but revoked leaves. An account
+        // whose every device is revoked has no current directory.
+        for (did, error) in unproven {
+            let retired = self.retired_device_keys([did.as_str()])?;
+            let mut leaves = member_leaves.iter().filter(|(d, _, _)| *d == did);
+            if !leaves.all(|(did, device, key)| retired.holds_leaf(did, device, key)) {
+                all_auth_keys.extend(known_leaves_of(&known_leaves, &did, error)?);
             }
         }
         // Every member leaf is checked against these directories below. A reused directory
         // can predate a member's newest device: prove that account afresh, once.
         let mut proven_afresh = std::collections::BTreeSet::new();
-        for (did, device) in &member_leaves {
+        let mut retired_keys = self.retired_device_keys(member_dids.iter().map(String::as_str))?;
+        for (did, device, key) in &member_leaves {
             let listed = all_auth_keys
                 .iter()
                 .any(|key| key.did == *did && key.device_id == *device);
-            if !listed && proven_afresh.insert(did.as_str()) {
+            if !listed
+                && !retired_keys.holds_leaf(did, device, key)
+                && proven_afresh.insert(did.as_str())
+            {
                 all_auth_keys.extend(self.fetch_and_cache_authorized_pds_device_keys(did)?);
+                retired_keys = self.retired_device_keys(member_dids.iter().map(String::as_str))?;
             }
         }
         // A retired row's pinned authority (or an immutable per-generation 1:1 pair pin) remains
@@ -4616,11 +4697,9 @@ impl CatbirdMlsClient {
             }
             let mut unexpected_own_leaves: Vec<String> = Vec::new();
             for m in group.members() {
-                chat_wire::verify_leaf_slice_i4(
-                    m.credential.serialized_content(),
-                    m.signature_key.as_slice(),
-                    &all_auth_keys,
-                )?;
+                if verify_joined_leaf(&m, &all_auth_keys, &retired_keys)? {
+                    continue;
+                }
                 if let Ok((leaf_did, leaf_dev)) =
                     crate::push::root_did_from_credential_bytes(m.credential.serialized_content())
                 {
@@ -4719,6 +4798,7 @@ impl CatbirdMlsClient {
             let own_recovery_key = chat_wire::own_leaf_recovery_key(cid);
             let had_tracked_recovery = tx.get_account_meta(&own_recovery_key)?.is_some();
             tx.delete_account_meta(&own_recovery_key)?;
+            repair::clear_stalled_entry(tx, cid)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
             Ok((had_tracked_recovery, unexpected_own_leaves))
@@ -6673,7 +6753,7 @@ impl CatbirdMlsClient {
         latest_state: &mut Option<Value>,
         prefetched: Option<PrefetchedEntryPage>,
     ) -> Result<(), MLSError> {
-        let mut reused_directories = BTreeSet::new();
+        let mut directories = PassDirectories::default();
         let outcome = self.apply_conversation_entries_reusing_directories(
             canonical_dev_id,
             signer,
@@ -6682,16 +6762,21 @@ impl CatbirdMlsClient {
             sorted_entries,
             latest_state,
             prefetched,
-            &mut reused_directories,
+            &mut directories,
         );
-        if outcome.is_err() {
-            // The entry that failed may have been checked against a directory proven up to a
-            // minute ago. Forget those, so the retry proves each account afresh.
-            for did in &reused_directories {
-                self.forget_verified_device_directory(did);
-            }
+        let Err(error) = outcome else {
+            return self.record_entry_pass(&convo.conversation_id, pass, None);
+        };
+        // The entry that failed may have been checked against a directory proven up to a
+        // minute ago. Forget those, so the retry proves each account afresh.
+        for did in &directories.reused {
+            self.forget_verified_device_directory(did);
         }
-        outcome
+        let (error, stalled) = directories.stopped(sorted_entries, error);
+        if let Err(record) = self.record_entry_pass(&convo.conversation_id, pass, stalled) {
+            tracing::warn!(cid = %convo.conversation_id, %record, "could not record the stopped entry pass");
+        }
+        Err(error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6704,7 +6789,7 @@ impl CatbirdMlsClient {
         sorted_entries: &mut Vec<Value>,
         latest_state: &mut Option<Value>,
         mut prefetched: Option<PrefetchedEntryPage>,
-        reused_directories: &mut BTreeSet<String>,
+        directories: &mut PassDirectories,
     ) -> Result<(), MLSError> {
         let cid_owned = convo.conversation_id.clone();
         let cid = cid_owned.as_str();
@@ -6931,7 +7016,7 @@ impl CatbirdMlsClient {
             let keys = match fetched {
                 Ok((keys, reused)) => {
                     if reused {
-                        reused_directories.insert(did.clone());
+                        directories.reused.insert(did.clone());
                     }
                     keys
                 }
@@ -6939,10 +7024,20 @@ impl CatbirdMlsClient {
                     tracing::warn!(%did, %error, "deleted account PDS keys unavailable; verifying deletion keyProof");
                     Vec::new()
                 }
-                Err(error) => return Err(error),
+                // A member whose account is deleted, deactivated or unreachable keeps its leaves
+                // until a Commit removes them. Without its directory none of its keys is
+                // authorized, so an entry that needs one stops the pass with this failure;
+                // the entries of everyone else, that Commit included, still apply.
+                Err(error) => {
+                    tracing::warn!(%did, %error, "device directory unavailable; continuing without its keys");
+                    directories.unavailable.insert(did.clone(), error);
+                    Vec::new()
+                }
             };
             auth_keys_by_did.insert(did.clone(), keys);
         }
+        // Read after the directories above, whose verification retains these.
+        let retired_keys = self.retired_device_keys(auth_keys_by_did.keys().map(String::as_str))?;
         let flat_auth_keys: Vec<AuthorizedPeerDeviceKey> = auth_keys_by_did
             .values()
             .flat_map(|v| v.iter().cloned())
@@ -6959,6 +7054,7 @@ impl CatbirdMlsClient {
             if index < batch_skip_until {
                 continue;
             }
+            directories.current_entry = Some(index);
             let entry_seq = entry
                 .get("seq")
                 .and_then(|v| v.as_i64())
@@ -7069,6 +7165,10 @@ impl CatbirdMlsClient {
                     "pending archive receipt was replaced by a non-application entry".into(),
                 ));
             }
+
+            // A device removed since it signed this entry still vouches for it here.
+            let flat_auth_keys = retired_keys.with(entry, &flat_auth_keys);
+            let auth_keys_by_did = retired_keys.with_by_did(entry, &auth_keys_by_did);
 
             // Every entry below verifies before any effect. One that does not stops this
             // conversation's sync with the cursor below it: no later entry carries it past.
@@ -8553,8 +8653,10 @@ impl CatbirdMlsClient {
                             .iter()
                             .find(|key| key.did == actor_did && key.device_id == actor_device_id)
                             .ok_or_else(|| {
-                                MLSError::Cryptography(
-                                    "application outer sender key is not authorized".into(),
+                                directories::missing_device_key(
+                                    "application outer sender key is not authorized",
+                                    actor_did,
+                                    actor_device_id,
                                 )
                             })?;
                         let verified = verify_signed_mutation_body(
@@ -10437,16 +10539,17 @@ impl CatbirdMlsClient {
                     return self.sync_conversation(&cid);
                 }
 
-                let auth_keys =
-                    self.fresh_or_fetch_authorized_pds_device_keys(actor_did, actor_dev_id)?;
-                let outer_key = auth_keys
+                // The entry pass decides about a sender without a current key: its device may have
+                // been removed only after the sequencer accepted this entry.
+                let auth_keys = self
+                    .fresh_or_fetch_authorized_pds_device_keys(actor_did, actor_dev_id)
+                    .unwrap_or_default();
+                let Some(outer_key) = auth_keys
                     .iter()
                     .find(|k| k.did == actor_did && k.device_id == actor_dev_id)
-                    .ok_or_else(|| {
-                        MLSError::Cryptography(format!(
-                            "I4: sender device {actor_did}#{actor_dev_id} is not authorized on PDS"
-                        ))
-                    })?;
+                else {
+                    return self.sync_conversation(&cid);
+                };
                 let verified_body = verify_signed_mutation_body(
                     signed_req,
                     SignedMutationKind::ApplicationSend,

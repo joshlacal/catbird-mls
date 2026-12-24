@@ -24,17 +24,16 @@ use std::sync::Arc;
 use crate::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, parse_invite_link_url,
     wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig,
-    CircleOwnerStateDto, CreateInviteLinkInput, DeviceRevocationReport, EnrollmentReceipt,
-    GeneratedRecoveryCode, InviteLinkInfo, InviteLinkPreviewInfo, JoinRequestInfo,
-    LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthRecoveryMethodInfo,
-    LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
-    PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
-    PlatformChangeObserver, PlatformKeyStore, PlatformTransport, PreCutoverWipeReport,
-    QueuedLabyrinthArchivePayload, RedeemInviteLinkResult, RegisteredDeviceInfo,
-    ResolveJoinRequestResult, SignedPushGatewayRegistration, SpacesEligibilityInput,
-    SpacesEligibilityStatus, UploadedConversationAttachment,
+    CreateInviteLinkInput, DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode,
+    InviteLinkInfo, InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus,
+    LabyrinthFlushReport, LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence,
+    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+    OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto, PeerRepinProposalInfo,
+    PendingGroupCreationStatus, PendingOtcSessionInfo, PlatformChangeObserver, PlatformKeyStore,
+    PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RedeemInviteLinkResult,
+    RegisteredDeviceInfo, ResolveJoinRequestResult, SignedPushGatewayRegistration,
+    SpacesEligibilityInput, SpacesEligibilityStatus, UploadedConversationAttachment,
 };
 use crate::error::MLSError;
 use crate::groups::lifecycle::MemberRole;
@@ -817,45 +816,6 @@ impl CatbirdMlsClient {
     #[uniffi::method(name = "list_read_states")]
     pub fn ffi_list_read_states(&self) -> Result<Vec<MailboxReadStateRecord>, MLSError> {
         self.list_read_states()
-    }
-
-    #[uniffi::method(name = "get_circle_owner_state")]
-    pub fn ffi_get_circle_owner_state(
-        &self,
-        circle_id: String,
-    ) -> Result<Option<CircleOwnerStateDto>, MLSError> {
-        self.get_circle_owner_state(&circle_id)
-    }
-
-    #[uniffi::method(name = "put_circle_owner_state")]
-    pub fn ffi_put_circle_owner_state(
-        &self,
-        state: CircleOwnerStateDto,
-        swap_record_cid: Option<String>,
-    ) -> Result<String, MLSError> {
-        self.put_circle_owner_state(state, swap_record_cid)
-    }
-
-    #[uniffi::method(name = "merge_circle_owner_state")]
-    pub fn ffi_merge_circle_owner_state(
-        &self,
-        update: CircleOwnerStateDto,
-    ) -> Result<CircleOwnerStateDto, MLSError> {
-        self.merge_circle_owner_state(update)
-    }
-
-    #[uniffi::method(name = "clear_circle_acl_tombstone")]
-    pub fn ffi_clear_circle_acl_tombstone(
-        &self,
-        circle_id: String,
-        member_did: String,
-    ) -> Result<Option<CircleOwnerStateDto>, MLSError> {
-        self.clear_circle_acl_tombstone(&circle_id, &member_did)
-    }
-
-    #[uniffi::method(name = "list_circle_owner_states")]
-    pub fn ffi_list_circle_owner_states(&self) -> Result<Vec<CircleOwnerStateDto>, MLSError> {
-        self.list_circle_owner_states()
     }
 
     #[uniffi::method(name = "create_invite_link")]

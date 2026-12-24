@@ -8,14 +8,10 @@
 //! 2. `NativeSessionCache` (`catbird-mls#79`): concurrent `take_for_checkout` / `park`
 //!    vs `evict` / `evict_from_db_hook` (`I7` external commit, `I9` background close),
 //!    proving zero stale session re-parking and atomic `epoch_sync_mark` invalidation.
-//! 3. 3-device concurrent `labyrinth::client::CircleOwnerState` read-merge-CAS loop
-//!    over a Shuttle-synchronized mailbox store, proving monotonic `currentKeyVersion`,
-//!    zero lost `aclRemovePending` tombstones, zero resurrection of cleared members,
-//!    zero non-ACL `pending_ops` laundering, and exact algebraic join convergence.
-//! 4. Real `MlsAccountDb` (`SQLCipher` WAL) + `TxAutocommitProbe` (`O1`/`I6`) +
+//! 3. Real `MlsAccountDb` (`SQLCipher` WAL) + `TxAutocommitProbe` (`O1`/`I6`) +
 //!    monotonic `send_counter` + `prepare_for_background` (`I9`) + external NSE
 //!    writer (`I7`/`I11` `PRAGMA data_version` cache eviction).
-//! 5. Full-stack real `CatbirdMlsClient` interleaving `send_message`, `sync`,
+//! 4. Full-stack real `CatbirdMlsClient` interleaving `send_message`, `sync`,
 //!    `handle_darwin_push_wakeup`, and `prepare_for_background`/`resume_from_background`
 //!    with `TxAutocommitProbe` (`O1`/`I6`) asserted on every HTTP call.
 #![cfg(all(feature = "shuttle", not(target_arch = "wasm32")))]
@@ -40,7 +36,6 @@ use catbird_mls::storage::{
     ConversationRow, MlsAccountDb, OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
 };
 use catbird_mls::{MLSError, CLEAN_CHAT_CIPHERSUITE};
-use labyrinth::client::{CircleOwnerState, ACL_REMOVE_PENDING, ACL_REMOVE_PENDING_ROTATED};
 use openmls::prelude::{
     BasicCredential, CredentialWithKey, GroupId, Lifetime, MlsGroup, MlsGroupCreateConfig,
 };
@@ -385,276 +380,7 @@ fn shuttle_native_session_cache_explicit_evict_rejects_in_flight_park() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. 3-Device CircleOwnerState Read-Merge-CAS Torture (real `labyrinth` CRDT)
-// ---------------------------------------------------------------------------
-
-struct CasSlot {
-    cid: u64,
-    state: Option<CircleOwnerState>,
-    accepted_key_versions: Vec<u64>,
-}
-
-struct ShuttleCircleCasStore {
-    inner: ShuttleMutex<CasSlot>,
-}
-
-impl ShuttleCircleCasStore {
-    fn new(initial: CircleOwnerState) -> Self {
-        let init_ver = initial.current_key_version;
-        Self {
-            inner: ShuttleMutex::new(CasSlot {
-                cid: 1,
-                state: Some(initial),
-                accepted_key_versions: vec![init_ver],
-            }),
-        }
-    }
-
-    fn get(&self) -> (Option<CircleOwnerState>, u64) {
-        let g = self.inner.lock().unwrap();
-        (g.state.clone(), g.cid)
-    }
-
-    fn compare_and_swap(&self, expected_cid: u64, next: CircleOwnerState) -> Result<u64, ()> {
-        let mut g = self.inner.lock().unwrap();
-        if g.cid != expected_cid {
-            return Err(());
-        }
-        g.cid += 1;
-        g.accepted_key_versions.push(next.current_key_version);
-        g.state = Some(next);
-        Ok(g.cid)
-    }
-
-    /// Executes the exact read-merge-CAS retry protocol of `Labyrinth::merge_circle_owner_state`
-    /// (`labyrinth/src/client/owner_state.rs:957-988`) with a Shuttle yield between GET and PUT.
-    fn merge_cas(&self, update: &CircleOwnerState) -> CircleOwnerState {
-        update.validate().expect("valid update");
-        for _attempt in 0..64 {
-            let (existing, expected_cid) = self.get();
-            let merged = match existing {
-                Some(ref cur) => cur.merge(update).expect("CRDT merge"),
-                None => update.merge(update).expect("self-merge"),
-            };
-            // Expose the full concurrency window between GET and CAS PUT.
-            thread::yield_now();
-            if self.compare_and_swap(expected_cid, merged.clone()).is_ok() {
-                return merged;
-            }
-            thread::yield_now();
-        }
-        panic!("CAS failed to converge within 64 attempts");
-    }
-
-    /// Executes the exact read-clear-CAS retry protocol of `Labyrinth::clear_circle_acl_tombstone`
-    /// (`labyrinth/src/client/owner_state.rs:994-1023`).
-    fn clear_acl_tombstone_cas(&self, did: &str) -> CircleOwnerState {
-        for _attempt in 0..64 {
-            let (Some(mut state), expected_cid) = self.get() else {
-                panic!("state missing");
-            };
-            if !state.record_acl_tombstone_cleared(did) {
-                return state;
-            }
-            thread::yield_now();
-            if self.compare_and_swap(expected_cid, state.clone()).is_ok() {
-                return state;
-            }
-            thread::yield_now();
-        }
-        panic!("clear_acl_tombstone CAS failed to converge");
-    }
-}
-
-fn base_circle_state(key_ver: u64, updated_at: &str) -> CircleOwnerState {
-    let mut joined = BTreeMap::new();
-    joined.insert("did:plc:alice".to_owned(), 1);
-    joined.insert("did:plc:bob".to_owned(), 1);
-    CircleOwnerState {
-        circle_id: "circle-shuttle-1".to_owned(),
-        space_uri: "at:space/did:plc:owner/circle-shuttle-1".to_owned(),
-        current_key_version: key_ver,
-        joined_at_version_by_did: joined,
-        pending_ops: BTreeMap::new(),
-        updated_at: updated_at.to_owned(),
-    }
-}
-
-#[test]
-fn shuttle_three_device_circle_owner_state_cas_merge_convergence() {
-    // 2,000 random schedules + 1,000 PCT depth-3 schedules = 3,000 schedules.
-    let scenario = || {
-        let initial = base_circle_state(1, "2026-12-13T10:00:00.000Z");
-        let store = Arc::new(ShuttleCircleCasStore::new(initial.clone()));
-
-        // Device 1: rotates key version 1 -> 2, joins `did:plc:charlie` at v2, adds `op_d1`.
-        let mut d1_update = base_circle_state(2, "2026-12-13T10:00:01.000Z");
-        d1_update
-            .joined_at_version_by_did
-            .insert("did:plc:charlie".to_owned(), 2);
-        d1_update
-            .pending_ops
-            .insert("op_d1".to_owned(), "rotate-v2".to_owned());
-
-        // Device 2: removes `did:plc:alice` at v1, rotates to v2 (`:rotated`), adds `op_d2`,
-        // then settles the ACL tombstone (`__acl_cleared__:did:plc:alice = 2`).
-        let mut d2_remove = base_circle_state(1, "2026-12-13T10:00:02.000Z");
-        d2_remove.mark_acl_remove_pending("did:plc:alice", false);
-        d2_remove.current_key_version = 2;
-        d2_remove.mark_acl_remove_pending("did:plc:alice", true);
-        d2_remove
-            .pending_ops
-            .insert("op_d2".to_owned(), "alice-removed".to_owned());
-
-        // Device 3: carries BOTH a stale v1 `:rotated` tombstone for `did:plc:bob` AND a fresh
-        // v2 unrotated removal (`aclRemovePending`) for `did:plc:bob`, plus stale replay of
-        // `did:plc:alice` at v1 and its own `op_d3` (directly exercising Bugs 1A/1B/1C under CAS!).
-        let mut d3_stale_bob_v1 = base_circle_state(1, "2026-12-13T09:59:59.000Z");
-        d3_stale_bob_v1.mark_acl_remove_pending("did:plc:bob", true);
-
-        let mut d3_fresh_bob_v2 = base_circle_state(2, "2026-12-13T10:00:03.000Z");
-        d3_fresh_bob_v2.mark_acl_remove_pending("did:plc:bob", false);
-        d3_fresh_bob_v2
-            .pending_ops
-            .insert("op_d3".to_owned(), "bob-v2-pending".to_owned());
-
-        let t1 = {
-            let store = Arc::clone(&store);
-            let u = d1_update.clone();
-            thread::spawn(move || {
-                store.merge_cas(&u);
-            })
-        };
-
-        let t2 = {
-            let store = Arc::clone(&store);
-            let u = d2_remove.clone();
-            thread::spawn(move || {
-                store.merge_cas(&u);
-                thread::yield_now();
-                store.clear_acl_tombstone_cas("did:plc:alice");
-            })
-        };
-
-        let t3 = {
-            let store = Arc::clone(&store);
-            let stale = d3_stale_bob_v1.clone();
-            let fresh = d3_fresh_bob_v2.clone();
-            thread::spawn(move || {
-                store.merge_cas(&stale);
-                thread::yield_now();
-                store.merge_cas(&fresh);
-            })
-        };
-
-        t1.join().expect("d1 panicked");
-        t2.join().expect("d2 panicked");
-        t3.join().expect("d3 panicked");
-
-        let guard = store.inner.lock().unwrap();
-        // 1. Strict monotonicity of `current_key_version` across EVERY accepted CAS commit.
-        for pair in guard.accepted_key_versions.windows(2) {
-            assert!(
-                pair[1] >= pair[0],
-                "non-monotonic current_key_version across CAS commits: {:?}",
-                guard.accepted_key_versions
-            );
-        }
-
-        let final_state = guard.state.as_ref().expect("final state").clone();
-        drop(guard);
-
-        // 2. Semantic security invariants on the converged state:
-        assert_eq!(final_state.current_key_version, 2);
-        // `alice` was removed and cleared at v2 -> MUST NOT be resurrected by Device 1 or Device 3!
-        assert!(
-            !final_state
-                .joined_at_version_by_did
-                .contains_key("did:plc:alice"),
-            "cleared member alice resurrected: {final_state:?}"
-        );
-        assert!(
-            !final_state.has_acl_tombstone("did:plc:alice"),
-            "cleared tombstone for alice re-opened: {final_state:?}"
-        );
-        // `bob` had a stale v1 `:rotated` replay + fresh v2 unrotated removal -> MUST remain
-        // unrotated `aclRemovePending` at birth version 2 (Bug 1A/1B regression check!).
-        assert!(
-            !final_state
-                .joined_at_version_by_did
-                .contains_key("did:plc:bob"),
-            "tombstoned member bob resurrected: {final_state:?}"
-        );
-        assert_eq!(
-            final_state
-                .pending_ops
-                .get("__acl__:did:plc:bob")
-                .map(String::as_str),
-            Some(ACL_REMOVE_PENDING),
-            "stale v1 :rotated wrongly promoted fresh v2 bob removal: {:?}",
-            final_state.pending_ops
-        );
-        assert_eq!(
-            final_state
-                .pending_ops
-                .get("__acl_ver__:did:plc:bob")
-                .map(String::as_str),
-            Some("2"),
-        );
-        assert_ne!(
-            final_state
-                .pending_ops
-                .get("__acl__:did:plc:bob")
-                .map(String::as_str),
-            Some(ACL_REMOVE_PENDING_ROTATED),
-        );
-        // `charlie` joined at v2 -> MUST survive all concurrent merges.
-        assert_eq!(
-            final_state.joined_at_version_by_did.get("did:plc:charlie"),
-            Some(&2)
-        );
-        // All 3 devices' non-ACL `pending_ops` survive (Bug 1C regression check!).
-        assert_eq!(
-            final_state.pending_ops.get("op_d1").map(String::as_str),
-            Some("rotate-v2")
-        );
-        assert_eq!(
-            final_state.pending_ops.get("op_d2").map(String::as_str),
-            Some("alice-removed")
-        );
-        assert_eq!(
-            final_state.pending_ops.get("op_d3").map(String::as_str),
-            Some("bob-v2-pending")
-        );
-
-        // 3. Exact convergence against sequential algebraic join regardless of CAS order!
-        let mut expected = initial
-            .merge(&d1_update)
-            .unwrap()
-            .merge(&d2_remove)
-            .unwrap()
-            .merge(&d3_stale_bob_v1)
-            .unwrap()
-            .merge(&d3_fresh_bob_v2)
-            .unwrap();
-        assert!(expected.record_acl_tombstone_cleared("did:plc:alice"));
-        assert_eq!(
-            final_state.current_key_version,
-            expected.current_key_version
-        );
-        assert_eq!(
-            final_state.joined_at_version_by_did,
-            expected.joined_at_version_by_did
-        );
-        assert_eq!(final_state.pending_ops, expected.pending_ops);
-    };
-
-    shuttle::check_random(scenario, 2_000);
-    shuttle::check_pct(scenario, 1_000, 3);
-}
-
-// ---------------------------------------------------------------------------
-// 4. Real `MlsAccountDb` WAL + `TxAutocommitProbe` (`O1`/`I6`) + `I7`/`I9` +
+// 3. Real `MlsAccountDb` WAL + `TxAutocommitProbe` (`O1`/`I6`) + `I7`/`I9` +
 //    Monotonic `sendCounter` + External NSE Writer Interleaving
 // ---------------------------------------------------------------------------
 
@@ -873,7 +599,7 @@ fn shuttle_db_i6_i7_i9_send_counter_and_nse_wakeup_interleaving() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Real `CatbirdMlsClient` Interleaving (`send_message`, `sync`,
+// 4. Real `CatbirdMlsClient` Interleaving (`send_message`, `sync`,
 //    `handle_darwin_push_wakeup`, `prepare_for_background` + `TxAutocommitProbe`)
 // ---------------------------------------------------------------------------
 

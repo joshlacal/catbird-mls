@@ -30,6 +30,8 @@ pub(crate) mod message_erase;
 mod own_device_trust;
 pub mod partridge_leaf_ext;
 pub mod qr_rendezvous;
+#[cfg(not(target_arch = "wasm32"))]
+mod request_key_refill;
 pub mod send_counter;
 pub mod sequencer_migration;
 pub mod spaces_gate;
@@ -667,19 +669,6 @@ pub struct MailboxReadStateRecord {
     pub updated_at: String,
 }
 
-/// Decrypted `OwnerMailbox` `circleOwnerState` record (`swapRecord` CAS).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
-pub struct CircleOwnerStateDto {
-    pub circle_id: String,
-    pub space_uri: String,
-    pub current_key_version: u64,
-    pub joined_at_version_json: String,
-    pub pending_ops_json: String,
-    pub updated_at: String,
-    pub record_cid: Option<String>,
-}
-
 /// Durable outbox envelope persisted in `labyrinth_queue.payload_bytes` atomically inside
 /// `CatbirdMlsClient::send_message`'s `write_tx` (`Spec §5 I6`, `[CB-30]`, `[CB-22]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -894,16 +883,15 @@ pub(crate) mod native_client {
     use super::{
         account_db_path, account_did_hash_hex, normalize_account_did, personal_mailbox_space_uri,
         wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClientConfig,
-        CircleOwnerStateDto, DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode,
-        LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthFlushState,
-        LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence, LabyrinthRevocationOutcome,
-        LabyrinthRotationExclusion, MailboxReadStateRecord, OtcInitiatedPairing,
-        OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer, OtcPairingPollOutcome,
-        PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
-        PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-        PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
-        RegisteredDeviceInfo, SignedPushGatewayRegistration, SpacesEligibilityStatus,
-        UploadedConversationAttachment,
+        DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode, LabyrinthBackupStatus,
+        LabyrinthFlushReport, LabyrinthFlushState, LabyrinthRecoveryMethodInfo,
+        LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LabyrinthRotationExclusion,
+        MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+        OtcPairingOffer, OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo,
+        PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
+        PlatformHttpResponse, PlatformKeyStore, PlatformTransport, PreCutoverWipeReport,
+        QueuedLabyrinthArchivePayload, RegisteredDeviceInfo, SignedPushGatewayRegistration,
+        SpacesEligibilityStatus, UploadedConversationAttachment,
     };
     #[cfg(feature = "labyrinth")]
     use super::{ArchivedThreadSummary, PartridgeHardShredReport};
@@ -4241,55 +4229,6 @@ pub(crate) mod native_client {
 
         #[cfg(not(feature = "labyrinth"))]
         pub fn list_read_states(&self) -> Result<Vec<MailboxReadStateRecord>, MLSError> {
-            Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".to_string(),
-            ))
-        }
-
-        #[cfg(not(feature = "labyrinth"))]
-        pub fn get_circle_owner_state(
-            &self,
-            _circle_id: &str,
-        ) -> Result<Option<CircleOwnerStateDto>, MLSError> {
-            Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".to_string(),
-            ))
-        }
-
-        #[cfg(not(feature = "labyrinth"))]
-        pub fn put_circle_owner_state(
-            &self,
-            _state: CircleOwnerStateDto,
-            _swap_record_cid: Option<String>,
-        ) -> Result<String, MLSError> {
-            Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".to_string(),
-            ))
-        }
-
-        #[cfg(not(feature = "labyrinth"))]
-        pub fn merge_circle_owner_state(
-            &self,
-            _update: CircleOwnerStateDto,
-        ) -> Result<CircleOwnerStateDto, MLSError> {
-            Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".to_string(),
-            ))
-        }
-
-        #[cfg(not(feature = "labyrinth"))]
-        pub fn clear_circle_acl_tombstone(
-            &self,
-            _circle_id: &str,
-            _member_did: &str,
-        ) -> Result<Option<CircleOwnerStateDto>, MLSError> {
-            Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".to_string(),
-            ))
-        }
-
-        #[cfg(not(feature = "labyrinth"))]
-        pub fn list_circle_owner_states(&self) -> Result<Vec<CircleOwnerStateDto>, MLSError> {
             Err(MLSError::InvalidState(
                 "Labyrinth feature is disabled".to_string(),
             ))

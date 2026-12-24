@@ -1987,15 +1987,14 @@ fn missing_atproto_kem_fails_cleanly_before_create_space_and_stops_queue_pileup(
         .expect("must report backup unavailable");
     assert!(reason.contains("LabyrinthMissingAtprotoKem"), "{reason}");
 
-    // 3. Explicit `prepare_labyrinth_archive`, `start_fresh_labyrinth_backup`, read-state, and
-    //    circle-owner mailbox calls all fail cleanly with `OperationNotSupported` and 0 `createSpace`.
+    // 3. Explicit `prepare_labyrinth_archive`, `start_fresh_labyrinth_backup`, and
+    //    read-state calls all fail cleanly with `OperationNotSupported` and 0 `createSpace`.
     for op_err in [
         alice.prepare_labyrinth_archive().unwrap_err(),
         alice.start_fresh_labyrinth_backup().unwrap_err(),
         alice.list_read_states().unwrap_err(),
         alice.get_read_state(cid).unwrap_err(),
         alice.advance_read_state(cid, 1).unwrap_err(),
-        alice.list_circle_owner_states().unwrap_err(),
     ] {
         assert!(
             matches!(&op_err, MLSError::OperationNotSupported { reason } if reason.contains("LabyrinthMissingAtprotoKem")),
