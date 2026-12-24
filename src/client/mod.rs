@@ -30,6 +30,8 @@ pub(crate) mod message_erase;
 mod own_device_trust;
 pub mod partridge_leaf_ext;
 pub mod qr_rendezvous;
+#[cfg(not(target_arch = "wasm32"))]
+mod request_key_refill;
 pub mod send_counter;
 pub mod sequencer_migration;
 pub mod spaces_gate;

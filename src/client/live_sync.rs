@@ -2637,6 +2637,7 @@ impl CatbirdMlsClient {
         drop(deferred_entries);
         if !entries_only {
             self.maybe_replenish_key_packages(failures.is_empty());
+            self.maybe_refill_request_keys();
         }
         if let Err(error) = self.retry_pending_invite_secret_uploads() {
             tracing::warn!(%error, "ordinary sync could not load pending invite secret uploads");
@@ -3084,7 +3085,10 @@ impl CatbirdMlsClient {
                 return Ok(0);
             }
             return match self.import_incoming_c33_direct_request(canonical_dev_id, signer, cid) {
-                Ok(true) => Ok(1),
+                Ok(true) => {
+                    self.note_request_key_used();
+                    Ok(1)
+                }
                 Ok(false) => {
                     if active_in_direct {
                         owed.push((cid.to_owned(), state.clone()));
