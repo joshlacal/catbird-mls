@@ -6092,8 +6092,12 @@ impl CatbirdMlsClient {
                 tx,
                 conversation_id,
                 history.iter().filter_map(|message| {
-                    let receipt = message.archived_receipt.as_ref()?;
-                    Some((message.sender.as_deref(), receipt.signed.payload.seq))
+                    let receipt = &message.archived_receipt.as_ref()?.signed.payload;
+                    Some(super::missed_history::ArchivedAs {
+                        sender: message.sender.as_deref(),
+                        seq: receipt.seq,
+                        issued_at_ms: receipt.issued_at_ms,
+                    })
                 }),
                 control_seqs,
                 &tombstoned_dids,

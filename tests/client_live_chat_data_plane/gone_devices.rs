@@ -1081,8 +1081,11 @@ fn a_repaired_phone_loads_what_it_missed_from_the_backup() {
         "a deleted account's messages stay hidden"
     );
 
-    f.carol_is_back();
     f.bob_backs_up(11 * MINUTE_MS);
+    assert!(f.still_looking(), "her account may come back");
+
+    f.carol_is_back();
+    f.bob_backs_up(21 * MINUTE_MS);
     assert!(
         f.bob_has(&f.unread),
         "her account was not deleted after all"
@@ -1133,15 +1136,21 @@ fn a_repaired_phone_finds_what_it_missed_once_a_server_is_back() {
     assert!(!f.still_looking());
 }
 
-/// Some entries are never backed up, so the search ends.
+/// Some entries are never backed up, so the search ends. A phone that was off for longer than
+/// that still looks.
 #[test]
-fn a_repaired_phone_stops_looking_after_a_month() {
+fn a_repaired_phone_looks_for_a_month_of_use() {
     let f = repaired_after_a_gone_account(400, "RepoNotFound");
     f.bob_backs_up(0);
-    f.bob_backs_up(29 * 24 * 60 * MINUTE_MS);
+    f.bob_backs_up(60 * 24 * 60 * MINUTE_MS);
     assert!(f.still_looking());
-    f.bob_backs_up(24 * 60 * MINUTE_MS);
-    assert!(!f.still_looking());
+    let mut looks = 1;
+    while f.still_looking() {
+        assert!(looks < 40, "it never ends");
+        f.bob_backs_up(24 * 60 * MINUTE_MS);
+        looks += 1;
+    }
+    assert!(looks > 30, "{looks} looks");
 }
 
 #[test]

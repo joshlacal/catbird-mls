@@ -3,8 +3,9 @@
 //! The entries between the stalled one and the replacement are never readable over MLS again,
 //! and the encrypted backup may not hold them yet: another member's device writes them there,
 //! and that device may be offline, or refused while some member's server is down. So this device
-//! keeps looking, at growing intervals, until the backup accounts for all of them or a month has
-//! passed: some are never backed up, and an unsent message leaves no trace of its number.
+//! keeps looking, at growing intervals, until the backup accounts for all of them. The number of
+//! looks is limited: some entries are never backed up, and an unsent message leaves no trace of
+//! its number.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,26 +15,29 @@ use crate::error::MLSError;
 use crate::storage::{SqlReadTx, SqlTx};
 
 use super::chat_wire;
-use super::deletion_authority::AppliedAccountDeletion;
+use super::deletion_authority::{AppliedAccountDeletion, StoredAccountDeletion};
 use super::live_sync::live_integrity::list_state_prefix;
 use super::native_client::CatbirdMlsClient;
 
 /// `account_meta` key of the chats still missing entries, as a JSON object from conversation ID
 /// to [`MissedEntries`].
 const MISSED_ENTRIES_KEY: &str = "native.missed_entries";
-/// How long after the replacement this device keeps looking.
-const LOOK_FOR_MS: i64 = 30 * 24 * 3_600_000;
 const FIRST_WAIT_MS: i64 = 10 * 60_000;
 const MAX_WAIT_MS: i64 = 24 * 3_600_000;
+/// How often this device looks: a month's worth. Looks are counted rather than days, so neither
+/// a phone that was off nor a clock that was wrong for a while ends the search early.
+const MAX_LOOKS: u32 = 36;
+/// How many looks it takes until they are a day apart.
+const LOOKS_BEFORE_DAILY: u32 = 8;
 
-/// The entries strictly between `after_seq` and `before_seq`, and when to look for them next.
+/// The entries strictly between `after_seq` and `before_seq`, and how the search for them goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MissedEntries {
     after_seq: i64,
     before_seq: i64,
-    since_ms: i64,
+    /// When this device last looked, or the replacement before that.
     looked_ms: i64,
-    wait_ms: i64,
+    looks: u32,
 }
 
 impl MissedEntries {
@@ -42,30 +46,46 @@ impl MissedEntries {
         Self {
             after_seq: earlier.map_or(after_seq, |earlier| earlier.after_seq.min(after_seq)),
             before_seq,
-            since_ms: now_ms,
             looked_ms: now_ms,
-            wait_ms: FIRST_WAIT_MS,
+            looks: 0,
         }
+    }
+
+    /// The wait after the last look, twice as long each time up to a day.
+    fn wait_ms(&self) -> i64 {
+        (0..self.looks)
+            .try_fold(FIRST_WAIT_MS, |wait_ms, _| {
+                let doubled = wait_ms * 2;
+                (doubled < MAX_WAIT_MS).then_some(doubled)
+            })
+            .unwrap_or(MAX_WAIT_MS)
     }
 
     /// A clock that was set back since does not postpone the next look.
     fn due(&self, now_ms: i64) -> bool {
-        now_ms < self.looked_ms || now_ms - self.looked_ms >= self.wait_ms
+        now_ms < self.looked_ms || now_ms - self.looked_ms >= self.wait_ms()
     }
 
-    fn expired(&self, now_ms: i64) -> bool {
-        now_ms.saturating_sub(self.since_ms) >= LOOK_FOR_MS
+    /// What is left to do after a look, which says whether the search is over or failed. A failure
+    /// lengthens the wait but uses up none of the daily looks, because it says nothing about the
+    /// backup: a member's server can be down, or this phone offline, for weeks. A chat whose
+    /// backup never loads is tried once a day.
+    fn after_look(self, over: Result<bool, MLSError>, now_ms: i64) -> Option<Self> {
+        let next = self.looks.saturating_add(1);
+        let looks = match over {
+            Ok(over) if over || next >= MAX_LOOKS => return None,
+            Ok(_) => next,
+            Err(_) => next.min(LOOKS_BEFORE_DAILY).max(self.looks),
+        };
+        Some(Self {
+            looked_ms: now_ms,
+            looks,
+            ..self
+        })
     }
 
     fn all_in(&self, seqs: &BTreeSet<i64>) -> bool {
         (self.after_seq.saturating_add(1)..self.before_seq).all(|seq| seqs.contains(&seq))
-    }
-
-    fn looked(&mut self, now_ms: i64) {
-        self.looked_ms = now_ms;
-        // A clock that was ahead at the replacement does not lengthen the month.
-        self.since_ms = self.since_ms.min(now_ms);
-        self.wait_ms = self.wait_ms.saturating_mul(2).min(MAX_WAIT_MS);
     }
 }
 
@@ -106,36 +126,51 @@ pub(super) fn record(
     store(tx, &missed, now_ms)
 }
 
-/// The sequence numbers that an archive holding `messages` (sender and sequence number) and
-/// `control_seqs` accounts for. A message of one of `gone`, the senders whose repository is gone
-/// right now, is hidden but not accounted for: the account may come back. One with a verified
-/// deletion does not, and the deletion itself is never archived.
+/// The sequence numbers that an archive holding `messages` and `control_seqs` accounts for. A
+/// message of one of `gone`, the senders whose repository is gone right now, is hidden but not
+/// accounted for, because the account may come back, unless a verified deletion covers it. The
+/// deletion itself is never archived.
 pub(super) fn accounted_seqs<'a>(
     tx: &SqlReadTx<'_>,
     cid: &str,
-    messages: impl Iterator<Item = (Option<&'a str>, u64)>,
+    messages: impl Iterator<Item = ArchivedAs<'a>>,
     control_seqs: Vec<u64>,
     gone: &BTreeSet<String>,
 ) -> Result<BTreeSet<i64>, MLSError> {
-    let mut deleted = BTreeSet::new();
-    let mut accounted = BTreeSet::new();
     let prefix = chat_wire::account_deletion_key(cid, "");
-    for (key, raw) in list_state_prefix(tx, &prefix)? {
-        if let Some(marker) = AppliedAccountDeletion::decode(&raw) {
-            accounted.extend(marker.seqs());
-            deleted.insert(key[prefix.len()..].to_owned());
-        }
-    }
-    accounted.extend(
-        messages
-            .filter(|(sender, _)| {
-                sender.is_none_or(|did| !gone.contains(did) || deleted.contains(did))
-            })
-            .map(|(_, seq)| seq)
-            .chain(control_seqs)
-            .filter_map(|seq| i64::try_from(seq).ok()),
-    );
-    Ok(accounted)
+    let deletions: BTreeMap<String, StoredAccountDeletion> = list_state_prefix(tx, &prefix)?
+        .into_iter()
+        .filter_map(|(key, raw)| {
+            let marker = AppliedAccountDeletion::decode(&raw)?;
+            Some((key[prefix.len()..].to_owned(), marker))
+        })
+        .collect();
+    let deletion_seqs = deletions.values().flat_map(StoredAccountDeletion::seqs);
+    let message_seqs = messages.filter_map(|message| {
+        let seq = i64::try_from(message.seq).ok()?;
+        let hidden_for_now = message.sender.is_some_and(|did| {
+            gone.contains(did)
+                && !deletions
+                    .get(did)
+                    .is_some_and(|marker| marker.covers(seq, Some(message.issued_at_ms)))
+        });
+        (!hidden_for_now).then_some(seq)
+    });
+    Ok(deletion_seqs
+        .chain(message_seqs)
+        .chain(
+            control_seqs
+                .into_iter()
+                .filter_map(|seq| i64::try_from(seq).ok()),
+        )
+        .collect())
+}
+
+/// The authenticated position of an archived message.
+pub(super) struct ArchivedAs<'a> {
+    pub(super) sender: Option<&'a str>,
+    pub(super) seq: u64,
+    pub(super) issued_at_ms: i64,
 }
 
 impl CatbirdMlsClient {
@@ -153,27 +188,20 @@ impl CatbirdMlsClient {
         let now_ms = self.hooks.now_ms();
         let Some((cid, wanted)) = self
             .db
-            .read_tx(|tx| missed_entries(tx))?
+            .read_tx(missed_entries)?
             .into_iter()
             .filter(|(_, wanted)| wanted.due(now_ms))
             .min_by_key(|(_, wanted)| wanted.looked_ms)
         else {
             return Ok(());
         };
-        let closed = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&format!("conversation_closed:{cid}")))?
-            .is_some_and(|closed| closed == "true");
-        let left = closed || !self.is_own_participation_active(&cid)?;
-        let found_all = !left
-            && match restore(&cid) {
-                Ok(seqs) => wanted.all_in(&seqs),
-                Err(error) => {
-                    tracing::warn!(conversation_id = cid, %error, "missed entries not loaded");
-                    false
-                }
-            };
-        let done = left || found_all || wanted.expired(now_ms);
+        let over = self
+            .is_conversation_closed(&cid)
+            .and_then(|closed| Ok(closed || !self.is_own_participation_active(&cid)?))
+            .and_then(|left| Ok(left || wanted.all_in(&restore(&cid)?)));
+        if let Err(error) = &over {
+            tracing::warn!(conversation_id = cid, %error, "missed entries not loaded");
+        }
         let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
             let mut missed = missed_entries(tx)?;
@@ -181,10 +209,9 @@ impl CatbirdMlsClient {
             if missed.get(&cid) != Some(&wanted) {
                 return Ok(());
             }
-            if done {
-                missed.remove(&cid);
-            } else if let Some(entry) = missed.get_mut(&cid) {
-                entry.looked(now_ms);
+            missed.remove(&cid);
+            if let Some(wanted) = wanted.after_look(over, now_ms) {
+                missed.insert(cid, wanted);
             }
             store(tx, &missed, now_ms)
         })
@@ -204,45 +231,55 @@ mod tests {
         assert!(missed.due(1_000 + FIRST_WAIT_MS));
         assert!(missed.due(999), "the clock was set back");
 
-        let mut now_ms = 1_000;
+        let waits: Vec<i64> = (0..MAX_LOOKS)
+            .map(|looks| {
+                missed.looks = looks;
+                missed.wait_ms()
+            })
+            .collect();
+        assert_eq!(waits[..3], [10 * 60_000, 20 * 60_000, 40 * 60_000]);
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+        let daily = LOOKS_BEFORE_DAILY as usize;
+        assert!(waits[daily - 1] < MAX_WAIT_MS && waits[daily] == MAX_WAIT_MS);
+        let days = waits.iter().sum::<i64>() / MAX_WAIT_MS;
+        assert!((28..=31).contains(&days), "{days} days");
+    }
+
+    #[test]
+    fn a_failed_look_is_never_the_last_one() {
+        let failed = || Err(MLSError::Internal("offline".to_owned()));
+        let mut missed = MissedEntries::wanted(None, 4, 8, 0);
+        for day in 0..100 {
+            missed = missed.after_look(failed(), day).unwrap();
+        }
+        assert_eq!((missed.looked_ms, missed.wait_ms()), (99, MAX_WAIT_MS));
+
         let mut looks = 0;
-        while !missed.expired(now_ms) {
-            now_ms += missed.wait_ms;
-            assert!(missed.due(now_ms));
-            missed.looked(now_ms);
-            assert!(!missed.due(now_ms));
+        while let Some(next) = missed.clone().after_look(Ok(false), 100) {
+            missed = next.after_look(failed(), 100).unwrap();
             looks += 1;
         }
-        assert_eq!(missed.wait_ms, MAX_WAIT_MS);
-        assert!((30..45).contains(&looks), "{looks} looks in a month");
+        assert_eq!(looks + 1, MAX_LOOKS - LOOKS_BEFORE_DAILY);
+        assert_eq!(missed.after_look(Ok(true), 100), None);
     }
 
     #[test]
-    fn it_looks_for_a_month() {
-        let missed = MissedEntries::wanted(None, 4, 8, 1_000);
-        assert!(!missed.expired(1_000 + LOOK_FOR_MS - 1));
-        assert!(missed.expired(1_000 + LOOK_FOR_MS));
-    }
-
-    #[test]
-    fn a_clock_that_was_ahead_does_not_make_it_look_for_longer() {
-        let mut missed = MissedEntries::wanted(None, 4, 8, 365 * 24 * 3_600_000);
-        missed.looked(1_000);
-        assert!(!missed.expired(1_000 + LOOK_FOR_MS - 1));
-        assert!(missed.expired(1_000 + LOOK_FOR_MS));
-    }
-
-    #[test]
-    fn a_verified_deletion_accounts_for_itself_and_for_what_it_hides() {
+    fn a_verified_deletion_accounts_for_itself_and_for_what_it_covers() {
         const CID: &str = "chat";
         let db = MlsAccountDb::open_in_memory_for_test().unwrap();
         db.write_tx(|tx| record_account_deletion(tx, CID, "did:plc:deleted", 7, 0))
             .unwrap();
         let messages = [
-            (Some("did:plc:here"), 4),
-            (Some("did:plc:gone"), 5),
-            (Some("did:plc:deleted"), 6),
-        ];
+            ("did:plc:here", 4),
+            ("did:plc:gone", 5),
+            ("did:plc:deleted", 6),
+            ("did:plc:deleted", 9),
+        ]
+        .map(|(sender, seq)| ArchivedAs {
+            sender: Some(sender),
+            seq,
+            issued_at_ms: 0,
+        });
         let gone = BTreeSet::from(["did:plc:gone", "did:plc:deleted"].map(str::to_owned));
         let seqs = db
             .read_tx(|tx| accounted_seqs(tx, CID, messages.into_iter(), vec![8], &gone))
@@ -260,9 +297,10 @@ mod tests {
 
     #[test]
     fn a_second_repair_still_wants_what_the_first_one_missed() {
-        let first = MissedEntries::wanted(None, 4, 8, 0);
+        let mut first = MissedEntries::wanted(None, 4, 8, 0);
+        first.looks = 9;
         let second = MissedEntries::wanted(Some(&first), 10, 12, 500);
         assert_eq!((second.after_seq, second.before_seq), (4, 12));
-        assert_eq!((second.since_ms, second.looked_ms), (500, 500));
+        assert_eq!((second.looked_ms, second.looks), (500, 0));
     }
 }
