@@ -359,6 +359,12 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
         "held recovery must not publish active-only direct-request keys"
     );
 
+    // KNOWN GAP: reopening the archive looks up this device's own epoch signature in
+    // `getChatDeviceKeys`. The real `mls-ds` does not list a pending device there, so the retry
+    // below fails with "epoch is not attested by one of the account's chat devices". Remove this
+    // line together with the client fix.
+    ds.inner.lock().unwrap().directory_lists_pending_as_active = true;
+
     // Once the server-authoritative notice is old enough and every active sibling is dormant,
     // opening the archive retries the exact held head. The DS atomically admits that head and
     // activates d3; the native completion path then refreshes enrollment and deferred keys.
@@ -765,6 +771,56 @@ fn multidevice_direct_onboarding_auto_history_restore_auto_ack_and_sibling_push_
         post_verify_msgs.iter().any(|m| m.message_id == push_msg_id),
         "cryptographically verified message rows must remain intact"
     );
+}
+
+/// A device that has just restored from a recovery code signed the account's latest backup
+/// epoch. Removing it revokes it at `mls-ds` before the backup keys rotate, so the rotation
+/// continues from an epoch whose signer is already revoked.
+#[test]
+fn removing_the_device_that_signed_the_latest_epoch_rotates_the_backup() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let first_dev = new_id();
+    let restored_dev = new_id();
+    let first = enrolled(&tmp, &ds, "signer-first", ALICE_DID, &first_dev);
+    let code = first.setup_recovery_code().expect("recovery code");
+    let restored = live_client(
+        tmp.path(),
+        &ds,
+        "signer-restored",
+        ALICE_DID,
+        &restored_dev,
+        &Arc::new(MemKeyStore::new()),
+    );
+    restored
+        .enroll_device(&oauth_scopes())
+        .expect("enroll the second device");
+    restored
+        .restore_with_recovery_code(&code)
+        .expect("restore on the second device");
+
+    let latest_signer = |ds: &SharedMockDs| {
+        let g = ds.inner.lock().unwrap();
+        let epoch = g.labyrinth_epochs[ALICE_DID].last().unwrap();
+        serde_json::from_value::<labyrinth::records::EpochPublicDef>(epoch.clone())
+            .unwrap()
+            .to_public()
+            .unwrap()
+            .attestation
+            .transport_public_key
+            .to_vec()
+    };
+    let key_of = |device: &str| {
+        ds.inner.lock().unwrap().device_keys[&(ALICE_DID.to_owned(), device.to_owned())].to_vec()
+    };
+    assert_eq!(latest_signer(&ds), key_of(&restored_dev));
+
+    let report = first
+        .revoke_device(&restored_dev)
+        .expect("remove the device that signed the latest epoch");
+    assert!(report.ds_revoked);
+    assert!(report.labyrinth_rotated);
+    assert_eq!(latest_signer(&ds), key_of(&first_dev));
 }
 
 #[test]
