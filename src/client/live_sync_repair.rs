@@ -43,14 +43,14 @@ pub(super) enum StallCause {
 
 impl StallCause {
     /// The cause of `error` at one entry, or `None` for a failure of this device, its network
-    /// or its service, which says nothing about the entry.
+    /// or its service, which says nothing about the entry. `directory_unavailable` says that
+    /// `error` is the failed directory read of an account whose key the entry needs.
     pub(super) fn of(error: &MLSError, directory_unavailable: bool) -> Option<Self> {
+        if is_account_gone(error) {
+            return Some(Self::Refused);
+        }
         if directory_unavailable {
-            return Some(if is_account_gone(error) {
-                Self::Refused
-            } else {
-                Self::Unreachable
-            });
+            return Some(Self::Unreachable);
         }
         matches!(
             error,
@@ -241,15 +241,19 @@ impl CatbirdMlsClient {
     ) -> Result<bool, MLSError> {
         let cid = row.conversation_id.as_str();
         let stalled = || self.db.read_tx(|tx| stalled_entry(tx, cid));
-        if transition_seq <= row.last_seq || stalled()?.is_none() {
+        let before = stalled()?;
+        if transition_seq <= row.last_seq || before.is_none() {
             return Ok(false);
         }
         let Err(error) = self.sync_conversation_entries(canonical_dev_id, signer, row) else {
             return Ok(false);
         };
         let now_ms = self.hooks.now_ms();
+        // A pass that the network or this device failed leaves the record as it was, and says
+        // nothing about whether the entry applies by now.
+        let after = stalled()?;
         let still_refused = StallCause::of(&error, false).is_some()
-            || stalled()?.is_some_and(|stalled| stalled.repair_due(now_ms));
+            || (after != before && after.is_some_and(|stalled| stalled.repair_due(now_ms)));
         // The replaced leaf may no longer read the entries before its replacement.
         let access_ended = matches!(
             &error,
@@ -310,6 +314,7 @@ pub(super) fn known_leaves_of(
 
 #[cfg(test)]
 mod tests {
+    use super::super::directories::directory_read_refused;
     use super::*;
 
     fn after(failures: &[(i64, StallCause, i64)]) -> StalledEntry {
@@ -378,5 +383,12 @@ mod tests {
             StallCause::of(&MLSError::Internal("HTTP 503".into()), true),
             Some(StallCause::Unreachable)
         );
+        let gone = directory_read_refused("listRecords", 400, br#"{"error":"RepoNotFound"}"#);
+        for directory_unavailable in [true, false] {
+            assert_eq!(
+                StallCause::of(&gone, directory_unavailable),
+                Some(StallCause::Refused)
+            );
+        }
     }
 }

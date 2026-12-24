@@ -449,6 +449,21 @@ impl StoppedAtGoneAccount {
             .expect_err("carol's entry stays unproven");
     }
 
+    /// Bob's next lookup of the sequencer fails once.
+    fn fail_next_sequencer_lookup(&self) {
+        // Its document is remembered for a week.
+        self.chat
+            .bob
+            .db()
+            .write_tx(|tx| {
+                tx.delete_account_meta(&format!("did_doc:{DS_DID}"))?;
+                tx.delete_account_meta(&format!("did_doc_meta:{DS_DID}"))
+            })
+            .unwrap();
+        let mut ds = self.chat.world.ds.inner.lock().unwrap();
+        ds.transport_error_next_resolve_for = Some(DS_DID.into());
+    }
+
     fn repairs_asked(&self) -> usize {
         let kinds =
             recovery_kinds(&self.chat.world.ds, &self.bob_device).split_off(self.asked_before);
@@ -566,6 +581,140 @@ fn a_failing_service_never_asks_for_a_repair() {
     assert_eq!(recovery_kinds(&f.world.ds, &device).len(), asked);
     f.world.ds.inner.lock().unwrap().xrpc_failures.clear();
     f.bob.sync().expect("the service answers again");
+}
+
+/// Alice removes Carol, whose account's server answers `status` and `code`, while Bob is offline.
+/// Bob's next pass stops at that entry, which names Carol but needs no key of hers.
+fn stopped_at_an_entry_naming_a_gone_account(status: u16, code: &str) -> StoppedAtGoneAccount {
+    let chat = three_members();
+    chat.world.repo_answers(CAROL_DID, status, code);
+    chat.world.pass_directory_reuse();
+    chat.alice
+        .remove_group_member(MemberRole::Admin, &chat.cid, CAROL_DID)
+        .expect("alice removes carol");
+    let bob_device = leaf_devices(&chat.bob, &chat.cid)
+        .into_iter()
+        .find_map(|leaf| leaf.strip_prefix(&format!("{BOB_DID}#")).map(str::to_owned))
+        .unwrap();
+    let asked_before = recovery_kinds(&chat.world.ds, &bob_device).len();
+    StoppedAtGoneAccount {
+        chat,
+        unread: String::new(),
+        later: String::new(),
+        bob_device,
+        asked_before,
+    }
+}
+
+/// Bob cannot resolve the sequencer for a while. The entry he stops at names an account that is
+/// gone, which is not why he stops, so he keeps reading from there once the network is back.
+#[test]
+fn a_passing_failure_at_an_entry_naming_a_gone_account_never_asks_for_a_repair() {
+    let f = stopped_at_an_entry_naming_a_gone_account(400, "RepoNotFound");
+    let bob = &f.chat.bob;
+    for _ in 0..6 {
+        f.chat.world.pass_directory_reuse();
+        f.fail_next_sequencer_lookup();
+        let error = bob.sync().expect_err("the sequencer cannot be resolved");
+        assert!(
+            format!("{error:?}").contains("injected DID resolution transport error"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(f.repairs_asked(), 0);
+    bob.sync().expect("the network is back");
+    assert_eq!(
+        leaf_devices(bob, &f.chat.cid),
+        leaf_devices(&f.chat.alice, &f.chat.cid)
+    );
+}
+
+/// The entry itself is refused. That it names an account whose server is down does not make Bob
+/// wait a day for that server.
+#[test]
+fn a_refused_entry_naming_an_unreachable_account_is_repaired_as_refused() {
+    let f = stopped_at_an_entry_naming_a_gone_account(503, "InternalServerError");
+    {
+        let mut g = f.chat.world.ds.inner.lock().unwrap();
+        let entry = g.entries.get_mut(&f.chat.cid).unwrap().last_mut().unwrap();
+        entry["signedRequest"]["signature"] = json!({ "$bytes": "AAAA" });
+    }
+    for _ in 0..4 {
+        f.bob_stops(4 * MINUTE_MS);
+    }
+    assert_eq!(f.repairs_asked(), 1);
+}
+
+/// Bob's replacement is ready when the service fails him once. That pass does not show that the
+/// entry still stops him, so he joins from the replacement only after one that does.
+#[test]
+fn a_passing_failure_does_not_confirm_that_a_repair_is_needed() {
+    let f = stopped_at_a_gone_account(400, "RepoNotFound");
+    let (cid, alice, bob) = (&f.chat.cid, &f.chat.alice, &f.chat.bob);
+    for _ in 0..3 {
+        f.bob_stops(6 * MINUTE_MS);
+    }
+    alice.sync().expect("alice replaces bob's leaf");
+    let before = last_seq(bob, cid);
+    let ds = &f.chat.world.ds;
+    // This service lists a Welcome once; mls-ds lists it until it is acknowledged.
+    let welcomes = ds.inner.lock().unwrap().pending_welcomes.clone();
+    ds.inner.lock().unwrap().xrpc_failures.push((
+        "/xrpc/blue.catbird.chat.getEntries".into(),
+        503,
+        "ServiceUnavailable".into(),
+        None,
+    ));
+    bob.sync().expect_err("the service is down");
+    assert_eq!(last_seq(bob, cid), before, "the replacement stays pending");
+    let mut answering = ds.inner.lock().unwrap();
+    answering.xrpc_failures.clear();
+    answering.pending_welcomes = welcomes;
+    drop(answering);
+
+    bob.sync().expect("bob joins from the replacement");
+    assert_eq!(leaf_devices(bob, cid), leaf_devices(alice, cid));
+}
+
+/// Bob's phone holds no record of the request that a Welcome says it answers. Such a Welcome
+/// never replaces the group he still has; he asks, and joins from the answer to that.
+#[test]
+fn a_replacement_this_device_has_no_request_for_is_not_joined() {
+    for own_request in [None, Some(json!({ "recoveryRequestId": new_id() }))] {
+        let f = stopped_at_a_gone_account(400, "RepoNotFound");
+        let (cid, alice, bob) = (&f.chat.cid, &f.chat.alice, &f.chat.bob);
+        for _ in 0..3 {
+            f.bob_stops(6 * MINUTE_MS);
+        }
+        assert_eq!(f.repairs_asked(), 1);
+        alice.sync().expect("alice replaces bob's leaf");
+        let key = catbird_mls::client::chat_wire::own_leaf_recovery_key(cid);
+        bob.db()
+            .write_tx(|tx| match &own_request {
+                Some(own) => {
+                    let mut record: Value =
+                        serde_json::from_str(&tx.get_account_meta(&key)?.unwrap())?;
+                    record["recoveryRequestId"] = own["recoveryRequestId"].clone();
+                    record["expiresAtMs"] = json!(0);
+                    tx.put_account_meta(&key, &record.to_string(), 0)
+                }
+                None => tx.delete_account_meta(&key),
+            })
+            .unwrap();
+        let before = last_seq(bob, cid);
+
+        let _ = bob.sync();
+        assert_eq!(last_seq(bob, cid), before, "bob keeps the group he has");
+        assert_eq!(f.repairs_asked(), 2, "and asks for himself");
+
+        alice.sync().expect("alice answers bob's own request");
+        bob.sync().expect("bob joins from it");
+        assert_eq!(leaf_devices(bob, cid), leaf_devices(alice, cid));
+        let to_bob = new_id();
+        alice.send_message(cid, &to_bob, "are you back?").unwrap();
+        bob.sync().unwrap();
+        assert!(has_message(bob, cid, &to_bob));
+    }
 }
 
 /// The phone invited Carol while Bob was offline and was then removed; Carol accepted only after

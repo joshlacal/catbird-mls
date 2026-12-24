@@ -417,6 +417,9 @@ impl DeviceKeyAuthorization for SqlTx<'_> {
     }
 }
 
+/// What the refusal of an unverified leaf says before the device it names.
+pub(crate) const UNVERIFIED_LEAF_KEY: &str = "I4/F-02: unverified MLS leaf signature key for";
+
 pub(crate) fn verify_leaf_binding_i4(
     identity_bytes: &[u8],
     signature_key: &[u8],
@@ -428,7 +431,7 @@ pub(crate) fn verify_leaf_binding_i4(
 
     if !authorized_map.authorizes(&root_did, &device_id, signature_key)? {
         return Err(MLSError::insufficient_permissions(format!(
-            "I4/F-02: unverified MLS leaf signature key for `{root_did}#{device_id}`"
+            "{UNVERIFIED_LEAF_KEY} `{root_did}#{device_id}`"
         )));
     }
     Ok((root_did, device_id))

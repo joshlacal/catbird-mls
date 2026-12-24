@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::super::native_client::CatbirdMlsClient;
-use super::chat_wire;
 use super::repair::StallCause;
 use crate::error::MLSError;
 use crate::push::AuthorizedPeerDeviceKey;
@@ -160,9 +159,10 @@ pub(super) struct PassDirectories {
 
 impl PassDirectories {
     /// The failure to report for a pass that stopped with `error`, and the entry it stopped at
-    /// with the cause, if the entry is what stopped it. When that entry names an account whose
-    /// directory could not be proven, that is the failure: the entry was not refused on its own
-    /// evidence.
+    /// with the cause, if the entry is what stopped it. When `error` is that no verified key
+    /// covers a device, and the directory of that device's account could not be proven, the
+    /// directory's failure is the reason: the entry was not refused on its own evidence. Any
+    /// other `error` stands, whichever accounts the entry names.
     pub(super) fn stopped(
         &mut self,
         entries: &[Value],
@@ -171,9 +171,7 @@ impl PassDirectories {
         let Some(entry) = self.current_entry.and_then(|index| entries.get(index)) else {
             return (error, None);
         };
-        let mut named = BTreeMap::new();
-        chat_wire::collect_dids_from_json(entry, &mut named);
-        let unavailable = named.keys().find_map(|did| self.unavailable.remove(did));
+        let unavailable = missing_key_account(&error).and_then(|did| self.unavailable.remove(did));
         let directory_unavailable = unavailable.is_some();
         let error = unavailable.unwrap_or(error);
         let stalled = entry["seq"]
@@ -181,6 +179,30 @@ impl PassDirectories {
             .zip(StallCause::of(&error, directory_unavailable));
         (error, stalled)
     }
+}
+
+/// What the failure of a device key lookup says before the device it names.
+const NO_VERIFIED_KEY: &str = "no verified key for";
+
+/// The failure of a check that needs the key of `(did, device_id)`, when no verified directory
+/// lists it. [`PassDirectories::stopped`] reads the account back from it.
+pub(super) fn missing_device_key(what: &str, did: &str, device_id: &str) -> MLSError {
+    MLSError::Cryptography(format!("{what}: {NO_VERIFIED_KEY} `{did}#{device_id}`"))
+}
+
+/// The account of the device whose key `error` says is not verified: a [`missing_device_key`],
+/// or a leaf refused by [`crate::push::verify_leaf_binding_i4`].
+fn missing_key_account(error: &MLSError) -> Option<&str> {
+    let (message, before) = match error {
+        MLSError::Cryptography(message) => (message, NO_VERIFIED_KEY),
+        MLSError::InsufficientPermissions { operation } => {
+            (operation, crate::push::UNVERIFIED_LEAF_KEY)
+        }
+        _ => return None,
+    };
+    let (what, device) = message.strip_suffix('`')?.rsplit_once(" `")?;
+    let (did, _) = device.split_once('#')?;
+    what.ends_with(before).then_some(did)
 }
 
 /// The failure of a directory read that the account's server refused with `status`, naming the
@@ -202,4 +224,69 @@ const GONE_ACCOUNT_CODES: [&str; 3] = ["RepoNotFound", "RepoTakendown", "RepoDea
 pub(super) fn is_account_gone(error: &MLSError) -> bool {
     matches!(error, MLSError::Internal(message)
         if GONE_ACCOUNT_CODES.iter().any(|code| message.ends_with(&format!(" ({code})"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ALICE: &str = "did:plc:alice";
+    const CAROL: &str = "did:plc:carol";
+
+    /// A pass that stopped at Alice's entry removing Carol, whose directory read failed with
+    /// `status` and `code`.
+    fn stopped_at_an_entry_naming_carol(
+        status: u16,
+        code: &str,
+        error: MLSError,
+    ) -> (MLSError, Option<(i64, StallCause)>) {
+        let entry = json!({
+            "seq": 7,
+            "signedRequest": { "body": {
+                "actorDid": ALICE,
+                "actorDeviceId": "alice-phone",
+                "manifest": { "participantChanges": [{ "userDid": CAROL }] },
+            }},
+        });
+        let mut directories = PassDirectories {
+            current_entry: Some(0),
+            ..PassDirectories::default()
+        };
+        let body = serde_json::to_vec(&json!({ "error": code })).unwrap();
+        directories.unavailable.insert(
+            CAROL.into(),
+            directory_read_refused("listRecords", status, &body),
+        );
+        directories.stopped(&[entry], error)
+    }
+
+    /// The network, the service or this device's storage failed. That Carol, whom the entry
+    /// names, is gone says nothing about it.
+    #[test]
+    fn a_passing_failure_is_not_blamed_on_a_gone_account_the_entry_names() {
+        for failure in [
+            || MLSError::Internal("HTTP 502".into()),
+            || MLSError::InvalidState("RateLimitExceeded".into()),
+            || MLSError::StorageFailed,
+        ] {
+            let (error, stalled) = stopped_at_an_entry_naming_carol(400, "RepoNotFound", failure());
+            assert_eq!(error.to_string(), failure().to_string());
+            assert_eq!(stalled, None, "{error}");
+        }
+    }
+
+    /// The signer's key was there and the entry failed on its own evidence.
+    #[test]
+    fn a_refused_entry_is_not_blamed_on_an_unreachable_account_it_names() {
+        for failure in [
+            || MLSError::DecryptionFailed,
+            || MLSError::Cryptography("signature".into()),
+        ] {
+            let (error, stalled) =
+                stopped_at_an_entry_naming_carol(503, "InternalServerError", failure());
+            assert_eq!(error.to_string(), failure().to_string());
+            assert_eq!(stalled, Some((7, StallCause::Refused)));
+        }
+    }
 }

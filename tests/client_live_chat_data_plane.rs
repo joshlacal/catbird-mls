@@ -680,6 +680,14 @@ impl SharedMockDs {
             .unwrap_or_else(|| json!({}));
 
         if url.ends_with("/.well-known/did.json") {
+            let mut state = self.inner.lock().unwrap();
+            if state.transport_error_next_resolve_for.as_deref() == Some(DS_DID) {
+                state.transport_error_next_resolve_for = None;
+                return Err(MLSError::Internal(
+                    "injected DID resolution transport error".into(),
+                ));
+            }
+            drop(state);
             return ok_json(self.receipt_did_doc());
         }
         if let Some(raw_did) = url.strip_prefix("https://plc.directory/") {

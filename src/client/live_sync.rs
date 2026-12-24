@@ -617,27 +617,31 @@ impl CatbirdMlsClient {
         let actor_dev = signed_request
             .pointer("/body/actorDeviceId")
             .and_then(Value::as_str);
-        self.current_leaves(cid)?
-            .into_iter()
-            .find(|(did, device, key)| {
-                actor_did == Some(did.as_str())
-                    && actor_dev == Some(device.as_str())
-                    && ((*did == self.normalized_did
-                        && device == canonical_dev_id
-                        && key.as_slice() == signer.public())
-                        || keys.iter().any(|authorized| {
-                            authorized.did == *did
-                                && authorized.device_id == *device
-                                && authorized.signature_public_key == *key
-                        }))
-            })
-            .map(|(_, _, key)| key)
-            .ok_or_else(|| {
-                MLSError::Cryptography(
-                    "I4: control entry signer is not an authorized active participant device"
-                        .into(),
-                )
-            })
+        const REFUSED: &str =
+            "I4: control entry signer is not an authorized active participant device";
+        let mut signer_leaf = None;
+        for (did, device, key) in self.current_leaves(cid)? {
+            if actor_did != Some(did.as_str()) || actor_dev != Some(device.as_str()) {
+                continue;
+            }
+            let is_own = did == self.normalized_did
+                && device == canonical_dev_id
+                && key.as_slice() == signer.public();
+            if is_own
+                || keys.iter().any(|authorized| {
+                    authorized.did == did
+                        && authorized.device_id == device
+                        && authorized.signature_public_key == key
+                })
+            {
+                return Ok(key);
+            }
+            signer_leaf = Some((did, device));
+        }
+        Err(match signer_leaf {
+            Some((did, device)) => directories::missing_device_key(REFUSED, &did, &device),
+            None => MLSError::Cryptography(REFUSED.into()),
+        })
     }
 
     /// Older clients retained message receipts but no leave controls. Read at most one page.
@@ -751,7 +755,11 @@ impl CatbirdMlsClient {
             .find(|key| key.did == did && key.device_id == device)
             .map(|key| key.signature_public_key.clone())
             .ok_or_else(|| {
-                MLSError::Cryptography("I4: signer is not a PDS-authorized device".into())
+                directories::missing_device_key(
+                    "I4: signer is not a PDS-authorized device",
+                    did,
+                    device,
+                )
             })
     }
 
@@ -4348,6 +4356,7 @@ impl CatbirdMlsClient {
         // exactly the verified fulfillment actor and the attestation names the joined coordinate.
         // An older, missing, or malformed policy is conservatively OFF: carried metadata may
         // predate an opt-out and is not evidence of the effective policy at this recovery.
+        let mut answers_no_request = false;
         let verified = self.db.read_tx(|tx| {
             let overlay = KvWriteOverlay::new(RusqliteKvBackend(tx.conn()));
             let storage = OpenMlsKvStorage::new(overlay);
@@ -4433,8 +4442,21 @@ impl CatbirdMlsClient {
                 recipient_ref.as_slice(),
             )?;
             let prior = chat_wire::canonicalize_wire_coordinate(&body["prior"], None)?;
-            if let Some(raw) = tx.get_account_meta(&chat_wire::own_leaf_recovery_key(cid))? {
-                let own: Value = serde_json::from_str(&raw)?;
+            let own = tx
+                .get_account_meta(&chat_wire::own_leaf_recovery_key(cid))?
+                .map(|raw| serde_json::from_str::<Value>(&raw))
+                .transpose()?;
+            // A Welcome replaces a group this device still has only as the answer to the request
+            // it recorded.
+            if repairs
+                && !own.as_ref().is_some_and(|own| {
+                    chat_wire::own_recovery_request_answered_by(own, &body, &prior)
+                })
+            {
+                answers_no_request = true;
+                return Ok(None);
+            }
+            if let Some(own) = own {
                 // A joinAdd binds only its generation (Spec §5.5): it survives the
                 // state-version/epoch steps of sibling fulfillments in that generation.
                 if chat_wire::own_recovery_welcome_conflicts(
@@ -4522,6 +4544,10 @@ impl CatbirdMlsClient {
                 transition_seq,
                 "Welcome is not its verified fulfillment's"
             );
+            // It stays pending, and a pending Welcome otherwise keeps this device from asking.
+            if answers_no_request {
+                self.request_repair_if_due(canonical_dev_id, signer, auth_generation, cid)?;
+            }
             return Ok(false);
         };
         let recovery_history_backup = attested_history_backup.unwrap_or(false);
@@ -8604,8 +8630,10 @@ impl CatbirdMlsClient {
                             .iter()
                             .find(|key| key.did == actor_did && key.device_id == actor_device_id)
                             .ok_or_else(|| {
-                                MLSError::Cryptography(
-                                    "application outer sender key is not authorized".into(),
+                                directories::missing_device_key(
+                                    "application outer sender key is not authorized",
+                                    actor_did,
+                                    actor_device_id,
                                 )
                             })?;
                         let verified = verify_signed_mutation_body(
