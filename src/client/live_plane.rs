@@ -1447,10 +1447,11 @@ impl CatbirdMlsClient {
                 return Ok(Some(Vec::new()));
             }
             if resp.status >= 400 {
-                return Err(MLSError::Internal(format!(
-                    "I4 PDS listRecords({target_did}, {collection}) failed with HTTP {}",
-                    resp.status
-                )));
+                return Err(super::live_sync::directories::directory_read_refused(
+                    &format!("listRecords({target_did}, {collection})"),
+                    resp.status,
+                    &resp.body,
+                ));
             }
             let (page_records, next_cursor) =
                 chat_wire::parse_pds_list_records_page(target_did, collection, &resp.body)?;
@@ -2042,6 +2043,9 @@ impl CatbirdMlsClient {
                         .transpose()?
                         .map_or(historical_cutoff, |old| old.min(historical_cutoff));
                     tx.put_account_meta(&retired, &current.to_string(), now_ms)?;
+                    super::live_sync::directories::retain_retired_device_key(
+                        tx, target_did, device_id, pk, current, now_ms,
+                    )?;
                 }
             }
             let mut authorized = Vec::new();
