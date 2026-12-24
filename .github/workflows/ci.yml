@@ -63,12 +63,9 @@ jobs:
             --test two_process_data_version_and_background \
             --test labyrinth_service_auth \
             --test labyrinth_decoupling_survival
-      # The skipped tests fail because of known product bugs, not stale assertions. Delete each
-      # --skip together with its fix.
-      # - Four fail with "epoch is not attested": the verified device list is reused for 60 s, so a
-      #   device linked inside that window is not recognized as the attester of a new backup epoch.
-      # - two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i6:
-      #   labyrinth-protocol signs promotionSig with OS randomness, bypassing the seeded entropy.
+      # The skipped test fails because of a known bug, not a stale assertion: labyrinth-protocol
+      # signs promotionSig with OS randomness, bypassing the seeded entropy. Delete the --skip
+      # together with its fix.
       - run: |
           cargo test --locked --no-fail-fast \
             --test client_live_chat_data_plane \
@@ -78,10 +75,6 @@ jobs:
             --test round2_spaces_and_wire_protocol \
             --test wave2_unified_client \
             -- \
-            --skip respond_otc_session_rejects_already_answered_session \
-            --skip read_state_monotonic_max_crdt_and_circle_owner_state_cas_sync \
-            --skip concurrent_two_device_circle_owner_state_create_cas_preserves_acl_tombstone_and_read_state_max \
-            --skip peer_repin_enforces_72h_hold_and_rejects_unproposed_or_early_confirmation \
             --skip two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i6
       - run: cargo test --locked --features sim --test torn_write_sqlcipher_durability
       - run: cargo test --locked --features shuttle --test shuttle_sync_and_circles_cas
