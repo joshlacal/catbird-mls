@@ -51,12 +51,14 @@ use crate::orchestrator::direct_request_bootstrap::{self, DirectRequestBootstrap
 use crate::orchestrator::direct_request_keys::{
     DirectRequestKeyPublication, DirectRequestKeyPublicationInput,
 };
-use crate::orchestrator::direct_request_shared_crypto::build_request_key_publication;
+use crate::orchestrator::direct_request_shared_crypto::build_request_key_publication_with_partridge_ext;
 use crate::push::{AuthorizedPeerDeviceKey, NSE_DEFERRED_CONTROL_OP};
 const ORDINARY_KP_LIFETIME_SECS: u64 = 29 * 86_400;
 /// Number of ordinary recovery KeyPackages uploaded right after device enrollment (in addition to
 /// the 2 inline packages in `enrollDevice`), starting fresh devices safely above the low-water mark.
 pub(super) const INITIAL_ENROLLMENT_KEY_PACKAGE_REPLENISH_COUNT: u32 = 16;
+/// Direct-request keys published at enrollment.
+const INITIAL_ENROLLMENT_REQUEST_KEY_COUNT: u32 = 8;
 /// Automatically top up ordinary recovery KeyPackages whenever available count drops below this mark.
 pub(super) const KEY_PACKAGE_LOW_WATER: u64 = 8;
 /// Target ordinary recovery KeyPackage pool size on `mls-ds` (well below the 1000 live-package cap
@@ -64,9 +66,9 @@ pub(super) const KEY_PACKAGE_LOW_WATER: u64 = 8;
 pub(super) const KEY_PACKAGE_TARGET_POOL: u64 = 20;
 /// Periodic interval for re-checking server `availablePackageCount` via `getOwnDevices` during
 /// clean full syncs, catching server-side expiries without adding an extra RTT to every sync.
-const KEY_PACKAGE_SERVER_RECHECK_INTERVAL_MS: i64 = 15 * 60 * 1_000;
+pub(super) const KEY_PACKAGE_SERVER_RECHECK_INTERVAL_MS: i64 = 15 * 60 * 1_000;
 /// Debounce window after a transient background KeyPackage check/replenish failure.
-const KEY_PACKAGE_REPLENISH_FAILURE_COOLDOWN_MS: i64 = 60 * 1_000;
+pub(super) const KEY_PACKAGE_REPLENISH_FAILURE_COOLDOWN_MS: i64 = 60 * 1_000;
 /// Longer debounce window when `mls-ds` reports `RateLimited` or `KeyPackageInventoryLimitReached`.
 const KEY_PACKAGE_REPLENISH_BACKOFF_COOLDOWN_MS: i64 = 5 * 60 * 1_000;
 
@@ -1449,10 +1451,11 @@ impl CatbirdMlsClient {
                 return Ok(Some(Vec::new()));
             }
             if resp.status >= 400 {
-                return Err(MLSError::Internal(format!(
-                    "I4 PDS listRecords({target_did}, {collection}) failed with HTTP {}",
-                    resp.status
-                )));
+                return Err(super::live_sync::directories::directory_read_refused(
+                    &format!("listRecords({target_did}, {collection})"),
+                    resp.status,
+                    &resp.body,
+                ));
             }
             let (page_records, next_cursor) =
                 chat_wire::parse_pds_list_records_page(target_did, collection, &resp.body)?;
@@ -2044,6 +2047,9 @@ impl CatbirdMlsClient {
                         .transpose()?
                         .map_or(historical_cutoff, |old| old.min(historical_cutoff));
                     tx.put_account_meta(&retired, &current.to_string(), now_ms)?;
+                    super::live_sync::directories::retain_retired_device_key(
+                        tx, target_did, device_id, pk, current, now_ms,
+                    )?;
                 }
             }
             let mut authorized = Vec::new();
@@ -2345,33 +2351,14 @@ impl CatbirdMlsClient {
         //    `400 PreparationConflict`).
         let now_ms = self.hooks.now_ms();
         if !request_keys_published && !is_pending_approval {
-            let dr_exact_request = self.db.write_tx(|tx| {
-                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-                let provider = self.hooks.openmls_provider(storage);
-                let (raw_pub_rec, _) = build_request_key_publication(
-                    &provider,
-                    &signer,
-                    &DirectRequestKeyPublicationInput {
-                        actor_did: self.normalized_did.clone(),
-                        actor_device_id: canonical_device_id.to_string(),
-                        auth_generation,
-                        revision: 1,
-                        enabled: true,
-                        count: 8,
-                    },
-                    now_secs as i64,
-                )?;
-                let parsed_rec: DirectRequestKeyPublication = serde_json::from_slice(&raw_pub_rec)
-                    .map_err(|e| {
-                        MLSError::Internal(format!("parse DirectRequestKeyPublication: {e}"))
-                    })?;
-                Ok(parsed_rec.exact_request)
-            })?;
-            let dr_keys_url = format!(
-                "{}/xrpc/blue.catbird.chat.publishDirectRequestKeys",
-                self.ds_base()
-            );
-            let _ = self.execute_json_post(dr_keys_url, dr_exact_request)?;
+            self.publish_request_keys(
+                canonical_device_id,
+                &signer,
+                auth_generation,
+                1,
+                INITIAL_ENROLLMENT_REQUEST_KEY_COUNT,
+                now_secs,
+            )?;
         }
 
         let enroll_available_kps = enroll_resp
@@ -2894,9 +2881,52 @@ impl CatbirdMlsClient {
         })
     }
 
+    /// Publish `count` fresh direct-request keys as `revision`. Their private halves are stored
+    /// before the DS can hand any of them out.
+    pub(super) fn publish_request_keys(
+        &self,
+        canonical_device_id: &str,
+        signer: &SignatureKeyPair,
+        auth_generation: i64,
+        revision: i64,
+        count: u32,
+        now_secs: u64,
+    ) -> Result<(), MLSError> {
+        let exact_request = self.db.write_tx(|tx| {
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = self.hooks.openmls_provider(storage);
+            let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+            let (raw_pub_rec, _) = build_request_key_publication_with_partridge_ext(
+                &provider,
+                signer,
+                &DirectRequestKeyPublicationInput {
+                    actor_did: self.normalized_did.clone(),
+                    actor_device_id: canonical_device_id.to_string(),
+                    auth_generation,
+                    revision,
+                    enabled: true,
+                    count,
+                },
+                now_secs as i64,
+                own_partridge_ext.as_ref(),
+            )?;
+            let parsed_rec: DirectRequestKeyPublication = serde_json::from_slice(&raw_pub_rec)
+                .map_err(|e| {
+                    MLSError::Internal(format!("parse DirectRequestKeyPublication: {e}"))
+                })?;
+            Ok(parsed_rec.exact_request)
+        })?;
+        let url = format!(
+            "{}/xrpc/blue.catbird.chat.publishDirectRequestKeys",
+            self.ds_base()
+        );
+        self.execute_json_post(url, exact_request)?;
+        Ok(())
+    }
+
     /// The DS's enrollment of this device under `signer` (`active` or `pending_approval`).
     /// The DS also verifies this signed read against the device's registered key.
-    fn own_enrolled_device(
+    pub(super) fn own_enrolled_device(
         &self,
         canonical_device_id: &str,
         signer: &SignatureKeyPair,
@@ -7193,7 +7223,7 @@ impl CatbirdMlsClient {
     /// Returns `false` without any network call when there is nothing to commit (no target
     /// leaves, or no enrolled signer).
     #[cfg_attr(not(feature = "sim"), allow(clippy::never_loop))]
-    fn commit_generic_transition(
+    pub(super) fn commit_generic_transition(
         &self,
         conversation_id: &str,
         canonical_dev_id: &str,

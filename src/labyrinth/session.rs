@@ -21,6 +21,8 @@ use labyrinth::store::{
 use labyrinth::virtual_device::Mechanism;
 use zeroize::Zeroizing;
 
+pub mod circle_roster;
+
 use super::map_error;
 use super::recovery_shares::GatewayRecoveryShareStore;
 use super::signer::{ChatKeySigner, LatchedTransportSigner, SignerFault};
@@ -329,21 +331,24 @@ impl MailboxDirectory for LocallyCheckedDirectory {
     }
 
     async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
-        match self.checked_device_transport_keys(did).await? {
-            CheckedDeviceKeys::Keys(keys) => Ok(keys),
-            // The PDS directory may be a reused proof from before the peer published a
-            // revocation or enrolled a device. Prove it again once before failing closed.
-            CheckedDeviceKeys::SharedLeafMismatch(error)
-                if !self.authority.forget_cached_chat_device_directory(did) =>
-            {
-                Err(error)
+        // The PDS directory may be a reused proof from before the account enrolled a device or
+        // published a revocation. Prove it again once before failing closed on a shared leaf or
+        // leaving out a live device: that device may attest the account's newest epoch, and a
+        // sender that cannot see it drops the account from the archive roster.
+        let first = self.checked_device_transport_keys(did).await?;
+        let checked = match first {
+            CheckedDeviceKeys::Keys {
+                unlisted_device: false,
+                ..
+            } => first,
+            _ if self.authority.forget_cached_chat_device_directory(did) => {
+                self.checked_device_transport_keys(did).await?
             }
-            CheckedDeviceKeys::SharedLeafMismatch(_) => {
-                match self.checked_device_transport_keys(did).await? {
-                    CheckedDeviceKeys::Keys(keys) => Ok(keys),
-                    CheckedDeviceKeys::SharedLeafMismatch(error) => Err(error),
-                }
-            }
+            _ => first,
+        };
+        match checked {
+            CheckedDeviceKeys::Keys { keys, .. } => Ok(keys),
+            CheckedDeviceKeys::SharedLeafMismatch(error) => Err(error),
         }
     }
 
@@ -405,7 +410,12 @@ impl MailboxDirectory for LocallyCheckedDirectory {
 
 /// The DS device keys for one DID after the PDS and local MLS cross-checks.
 enum CheckedDeviceKeys {
-    Keys(Vec<ChatDeviceKey>),
+    Keys {
+        keys: Vec<ChatDeviceKey>,
+        /// `mls-ds` reports a live device that the PDS directory neither lists nor revokes.
+        /// It is left out of `keys`.
+        unlisted_device: bool,
+    },
     /// A live shared MLS leaf is missing or revoked without a PDS revocation.
     SharedLeafMismatch(labyrinth::Error),
 }
@@ -447,11 +457,15 @@ impl LocallyCheckedDirectory {
             }
         }
         let mut had_pds_device_list = false;
+        let mut unlisted_device = false;
         if let Some(allowed) = allowed {
             had_pds_device_list = true;
             let allowed_set: std::collections::BTreeSet<[u8; 32]> = allowed.into_iter().collect();
             reported.retain(|entry| {
-                allowed_set.contains(&entry.key) || revoked_times.contains_key(&entry.key)
+                let listed =
+                    allowed_set.contains(&entry.key) || revoked_times.contains_key(&entry.key);
+                unlisted_device |= !listed && entry.is_current();
+                listed
             });
             for entry in &mut reported {
                 if !allowed_set.contains(&entry.key) {
@@ -530,7 +544,10 @@ impl LocallyCheckedDirectory {
                 }
             }
         }
-        Ok(CheckedDeviceKeys::Keys(reported))
+        Ok(CheckedDeviceKeys::Keys {
+            keys: reported,
+            unlisted_device,
+        })
     }
 }
 
@@ -1329,6 +1346,7 @@ impl SessionDeps {
             placements: self.placements,
             persisted,
             recovery_method_stale: false,
+            passkeys_replaced: false,
             directory_publish_attempted: false,
             directory_publish_error: None,
             epoch_sync_mark: self.epoch_sync_mark.clone(),
@@ -1581,6 +1599,7 @@ impl SessionDeps {
                 .delete(&self.did)
                 .map_err(OrchestratorError::Mls)?;
             self.clear_mailbox_writer_rev_floors()?;
+            circle_roster::clear_cache(&*self.placements, &self.did)?;
             if let Some(hook) = on_destructive_boundary.take() {
                 hook()?;
             }
@@ -1694,6 +1713,7 @@ impl SessionDeps {
             .vault
             .load_zeroizing(&self.did)
             .map_err(OrchestratorError::Mls)?;
+        circle_roster::mark_restored(&*self.placements, &self.did)?;
         let mut s = self.session(lab, fault, existing);
         s.recovery_method_stale = enrollment.stale_recovery_method;
         // The enrolled head may still be pending; saving the state keeps the
@@ -1729,6 +1749,7 @@ impl SessionDeps {
             .vault
             .load_zeroizing(&self.did)
             .map_err(OrchestratorError::Mls)?;
+        circle_roster::mark_restored(&*self.placements, &self.did)?;
         let mut s = self.session(lab, fault, existing);
         s.recovery_method_stale = enrollment.stale_recovery_method;
         if let Some(error) = enrollment.unfinished {
@@ -2086,6 +2107,7 @@ pub struct LabyrinthSession {
     placements: Arc<dyn StateVault>,
     persisted: Arc<std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>>,
     recovery_method_stale: bool,
+    passkeys_replaced: bool,
     directory_publish_attempted: bool,
     directory_publish_error: Option<String>,
     epoch_sync_mark: Option<EpochSyncMark>,
@@ -2390,6 +2412,20 @@ impl LabyrinthSession {
         &mut self,
         table: &labyrinth::vault_key_table::VaultKeyTable,
     ) -> Result<SessionRotationReport> {
+        // The cut replaces every recovery method again, so its own report has the live code. The
+        // passkeys and exclusions of the finished removal are reported with it.
+        let finished = self.finish_pending_removals().await?;
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self.hard_shred_partridge_vault_only(table, finished).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn hard_shred_partridge_vault_only(
+        &mut self,
+        table: &labyrinth::vault_key_table::VaultKeyTable,
+        finished: Option<SessionRotationReport>,
+    ) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.hard_shred_compaction_cut_with_report(table).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2401,14 +2437,19 @@ impl LabyrinthSession {
             }
             other => other,
         };
-        match out {
+        let mut report = match out {
             Ok((report, None)) => self.finish(Ok(rotation_report(report, &recovery_methods))),
             Ok((report, Some(pub_err))) => {
                 self.note_directory_publication(&Err(pub_err));
                 self.finish(Ok(rotation_report(report, &recovery_methods)))
             }
             Err(err) => self.finish(Err(err)),
+        }?;
+        if let Some(finished) = finished {
+            report.rekeyed_passkeys.extend(finished.rekeyed_passkeys);
+            report.exclusions.extend(finished.exclusions);
         }
+        Ok(report)
     }
 
     /// `(seq, head, keys)` for up to `max_epochs` most recent OwnerMailbox epochs.
@@ -2651,6 +2692,7 @@ impl LabyrinthSession {
         self.placements
             .delete(&SessionDeps::writer_rev_floors_key(&self.did))
             .map_err(OrchestratorError::Mls)?;
+        circle_roster::clear_cache(&*self.placements, &self.did)?;
         *self.persisted.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
@@ -2686,18 +2728,32 @@ impl LabyrinthSession {
             self.note_directory_publication(&retry);
             retry?;
         }
+        // A removal this device decided but could not finish leaves the removed device in the
+        // current epoch. The strict `sync_epochs` refuses that state, which would lock the
+        // session out of the very operations that finish the removal. This sync accepts it only
+        // up to the epoch where the removal was decided; a later re-admission is still refused.
         for _ in 0..8 {
-            match self.lab.sync_epochs().await {
+            match self.lab.sync_epochs_for_archive().await {
                 Ok(_) => return Ok(()),
                 Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
-                    if !self.try_heal_squat(seq).await {
+                    if self.try_heal_squat(seq).await {
+                        continue;
+                    }
+                    if !self.has_pending_removals() {
                         return Err(labyrinth::Error::EpochSquatted { seq, reason });
                     }
+                    // Another device opened an anchored epoch before it could learn of the
+                    // removal pending here. Refusing it would block finishing the removal.
+                    return self
+                        .lab
+                        .sync_epochs_to_finish_revocations()
+                        .await
+                        .map(|_| ());
                 }
                 Err(e) => return Err(e),
             }
         }
-        self.lab.sync_epochs().await.map(|_| ())
+        self.lab.sync_epochs_for_archive().await.map(|_| ())
     }
 
     pub async fn purge_account(&mut self) -> Result<PurgeReport> {
@@ -2759,6 +2815,20 @@ impl LabyrinthSession {
         &mut self,
         chat_key: [u8; 32],
     ) -> Result<Vec<SessionRotationReport>> {
+        // Another device may already have rotated this one out without replacing the recovery
+        // methods. The lookup below would then find nothing left to revoke.
+        let finished = self.finish_pending_removals().await?;
+        self.prepare_rosters_for_rotation(true).await?;
+        let out = self.revoke_chat_device_only(chat_key, finished).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn revoke_chat_device_only(
+        &mut self,
+        chat_key: [u8; 32],
+        finished: Option<SessionRotationReport>,
+    ) -> Result<Vec<SessionRotationReport>> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.revoke_chat_device(&chat_key).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2788,6 +2858,10 @@ impl LabyrinthSession {
             }
             other => self.finish(other),
         }
+        .map(|reports: Vec<SessionRotationReport>| {
+            self.passkeys_replaced |= reports.iter().any(|r| !r.rekeyed_passkeys.is_empty());
+            finished.into_iter().chain(reports).collect()
+        })
     }
 
     pub fn device_key_hex(&self) -> String {
@@ -2862,7 +2936,73 @@ impl LabyrinthSession {
         Ok(())
     }
 
+    /// Whether a device removal was decided here but its backup key change never committed.
+    pub fn has_pending_removals(&self) -> bool {
+        self.lab.pending_revocation_devices().next().is_some()
+    }
+
+    /// Whether a device removal in this session replaced the account's passkey recovery methods.
+    pub fn passkeys_replaced(&self) -> bool {
+        self.passkeys_replaced
+    }
+
+    /// Finishes device removals that were interrupted before their backup key change committed.
+    /// `None` when there was nothing left to finish. The report can hold a replacement recovery
+    /// code nobody has seen: show it, or remind the user to create one.
+    pub async fn finish_pending_removals(&mut self) -> Result<Option<SessionRotationReport>> {
+        if !self.has_pending_removals() {
+            return Ok(None);
+        }
+        // A removed device may hold the Circle keys, so every owned Circle owes a new one.
+        self.prepare_rosters_for_rotation(true).await?;
+        let out = self.finish_pending_removals_only().await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn finish_pending_removals_only(&mut self) -> Result<Option<SessionRotationReport>> {
+        let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
+        let out = match self.lab.finish_pending_revocations().await {
+            Err(labyrinth::Error::EpochSquatted { seq, reason: _ })
+                if self.try_heal_squat(seq).await =>
+            {
+                self.lab.finish_pending_revocations().await
+            }
+            other => other,
+        };
+        let report = match out {
+            Ok(None) => return self.finish(Ok(None)),
+            Ok(Some(report)) => self.finish_rotation(Ok(report), &recovery_methods)?,
+            Err(error) => self.finish_rotation(Err(error), &recovery_methods)?,
+        };
+        self.passkeys_replaced |= !report.rekeyed_passkeys.is_empty();
+        Ok(Some(report))
+    }
+
+    /// Deletes recovery shares that outlived a committed key change because an earlier deletion
+    /// failed or the app stopped first.
+    pub async fn finish_revoked_recovery_deletions(&mut self) -> Result<usize> {
+        let out = self.lab.finish_revoked_recovery_deletions().await;
+        self.finish(out)
+    }
+
     pub async fn create_recovery_code(&mut self) -> Result<String> {
+        // Finishing an interrupted removal mints a fresh code that nobody has seen: that is the
+        // code being asked for.
+        if let Some(code) = self
+            .finish_pending_removals()
+            .await?
+            .and_then(|report| report.rekeyed_recovery_code)
+        {
+            return Ok(code);
+        }
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self.create_recovery_code_only().await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn create_recovery_code_only(&mut self) -> Result<String> {
         let out = match self.lab.create_recovery_code(Mechanism::Code).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
@@ -2887,6 +3027,22 @@ impl LabyrinthSession {
     }
 
     pub async fn create_passkey_recovery_with_rp_id(
+        &mut self,
+        prf_output: &[u8],
+        credential_id: &[u8],
+        rp_id: Option<&str>,
+    ) -> Result<()> {
+        // Finishing an interrupted removal later would revoke a passkey made before it.
+        self.finish_pending_removals().await?;
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self
+            .create_passkey_recovery_with_rp_id_only(prf_output, credential_id, rp_id)
+            .await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn create_passkey_recovery_with_rp_id_only(
         &mut self,
         prf_output: &[u8],
         credential_id: &[u8],
@@ -3695,6 +3851,16 @@ impl LabyrinthSession {
     }
 
     pub async fn rotate_epoch(&mut self) -> Result<SessionRotationReport> {
+        if let Some(report) = self.finish_pending_removals().await? {
+            return Ok(report);
+        }
+        self.prepare_rosters_for_rotation(false).await?;
+        let out = self.rotate_epoch_only().await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn rotate_epoch_only(&mut self) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.rotate_epoch().await {
             Err(labyrinth::Error::EpochSquatted { seq, reason: _ })
@@ -3708,6 +3874,13 @@ impl LabyrinthSession {
     }
 
     pub async fn revoke_device(&mut self, device_key: [u8; 32]) -> Result<SessionRotationReport> {
+        self.prepare_rosters_for_rotation(true).await?;
+        let out = self.revoke_device_only(device_key).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn revoke_device_only(&mut self, device_key: [u8; 32]) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.revoke_device(&XVerifyingKey(device_key)).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -3723,6 +3896,16 @@ impl LabyrinthSession {
     }
 
     pub async fn remove_recovery_method(
+        &mut self,
+        vdevice_id: [u8; 16],
+    ) -> Result<SessionRotationReport> {
+        self.prepare_rosters_for_rotation(true).await?;
+        let out = self.remove_recovery_method_only(vdevice_id).await;
+        self.finish_rosters_after_rotation().await;
+        out
+    }
+
+    async fn remove_recovery_method_only(
         &mut self,
         vdevice_id: [u8; 16],
     ) -> Result<SessionRotationReport> {
@@ -3873,53 +4056,6 @@ impl LabyrinthSession {
 
     pub async fn list_read_states(&mut self) -> Result<Vec<labyrinth::client::ReadState>> {
         let out = self.lab.list_read_states().await;
-        self.finish(out)
-    }
-
-    pub async fn get_circle_owner_state(
-        &mut self,
-        circle_id: &str,
-    ) -> Result<Option<(labyrinth::client::CircleOwnerState, Option<String>)>> {
-        let out = self.lab.get_circle_owner_state(circle_id).await;
-        self.finish(out)
-    }
-
-    pub async fn put_circle_owner_state(
-        &mut self,
-        state: &labyrinth::client::CircleOwnerState,
-        swap_record_cid: Option<&str>,
-    ) -> Result<String> {
-        let out = self
-            .lab
-            .put_circle_owner_state(state, swap_record_cid)
-            .await;
-        self.finish(out)
-    }
-
-    pub async fn merge_circle_owner_state(
-        &mut self,
-        update: &labyrinth::client::CircleOwnerState,
-    ) -> Result<(labyrinth::client::CircleOwnerState, String)> {
-        let out = self.lab.merge_circle_owner_state(update).await;
-        self.finish(out)
-    }
-
-    pub async fn clear_circle_acl_tombstone(
-        &mut self,
-        circle_id: &str,
-        member_did: &str,
-    ) -> Result<Option<(labyrinth::client::CircleOwnerState, String)>> {
-        let out = self
-            .lab
-            .clear_circle_acl_tombstone(circle_id, member_did)
-            .await;
-        self.finish(out)
-    }
-
-    pub async fn list_circle_owner_states(
-        &mut self,
-    ) -> Result<Vec<labyrinth::client::CircleOwnerState>> {
-        let out = self.lab.list_circle_owner_states().await;
         self.finish(out)
     }
 
@@ -4507,6 +4643,87 @@ mod history_error_tests {
             err.contains("kind=revoked_on_ds_without_pds_revocation"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn reused_directory_is_proven_again_when_it_lacks_a_live_device() {
+        use super::{
+            LocalConversationAuthority, LocalGroupSnapshot, LocallyCheckedDirectory, Result,
+        };
+        use labyrinth::store::{memory::MemoryBackend, MailboxDirectory};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const PEER: &str = "did:plc:peer7nmnou7umkr46rp7u2hbd3nb";
+        const OLD: [u8; 32] = [0x51; 32];
+        const LINKED: [u8; 32] = [0x52; 32];
+
+        /// Serves a directory from before `LINKED` was enrolled until it is forgotten.
+        struct Authority {
+            reused: AtomicBool,
+            linked_is_published: bool,
+            forgets: AtomicUsize,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl LocalConversationAuthority for Authority {
+            async fn current_group_snapshot(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<LocalGroupSnapshot>> {
+                Ok(None)
+            }
+            async fn chat_device_authorization(
+                &self,
+                _: &str,
+            ) -> Result<(Option<Vec<[u8; 32]>>, Vec<([u8; 32], u64)>)> {
+                let fresh = !self.reused.load(Ordering::SeqCst);
+                Ok(if fresh && self.linked_is_published {
+                    (Some(vec![OLD, LINKED]), Vec::new())
+                } else {
+                    (Some(vec![OLD]), Vec::new())
+                })
+            }
+            fn forget_cached_chat_device_directory(&self, _: &str) -> bool {
+                self.forgets.fetch_add(1, Ordering::SeqCst);
+                self.reused.swap(false, Ordering::SeqCst)
+            }
+        }
+
+        async fn keys_and_forgets(
+            ds_reports_linked: bool,
+            linked_is_published: bool,
+        ) -> (Vec<[u8; 32]>, usize) {
+            let backend = MemoryBackend::new();
+            backend.register_chat_device(PEER, OLD);
+            if ds_reports_linked {
+                backend.register_chat_device(PEER, LINKED);
+            }
+            let authority = std::sync::Arc::new(Authority {
+                reused: AtomicBool::new(true),
+                linked_is_published,
+                forgets: AtomicUsize::new(0),
+            });
+            let directory = LocallyCheckedDirectory {
+                inner: Box::new(backend.directory()),
+                authority: authority.clone(),
+            };
+            let mut keys: Vec<[u8; 32]> = directory
+                .device_transport_keys(PEER)
+                .await
+                .expect("device keys")
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort_unstable();
+            (keys, authority.forgets.load(Ordering::SeqCst))
+        }
+
+        assert_eq!(keys_and_forgets(true, true).await, (vec![OLD, LINKED], 1));
+        // A device the account never published stays out, after one fresh proof.
+        assert_eq!(keys_and_forgets(true, false).await, (vec![OLD], 1));
+        // A directory covering every reported device is reused as is.
+        assert_eq!(keys_and_forgets(false, true).await, (vec![OLD], 0));
     }
 
     #[test]

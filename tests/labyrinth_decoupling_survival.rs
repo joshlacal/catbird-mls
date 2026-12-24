@@ -2250,6 +2250,10 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         Arc::clone(&http),
         service_auth(&alice_did),
     );
+    // The restore on the second device opened a newer epoch that only it has
+    // attested, so the first device is now behind.
+    let restored_epoch = restored_after_ds_switch.latest_epoch();
+    assert!(alice_lab.latest_epoch() < restored_epoch);
     let rotation = rotate_recovery_custodian(
         &mut alice_lab,
         &mb_store,
@@ -2270,6 +2274,17 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         Some(recovery_1.service_did.as_str())
     );
     assert_eq!(rotation.binding.custodian_did, recovery_2.service_did);
+    // It caught up and attested an epoch of its own before signing.
+    assert!(rotation.binding.epoch_number > restored_epoch);
+    assert_eq!(rotation.binding.epoch_number, alice_lab.latest_epoch());
+    assert_eq!(
+        alice_lab
+            .latest_public()
+            .unwrap()
+            .attestation
+            .transport_public_key,
+        alice_lab.transport_public_key()
+    );
 
     // Restart `recovery_1` from its disk DB + external tombstone log and verify permanent rejection!
     recovery_1.shutdown().await;

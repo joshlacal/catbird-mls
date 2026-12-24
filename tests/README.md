@@ -13,9 +13,9 @@ The archive and decoupling contracts these targets pin are described in [AGENTS.
 | `client_live_chat_data_plane` | Live sends, ordered sync, `I4`/`I13` verification, C33 creation/acceptance retry journals (`Retry-After`, exact replay), P2-5a sequencer migration | `cargo test --features sim --test client_live_chat_data_plane` |
 | `two_process_data_version_and_background` | Host app and NSE on one SQLCipher database: `PRAGMA data_version` reconciliation (`I7`) and backgrounding (`I9`) | `cargo test --features sim --test two_process_data_version_and_background` |
 | `torn_write_sqlcipher_durability` | `TornWriteVfs` SQLCipher WAL power-loss & torn-frame durability across host + NSE opens | `cargo test --features sim --test torn_write_sqlcipher_durability` |
-| `shuttle_sync_and_circles_cas` | Deterministic Shuttle concurrency schedule exploration over `SpacesProbeCache`, `NativeSessionCache`, sync, and Circles CAS | `cargo test --features shuttle --test shuttle_sync_and_circles_cas` |
+| `shuttle_sync_and_circles_cas` | Deterministic Shuttle concurrency schedule exploration over `SpacesProbeCache`, `NativeSessionCache` and sync | `cargo test --features shuttle --test shuttle_sync_and_circles_cas` |
 | `proptest_mls_group_sqlcipher_state_machine` | Stateful `0x0010` `MlsGroup` + SQLCipher `openmls_kv` codec v2 property tests (S1) | `cargo test --test proptest_mls_group_sqlcipher_state_machine` |
-| `migration_and_mixed_version_proptest` | Mixed-version wire, `CircleOwnerState`, and SQLCipher schema/codec migration proptests (S3) | `cargo test --test migration_and_mixed_version_proptest` |
+| `migration_and_mixed_version_proptest` | Mixed-version wire and SQLCipher schema/codec migration proptests (S3) | `cargo test --test migration_and_mixed_version_proptest` |
 | `secret_hygiene_and_dudect` | Secret zeroization/redaction checks + release `dudect` Welch t-test constant-time gates (S6) | `CATBIRD_RUN_DUDECT_CI=1 cargo test --release --test secret_hygiene_and_dudect -- --test-threads=1` |
 | `determinism_seams_test` | Deterministic clock and entropy seams | `cargo test --features sim --test determinism_seams_test` |
 | `client_labyrinth_fault_lines` | The **test-only** offline Space archive harness (`open_offline_archive_for_test`), not the production archive | `cargo test --features sim --test client_labyrinth_fault_lines` |
@@ -27,7 +27,7 @@ The archive and decoupling contracts these targets pin are described in [AGENTS.
 
 `.github/workflows/verification-deep.yml` runs the deep verification gates on production kernels:
 
-- **Kani CBMC (`0.68.0`):** `cargo kani -Z unstable-options -Z stubbing --harness-timeout 600s --lib --cbmc-args --object-bits 16` (`src/kani_proofs.rs`: `CircleOwnerState` semilattice proofs, `openmls_kv` codec v2 parity, SQLCipher 96-hex derivation, `I13` receipts, GF(32) recovery math, Padmé padding, counter bounds).
+- **Kani CBMC (`0.68.0`):** `cargo kani -Z unstable-options -Z stubbing --harness-timeout 600s --lib --cbmc-args --object-bits 16` (`src/kani_proofs.rs`: `openmls_kv` codec v2 parity, SQLCipher 96-hex derivation, `I13` receipts, GF(32) recovery math, Padmé padding, counter bounds).
 - **Miri (`nightly-2026-08-21`):** strict-provenance and symbolic-alignment runs across `client::send_counter`, `circles::{keys,records,post}`, `ffi::circles_ffi`, `storage::openmls_kv`, and `kani_proofs::tests`.
 - **Fuzzing (`fuzz/`, `nightly-2026-08-21`):** `cargo +nightly-2026-08-21 fuzz run --fuzz-dir fuzz <target>` across `mls_commit_welcome_0x0010`, `circle_wire_in`, `owner_state_crdt_cbor`, `join_add_wire_canonical`, `mls_message_in`, `key_package_in`, `welcome_open`, `labyrinth_frame`, and `dag_cbor_canonical`.
 - **Protocol vectors:** `pq_0x0010` wire/transcript vectors (`examples/generate_mls_chat_crypto_wire.rs`, `src/chat_v2/transcript/`).

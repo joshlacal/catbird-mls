@@ -21,7 +21,9 @@ env:
   CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
   PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
   PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: b8897b44a3ca9698dff644cd5371351c46c0c7aa
+  LABYRINTH_REV: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
+  # Test fixtures only (crypto_wire_v09_consumer_tests); not a build dependency.
+  MLS_DS_REV: 5f5ca033b41fa7129029616c259d4bcd3249161e
 
 jobs:
   rust:
@@ -33,7 +35,7 @@ jobs:
       - name: Check out sibling repositories
         run: |
           set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
+          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV" "mls-ds:$MLS_DS_REV"; do
             name="${pair%%:*}"; rev="${pair#*:}"
             git init -q "../$name"
             git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
@@ -61,6 +63,14 @@ jobs:
             --test two_process_data_version_and_background \
             --test labyrinth_service_auth \
             --test labyrinth_decoupling_survival
+      - run: |
+          cargo test --locked --no-fail-fast \
+            --test client_live_chat_data_plane \
+            --test crypto_wire_v09_consumer_tests \
+            --test determinism_seams_test \
+            --test encrypted_backups_plumbing \
+            --test round2_spaces_and_wire_protocol \
+            --test wave2_unified_client
       - run: cargo test --locked --features sim --test torn_write_sqlcipher_durability
       - run: cargo test --locked --features shuttle --test shuttle_sync_and_circles_cas
 

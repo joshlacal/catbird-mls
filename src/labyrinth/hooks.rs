@@ -553,6 +553,7 @@ where
         deps.placements
             .delete(&thread_placement_key(&did))
             .map_err(OrchestratorError::Mls)?;
+        super::session::circle_roster::clear_cache(&*deps.placements, &did)?;
         queue.clear(&did)?;
         queue.clear_status_preserving_deletion(&did)?;
         Ok(had)

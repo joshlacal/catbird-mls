@@ -5,6 +5,8 @@ mod native_archive_auth;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "labyrinth")]
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use catbird_mls::chat_v2::transcript::{
     decode_strict_json, project_signed_body, SignedMutationKind, SigningTranscript,
@@ -115,6 +117,10 @@ struct PdsRepoRecord {
     value: serde_json::Value,
 }
 
+/// `(share, fetchVerifier)`
+#[cfg(feature = "labyrinth")]
+type ShareAndVerifier = ([u8; 32], [u8; 32]);
+
 struct DeterministicMockTransport {
     probe: OnceLock<TxAutocommitProbe>,
     client_ref: OnceLock<Arc<CatbirdMlsClient>>,
@@ -127,6 +133,9 @@ struct DeterministicMockTransport {
     labyrinth_epochs: Mutex<std::collections::BTreeMap<String, Vec<serde_json::Value>>>,
     chat_device_pubkeys: Mutex<std::collections::BTreeMap<String, Vec<serde_json::Value>>>,
     conversations: Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Held by the recovery custodian, by virtual device ID.
+    #[cfg(feature = "labyrinth")]
+    recovery_shares: Mutex<HashMap<[u8; 16], ShareAndVerifier>>,
 }
 
 impl DeterministicMockTransport {
@@ -154,6 +163,8 @@ impl DeterministicMockTransport {
             labyrinth_epochs: Mutex::new(std::collections::BTreeMap::new()),
             chat_device_pubkeys: Mutex::new(std::collections::BTreeMap::new()),
             conversations: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "labyrinth")]
+            recovery_shares: Mutex::new(HashMap::new()),
         }
     }
 
@@ -671,6 +682,81 @@ impl DeterministicMockTransport {
                     .unwrap_or_default();
                 return Ok(json_ok(serde_json::json!({ "items": items })));
             }
+            if url.contains("/xrpc/blue.catbird.partridge.getMemberDevices") {
+                // Every enrolled device of `did` has been a member since the group began.
+                let did = q.get("did").cloned().unwrap_or_default();
+                let items: Vec<serde_json::Value> = self
+                    .chat_device_pubkeys
+                    .lock()
+                    .unwrap()
+                    .get(&did)
+                    .into_iter()
+                    .flatten()
+                    .map(|item| {
+                        serde_json::json!({
+                            "signingPublicKey": item["signingPublicKey"],
+                            "joinedSeq": 0,
+                        })
+                    })
+                    .collect();
+                return Ok(json_ok(serde_json::json!({ "items": items })));
+            }
+            #[cfg(feature = "labyrinth")]
+            if url.contains("/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities") {
+                use labyrinth_protocol::recovery_transit::{
+                    RECOVERY_SHARE_PQ_SUITE, RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                };
+                return Ok(json_ok(serde_json::json!({
+                    "supported": true,
+                    "version": RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                    "hpkeSuite": RECOVERY_SHARE_PQ_SUITE,
+                    "keyId": "determinism-kek-1",
+                })));
+            }
+            #[cfg(feature = "labyrinth")]
+            if url.contains("/xrpc/blue.catbird.partridge.putRecoveryShare") {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                self.recovery_shares.lock().unwrap().insert(
+                    json_bytes::<16>(&body["vdeviceId"]),
+                    (
+                        json_bytes::<32>(&body["share"]),
+                        json_bytes::<32>(&body["fetchVerifier"]),
+                    ),
+                );
+                return Ok(json_ok(
+                    serde_json::json!({ "vdeviceId": body["vdeviceId"] }),
+                ));
+            }
+            #[cfg(feature = "labyrinth")]
+            if url.contains("/xrpc/blue.catbird.partridge.getRecoveryShare") {
+                use labyrinth_protocol::limits::RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN;
+                let did = "did:plc:aliceaaaaaaaaaaaaaaaaaaa";
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let vid = json_bytes::<16>(&body["vdeviceId"]);
+                let token = json_bytes::<32>(&body["fetchToken"]);
+                let recipient =
+                    json_bytes::<RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN>(&body["recipientPublicKey"]);
+                let stored = self.recovery_shares.lock().unwrap().get(&vid).copied();
+                let Some((share, _)) = stored.filter(|(_, verifier)| {
+                    *verifier == labyrinth::recovery_share::fetch_verifier(did, &vid, &token)
+                }) else {
+                    return Ok(json_resp(
+                        404,
+                        serde_json::json!({ "error": "RecoveryShareNotFound" }),
+                    ));
+                };
+                let (enc, sealed) = labyrinth_protocol::recovery_transit::seal_recovery_share(
+                    did, &vid, &recipient, &share,
+                )
+                .unwrap();
+                return Ok(json_ok(serde_json::json!({
+                    "vdeviceId": body["vdeviceId"],
+                    "enc": { "$bytes": STANDARD_NO_PAD.encode(enc) },
+                    "sealedShare": { "$bytes": STANDARD_NO_PAD.encode(sealed) },
+                })));
+            }
         }
 
         Ok(json_ok(serde_json::json!({
@@ -730,6 +816,16 @@ impl PlatformTransport for DeterministicMockTransport {
     fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
+}
+
+#[cfg(feature = "labyrinth")]
+fn json_bytes<const N: usize>(value: &serde_json::Value) -> [u8; N] {
+    let text = value["$bytes"].as_str().expect("$bytes field");
+    STANDARD_NO_PAD
+        .decode(text.trim_end_matches('='))
+        .expect("base64 $bytes")
+        .try_into()
+        .expect("$bytes length")
 }
 
 fn urlencoding_decode(raw: &str) -> String {
@@ -900,8 +996,10 @@ fn two_seeded_clients_produce_byte_identical_enrollment_and_ciphertexts() {
     // acknowledge + PDS key cache clock tick advance the seeded send timestamp.
     // Moved on OpenMLS 0.10 / suite 0x0010 (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`,
     // KEM 0x647a, upstream `HpkeLibcrux<SimHpkePrng>`).
+    // Re-pinned 2026-12-24 (four processes agree, with and without `--features sim`): CI did not
+    // run this target, and main 15029d0e already produced this digest. Not bisected.
     assert_eq!(
-        digest_hex, "e8265c5b237490595d932deb823034ea954daec098d257dd10880cb0a8a7f770",
+        digest_hex, "bc1aa1a9c45df9419e3ac7b415268d5ef32088489571c37a049a1da160bd72ad",
         "cross-process enrollment + 0x0010 ciphertext blake3 digest drifted"
     );
 }
@@ -951,12 +1049,53 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
         {
             assert!(transport.archive_auth.committed_space_write_count() > 0);
             let calls = transport.recorded_calls();
-            // A sender flush creates the MEK and writes its batch with one conversation-Space
-            // applyWrites to the writer's PDS; Space reads (and their home-DS relays) happen
-            // only when loading history (`find_meks`/`load_*`), never on a solo-group flush.
-            assert!(!calls
-                .iter()
-                .any(|call| call.url.contains("/xrpc/blue.catbird.chat.relaySpace")));
+            // A sender flush creates the MEK and writes its batches with conversation-Space
+            // `applyWrites` to the writer's PDS. Each write is confirmed by reading exactly that
+            // record back (labyrinth `create_and_verify`), relayed by the home DS. Any other Space
+            // read (history, inventory, another writer) happens only when loading history.
+            let conversation_param = format!(
+                "space=at%3Aspace%2Fdid%3Aweb%3Amls.catbird.test%2Fblue.catbird.partridge.conversation%2F{convo_id}-0"
+            );
+            let body_json = |call: &RecordedHttpCall| -> serde_json::Value {
+                serde_json::from_slice(call.body.as_deref().unwrap()).unwrap()
+            };
+            let mut written = Vec::new();
+            let mut read_back = Vec::new();
+            for call in &calls {
+                if call.url.ends_with("/xrpc/com.atproto.space.applyWrites") {
+                    let body = body_json(call);
+                    if !body["space"]
+                        .as_str()
+                        .unwrap()
+                        .contains("partridge.conversation")
+                    {
+                        continue;
+                    }
+                    for write in body["writes"].as_array().unwrap() {
+                        written.push(format!(
+                            "{conversation_param}&repo=did%3Aplc%3Aaliceaaaaaaaaaaaaaaaaaaa&collection={}&rkey={}",
+                            write["collection"].as_str().unwrap(),
+                            write["rkey"].as_str().unwrap(),
+                        ));
+                    }
+                } else if call.url.ends_with("/xrpc/blue.catbird.chat.relaySpaceRead") {
+                    let body = body_json(call);
+                    assert_eq!(body["nsid"], "com.atproto.space.getRecord");
+                    read_back.push(body["query"].as_str().unwrap().to_owned());
+                } else {
+                    assert!(
+                        !call.url.contains(&conversation_param)
+                            || call.url.contains("com.atproto.space.getDelegationToken"),
+                        "unexpected direct conversation-Space read: {}",
+                        call.url
+                    );
+                }
+            }
+            assert!(!written.is_empty());
+            assert_eq!(
+                read_back, written,
+                "a solo flush reads back exactly its own writes"
+            );
             // The conversation Space is named in the canonical `at:space/{authority}/{type}/{skey}`
             // form: authority = the sequencer DID passed to `create_group`, skey = `{cid}-{generation}`.
             let conversation_space = format!(
@@ -1002,9 +1141,12 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // device directory with signed revocation inventory, strict public DID reads).
     // Re-pinned for the chat-latency review fixes (four processes agree, with and without
     // `--features sim`; main reproduces the same digest, so the old pin was already stale).
+    // Re-pinned 2026-12-24 (four processes agree, with and without `--features sim`): labyrinth
+    // PR 45 draws the `promotionSig` nonce from the seeded entropy. The old pin also predated the
+    // current wire format, because CI did not run this target.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "9e311a9041e8e16f4b47b5b4333d7427e5ed3c93380ece6909e2a3542352d4cc",
+        "bb89d7cca1b234c0c3555668473ce1ac91d56f491192b90abe563bf8b0c3ce04",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1103,9 +1245,17 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // the seeded entropy before these writes.
     // Moved again (four processes agree, with and without `--features sim`): backup writes no
     // longer ride the read-state epoch-sync mark, so they reconcile the directory every time.
+    // Re-pinned 2026-12-24 (four processes agree, with and without `--features sim`): CI did not
+    // run this target, and recovery setup now mints v3 shares through the custodian routes this
+    // mock lacked.
+    // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 45 draws
+    // the `promotionSig` nonce from the seeded entropy, which shifts every later draw.
+    // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 46 and the
+    // signed Circle member list, which owner-key rotation now reads and carries forward. Every other
+    // change merged with it reproduces the previous digest on the previous labyrinth.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "4ec7c775db5188072ff5605c18bf6ab2344a41d7b33940fc07e4c4cfa7575cc3",
+        "02c0d454a1c60c7e3b41393e6fcc4ec38c100df16073d0078471242523425fa2",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }

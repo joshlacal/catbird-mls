@@ -18,6 +18,7 @@ use base64::Engine as _;
 use catbird_mls::client::{
     SpacesEligibilityInput, SpacesUnavailableReason, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
+use catbird_mls::ffi::circle_roster_ffi::CircleRosterConfirmRequest;
 use catbird_mls::ffi::circles_ffi::{
     CircleKeyWrapRequest, CirclePostOpenRequest, CirclePostSealRequest,
 };
@@ -37,11 +38,11 @@ use catbird_mls::storage::{
     OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
 };
 use catbird_mls::{
-    get_ffi_build_id, get_ffi_build_info, CatbirdMlsClient, CatbirdMlsClientConfig,
-    CircleOwnerStateDto, MLSError, PlatformChangeEvent, PlatformChangeObserver,
-    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+    get_ffi_build_id, get_ffi_build_info, CatbirdMlsClient, CatbirdMlsClientConfig, MLSError,
+    PlatformChangeEvent, PlatformChangeObserver, PlatformHttpRequest, PlatformHttpResponse,
+    PlatformKeyStore, PlatformTransport,
 };
-use labyrinth::client::CircleOwnerState;
+use labyrinth::client::{CircleOwnerState, RosterConfirmed, RosterEntry, RosterState};
 use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -658,15 +659,30 @@ fn asan_ubsan_0x0010_push_and_circles_crdt_ffi() {
     member.setup_recovery_code().unwrap();
 
     let space_uri = format!("at://{OWNER_DID}/blue.catbird.circle.encrypted/3ks5circle");
+    let confirm =
+        |circle_id: &str, space_uri: &str, members: Vec<String>| CircleRosterConfirmRequest {
+            circle_id: circle_id.to_owned(),
+            space_uri: space_uri.to_owned(),
+            approved_dids: members.clone(),
+            rejected_dids: vec![],
+            server_member_dids: members,
+            new_members_see_history: false,
+            server_highest_key_version: 0,
+        };
     // Backfill member's mailboxKeys/self on PDS before owner wraps to member.
+    let own_space = format!("at://{MEMBER_DID}/blue.catbird.circle.encrypted/3kinit");
+    member
+        .confirm_circle_roster(confirm("3kinit0000001", &own_space, vec![]))
+        .unwrap();
     let dummy_wrap = member
         .ffi_circle_key_wrap(
             CircleKeyWrapRequest {
                 circle_id: "3kinit0000001".to_owned(),
-                key_version: 1,
-                space_uri: format!("at://{MEMBER_DID}/blue.catbird.circle.encrypted/3kinit"),
+                key_version: None,
+                space_uri: own_space,
                 reason: "created".to_owned(),
-                member_dids: vec![],
+                server_member_dids: vec![],
+                server_highest_key_version: 0,
                 created_at: CREATED_AT.to_owned(),
             },
             member.ffi_circle_key_generate(),
@@ -674,21 +690,29 @@ fn asan_ubsan_0x0010_push_and_circles_crdt_ffi() {
         .unwrap();
     assert!(dummy_wrap.excluded_dids.is_empty());
 
+    let members = vec![MEMBER_DID.to_owned()];
+    owner
+        .confirm_circle_roster(confirm(CIRCLE_ID, &space_uri, members.clone()))
+        .unwrap();
     let circle_key = owner.ffi_circle_key_generate();
     let wrapped = owner
         .ffi_circle_key_wrap(
             CircleKeyWrapRequest {
                 circle_id: CIRCLE_ID.to_owned(),
-                key_version: 1,
+                key_version: None,
                 space_uri: space_uri.clone(),
                 reason: "created".to_owned(),
-                member_dids: vec![MEMBER_DID.to_owned()],
+                server_member_dids: members.clone(),
+                server_highest_key_version: 0,
                 created_at: CREATED_AT.to_owned(),
             },
             circle_key.clone(),
         )
         .unwrap();
     assert!(wrapped.excluded_dids.is_empty());
+    owner
+        .record_circle_key_version(CIRCLE_ID.to_owned(), wrapped.record_json.clone())
+        .unwrap();
 
     let opened = member
         .ffi_circle_key_open(wrapped.record_json, space_uri.clone(), OWNER_DID.to_owned())
@@ -734,32 +758,16 @@ fn asan_ubsan_0x0010_push_and_circles_crdt_ffi() {
         .unwrap();
     assert_eq!(post_key.len(), 32);
 
-    // CircleOwnerState FFI put + CRDT merge.
-    let initial = CircleOwnerStateDto {
-        circle_id: CIRCLE_ID.to_owned(),
-        space_uri: space_uri.clone(),
-        current_key_version: 1,
-        joined_at_version_json: json!({ MEMBER_DID: 1 }).to_string(),
-        pending_ops_json: "{}".to_owned(),
-        updated_at: CREATED_AT.to_owned(),
-        record_cid: None,
-    };
-    owner.ffi_put_circle_owner_state(initial, None).unwrap();
-    let acl_key = format!("__acl__:{MEMBER_DID}");
-    let merged = owner
-        .ffi_merge_circle_owner_state(CircleOwnerStateDto {
-            circle_id: CIRCLE_ID.to_owned(),
-            space_uri,
-            current_key_version: 2,
-            joined_at_version_json: "{}".to_owned(),
-            pending_ops_json: json!({ acl_key.clone(): "aclRemovePending" }).to_string(),
-            updated_at: "2026-12-13T12:01:00.000Z".to_owned(),
-            record_cid: None,
-        })
+    // Removing the member is saved, and owes a key version it will not receive.
+    let removed = owner
+        .remove_circle_member(CIRCLE_ID.to_owned(), MEMBER_DID.to_owned())
         .unwrap();
-    assert_eq!(merged.current_key_version, 2);
-    let ops: Value = serde_json::from_str(&merged.pending_ops_json).unwrap();
-    assert_eq!(ops[&acl_key], "aclRemovePending");
+    assert!(removed.needs_new_key_version);
+    let read = owner
+        .circle_roster(CIRCLE_ID.to_owned(), members, 1)
+        .unwrap();
+    assert!(!read.members[0].approved);
+    assert!(read.unapproved[0].previously_removed);
 
     // Regression guard: dropping CatbirdMlsClient after parking CachedNativeSession
     // must drop both CatbirdMlsClient and MlsAccountDb (no Arc reference cycle).
@@ -893,19 +901,33 @@ fn tsan_concurrent_client_sqlcipher_and_ffi_stress() {
                 let decoded = ffi_decode_opus_to_pcm(prep.opus_data).unwrap();
                 assert!(!decoded.is_empty());
 
-                let s1 = CircleOwnerState {
-                    circle_id: CIRCLE_ID.to_owned(),
-                    space_uri: format!("at:space/{OWNER_DID}/blue.catbird.circle.encrypted/3k"),
-                    current_key_version: 2,
-                    joined_at_version_by_did: [(MEMBER_DID.to_owned(), 1)].into_iter().collect(),
-                    pending_ops: Default::default(),
-                    updated_at: CREATED_AT.to_owned(),
+                let mut s1 = CircleOwnerState::without_roster(
+                    CIRCLE_ID,
+                    &format!("at:space/{OWNER_DID}/blue.catbird.circle.encrypted/3k"),
+                    CREATED_AT,
+                );
+                s1.current_key_version = 2;
+                s1.required_key_version = 2;
+                s1.roster_seq = 2;
+                s1.roster_confirmed = Some(RosterConfirmed {
+                    seq: 1,
+                    at: CREATED_AT.to_owned(),
+                });
+                let entry = |state, seq| RosterEntry {
+                    state,
+                    seq,
+                    history_from: 1,
+                    settled: iter % 2 == 0,
+                    decided_at: CREATED_AT.to_owned(),
                 };
                 let mut s2 = s1.clone();
-                s2.mark_acl_remove_pending(MEMBER_DID, iter % 2 == 0);
-                let merged_ab = s1.merge(&s2).unwrap();
-                let merged_ba = s2.merge(&s1).unwrap();
-                assert_eq!(merged_ab.pending_ops, merged_ba.pending_ops);
+                s1.roster
+                    .insert(MEMBER_DID.to_owned(), entry(RosterState::Approved, 1));
+                s2.roster
+                    .insert(MEMBER_DID.to_owned(), entry(RosterState::Removed, 2));
+                let merged = s1.merge(&s2).unwrap();
+                assert_eq!(merged, s2.merge(&s1).unwrap());
+                assert!(!merged.is_approved(MEMBER_DID));
                 let _ = tid;
             }
         }));

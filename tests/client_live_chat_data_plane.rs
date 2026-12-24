@@ -23,10 +23,16 @@ mod archive_policy;
 mod delete_scrub;
 #[path = "fixtures/direct_request_i13.rs"]
 mod direct_request_i13;
+#[path = "client_live_chat_data_plane/gone_devices.rs"]
+mod gone_devices;
 #[path = "client_live_chat_data_plane/idle_flush.rs"]
 mod idle_flush;
+#[path = "client_live_chat_data_plane/interrupted_removal.rs"]
+mod interrupted_removal;
 #[path = "client_live_chat_data_plane/invite_links.rs"]
 mod invite_links;
+#[path = "client_live_chat_data_plane/key_package_lifetime.rs"]
+mod key_package_lifetime;
 #[path = "client_live_chat_data_plane/leaf_recovery_signed.rs"]
 mod leaf_recovery_signed;
 #[allow(dead_code)]
@@ -34,6 +40,8 @@ mod leaf_recovery_signed;
 mod native_archive_auth;
 #[path = "client_live_chat_data_plane/quint_delivery.rs"]
 mod quint_delivery;
+#[path = "client_live_chat_data_plane/request_key_refill.rs"]
+mod request_key_refill;
 #[path = "client_live_chat_data_plane/reset_activation.rs"]
 mod reset_activation;
 #[path = "client_live_chat_data_plane/verified_roster.rs"]
@@ -200,6 +208,10 @@ struct MockDsState {
     device_keys: BTreeMap<(String, String), [u8; 32]>,
     // Published request-key revisions: (account DID, device ID) -> revision (`prior + 1` only).
     dr_revisions: BTreeMap<(String, String), i64>,
+    // The request-key pool is switched off: `getOwnDevices` reports `enabled: false`.
+    dr_pool_disabled: bool,
+    // The DS time at which `getOwnDevices` counts usable request keys (default: wall clock).
+    dr_pool_now_ms: Option<i64>,
     // Apply the next `enrollDevice` / `publishDirectRequestKeys`, then lose its response.
     lose_next_enroll_response: bool,
     lose_next_dr_keys_response: bool,
@@ -291,6 +303,10 @@ struct MockDsState {
     aged_pending_notices: BTreeSet<(String, String)>,
     dormant_devices: BTreeSet<(String, String)>,
     revoked_device_at: BTreeMap<(String, String), String>,
+    /// Devices revoked while still `pending_approval`.
+    never_approved_devices: BTreeSet<(String, String)>,
+    /// Serve pending devices as active from `getChatDeviceKeys`, which the real `mls-ds` never does.
+    directory_lists_pending_as_active: bool,
     leave_requests: BTreeMap<String, Vec<Value>>,
     invite_links: BTreeMap<String, Value>,
     join_requests: BTreeMap<String, Value>,
@@ -348,6 +364,8 @@ impl SharedMockDs {
                 labyrinth_epochs: BTreeMap::new(),
                 device_keys: BTreeMap::new(),
                 dr_revisions: BTreeMap::new(),
+                dr_pool_disabled: false,
+                dr_pool_now_ms: None,
                 lose_next_enroll_response: false,
                 lose_next_dr_keys_response: false,
                 lose_next_create_response: false,
@@ -392,6 +410,8 @@ impl SharedMockDs {
                 aged_pending_notices: BTreeSet::new(),
                 dormant_devices: BTreeSet::new(),
                 revoked_device_at: BTreeMap::new(),
+                never_approved_devices: BTreeSet::new(),
+                directory_lists_pending_as_active: false,
                 leave_requests: BTreeMap::new(),
                 invite_links: BTreeMap::new(),
                 join_requests: BTreeMap::new(),
@@ -676,6 +696,14 @@ impl SharedMockDs {
             .unwrap_or_else(|| json!({}));
 
         if url.ends_with("/.well-known/did.json") {
+            let mut state = self.inner.lock().unwrap();
+            if state.transport_error_next_resolve_for.as_deref() == Some(DS_DID) {
+                state.transport_error_next_resolve_for = None;
+                return Err(MLSError::Internal(
+                    "injected DID resolution transport error".into(),
+                ));
+            }
+            drop(state);
             return ok_json(self.receipt_did_doc());
         }
         if let Some(raw_did) = url.strip_prefix("https://plc.directory/") {
@@ -1297,15 +1325,28 @@ impl SharedMockDs {
                 .device_keys
                 .iter()
                 .filter(|((owner, _), _)| *owner == did)
-                .map(|((owner, dev), key)| {
+                .filter_map(|(slot, key)| {
+                    // `mls-ds` serves active devices, and revoked devices that were once
+                    // approved. It never serves a device that was only ever pending.
+                    let status = match g.device_statuses.get(slot).map_or("active", String::as_str)
+                    {
+                        "pending_approval" if g.directory_lists_pending_as_active => "active",
+                        "pending_approval" => return None,
+                        "revoked" if g.never_approved_devices.contains(slot) => return None,
+                        status => status,
+                    };
                     let mut item = json!({
+                        "deviceId": slot.1,
                         "keyId": derive_key_id(key),
                         "signingPublicKey": { "$bytes": STANDARD.encode(key) },
+                        "createdAt": "2026-11-03T00:00:00.000Z",
+                        "status": status,
+                        "verificationTier": "verified",
                     });
-                    if let Some(rev_ts) = g.revoked_device_at.get(&(owner.clone(), dev.clone())) {
+                    if let Some(rev_ts) = g.revoked_device_at.get(slot) {
                         item["revokedAt"] = json!(rev_ts);
                     }
-                    item
+                    Some(item)
                 })
                 .collect();
             return ok_json(json!({ "items": items }));
@@ -1471,8 +1512,13 @@ impl SharedMockDs {
                 .as_str()
                 .unwrap_or("2026-11-12T00:00:00.000Z")
                 .to_string();
-            g.device_statuses
+            let previous_status = g
+                .device_statuses
                 .insert((actor_did.clone(), target_dev.clone()), "revoked".into());
+            if previous_status.as_deref() == Some("pending_approval") {
+                g.never_approved_devices
+                    .insert((actor_did.clone(), target_dev.clone()));
+            }
             g.revoked_device_at
                 .insert((actor_did.clone(), target_dev.clone()), signed_at);
             g.convo_kps.remove(&(actor_did.clone(), target_dev.clone()));
@@ -1524,10 +1570,28 @@ impl SharedMockDs {
                     // Present only for the authenticated device once its request capability exists.
                     if let Some(revision) = g.dr_revisions.get(&(owner.clone(), dev.clone())) {
                         if *dev == device {
+                            // `read_direct_request_pool_hint`: a key counts only while its grant
+                            // is good for a week and ten minutes more.
+                            let horizon_ms = g
+                                .dr_pool_now_ms
+                                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+                                + 605_400_000;
+                            let usable = g.dr_keys.get(owner).map_or(0, |keys| {
+                                keys.iter()
+                                    .filter(|(d, _, _)| d == dev)
+                                    .filter(|(_, _, grant)| {
+                                        let expires = grant["body"]["expiresAt"].as_str().unwrap();
+                                        chrono::DateTime::parse_from_rfc3339(expires)
+                                            .unwrap()
+                                            .timestamp_millis()
+                                            >= horizon_ms
+                                    })
+                                    .count()
+                            });
                             item["directRequestKeyPool"] = json!({
-                                "enabled": true,
+                                "enabled": !g.dr_pool_disabled,
                                 "revision": revision,
-                                "usableCount": 8,
+                                "usableCount": usable,
                                 "reservedCount": 0,
                                 "asOf": "2026-11-03T00:00:00.000Z",
                                 "usableUntil": "2026-11-10T00:10:00.000Z",
@@ -1591,7 +1655,8 @@ impl SharedMockDs {
                     item["grant"].clone(),
                 ));
             }
-            g.dr_keys.insert(did, list);
+            // A publication adds keys; the earlier unused ones stay available.
+            g.dr_keys.entry(did).or_default().extend(list);
             if std::mem::take(&mut g.lose_next_dr_keys_response) {
                 return Err(MLSError::Internal(
                     "publishDirectRequestKeys response lost after publication".into(),
@@ -10378,6 +10443,21 @@ fn unsent_queued_message_is_never_archived_by_a_later_flush_or_kick_rescue() {
         .iter()
         .all(|message| message.message_id != id));
 
+    // The room's control-entry markers (creation, acceptance, Bob's admission) are still pending
+    // and ride the next flush. Archive them first, so every later write would be the message.
+    let archived = || {
+        alice
+            .load_labyrinth_history_page(cid)
+            .expect("read the archive")
+            .messages
+            .iter()
+            .any(|message| message.message_id == id)
+    };
+    let writes = ds.archive_auth.committed_space_write_count();
+    alice.flush_labyrinth_queue().expect("flush the markers");
+    assert!(ds.archive_auth.committed_space_write_count() > writes);
+    assert!(!archived(), "the marker flush carries no unsent message");
+
     // A replayed send journal queues it again; its cached evidence stays.
     alice
         .db()
@@ -10392,6 +10472,7 @@ fn unsent_queued_message_is_never_archived_by_a_later_flush_or_kick_rescue() {
         writes,
         "neither the conversation Space nor the owner mailbox gets a copy"
     );
+    assert!(!archived());
     assert!(labyrinth_state(alice, &format!("native.owner:{cid}:{id}")).is_none());
 }
 
@@ -17138,4 +17219,35 @@ fn predating_pds_only_ghost_still_alerts_on_a_newly_enrolled_device() {
     assert!(ghost.unrecognized);
     assert!(!ghost.predates_this_device && !ghost.admitted_this_device);
     assert!(alerts.0.lock().unwrap().contains(&ghost_id));
+}
+
+/// A contact links a device, which opens a new backup epoch, while this client still reuses the
+/// contact's older device directory. The next archive write must reach that epoch: a contact left
+/// out of a flush that reports success never gets those messages back.
+#[test]
+fn archive_reaches_a_contact_whose_new_epoch_was_opened_by_a_device_linked_moments_ago() {
+    let f = send_order_fixture(false);
+    let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
+    let code = bob.setup_recovery_code().expect("recovery code");
+    let first = new_id();
+    alice.send_message(cid, &first, "one").expect("send");
+    assert_eq!(alice.flush_labyrinth_queue().expect("first flush"), 1);
+
+    let bob2 = enrolled(&f.tmp, &f.ds, "bob-two", BOB_DID, &new_id());
+    let restored = bob2.restore_with_recovery_code(&code).expect("restore");
+    assert_eq!(restored.epoch_seq, 1, "the new device opened an epoch");
+
+    let second = new_id();
+    alice.send_message(cid, &second, "two").expect("send");
+    assert_eq!(alice.flush_labyrinth_queue().expect("second flush"), 1);
+
+    let page = bob2.load_labyrinth_history_page(cid).expect("history");
+    let ids: Vec<&str> = page
+        .messages
+        .iter()
+        .map(|message| message.message_id.as_str())
+        .collect();
+    assert_eq!(ids, [first.as_str(), second.as_str()]);
+    assert_eq!(page.undecryptable, 0);
+    assert!(page.missing_receipt_seqs.is_empty());
 }

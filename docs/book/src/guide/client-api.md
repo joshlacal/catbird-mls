@@ -83,4 +83,21 @@ Free helper: `parse_invite_link_url(raw_url_or_fragment)`.
 
 ## Circles
 
-`get_circle_owner_state`, `put_circle_owner_state`, `merge_circle_owner_state`, `list_circle_owner_states`, `clear_circle_acl_tombstone`, and the `circle_key_*` and `circle_post_*` helpers, which report `CircleFfiError` instead of `MLSError`.
+These methods report `CircleFfiError` instead of `MLSError`.
+
+The owner's list of approved accounts decides who receives a Circle key. It is kept encrypted in the owner's mailbox Space. A member list from a server is always passed as `server_member_dids`: it can leave accounts out of a key wrap but never bring one in.
+
+| Method | Purpose |
+|---|---|
+| `circle_roster`, `cached_circle_roster`, `circle_ids_with_roster` | Read the list, compare it with the server's, and learn what needs attention. The cached list is for display only |
+| `confirm_circle_roster` | Save the owner's answer to who is in the Circle. Also the first step for a new Circle |
+| `approve_circle_member`, `remove_circle_member`, `settle_circle_member` | Record a decision before the server is told, and mark it done afterwards |
+| `set_circle_history_policy` | Whether accounts added later see earlier posts |
+| `circle_key_wrap`, `record_circle_key_version` | Wrap a key version, then record it once the published record was read back |
+| `replace_circle_key` | Ask for a new key version |
+| `check_circle_key_recipient` | Whether an account can receive a key, without wrapping one |
+| `circle_key_generate`, `circle_key_open`, `circle_post_*` | Key and post encryption |
+
+When `needs_new_key_version` is set, call `circle_key_wrap` without a `key_version`, publish the record, read it back and pass it to `record_circle_key_version`. If that call was interrupted, `uncommitted_key_version` says which record to read back.
+
+Two errors ask for the owner. `NeedsConfirmation` means the list has to be confirmed first: there is none yet, this device was restored, a removed device could have written it, or it lacks changes this device has seen. `UnrecordedKeyVersion` means the server holds a key version the list does not mention; once its `ask_owner` is set, offer `replace_circle_key`.

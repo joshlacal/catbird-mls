@@ -25,6 +25,7 @@ use catbird_mls::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, invite_link, parse_invite_link_url,
     SpacesEligibilityInput, SpacesUnavailableReason, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
+use catbird_mls::ffi::circle_roster_ffi::CircleRosterConfirmRequest;
 use catbird_mls::ffi::circles_ffi::{
     CircleKeyWrapRequest, CirclePostOpenRequest, CirclePostSealRequest,
 };
@@ -40,8 +41,8 @@ use catbird_mls::storage::{
     RusqliteKvBackend,
 };
 use catbird_mls::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, CircleOwnerStateDto, MLSError, PlatformHttpHeader,
-    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+    CatbirdMlsClient, CatbirdMlsClientConfig, MLSError, PlatformHttpHeader, PlatformHttpRequest,
+    PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
 };
 use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
@@ -180,10 +181,7 @@ struct OwnerStateTrace {
     space_uri: String,
     member_did: String,
     carol_did: String,
-    v1_updated_at: String,
-    v2_updated_at: String,
-    v3_updated_at: String,
-    rotate_acl: bool,
+    see_history: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,7 +211,7 @@ struct TraceOutcome {
     spaces_missing_count: usize,
     lifecycle: LifecycleOutcome,
     push_0x0010: PushOutcome,
-    crdt_owner_state: OwnerStateOutcome,
+    owner_state: OwnerStateOutcome,
     circles: CirclesOutcome,
 }
 
@@ -248,11 +246,11 @@ struct PushOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct OwnerStateOutcome {
     circle_id: String,
-    space_uri: String,
     current_key_version: u64,
-    joined_at_version_json: String,
-    pending_ops_json: String,
-    updated_at: String,
+    needs_new_key_version: bool,
+    new_members_see_history: bool,
+    /// `did|approved|historyFrom|settled`, sorted by DID.
+    members: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -859,10 +857,7 @@ fn generate_traces(count: usize, seed: u64, out_path: &Path) {
             space_uri: space_uri.clone(),
             member_did: circle_member.clone(),
             carol_did: circle_carol,
-            v1_updated_at: format!("2030-12-13T12:{:02}:00.000Z", trace_id % 50),
-            v2_updated_at: format!("2030-12-13T12:{:02}:15.000Z", trace_id % 50),
-            v3_updated_at: format!("2030-12-13T12:{:02}:30.000Z", trace_id % 50),
-            rotate_acl: trace_id % 2 == 0,
+            see_history: trace_id % 2 == 0,
         };
 
         let mut circle_key = [0u8; 32];
@@ -1185,7 +1180,7 @@ fn run_single_trace_rust(trace: &DiffTrace) -> TraceOutcome {
     let group_id_hex = hex::encode(&convo.group_id);
     drop(push_client);
 
-    // 6 & 7. LiveWorld for Circles + CircleOwnerState CRDT merges
+    // 6 & 7. LiveWorld for Circles: approved member list, key wrap and posts
     let world = circles_live_platform::LiveWorld::default();
     let all_scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
         .iter()
@@ -1199,95 +1194,84 @@ fn run_single_trace_rust(trace: &DiffTrace) -> TraceOutcome {
     member.setup_recovery_code().unwrap();
 
     // Backfill member's mailboxKeys/self on PDS before wrapping to member.
+    let own_space = format!(
+        "at://{}/blue.catbird.circle.encrypted/3kinit",
+        trace.circles.member_did
+    );
+    member
+        .confirm_circle_roster(CircleRosterConfirmRequest {
+            circle_id: "3kinit0000001".to_owned(),
+            space_uri: own_space.clone(),
+            approved_dids: vec![],
+            rejected_dids: vec![],
+            server_member_dids: vec![],
+            new_members_see_history: false,
+            server_highest_key_version: 0,
+        })
+        .unwrap();
     let dummy_key = member.circle_key_generate();
     member
         .circle_key_wrap(
             CircleKeyWrapRequest {
                 circle_id: "3kinit0000001".to_owned(),
-                key_version: 1,
-                space_uri: format!(
-                    "at://{}/blue.catbird.circle.encrypted/3kinit",
-                    trace.circles.member_did
-                ),
+                key_version: None,
+                space_uri: own_space,
                 reason: "created".to_owned(),
-                member_dids: vec![],
+                server_member_dids: vec![],
+                server_highest_key_version: 0,
                 created_at: trace.circles.created_at.clone(),
             },
             dummy_key,
         )
         .unwrap();
 
-    // CircleOwnerState CRDT put + merge
-    let init_dto = CircleOwnerStateDto {
-        circle_id: trace.owner_state.circle_id.clone(),
-        space_uri: trace.owner_state.space_uri.clone(),
-        current_key_version: 1,
-        joined_at_version_json: json!({
-            &trace.owner_state.member_did: 1,
-            &trace.owner_state.carol_did: 1,
-        })
-        .to_string(),
-        pending_ops_json: "{}".to_owned(),
-        updated_at: trace.owner_state.v1_updated_at.clone(),
-        record_cid: None,
-    };
-    owner.put_circle_owner_state(init_dto, None).unwrap();
-
-    let acl_key = format!("__acl__:{}", trace.owner_state.member_did);
-    let acl_val = if trace.owner_state.rotate_acl {
-        "aclRemovePending:rotated"
-    } else {
-        "aclRemovePending"
-    };
-    let acl_ver_key = format!("__acl_ver__:{}", trace.owner_state.member_did);
+    // Confirm the list, create and record version 1, then change the list.
+    let listed = vec![
+        trace.owner_state.member_did.clone(),
+        trace.owner_state.carol_did.clone(),
+    ];
     owner
-        .merge_circle_owner_state(CircleOwnerStateDto {
+        .confirm_circle_roster(CircleRosterConfirmRequest {
             circle_id: trace.owner_state.circle_id.clone(),
             space_uri: trace.owner_state.space_uri.clone(),
-            current_key_version: 2,
-            joined_at_version_json: json!({ &trace.owner_state.carol_did: 2 }).to_string(),
-            pending_ops_json: json!({
-                acl_key.clone(): acl_val,
-                acl_ver_key: "2",
-            })
-            .to_string(),
-            updated_at: trace.owner_state.v2_updated_at.clone(),
-            record_cid: None,
+            approved_dids: listed.clone(),
+            rejected_dids: vec![],
+            server_member_dids: listed.clone(),
+            new_members_see_history: false,
+            server_highest_key_version: 0,
         })
         .unwrap();
-
-    // Concurrent stale update with old member join at v1 must NOT resurrect evicted member!
-    let final_state = owner
-        .merge_circle_owner_state(CircleOwnerStateDto {
-            circle_id: trace.owner_state.circle_id.clone(),
-            space_uri: trace.owner_state.space_uri.clone(),
-            current_key_version: 3,
-            joined_at_version_json: json!({
-                &trace.owner_state.member_did: 1,
-                &trace.owner_state.carol_did: 3,
-            })
-            .to_string(),
-            pending_ops_json: "{}".to_owned(),
-            updated_at: trace.owner_state.v3_updated_at.clone(),
-            record_cid: None,
-        })
-        .unwrap();
-
-    // Circles wrap/open + post seal/open + post key
     let circle_key = hex::decode(&trace.circles.circle_key_hex).unwrap();
     let wrapped = owner
         .circle_key_wrap(
             CircleKeyWrapRequest {
                 circle_id: trace.circles.circle_id.clone(),
-                key_version: 1,
+                key_version: None,
                 space_uri: trace.circles.space_uri.clone(),
                 reason: "created".to_owned(),
-                member_dids: vec![trace.circles.member_did.clone()],
+                server_member_dids: listed,
+                server_highest_key_version: 0,
                 created_at: trace.circles.created_at.clone(),
             },
             circle_key.clone(),
         )
         .unwrap();
+    owner
+        .record_circle_key_version(trace.circles.circle_id.clone(), wrapped.record_json.clone())
+        .unwrap();
+    owner
+        .set_circle_history_policy(
+            trace.owner_state.circle_id.clone(),
+            trace.owner_state.see_history,
+        )
+        .unwrap();
+    let final_state = owner
+        .remove_circle_member(
+            trace.owner_state.circle_id.clone(),
+            trace.owner_state.carol_did.clone(),
+        )
+        .unwrap();
+
     let opened_key = member
         .circle_key_open(
             wrapped.record_json,
@@ -1377,13 +1361,16 @@ fn run_single_trace_rust(trace: &DiffTrace) -> TraceOutcome {
             seq: preview.seq,
             darwin_notification_name: preview.darwin_notification_name,
         },
-        crdt_owner_state: OwnerStateOutcome {
+        owner_state: OwnerStateOutcome {
             circle_id: final_state.circle_id,
-            space_uri: final_state.space_uri,
             current_key_version: final_state.current_key_version,
-            joined_at_version_json: final_state.joined_at_version_json,
-            pending_ops_json: final_state.pending_ops_json,
-            updated_at: final_state.updated_at,
+            needs_new_key_version: final_state.needs_new_key_version,
+            new_members_see_history: final_state.new_members_see_history,
+            members: final_state
+                .members
+                .iter()
+                .map(|m| format!("{}|{}|{}|{}", m.did, m.approved, m.history_from, m.settled))
+                .collect(),
         },
         circles: CirclesOutcome {
             wrapped_rkey: wrapped.rkey,
@@ -1555,20 +1542,8 @@ fn serve_proxy(traces_path: &Path, port_file: &Path) {
     }
 }
 
-fn canonical_crdt_sha256(state: &OwnerStateOutcome) -> String {
-    let joined: std::collections::BTreeMap<String, u64> =
-        serde_json::from_str(&state.joined_at_version_json).expect("joined_at_version_json");
-    let ops: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(&state.pending_ops_json).expect("pending_ops_json");
-    let canonical = serde_json::json!({
-        "circleId": state.circle_id,
-        "spaceUri": state.space_uri,
-        "currentKeyVersion": state.current_key_version,
-        "joinedAtVersionByDid": joined,
-        "pendingOps": ops,
-        "updatedAt": state.updated_at,
-    });
-    let bytes = serde_json::to_vec(&canonical).expect("canonical serialize");
+fn canonical_owner_state_sha256(state: &OwnerStateOutcome) -> String {
+    let bytes = serde_json::to_vec(state).expect("canonical serialize");
     hex::encode(Sha256::digest(&bytes))
 }
 
@@ -1612,8 +1587,8 @@ fn compare_outcomes(rust_path: &Path, swift_path: &Path, min_traces: usize) {
     let mut inline_push_count = 0usize;
     let mut commit_fetch_push_count = 0usize;
     for (r, s) in rust_outcomes.iter().zip(swift_outcomes.iter()) {
-        let r_digest = canonical_crdt_sha256(&r.crdt_owner_state);
-        let s_digest = canonical_crdt_sha256(&s.crdt_owner_state);
+        let r_digest = canonical_owner_state_sha256(&r.owner_state);
+        let s_digest = canonical_owner_state_sha256(&s.owner_state);
         if r != s || r_digest != s_digest {
             mismatches += 1;
             eprintln!(
@@ -1658,7 +1633,8 @@ fn compare_outcomes(rust_path: &Path, swift_path: &Path, min_traces: usize) {
         assert!(!r.lifecycle.is_closed_after_resume);
         assert!(r.lifecycle.wakeup_ok);
         assert!(!r.push_0x0010.group_id_hex.is_empty());
-        assert_eq!(r.circles.excluded_count, 0);
+        // The second approved account has published no keys.
+        assert_eq!(r.circles.excluded_count, 1);
     }
 
     if mismatches > 0 {

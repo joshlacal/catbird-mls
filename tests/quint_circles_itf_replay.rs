@@ -2,7 +2,7 @@
 //!
 //! Drives real `labyrinth::client::Labyrinth` instances on `MemoryBackend`
 //! (Hawk HPKE key wraps, 8-epoch trial decryption, DNDK-GCM + XEdDSA posts,
-//! and `CircleOwnerState` CRDT merges) from `specs/mls/traces/labyrinth_circles.itf.json`.
+//! and the approved member list deciding every recipient) from `specs/mls/traces/labyrinth_circles.itf.json`.
 
 #![cfg(feature = "labyrinth")]
 
@@ -19,7 +19,10 @@ use catbird_mls::circles::post::{
     open_post, seal_post, CirclePostHeader, CirclePostPayload, SealedPost,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
-use labyrinth::client::{Backends, CircleOwnerState, Clock, Labyrinth};
+use labyrinth::client::{
+    Backends, CircleOwnerState, Clock, HistoryPolicy, Labyrinth, RosterConfirmed, RosterEntry,
+    RosterState, WrapDecision,
+};
 use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::records::datetime_from_ms;
 use labyrinth::sign::TransportSigner;
@@ -40,13 +43,14 @@ use serde_json::{json, Value};
 const CIRCLE_ID: &str = "3kcircleid22a";
 const SPACE_URI: &str = "at:space/did:plc:owner/blue.catbird.circle.encrypted/3kcircle";
 const CREATED_AT: &str = "2026-11-07T12:00:00.000Z";
-const ACTORS: [(&str, &str, u8); 4] = [
+const ACTORS: [(&str, &str, u8); 5] = [
     ("owner", "did:plc:owner", 1),
     ("alice", "did:plc:alice", 2),
     ("bob", "did:plc:bob", 3),
     ("carol", "did:plc:carol", 4),
+    ("mallory", "did:plc:mallory", 5),
 ];
-const MEMBERS: [&str; 3] = ["alice", "bob", "carol"];
+const MEMBERS: [&str; 4] = ["alice", "bob", "carol", "mallory"];
 
 #[derive(Clone, Default)]
 struct TestClock(Arc<AtomicU64>);
@@ -138,46 +142,54 @@ fn parse_opened_keys(v: &Value) -> BTreeMap<String, BTreeSet<u64>> {
         .collect()
 }
 
-fn parse_owner_snapshot(v: &Value, updated_at: &str) -> CircleOwnerState {
-    let mut joined_at_version_by_did = BTreeMap::new();
-    for (m, ver_val) in itf_map(&v["joined_at_version"]) {
-        let ver = itf_u64(ver_val);
-        if ver > 0 {
-            joined_at_version_by_did.insert(actor_did(itf_str(m)).to_owned(), ver);
+fn parse_record(v: &Value) -> CircleOwnerState {
+    let mut state = CircleOwnerState::without_roster(CIRCLE_ID, SPACE_URI, CREATED_AT);
+    state.current_key_version = itf_u64(&v["current"]);
+    state.required_key_version = itf_u64(&v["required"]);
+    state.roster_seq = itf_u64(&v["seq"]);
+    state.history_policy = Some(HistoryPolicy {
+        new_members_see_history: v["see_history"].as_bool().expect("ITF bool"),
+        seq: 1,
+    });
+    state.roster_confirmed = Some(RosterConfirmed {
+        seq: 1,
+        at: CREATED_AT.to_owned(),
+    });
+    for (name, entry) in itf_map(&v["roster"]) {
+        let decision = match itf_str(&entry["state"]) {
+            "" => continue,
+            "approved" => RosterState::Approved,
+            _ => RosterState::Removed,
+        };
+        state.roster.insert(
+            actor_did(itf_str(name)).to_owned(),
+            RosterEntry {
+                state: decision,
+                seq: itf_u64(&entry["seq"]),
+                history_from: itf_u64(&entry["from"]),
+                settled: entry["settled"].as_bool().expect("ITF bool"),
+                decided_at: CREATED_AT.to_owned(),
+            },
+        );
+    }
+    state
+}
+
+/// The owner and everyone the member list includes for `version`.
+fn recipients_from_list(state: &Value, version: u64) -> BTreeSet<String> {
+    let record = parse_record(&state["record"]);
+    let listed: BTreeSet<&str> = itf_set(&state["server_listed"])
+        .iter()
+        .map(itf_str)
+        .collect();
+    let mut names = BTreeSet::from(["owner".to_owned()]);
+    for m in MEMBERS {
+        if record.wrap_decision(actor_did(m), version, listed.contains(m)) == WrapDecision::Include
+        {
+            names.insert(m.to_owned());
         }
     }
-    let tomb_vers = parse_actor_u64_map(&v["acl_tombstone_ver"]);
-    let mut pending_ops = BTreeMap::new();
-    for (m, tomb_val) in itf_map(&v["acl_tombstone"]) {
-        let member = itf_str(m);
-        let tomb = itf_str(tomb_val);
-        if !tomb.is_empty() {
-            let did = actor_did(member);
-            pending_ops.insert(CircleOwnerState::acl_tombstone_key(did), tomb.to_owned());
-            pending_ops.insert(
-                CircleOwnerState::acl_tombstone_ver_key(did),
-                tomb_vers[member].to_string(),
-            );
-        }
-    }
-    for (m, cleared_val) in itf_map(&v["acl_cleared_ver"]) {
-        let cleared = itf_u64(cleared_val);
-        if cleared > 0 {
-            let did = actor_did(itf_str(m));
-            pending_ops.insert(
-                CircleOwnerState::acl_cleared_tombstone_key(did),
-                cleared.to_string(),
-            );
-        }
-    }
-    CircleOwnerState {
-        circle_id: CIRCLE_ID.to_owned(),
-        space_uri: SPACE_URI.to_owned(),
-        current_key_version: itf_u64(&v["current_key_version"]),
-        joined_at_version_by_did,
-        pending_ops,
-        updated_at: updated_at.to_owned(),
-    }
+    names
 }
 
 // ---------------------------------------------------------------------------
@@ -271,63 +283,6 @@ fn can_trial_decrypt(wrap_epoch: i64, cur_epoch: u64) -> bool {
         && (cur - wrap_epoch) < CIRCLE_KEY_TRIAL_EPOCH_WINDOW as i64
 }
 
-fn assert_owner_state_invariants(
-    rt: &tokio::runtime::Runtime,
-    owner: &mut Labyrinth,
-    state: &Value,
-    step_idx: usize,
-) {
-    let ts = datetime_from_ms(1_791_100_000_000 + step_idx as u64 * 1_000);
-    let devs: BTreeMap<String, CircleOwnerState> = itf_map(&state["dev_states"])
-        .map(|(k, v)| (itf_str(k).to_owned(), parse_owner_snapshot(v, &ts)))
-        .collect();
-    let expected = parse_owner_snapshot(&state["merged_owner_state"], &ts);
-
-    let d1 = &devs["d1"];
-    let d2 = &devs["d2"];
-    let m12 = d1.merge(d2).expect("d1.merge(d2)");
-    let m21 = d2.merge(d1).expect("d2.merge(d1)");
-    assert_eq!(
-        m12, m21,
-        "step {step_idx}: CircleOwnerState::merge commutative"
-    );
-    assert_eq!(
-        m12.merge(&m12).expect("idempotent"),
-        m12,
-        "step {step_idx}: CircleOwnerState::merge idempotent"
-    );
-    assert_eq!(
-        (
-            m12.current_key_version,
-            &m12.joined_at_version_by_did,
-            &m12.pending_ops
-        ),
-        (
-            expected.current_key_version,
-            &expected.joined_at_version_by_did,
-            &expected.pending_ops
-        ),
-        "step {step_idx}: Rust CircleOwnerState::merge matches Quint merged_owner_state"
-    );
-    assert_eq!(
-        expected.current_key_version,
-        itf_u64(&state["current_key_version"]),
-        "step {step_idx}: owner state version matches current_key_version"
-    );
-
-    let (persisted, _) = rt
-        .block_on(owner.merge_circle_owner_state(&expected))
-        .expect("merge_circle_owner_state");
-    let (fetched, _) = rt
-        .block_on(owner.get_circle_owner_state(CIRCLE_ID))
-        .expect("get_circle_owner_state")
-        .expect("persisted circleOwnerState");
-    assert_eq!(
-        fetched, persisted,
-        "step {step_idx}: encrypted owner state round-trip"
-    );
-}
-
 #[test]
 fn replay_circles_crypto_itf() {
     let trace_path = std::env::var("LABYRINTH_CIRCLES_ITF").unwrap_or_else(|_| {
@@ -373,9 +328,8 @@ fn replay_circles_crypto_itf() {
     // State 0 (`init`): mint v1 and verify initial state invariants.
     let s0 = &states[0];
     assert_eq!(itf_str(&s0["last_op"]["kind"]), "init");
-    let mut prev_ver = itf_u64(&s0["current_key_version"]);
-    assert_eq!(prev_ver, 1);
-    let mut prev_wraps = parse_key_wraps(&s0["key_wraps"]);
+    let init_wraps = parse_key_wraps(&s0["key_wraps"]);
+    assert_eq!(init_wraps[&1], recipients_from_list(s0, 1));
     let mut circle_keys: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
     let mut key_records: BTreeMap<u64, CircleKeyRecordBody> = BTreeMap::new();
     let mut actor_opened: BTreeMap<String, BTreeMap<u64, [u8; 32]>> = ACTORS
@@ -390,7 +344,7 @@ fn replay_circles_crypto_itf() {
         &current_epochs,
         &k1,
         1,
-        &prev_wraps[&1],
+        &init_wraps[&1],
         "created",
     );
     circle_keys.insert(1, k1);
@@ -402,73 +356,45 @@ fn replay_circles_crypto_itf() {
         let have: BTreeSet<u64> = map.keys().copied().collect();
         assert_eq!(have, init_opened[name], "init opened keys for {name}");
     }
-    assert_owner_state_invariants(&rt, clients.get_mut("owner").unwrap(), s0, 0);
 
     let mut sealed_posts: Vec<(u64, String, CirclePostHeader, SealedPost, String)> = Vec::new();
 
     for (step_idx, state) in states.iter().enumerate().skip(1) {
         let kind = itf_str(&state["last_op"]["kind"]);
         let op_actor = itf_str(&state["last_op"]["actor"]);
-        let cur_ver = itf_u64(&state["current_key_version"]);
+        let version = itf_u64(&state["last_op"]["version"]);
         let cur_wraps = parse_key_wraps(&state["key_wraps"]);
         let wrap_epochs = parse_wrap_epochs(&state["wrap_recipient_epoch"]);
         let mailbox_epochs = parse_actor_u64_map(&state["mailbox_epoch"]);
         let expected_opened = parse_opened_keys(&state["member_opened_keys"]);
-        let removed_at = parse_actor_u64_map(&state["removed_at_version"]);
 
         match kind {
-            "ToggleHistory" | "CompleteAclRemoval" | "SyncOwnerDevices" => {
-                assert_owner_state_invariants(
-                    &rt,
-                    clients.get_mut("owner").unwrap(),
-                    state,
-                    step_idx,
+            "Approve" | "Remove" | "Settle" | "SetHistory" | "RequireVersion" | "ServerList"
+            | "RecordVersion" => {}
+            "CreateVersion" | "Rewrap" => {
+                let recipients = recipients_from_list(state, version);
+                assert_eq!(
+                    recipients, cur_wraps[&version],
+                    "step {step_idx}: v{version}"
                 );
-            }
-            "AddMember" | "RemoveMemberStart" | "RotateManual" => {
-                if cur_ver > prev_ver {
-                    assert_eq!(cur_ver, prev_ver + 1, "step {step_idx}: key_version +1");
+                let key = if kind == "CreateVersion" {
                     let key = circle_key_generate();
-                    let body = wrap_for_version(
-                        &rt,
-                        clients.get_mut("owner").unwrap(),
-                        &current_epochs,
-                        &key,
-                        cur_ver,
-                        &cur_wraps[&cur_ver],
-                        kind,
-                    );
-                    circle_keys.insert(cur_ver, key);
-                    key_records.insert(cur_ver, body);
-                    actor_opened.get_mut("owner").unwrap().insert(cur_ver, key);
+                    assert!(circle_keys.insert(version, key).is_none());
+                    actor_opened.get_mut("owner").unwrap().insert(version, key);
+                    key
                 } else {
-                    // History-visible AddMember: re-wrap every version whose recipient set changed.
-                    assert_eq!(
-                        kind, "AddMember",
-                        "step {step_idx}: only AddMember skips rotation"
-                    );
-                    for v in 1..=cur_ver {
-                        if cur_wraps[&v] != prev_wraps[&v] {
-                            let existing = circle_keys[&v];
-                            let body = wrap_for_version(
-                                &rt,
-                                clients.get_mut("owner").unwrap(),
-                                &current_epochs,
-                                &existing,
-                                v,
-                                &cur_wraps[&v],
-                                "historyRewrap",
-                            );
-                            key_records.insert(v, body);
-                        }
-                    }
-                }
-                assert_owner_state_invariants(
+                    circle_keys[&version]
+                };
+                let body = wrap_for_version(
                     &rt,
                     clients.get_mut("owner").unwrap(),
-                    state,
-                    step_idx,
+                    &current_epochs,
+                    &key,
+                    version,
+                    &recipients,
+                    kind,
                 );
+                key_records.insert(version, body);
             }
             "RotateMailboxEpoch" => {
                 let client = clients.get_mut(op_actor).unwrap();
@@ -490,27 +416,10 @@ fn replay_circles_crypto_itf() {
                     owner_verified_heads.push(new_pub.head);
                 }
             }
-            "RewrapForMailboxEpoch" => {
-                assert!(
-                    cur_wraps[&cur_ver].contains(op_actor),
-                    "step {step_idx}: {op_actor} must be in cur_wraps[{cur_ver}]"
-                );
-                let existing = circle_keys[&cur_ver];
-                let body = wrap_for_version(
-                    &rt,
-                    clients.get_mut("owner").unwrap(),
-                    &current_epochs,
-                    &existing,
-                    cur_ver,
-                    &cur_wraps[&cur_ver],
-                    "rewrapMailboxEpoch",
-                );
-                key_records.insert(cur_ver, body);
-            }
             "MemberOpenKeys" => {
                 let (my_keys, my_heads) =
                     recent_keys_and_heads(&rt, clients.get_mut(op_actor).unwrap());
-                for v in 1..=cur_ver {
+                for &v in key_records.keys() {
                     let res = open_circle_key(
                         &key_records[&v],
                         SPACE_URI,
@@ -551,7 +460,7 @@ fn replay_circles_crypto_itf() {
                 );
             }
             "PublishPost" => {
-                let author_key = actor_opened[op_actor][&cur_ver];
+                let author_key = actor_opened[op_actor][&version];
                 let author_client = clients.get_mut(op_actor).unwrap();
                 let author_seq = author_client.latest_epoch();
                 let author_mailbox_keys = rt
@@ -560,11 +469,11 @@ fn replay_circles_crypto_itf() {
                 let author_epoch = author_client.latest_public().expect("author epoch");
 
                 let post_num = sealed_posts.len() + 1;
-                let text = format!("circle post #{post_num} at v{cur_ver} by {op_actor}");
+                let text = format!("circle post #{post_num} at v{version} by {op_actor}");
                 let created_at = datetime_from_ms(1_791_200_000_000 + post_num as u64 * 1_000);
                 let header = CirclePostHeader {
                     circle_id: CIRCLE_ID.to_owned(),
-                    key_version: cur_ver,
+                    key_version: version,
                     post_uri: format!(
                         "at://{}/blue.catbird.circle.post/3kpost{:06}",
                         actor_did(op_actor),
@@ -592,13 +501,13 @@ fn replay_circles_crypto_itf() {
                 .expect("seal_post");
                 assert_eq!(sealed.author_epoch_head, author_epoch.head);
 
-                // Every actor holding `cur_ver` in Quint's `member_opened_keys` opens the post.
+                // Every actor holding `version` in Quint's `member_opened_keys` opens the post.
                 for (reader, reader_vers) in &expected_opened {
-                    if reader_vers.contains(&cur_ver) {
+                    if reader_vers.contains(&version) {
                         let opened = open_post(
                             &sealed,
                             &header,
-                            &actor_opened[reader][&cur_ver],
+                            &actor_opened[reader][&version],
                             &author_epoch.keys.sig,
                         )
                         .unwrap_or_else(|e| {
@@ -608,43 +517,37 @@ fn replay_circles_crypto_itf() {
                     }
                 }
 
-                // Every currently-removed member cannot open the key record OR the post.
-                for &m in &MEMBERS {
-                    let rem_v = removed_at[m];
-                    if rem_v > 0 && cur_ver >= rem_v {
-                        let (m_keys, m_heads) =
-                            recent_keys_and_heads(&rt, clients.get_mut(m).unwrap());
-                        let unwrapped = open_circle_key(
-                            &key_records[&cur_ver],
-                            SPACE_URI,
-                            actor_did("owner"),
-                            &owner_verified_heads,
-                            &m_keys,
-                            &m_heads,
-                        )
-                        .expect("open_circle_key");
-                        assert!(
-                            unwrapped.is_none(),
-                            "step {step_idx}: removed {m} must not open key v{cur_ver}"
-                        );
-                        for (&old_v, old_key) in &actor_opened[m] {
-                            let err = open_post(&sealed, &header, old_key, &author_epoch.keys.sig)
-                                .expect_err("removed member must fail to open post with old key");
-                            assert!(
-                                matches!(err, CircleError::Crypto(_)),
-                                "step {step_idx}: expected Crypto error using v{old_v}, got {err:?}"
-                            );
-                        }
+                // Nobody left out of the key record opens the record or the post.
+                for m in MEMBERS {
+                    if cur_wraps[&version].contains(m) {
+                        continue;
+                    }
+                    let (m_keys, m_heads) = recent_keys_and_heads(&rt, clients.get_mut(m).unwrap());
+                    let unwrapped = open_circle_key(
+                        &key_records[&version],
+                        SPACE_URI,
+                        actor_did("owner"),
+                        &owner_verified_heads,
+                        &m_keys,
+                        &m_heads,
+                    )
+                    .expect("open_circle_key");
+                    assert!(
+                        unwrapped.is_none(),
+                        "step {step_idx}: {m} must not open key v{version}"
+                    );
+                    for old_key in actor_opened[m].values() {
+                        assert!(matches!(
+                            open_post(&sealed, &header, old_key, &author_epoch.keys.sig),
+                            Err(CircleError::Crypto(_))
+                        ));
                     }
                 }
 
-                sealed_posts.push((cur_ver, op_actor.to_owned(), header, sealed, text));
+                sealed_posts.push((version, op_actor.to_owned(), header, sealed, text));
             }
             other => panic!("unexpected Quint last_op.kind: {other}"),
         }
-
-        prev_ver = cur_ver;
-        prev_wraps = cur_wraps;
     }
 
     // Final end-of-trace verification across all posts, key exclusions, and actor histories.
@@ -655,7 +558,6 @@ fn replay_circles_crypto_itf() {
         !sealed_posts.is_empty(),
         "trace must publish at least one post"
     );
-    let final_removed = parse_actor_u64_map(&final_state["removed_at_version"]);
     let final_opened = parse_opened_keys(&final_state["member_opened_keys"]);
 
     for (name, map) in &actor_opened {
@@ -678,9 +580,8 @@ fn replay_circles_crypto_itf() {
             open_post(sealed, header, &circle_keys[ver], author_sig).expect("verify final post");
         assert_eq!(payload.post["text"], json!(expected_text));
 
-        for &m in &MEMBERS {
-            let rem_v = final_removed[m];
-            if rem_v > 0 && *ver >= rem_v {
+        for m in MEMBERS {
+            if !final_opened[m].contains(ver) {
                 for old_key in actor_opened[m].values() {
                     assert!(matches!(
                         open_post(sealed, header, old_key, author_sig),
@@ -690,6 +591,9 @@ fn replay_circles_crypto_itf() {
             }
         }
     }
+    // An account that was never approved holds no key at all.
+    assert!(!parse_record(&final_state["record"]).is_approved(actor_did("mallory")));
+    assert!(actor_opened["mallory"].is_empty());
 }
 
 #[test]
