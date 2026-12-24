@@ -5,26 +5,34 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 use catbird_mls::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks, SimClock as _};
+use labyrinth::vault_key_table::VaultKeyTable;
 
 /// Longer than both the failed-refresh backoff and the idle refresh interval.
 const LATER_MS: i64 = 11 * 60 * 1000;
 
-/// Refuses every write that would create a new backup epoch while `armed`.
+/// Refuses every write that would create a new backup epoch while `armed`, and every backup
+/// request once a device revocation was published while `cut_after_publish` is set.
 struct EpochWriteOutage {
     inner: Arc<dyn PlatformTransport>,
     armed: AtomicBool,
+    cut_after_publish: AtomicBool,
+    cut: AtomicBool,
     refused: AtomicUsize,
 }
 
 impl PlatformTransport for EpochWriteOutage {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
-        if self.armed.load(Ordering::SeqCst)
-            && request.url.ends_with("/xrpc/com.atproto.space.applyWrites")
-            && request
-                .body
-                .as_deref()
-                .is_some_and(|body| String::from_utf8_lossy(body).contains("partridge.epochMember"))
-        {
+        let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+        let epoch_write = request.url.ends_with("/xrpc/com.atproto.space.applyWrites")
+            && body.contains("partridge.epochMember");
+        let publishes = request.url.contains("/xrpc/com.atproto.repo.")
+            && body.contains("blue.catbird.chat.deviceRevocation");
+        let cut =
+            self.cut.load(Ordering::SeqCst) && request.url.contains("/xrpc/com.atproto.space.");
+        if publishes && self.cut_after_publish.load(Ordering::SeqCst) {
+            self.cut.store(true, Ordering::SeqCst);
+        }
+        if cut || (self.armed.load(Ordering::SeqCst) && epoch_write) {
             self.refused.fetch_add(1, Ordering::SeqCst);
             return Ok(PlatformHttpResponse {
                 status: 500,
@@ -82,6 +90,16 @@ fn client(
 
 /// Alice removed a lost device; the new backup keys could not be written.
 fn interrupted_removal() -> Fixture {
+    let f = before_removal();
+    f.outage.armed.store(true, Ordering::SeqCst);
+    f.alice
+        .revoke_device(&f.lost_device)
+        .expect_err("the key change was refused");
+    assert!(f.outage.refused.load(Ordering::SeqCst) > 0);
+    f
+}
+
+fn before_removal() -> Fixture {
     let tmp = tempfile::tempdir().expect("tempdir");
     let clock = Arc::new(FixedStepClock::new(
         chrono::Utc::now().timestamp_millis(),
@@ -94,6 +112,8 @@ fn interrupted_removal() -> Fixture {
     let outage = Arc::new(EpochWriteOutage {
         inner: ds.for_account(ALICE_DID),
         armed: AtomicBool::new(false),
+        cut_after_publish: AtomicBool::new(false),
+        cut: AtomicBool::new(false),
         refused: AtomicUsize::new(0),
     });
     let alice = client(
@@ -121,11 +141,6 @@ fn interrupted_removal() -> Fixture {
     clock.advance_ms(LATER_MS);
     alice.flush_labyrinth_queue().expect("alice catches up");
 
-    outage.armed.store(true, Ordering::SeqCst);
-    alice
-        .revoke_device(&lost_device)
-        .expect_err("the key change was refused");
-    assert!(outage.refused.load(Ordering::SeqCst) > 0);
     Fixture {
         _tmp: tmp,
         ds,
@@ -140,6 +155,8 @@ fn interrupted_removal() -> Fixture {
 impl Fixture {
     fn end_outage(&self) {
         self.outage.armed.store(false, Ordering::SeqCst);
+        self.outage.cut_after_publish.store(false, Ordering::SeqCst);
+        self.outage.cut.store(false, Ordering::SeqCst);
     }
 
     fn restores(&self, name: &str, code: &str) -> bool {
@@ -219,4 +236,102 @@ fn an_interrupted_removal_already_published_the_device_revocation() {
             && body.contains("blue.catbird.chat.deviceRevocation")
             && body.contains(&f.lost_device)
     }));
+}
+
+/// Restoring with the old code takes the lost device out but keeps the code. The removal still has
+/// to replace it.
+#[test]
+fn a_restore_with_the_old_code_does_not_complete_the_removal() {
+    for retry in [false, true] {
+        let f = interrupted_removal();
+        f.end_outage();
+        assert!(f.restores("old-code", &f.old_code));
+        f.clock.advance_ms(LATER_MS);
+        if retry {
+            let report = f.alice.revoke_device(&f.lost_device).expect("retry");
+            let code = report.rekeyed_recovery_code.expect("replacement code");
+            assert!(f.restores("new-code", &code));
+        } else {
+            f.alice.flush_labyrinth_queue().expect("finishes");
+            assert!(f.alice.labyrinth_status().unwrap().recovery_needs_attention);
+        }
+        assert!(!f.restores("old-code-again", &f.old_code));
+    }
+}
+
+/// The removed device is listed only on the PDS, and the backup becomes unreachable right after its
+/// revocation is published there. Nothing lists the device any more, so only the saved removal can
+/// finish it.
+fn removal_cut_off_after_publishing() -> Fixture {
+    let f = before_removal();
+    // A device the delivery service does not know cannot have signed the current epoch, so another
+    // one signs it.
+    assert!(f.restores("tablet", &f.old_code));
+    f.clock.advance_ms(LATER_MS);
+    f.alice.flush_labyrinth_queue().expect("alice catches up");
+    f.ds.inner
+        .lock()
+        .unwrap()
+        .device_keys
+        .remove(&(ALICE_DID.to_owned(), f.lost_device.clone()))
+        .expect("listed by the delivery service");
+    f.clock.advance_ms(LATER_MS);
+    let listed = f.alice.list_devices().expect("list devices");
+    let lost = listed.iter().find(|d| d.device_id == f.lost_device);
+    assert_eq!(lost.expect("listed").status, "pds_only");
+    f.outage.cut_after_publish.store(true, Ordering::SeqCst);
+    f.alice
+        .revoke_device(&f.lost_device)
+        .expect_err("the backup is unreachable");
+    assert!(f.outage.cut.load(Ordering::SeqCst), "it was published");
+    f.end_outage();
+    f.clock.advance_ms(LATER_MS);
+    f
+}
+
+#[test]
+fn background_flush_finishes_a_removal_cut_off_after_publishing() {
+    let f = removal_cut_off_after_publishing();
+    let epoch = f.alice.labyrinth_status().unwrap().epoch_seq;
+    f.alice.flush_labyrinth_queue().expect("finishes");
+    let status = f.alice.labyrinth_status().unwrap();
+    assert_eq!(status.epoch_seq, epoch + 1);
+    assert!(status.recovery_needs_attention);
+    assert!(!f.restores("old-code", &f.old_code));
+
+    // Finished once: the next pass changes nothing.
+    f.clock.advance_ms(LATER_MS);
+    f.alice.flush_labyrinth_queue().expect("idle");
+    assert_eq!(f.alice.labyrinth_status().unwrap().epoch_seq, epoch + 1);
+}
+
+#[test]
+fn retrying_a_removal_cut_off_after_publishing_works() {
+    let f = removal_cut_off_after_publishing();
+    let report = f.alice.revoke_device(&f.lost_device).expect("retry");
+    let code = report.rekeyed_recovery_code.expect("replacement code");
+    assert!(f.restores("new-code", &code));
+    assert!(!f.restores("old-code", &f.old_code));
+}
+
+/// The vault cut replaces the passkey as part of finishing the removal, so the status must not
+/// offer it any more.
+#[test]
+fn hard_shred_after_an_interrupted_removal_reports_the_passkey_as_gone() {
+    let f = before_removal();
+    f.alice
+        .register_passkey_prf(b"credential".to_vec(), vec![7; 32])
+        .expect("passkey");
+    assert!(f.alice.labyrinth_status().unwrap().has_passkey_prf);
+    f.outage.armed.store(true, Ordering::SeqCst);
+    f.alice
+        .revoke_device(&f.lost_device)
+        .expect_err("the key change was refused");
+    f.end_outage();
+    f.alice
+        .hard_shred_partridge_vault(&VaultKeyTable::new())
+        .expect("hard shred");
+    let status = f.alice.labyrinth_status().unwrap();
+    assert!(!status.has_passkey_prf);
+    assert!(status.recovery_needs_attention);
 }

@@ -2392,8 +2392,9 @@ impl LabyrinthSession {
         &mut self,
         table: &labyrinth::vault_key_table::VaultKeyTable,
     ) -> Result<SessionRotationReport> {
-        // The cut replaces every recovery method again, so its own report has the live code.
-        self.finish_pending_removals().await?;
+        // The cut replaces every recovery method again, so its own report has the live code. The
+        // passkeys and exclusions of the finished removal are reported with it.
+        let finished = self.finish_pending_removals().await?;
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.hard_shred_compaction_cut_with_report(table).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2405,14 +2406,19 @@ impl LabyrinthSession {
             }
             other => other,
         };
-        match out {
+        let mut report = match out {
             Ok((report, None)) => self.finish(Ok(rotation_report(report, &recovery_methods))),
             Ok((report, Some(pub_err))) => {
                 self.note_directory_publication(&Err(pub_err));
                 self.finish(Ok(rotation_report(report, &recovery_methods)))
             }
             Err(err) => self.finish(Err(err)),
+        }?;
+        if let Some(finished) = finished {
+            report.rekeyed_passkeys.extend(finished.rekeyed_passkeys);
+            report.exclusions.extend(finished.exclusions);
         }
+        Ok(report)
     }
 
     /// `(seq, head, keys)` for up to `max_epochs` most recent OwnerMailbox epochs.
@@ -2777,6 +2783,9 @@ impl LabyrinthSession {
         &mut self,
         chat_key: [u8; 32],
     ) -> Result<Vec<SessionRotationReport>> {
+        // Another device may already have rotated this one out without replacing the recovery
+        // methods. The lookup below would then find nothing left to revoke.
+        let finished = self.finish_pending_removals().await?;
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
         let out = match self.lab.revoke_chat_device(&chat_key).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
@@ -2806,6 +2815,10 @@ impl LabyrinthSession {
             }
             other => self.finish(other),
         }
+        .map(|reports: Vec<SessionRotationReport>| {
+            self.passkeys_replaced |= reports.iter().any(|r| !r.rekeyed_passkeys.is_empty());
+            finished.into_iter().chain(reports).collect()
+        })
     }
 
     pub fn device_key_hex(&self) -> String {
@@ -2885,8 +2898,7 @@ impl LabyrinthSession {
         self.lab.pending_revocation_devices().next().is_some()
     }
 
-    /// Whether this session replaced the account's passkey recovery methods while finishing an
-    /// earlier removal.
+    /// Whether a device removal in this session replaced the account's passkey recovery methods.
     pub fn passkeys_replaced(&self) -> bool {
         self.passkeys_replaced
     }
