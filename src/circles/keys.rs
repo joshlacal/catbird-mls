@@ -253,6 +253,45 @@ pub fn wrap_circle_key(
     recipients: &[VerifiedRecipient],
     created_at: &str,
 ) -> Result<CircleKeyRecordBody, CircleError> {
+    let recipients = wrap_to_recipients(
+        key,
+        owner_did,
+        owner,
+        owner_epoch,
+        recipients,
+        |recipient_head| {
+            circle_key_aad(
+                &params.circle_id,
+                params.key_version,
+                recipient_head,
+                &owner_epoch.head,
+                &params.space_uri,
+            )
+        },
+    )?;
+
+    Ok(CircleKeyRecordBody {
+        circle_id: params.circle_id.clone(),
+        key_version: params.key_version,
+        sender_did: owner_did.to_string(),
+        sender_epoch: owner_epoch.clone(),
+        recipients,
+        reason: params.reason.clone(),
+        created_at: created_at.to_string(),
+    })
+}
+
+/// The wrap list behind [`wrap_circle_key`], for any 32-byte secret that only
+/// the approved members may open. `aad_for` builds the AAD of one wrap from
+/// its recipient epoch head and must be specific to the kind of secret.
+pub(super) fn wrap_to_recipients(
+    secret: &[u8; 32],
+    owner_did: &str,
+    owner: &MailboxKeys,
+    owner_epoch: &EpochPublic,
+    recipients: &[VerifiedRecipient],
+    aad_for: impl Fn(&[u8; 32]) -> Vec<u8>,
+) -> Result<Vec<Vec<u8>>, CircleError> {
     let bucket = bucket_size(recipients.len())?;
     for r in recipients {
         r.epoch
@@ -281,16 +320,6 @@ pub fn wrap_circle_key(
         ));
     }
 
-    let aad_for = |recipient_head: &[u8; 32]| {
-        circle_key_aad(
-            &params.circle_id,
-            params.key_version,
-            recipient_head,
-            &owner_epoch.head,
-            &params.space_uri,
-        )
-    };
-
     let mut entries = Vec::with_capacity(bucket);
     for r in recipients {
         let aad = aad_for(&r.epoch.head);
@@ -299,7 +328,7 @@ pub fn wrap_circle_key(
             &owner.auth_secret,
             &owner.auth_public,
             &aad,
-            key,
+            secret,
         )
         .map_err(crypto)?;
         entries.push(ct);
@@ -324,16 +353,7 @@ pub fn wrap_circle_key(
         let j = random_index(i + 1)?;
         entries.swap(i, j);
     }
-
-    Ok(CircleKeyRecordBody {
-        circle_id: params.circle_id.clone(),
-        key_version: params.key_version,
-        sender_did: owner_did.to_string(),
-        sender_epoch: owner_epoch.clone(),
-        recipients: entries,
-        reason: params.reason.clone(),
-        created_at: created_at.to_string(),
-    })
+    Ok(entries)
 }
 
 /// Find and open this device's wrap by trial decryption.
@@ -375,54 +395,95 @@ pub fn open_circle_key(
     my_heads: &[[u8; 32]],
 ) -> Result<Option<OpenedCircleKey>, CircleError> {
     require_owner_is_space_authority(space_uri, owner_did)?;
-    if body.sender_did != owner_did {
+    require_owner_epoch(
+        &body.sender_did,
+        &body.sender_epoch,
+        owner_did,
+        owner_verified_heads,
+    )?;
+    let (circle_id, key_version) = (&body.circle_id, body.key_version);
+    let key = open_from_recipients(
+        &body.recipients,
+        &body.sender_epoch,
+        my_keys,
+        my_heads,
+        |recipient_head| {
+            circle_key_aad(
+                circle_id,
+                key_version,
+                recipient_head,
+                &body.sender_epoch.head,
+                space_uri,
+            )
+        },
+    )?;
+    Ok(key.map(|key| OpenedCircleKey {
+        key: *key,
+        circle_id: circle_id.clone(),
+        key_version,
+    }))
+}
+
+/// Refuses a sender that isn't the Circle owner on a directory-verified epoch.
+/// See [`open_circle_key`] for where `owner_verified_heads` must come from.
+pub(super) fn require_owner_epoch(
+    sender_did: &str,
+    sender_epoch: &EpochPublic,
+    owner_did: &str,
+    owner_verified_heads: &[[u8; 32]],
+) -> Result<(), CircleError> {
+    if sender_did != owner_did {
         return Err(CircleError::UntrustedSender {
             reason: "sender is not the circle owner".into(),
         });
     }
-    if !owner_verified_heads.contains(&body.sender_epoch.head) {
+    if !owner_verified_heads.contains(&sender_epoch.head) {
         return Err(CircleError::UntrustedSender {
             reason: "sender epoch head is not a directory-verified owner epoch".into(),
         });
     }
-    body.sender_epoch
-        .verify(&body.sender_did, None)
+    sender_epoch
+        .verify(sender_did, None)
         .map_err(|e| CircleError::UntrustedSender {
             reason: format!("sender epoch failed verification: {e}"),
-        })?;
-    if !BUCKETS.contains(&body.recipients.len()) {
+        })
+}
+
+/// The trial decryption behind [`open_circle_key`]: the inverse of
+/// [`wrap_to_recipients`] with the same `aad_for`. The caller has checked the
+/// sender with [`require_owner_epoch`].
+pub(super) fn open_from_recipients(
+    entries: &[Vec<u8>],
+    sender_epoch: &EpochPublic,
+    my_keys: &[(u64, MailboxKeys)],
+    my_heads: &[[u8; 32]],
+    aad_for: impl Fn(&[u8; 32]) -> Vec<u8>,
+) -> Result<Option<Zeroizing<[u8; 32]>>, CircleError> {
+    if !BUCKETS.contains(&entries.len()) {
         return Err(CircleError::Malformed(format!(
             "recipient count {} is not a bucket size",
-            body.recipients.len()
+            entries.len()
         )));
     }
-    let sender_auth = &body.sender_epoch.keys.auth;
-    let (circle_id, key_version) = (&body.circle_id, body.key_version);
     for (_seq, keys) in my_keys {
         for head in my_heads {
-            let aad = circle_key_aad(
-                circle_id,
-                key_version,
-                head,
-                &body.sender_epoch.head,
-                space_uri,
-            );
-            for ct in &body.recipients {
-                let Ok(pt) =
-                    hawk_decrypt(&keys.enc_public, &keys.enc_secret, sender_auth, &aad, ct)
-                else {
+            let aad = aad_for(head);
+            for ct in entries {
+                let Ok(pt) = hawk_decrypt(
+                    &keys.enc_public,
+                    &keys.enc_secret,
+                    &sender_epoch.keys.auth,
+                    &aad,
+                    ct,
+                ) else {
                     continue;
                 };
                 let pt = Zeroizing::new(pt);
-                let key: [u8; 32] = pt
+                let secret: [u8; 32] = pt
                     .as_slice()
                     .try_into()
-                    .map_err(|_| CircleError::Malformed("circle key is not 32 bytes".into()))?;
-                return Ok(Some(OpenedCircleKey {
-                    key,
-                    circle_id: circle_id.clone(),
-                    key_version,
-                }));
+                    .map_err(|_| CircleError::Malformed("wrapped secret is not 32 bytes".into()))?;
+                return Ok(Some(Zeroizing::new(secret)));
             }
         }
     }

@@ -18,6 +18,12 @@ pub enum CircleError {
     /// embedded epoch fails self-verification.
     #[error("untrusted sender: {reason}")]
     UntrustedSender { reason: String },
+    /// The story's time is over, by the clock the caller passed in.
+    #[error("story expired")]
+    StoryExpired,
+    /// The service returned a half that isn't the one the owner signed for.
+    #[error("service half does not match the story")]
+    WrongServiceHalf,
     #[error("crypto: {0}")]
     Crypto(String),
 }

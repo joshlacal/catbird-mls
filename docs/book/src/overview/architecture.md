@@ -61,7 +61,7 @@ The service that created (or was migrated to via admin-signed reset) a conversat
 | Push | `src/push/` | `process_push_notification` for the iOS Notification Service Extension and Android's push handler |
 | Metadata | `src/metadata.rs` | Encrypted group titles, descriptions and avatar pointers (`ChaCha20-Poly1305` under MLS exporter) |
 | Partridge / Labyrinth wiring | `src/labyrinth/` | Decoupled `#labyrinth_witness`, `#labyrinth_recovery`, PDS, and `#atproto_spaces` (`catbird-space-read-cap+jwt`) transports and session setup |
-| Circles | `src/circles/`, `src/labyrinth/session/circle_roster.rs` | Encrypted private social feeds, and the owner-approved member list that decides who receives a key |
+| Circles | `src/circles/`, `src/labyrinth/session/circle_roster.rs` | Encrypted private social feeds, the owner-approved member list that decides who receives a key, and the encryption for stories that end after a day (`story.rs`, not exported yet) |
 | Verification | `src/kani_proofs.rs`, `src/sim_hooks.rs` | Kani CBMC proof harnesses on production kernels and deterministic simulation fault hooks |
 | FFI | `src/ffi/` | UniFFI exports (`uniffi_exports.rs`, `circles_ffi.rs`, `circle_roster_ffi.rs`) |
 | Legacy engine | `src/orchestrator/`, `src/mls_engine_context.rs`, `src/engine.rs` | Previous client generation, compiled only under `legacy-orchestrator` and unused by production apps |
