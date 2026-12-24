@@ -10378,6 +10378,21 @@ fn unsent_queued_message_is_never_archived_by_a_later_flush_or_kick_rescue() {
         .iter()
         .all(|message| message.message_id != id));
 
+    // The room's control-entry markers (creation, acceptance, Bob's admission) are still pending
+    // and ride the next flush. Archive them first, so every later write would be the message.
+    let archived = || {
+        alice
+            .load_labyrinth_history_page(cid)
+            .expect("read the archive")
+            .messages
+            .iter()
+            .any(|message| message.message_id == id)
+    };
+    let writes = ds.archive_auth.committed_space_write_count();
+    alice.flush_labyrinth_queue().expect("flush the markers");
+    assert!(ds.archive_auth.committed_space_write_count() > writes);
+    assert!(!archived(), "the marker flush carries no unsent message");
+
     // A replayed send journal queues it again; its cached evidence stays.
     alice
         .db()
@@ -10392,6 +10407,7 @@ fn unsent_queued_message_is_never_archived_by_a_later_flush_or_kick_rescue() {
         writes,
         "neither the conversation Space nor the owner mailbox gets a copy"
     );
+    assert!(!archived());
     assert!(labyrinth_state(alice, &format!("native.owner:{cid}:{id}")).is_none());
 }
 
