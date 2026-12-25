@@ -1919,11 +1919,13 @@ mod proofs {
             assert!(split.is_none());
         }
 
-        // 2. Real `try_pack_cbor_bytes` -> `unpack_cbor_bytes_iter` bijection (the exact
-        //    packing/unpacking kernels invoked by `pack_byte_arrays` and `unpack_byte_arrays`
-        //    under `PACKED_BYTE_ARRAY_TAG == 6`, avoiding CBMC explosion on external
-        //    `ciborium::Value` drop_glue; full `decode_kv_value` / `ciborium` wire parsing is
-        //    exercised in `cargo test --lib openmls_kv` and Miri `scripts/verify-miri.sh`).
+        // 2. Real `try_pack_cbor_bytes` -> `unpack_cbor_bytes_iter` bijection (the packing
+        //    kernel invoked by `pack_byte_arrays`, and the integer sequence each packed byte
+        //    string stands for, under `PACKED_BYTE_ARRAY_TAG == 6`, avoiding CBMC explosion on
+        //    external `ciborium::Value` drop_glue). Production decoding expands that sequence
+        //    as a stream (`PackedByteArrayExpander`); its agreement with `unpack_byte_arrays`
+        //    and the `ciborium` wire parsing are exercised in
+        //    `cargo test --lib packed_bytes_reader openmls_kv` and Miri `scripts/verify-miri.sh`.
         assert!(PACKED_BYTE_ARRAY_TAG == 6);
         let arr_len: usize = kani::any();
         kani::assume(arr_len <= 3);
