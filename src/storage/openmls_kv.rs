@@ -11,6 +11,7 @@ use openmls_traits::OpenMlsProvider;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+use super::packed_bytes_reader::PackedByteArrayExpander;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::keychain::KeychainAccess;
 use crate::MLSError;
@@ -99,9 +100,9 @@ pub(crate) const PACKED_BYTE_ARRAY_TAG: u64 = 6;
 /// (`#[serde(untagged)]` in `MlsGroupJoinConfig`) that need `deserialize_any`. Serde emits
 /// `Vec<u8>` as an integer sequence (~3.6 bytes per byte in JSON, ~1.9 as CBOR integers), so
 /// every non-empty array whose items are all integers in `0..=255` is stored as a byte string
-/// under CBOR tag [`PACKED_BYTE_ARRAY_TAG`] (1 byte per byte). [`decode_kv_value`] turns each
-/// tagged byte string back into exactly that integer array before deserializing; untagged byte
-/// strings (`serialize_bytes`) pass through unchanged, so the transform is lossless.
+/// under CBOR tag [`PACKED_BYTE_ARRAY_TAG`] (1 byte per byte). [`decode_kv_value`] reads each
+/// tagged byte string back as exactly that integer array; untagged byte strings
+/// (`serialize_bytes`) pass through unchanged, so the transform is lossless.
 pub fn encode_kv_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, OpenMlsKvError> {
     let mut tree = ciborium::Value::serialized(value)
         .map_err(|e| OpenMlsKvError::Serialization(format!("cbor encode: {e}")))?;
@@ -135,15 +136,14 @@ pub(crate) const fn cbor_int_to_packed_byte(val: i128) -> Option<u8> {
 
 /// Decode an `openmls_kv` entity value in either codec: codec 2 (prefix + CBOR) or legacy JSON.
 /// Legacy rows are rewritten in codec 2 the next time OpenMLS writes them (lazy migration).
+///
+/// A codec-2 value is deserialized straight from the row. Packed byte arrays are expanded as the
+/// decoder reads them ([`PackedByteArrayExpander`]), so the heap holds the result and not a CBOR
+/// tree with one node per stored byte.
 pub fn decode_kv_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, OpenMlsKvError> {
     match split_kv_codec2_payload(bytes) {
-        Some(body) => {
-            let mut tree: ciborium::Value = ciborium::from_reader(body)
-                .map_err(|e| OpenMlsKvError::Serialization(format!("cbor decode: {e}")))?;
-            unpack_byte_arrays(&mut tree);
-            tree.deserialized()
-                .map_err(|e| OpenMlsKvError::Serialization(format!("cbor decode: {e}")))
-        }
+        Some(body) => ciborium::from_reader(PackedByteArrayExpander::new(body))
+            .map_err(|e| OpenMlsKvError::Serialization(format!("cbor decode: {e}"))),
         None => Ok(serde_json::from_slice(bytes)?),
     }
 }
@@ -170,8 +170,10 @@ pub(crate) fn try_pack_cbor_bytes(ints: &[Option<i128>]) -> Option<Vec<u8>> {
     try_pack_cbor_bytes_iter(ints.len(), ints.iter().copied())
 }
 
-/// Pure zero-allocation unpacking iterator called directly by [`unpack_byte_arrays`]: restores
-/// packed `Tag(6)` bytes back into their exact CBOR integer sequence.
+/// Pure zero-allocation unpacking iterator: the exact CBOR integer sequence that packed `Tag(6)`
+/// bytes stand for. It is the reference for the Kani proof and for [`unpack_byte_arrays`];
+/// production decoding expands the same integers as a stream ([`PackedByteArrayExpander`]).
+#[allow(dead_code)] // referenced only by tests and by `cfg(kani)` proofs
 pub(crate) fn unpack_cbor_bytes_iter(bytes: &[u8]) -> impl ExactSizeIterator<Item = i128> + '_ {
     bytes.iter().map(|&b| i128::from(b))
 }
@@ -206,6 +208,10 @@ pub(crate) fn pack_byte_arrays(value: &mut ciborium::Value) {
     }
 }
 
+/// Tree form of the unpacking that [`PackedByteArrayExpander`] performs on the byte stream. It
+/// costs one tree node per byte, so it is kept only as the reference the expander is tested
+/// against.
+#[cfg(test)]
 pub(crate) fn unpack_byte_arrays(value: &mut ciborium::Value) {
     match value {
         ciborium::Value::Tag(PACKED_BYTE_ARRAY_TAG, inner)
@@ -1593,6 +1599,81 @@ mod kv_codec_tests {
             serde_json::to_value(&back).unwrap(),
             serde_json::to_value(&cfg).unwrap()
         );
+    }
+
+    /// An array of small integers is stored packed whatever its element type, so each element
+    /// type has to read back through its own serde path, not only as a plain `u8`.
+    #[test]
+    fn packed_arrays_read_back_as_every_integer_shaped_element_type() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Index(u32);
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Shapes {
+            newtypes: Vec<Index>,
+            options: Vec<Option<u8>>,
+            wide: Vec<u16>,
+            signed: Vec<i64>,
+            pair: (u8, u32),
+            fixed: [u8; 32],
+            keyed: BTreeMap<Vec<u8>, Vec<u8>>,
+            nested: Vec<Vec<Index>>,
+            empty: Vec<u8>,
+        }
+        let v = Shapes {
+            newtypes: vec![Index(0), Index(23), Index(24), Index(255)],
+            options: vec![Some(1), Some(200)],
+            wide: vec![7, 255],
+            signed: vec![0, 99],
+            pair: (5, 250),
+            fixed: [0xC6; 32],
+            keyed: BTreeMap::from([(vec![1, 2], vec![3; 40]), (vec![9], vec![])]),
+            nested: vec![vec![Index(1)], vec![], vec![Index(2), Index(3)]],
+            empty: vec![],
+        };
+        let row = encode_kv_value(&v).unwrap();
+        assert_eq!(decode_kv_value::<Shapes>(&row).unwrap(), v);
+    }
+
+    /// `serde(untagged)` buffers the value and replays it, which is a different decoder path
+    /// from a typed field.
+    #[test]
+    fn packed_arrays_read_back_inside_an_untagged_enum() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Key { key: Vec<u8> },
+            Many(Vec<Vec<u8>>),
+        }
+        for v in [
+            Either::Key {
+                key: vec![0xC6; 48],
+            },
+            Either::Many(vec![vec![1, 2, 3], vec![], vec![255; 30]]),
+        ] {
+            let row = encode_kv_value(&v).unwrap();
+            assert_eq!(decode_kv_value::<Either>(&row).unwrap(), v);
+        }
+    }
+
+    /// Every row of a real group reads back as the same CBOR value the tree-based decode step
+    /// this replaced produced from it.
+    #[test]
+    fn real_group_rows_decode_to_what_the_tree_decode_produced() {
+        let kv = MapKv::default();
+        create_group_state(OpenMlsKvStorage::new(&kv));
+        let rows = kv.0.borrow();
+        assert!(
+            rows.len() > 5,
+            "expected a full group state, got {} rows",
+            rows.len()
+        );
+        for ((_, scope, _), row) in rows.iter() {
+            let body = split_kv_codec2_payload(row).expect("codec-2 row");
+            let mut tree: ciborium::Value = ciborium::from_reader(body).unwrap();
+            unpack_byte_arrays(&mut tree);
+            let decoded: ciborium::Value = decode_kv_value(row).unwrap();
+            assert_eq!(decoded, tree, "scope {scope}");
+        }
     }
 
     fn create_group_state(storage: OpenMlsKvStorage<&MapKv>) -> GroupId {
