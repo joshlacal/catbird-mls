@@ -1524,10 +1524,9 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
         if self.confirmed_epoch(did).await?.as_ref() == Some(&confirmed) {
             return Ok(());
         }
+        // Nothing reads the time of this row, so the seeded clock is left alone.
         self.db
-            .write_tx(|tx| {
-                tx.put_labyrinth_state(&confirmed_epoch_key(did), &confirmed, self.hooks.now_ms())
-            })
+            .write_tx(|tx| tx.put_labyrinth_state(&confirmed_epoch_key(did), &confirmed, 0))
             .map_err(crate::orchestrator::error::OrchestratorError::Mls)
     }
 
