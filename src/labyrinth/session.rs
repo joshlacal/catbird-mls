@@ -3838,11 +3838,17 @@ impl LabyrinthSession {
             // Readers accept a Space item only from a device that held a leaf at its seq. A
             // joining device also sees control entries from before its leaf existed (its own
             // invitation acceptance, for one); writing those would fail every history restore.
-            let leaves = self
+            // Without a leaf list nothing can be judged: report a denial, so that the caller
+            // checks the removal and keeps the markers instead of counting them as archived.
+            let leaves = match self
                 .directory
                 .member_device_keys(conversation_id, &self.did)
-                .await?
-                .unwrap_or_default();
+                .await
+            {
+                Ok(Some(leaves)) => leaves,
+                Ok(None) | Err(labyrinth::Error::Forbidden) => return Ok(true),
+                Err(error) => return Err(error),
+            };
             let markers: Vec<_> = markers
                 .iter()
                 .filter(|marker| {

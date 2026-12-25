@@ -139,6 +139,8 @@ struct MockDsState {
     publish_epoch_failures: usize,
     /// `(conversationId, did)` to the seq that added the leaf of that DID; 0 when absent.
     leaf_joined_seq: HashMap<(String, String), u64>,
+    /// Conversations whose member devices the server refuses to list, with status and error.
+    refused_member_devices: HashMap<String, (u16, &'static str)>,
 }
 
 struct MockSixEndpointGateway {
@@ -359,6 +361,13 @@ impl LabyrinthGateway for MockSixEndpointGateway {
                 let did = query_param(&request.path, "did").unwrap_or_default();
                 let keys = st.chat_keys.get(&did).cloned().unwrap_or_default();
                 let thread = query_param(&request.path, "threadId").unwrap_or_default();
+                if let Some((status, error)) = st.refused_member_devices.get(&thread) {
+                    return Ok(GatewayResponse {
+                        status: *status,
+                        content_type: Some("application/json".into()),
+                        body: serde_json::to_vec(&serde_json::json!({ "error": error })).unwrap(),
+                    });
+                }
                 let joined = st
                     .leaf_joined_seq
                     .get(&(thread, did.clone()))
@@ -2174,6 +2183,20 @@ async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_c
     assert_eq!(joined_hist.messages.len(), 1);
     // The marker Bob wrote at seq=3 closes the gap before the message at seq=4.
     assert!(joined_hist.missing_receipt_seqs.is_empty());
+
+    // Case 4: without a leaf list the markers must not count as archived.
+    for refusal in [(404, "ConversationNotFound"), (400, "NotEntitled")] {
+        ds_state
+            .lock()
+            .unwrap()
+            .refused_member_devices
+            .insert(conv_join.to_owned(), refusal);
+        assert!(bob_s
+            .archive_native_control_markers(conv_join, &members, &markers)
+            .await
+            .expect("bob asks for his leaf period")
+            .expect("reported as a denial"));
+    }
 }
 
 #[tokio::test]
