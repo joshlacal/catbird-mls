@@ -10,31 +10,31 @@ use std::io::{self, Read};
 
 use super::openmls_kv::PACKED_BYTE_ARRAY_TAG;
 
-const MAJOR_BYTES: u8 = 2;
-const MAJOR_TEXT: u8 = 3;
-const MAJOR_ARRAY: u8 = 4;
+pub(super) const MAJOR_BYTES: u8 = 2;
+pub(super) const MAJOR_TEXT: u8 = 3;
+pub(super) const MAJOR_ARRAY: u8 = 4;
 const MAJOR_TAG: u8 = 6;
 /// Additional-information value for an indefinite-length item.
-const INDEFINITE: u8 = 31;
-const BREAK: u8 = 0xff;
+pub(super) const INDEFINITE: u8 = 31;
+pub(super) const BREAK: u8 = 0xff;
 /// Initial byte of a CBOR unsigned integer whose value follows in one byte (`24..=255`).
-const UINT_ONE_BYTE: u8 = 0x18;
+pub(super) const UINT_ONE_BYTE: u8 = 0x18;
 /// Longest CBOR item header: the initial byte and an eight-byte argument.
-const MAX_HEADER_LEN: usize = 9;
+pub(super) const MAX_HEADER_LEN: usize = 9;
 
 /// The head of one CBOR data item (RFC 8949 §3).
-struct Header {
-    major: u8,
-    info: u8,
+pub(super) struct Header {
+    pub(super) major: u8,
+    pub(super) info: u8,
     /// The argument: a length for strings and arrays, the number for a tag.
-    arg: u64,
+    pub(super) arg: u64,
     /// Bytes the header itself occupies.
-    len: usize,
+    pub(super) len: usize,
 }
 
 impl Header {
     /// Reads the header at the start of `input`, or `None` when `input` ends inside it.
-    fn parse(input: &[u8]) -> Option<Self> {
+    pub(super) fn parse(input: &[u8]) -> Option<Self> {
         let first = *input.first()?;
         let info = first & 0x1f;
         let arg_len = match info {
@@ -60,7 +60,7 @@ impl Header {
     }
 
     /// Whether this is a string of `major` whose length is given up front.
-    const fn is_definite(&self, major: u8) -> bool {
+    pub(super) const fn is_definite(&self, major: u8) -> bool {
         self.major == major && self.info < 28
     }
 
@@ -219,14 +219,14 @@ impl Read for PackedByteArrayExpander<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::storage::openmls_kv::unpack_byte_arrays;
     use ciborium::Value;
     use proptest::collection::vec;
     use proptest::prelude::*;
 
-    fn cbor(value: &Value) -> Vec<u8> {
+    pub(in crate::storage) fn cbor(value: &Value) -> Vec<u8> {
         let mut out = Vec::new();
         ciborium::into_writer(value, &mut out).unwrap();
         out
@@ -310,7 +310,7 @@ mod tests {
         assert!(expanded(&row).is_err());
     }
 
-    fn arb_value() -> impl Strategy<Value = Value> {
+    pub(in crate::storage) fn arb_value() -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             any::<u64>().prop_map(|n| Value::Integer(n.into())),
             any::<i64>().prop_map(|n| Value::Integer(n.into())),
@@ -320,6 +320,7 @@ mod tests {
             ".{0,40}".prop_map(Value::Text),
             vec(any::<u8>(), 0..600).prop_map(Value::Bytes),
             vec(any::<u8>(), 0..600).prop_map(|bytes| packed(&bytes)),
+            vec(any::<u8>(), 0..300).prop_map(|bytes| ints(&bytes)),
         ];
         leaf.prop_recursive(4, 64, 8, |inner| {
             let tag = prop_oneof![Just(PACKED_BYTE_ARRAY_TAG), Just(2), Just(42), any::<u64>()];

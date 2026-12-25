@@ -12,6 +12,7 @@ use openmls_traits::OpenMlsProvider;
 use std::sync::Arc;
 
 use super::packed_bytes_reader::PackedByteArrayExpander;
+use super::packed_bytes_writer::ByteArrayPacker;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::keychain::KeychainAccess;
 use crate::MLSError;
@@ -103,7 +104,29 @@ pub(crate) const PACKED_BYTE_ARRAY_TAG: u64 = 6;
 /// under CBOR tag [`PACKED_BYTE_ARRAY_TAG`] (1 byte per byte). [`decode_kv_value`] reads each
 /// tagged byte string back as exactly that integer array; untagged byte strings
 /// (`serialize_bytes`) pass through unchanged, so the transform is lossless.
+///
+/// The value is serialized straight into the row. Arrays are packed as the serializer writes them
+/// ([`ByteArrayPacker`]), so the heap holds the row and not a CBOR tree with one node per byte.
 pub fn encode_kv_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, OpenMlsKvError> {
+    let mut out = Vec::with_capacity(256);
+    out.push(KV_CODEC_BINARY_V2);
+    let mut packer = ByteArrayPacker::new(&mut out);
+    ciborium::into_writer(value, &mut packer)
+        .map_err(|e| OpenMlsKvError::Serialization(format!("cbor encode: {e}")))?;
+    packer
+        .finish()
+        .map_err(|e| OpenMlsKvError::Serialization(format!("cbor encode: {e}")))?;
+    #[cfg(test)]
+    kv_codec_tests::assert_same_bytes_as_tree_encoding(value, &out);
+    Ok(out)
+}
+
+/// The tree-based encode step that [`encode_kv_value`] replaced: one tree node per byte, so it is
+/// kept only as the reference the streaming encoder is tested against.
+#[cfg(test)]
+pub(crate) fn encode_kv_value_via_tree<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> Result<Vec<u8>, OpenMlsKvError> {
     let mut tree = ciborium::Value::serialized(value)
         .map_err(|e| OpenMlsKvError::Serialization(format!("cbor encode: {e}")))?;
     pack_byte_arrays(&mut tree);
@@ -150,6 +173,7 @@ pub fn decode_kv_value<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
 
 /// Streaming pure packing kernel called directly by [`pack_byte_arrays`] and [`try_pack_cbor_bytes`]:
 /// short-circuits on the first non-byte element before allocating any output buffer.
+#[allow(dead_code)] // referenced only by tests and by `cfg(kani)` proofs
 fn try_pack_cbor_bytes_iter(
     len_hint: usize,
     mut items: impl Iterator<Item = Option<i128>>,
@@ -178,6 +202,7 @@ pub(crate) fn unpack_cbor_bytes_iter(bytes: &[u8]) -> impl ExactSizeIterator<Ite
     bytes.iter().map(|&b| i128::from(b))
 }
 
+#[cfg(test)]
 fn cbor_int_of(item: &ciborium::Value) -> Option<i128> {
     match item {
         ciborium::Value::Integer(i) => Some(i128::from(*i)),
@@ -185,6 +210,9 @@ fn cbor_int_of(item: &ciborium::Value) -> Option<i128> {
     }
 }
 
+/// Tree form of the packing that [`ByteArrayPacker`] performs on the byte stream; the reference
+/// the packer is tested against.
+#[cfg(test)]
 pub(crate) fn pack_byte_arrays(value: &mut ciborium::Value) {
     match value {
         ciborium::Value::Array(items) => {
@@ -1500,6 +1528,21 @@ mod kv_codec_tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
+    /// Runs inside every `encode_kv_value` call of a test build, so each value the unit tests
+    /// store is also checked, byte for byte, against the tree-based encoding it replaced.
+    pub(super) fn assert_same_bytes_as_tree_encoding<T: serde::Serialize + ?Sized>(
+        value: &T,
+        row: &[u8],
+    ) {
+        let reference = encode_kv_value_via_tree(value).unwrap();
+        assert!(
+            row == reference,
+            "streaming and tree encodings differ: {} and {} bytes",
+            row.len(),
+            reference.len()
+        );
+    }
+
     /// In-memory `KvBackend` that records every stored value.
     #[derive(Default)]
     struct MapKv(RefCell<BTreeMap<(u16, String, Vec<u8>), Vec<u8>>>);
@@ -1573,6 +1616,7 @@ mod kv_codec_tests {
         let v = sample();
         let new = encode_kv_value(&v).unwrap();
         assert_eq!(new[0], KV_CODEC_BINARY_V2);
+        assert_eq!(new, encode_kv_value_via_tree(&v).unwrap());
         assert_eq!(decode_kv_value::<Sample>(&new).unwrap(), v);
         let legacy = serde_json::to_vec(&v).unwrap();
         assert_eq!(decode_kv_value::<Sample>(&legacy).unwrap(), v);
