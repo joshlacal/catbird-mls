@@ -3,6 +3,8 @@
 #[cfg(feature = "labyrinth")]
 pub mod circle_roster_ffi;
 #[cfg(feature = "labyrinth")]
+pub mod circle_story_ffi;
+#[cfg(feature = "labyrinth")]
 pub mod circles_ffi;
 pub mod uniffi_exports;
 
@@ -10,6 +12,10 @@ pub mod uniffi_exports;
 pub use circle_roster_ffi::{
     CircleApproval, CircleConfirmationReason, CircleRecipientCheck, CircleRoster,
     CircleRosterConfirmRequest, CircleRosterMember,
+};
+#[cfg(feature = "labyrinth")]
+pub use circle_story_ffi::{
+    CircleStoryOpenRequest, CircleStoryPicture, CircleStorySealRequest, CircleStorySealResult,
 };
 #[cfg(feature = "labyrinth")]
 pub use circles_ffi::{

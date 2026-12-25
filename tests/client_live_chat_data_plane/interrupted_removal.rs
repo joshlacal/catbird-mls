@@ -335,3 +335,45 @@ fn hard_shred_after_an_interrupted_removal_reports_the_passkey_as_gone() {
     assert!(!status.has_passkey_prf);
     assert!(status.recovery_needs_attention);
 }
+
+/// The owner's copy of a story would still open on the lost device.
+#[test]
+fn no_story_is_sealed_before_an_interrupted_removal_is_finished() {
+    for f in [interrupted_removal(), removal_cut_off_after_publishing()] {
+        let err = seal_a_story(&f.alice);
+        assert!(err.contains("still being removed"), "{err}");
+        f.end_outage();
+        f.clock.advance_ms(LATER_MS);
+        f.alice.flush_labyrinth_queue().expect("finishes");
+        // The next obstacle: this account has confirmed no Circle.
+        let err = seal_a_story(&f.alice);
+        assert!(!err.contains("still being removed"), "{err}");
+    }
+}
+
+fn seal_a_story(alice: &CatbirdMlsClient) -> String {
+    use catbird_mls::ffi::circle_story_ffi::{CircleStoryPicture, CircleStorySealRequest};
+    alice
+        .circle_story_seal(CircleStorySealRequest {
+            circle_id: "3kcircle".into(),
+            space_uri: format!("at:space/{ALICE_DID}/blue.catbird.circle.encrypted/3kcircle"),
+            story_uri: format!("at://{ALICE_DID}/example.test.story/3kstory000001"),
+            created_at: "2026-11-07T12:00:00.000Z".into(),
+            expires_at: "2026-11-08T12:00:00.000Z".into(),
+            picture: CircleStoryPicture {
+                cid: "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                key: vec![0xa7; 32],
+                iv: vec![0xb8; 12],
+                sha256: "11".repeat(32),
+                mime_type: "image/jpeg".into(),
+                alt: None,
+                width: None,
+                height: None,
+            },
+            server_member_dids: vec![],
+            server_highest_key_version: 0,
+            now_ms: 1_794_052_800_000,
+        })
+        .expect_err("not sealed")
+        .to_string()
+}

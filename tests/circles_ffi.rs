@@ -8,15 +8,15 @@
 
 #![cfg(feature = "labyrinth")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
 use catbird_mls::canonical_transport::{GatewayResponse, PreparedRequest};
 use catbird_mls::ffi::circle_roster_ffi::{
-    confirm_circle_roster_for_session, record_circle_key_version_for_session,
-    CircleRosterConfirmRequest,
+    circle_roster_for_session, confirm_circle_roster_for_session,
+    record_circle_key_version_for_session, CircleRosterConfirmRequest,
 };
 use catbird_mls::ffi::circles_ffi::CircleKeyWrapResult;
 use catbird_mls::ffi::circles_ffi::{
@@ -88,6 +88,8 @@ struct MockDs {
     chat_keys: HashMap<String, Vec<[u8; 32]>>,
     /// Account-wide revocation time (`revokedAt`) per chat device key.
     revoked_at: HashMap<[u8; 32], String>,
+    /// Lookups of these accounts' epochs return a page that isn't JSON.
+    garbled: HashSet<String>,
 }
 
 struct MockGateway {
@@ -130,6 +132,11 @@ impl LabyrinthGateway for MockGateway {
             }
             "blue.catbird.partridge.getEpochHead" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
+                if st.garbled.contains(&did) {
+                    let mut page = ok_json(json!({}));
+                    page.body = b"<html>be right back</html>".to_vec();
+                    return Ok(page);
+                }
                 let seq =
                     query_param(&request.path, "epochNumber").and_then(|s| s.parse::<u64>().ok());
                 let list = st.heads.get(&did).cloned().unwrap_or_default();
@@ -921,6 +928,8 @@ async fn open_refuses_unchained_later_owner_epoch() {
 
 #[path = "support/circle_roster_cases.rs"]
 mod circle_roster_cases;
+#[path = "support/circle_story_cases.rs"]
+mod circle_story_cases;
 #[path = "support/circles_live_platform.rs"]
 mod circles_live_platform;
 
@@ -1077,17 +1086,20 @@ fn live_pair(
     std::sync::Arc<catbird_mls::client::CatbirdMlsClient>,
     std::sync::Arc<catbird_mls::client::CatbirdMlsClient>,
 ) {
+    let owner = world.client(LIVE_OWNER, &root.join("owner"));
+    let member = world.client(LIVE_MEMBER, &root.join("member"));
+    enable_live(&owner);
+    enable_live(&member);
+    (owner, member)
+}
+
+fn enable_live(client: &catbird_mls::client::CatbirdMlsClient) {
     let scopes: Vec<String> = catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    let owner = world.client(LIVE_OWNER, &root.join("owner"));
-    let member = world.client(LIVE_MEMBER, &root.join("member"));
-    for client in [&owner, &member] {
-        client.enroll_device(&scopes).expect("enroll");
-        client.setup_recovery_code().expect("labyrinth enable");
-    }
-    (owner, member)
+    client.enroll_device(&scopes).expect("enroll");
+    client.setup_recovery_code().expect("labyrinth enable");
 }
 
 fn live_space() -> String {
