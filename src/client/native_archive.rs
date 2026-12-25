@@ -1837,6 +1837,14 @@ const JOIN_RESTORE_PENDING_KEY: &str = "native.join_restore_pending";
 /// Space; an explicit restore can still fetch it.
 const JOIN_RESTORE_MAX_ATTEMPTS: u64 = 3;
 
+/// What restoring a conversation from the archive did.
+struct RestoredHistory {
+    /// Messages written to this device.
+    count: u32,
+    /// Sequence numbers the archive accounts for.
+    accounted_seqs: std::collections::BTreeSet<i64>,
+}
+
 fn read_join_restores(raw: Option<String>) -> std::collections::BTreeMap<String, u64> {
     raw.and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
@@ -3941,7 +3949,16 @@ impl CatbirdMlsClient {
         if has_missing_kem_marker && self.missing_atproto_kem_cooldown_active()? {
             return Err(missing_atproto_kem_error());
         }
-        self.run_deferred_join_restores(|cid| self.restore_conversation_under_archive_lock(cid));
+        self.run_deferred_join_restores(|cid| {
+            self.restore_conversation_under_archive_lock(cid)
+                .map(|restored| restored.count)
+        });
+        if let Err(error) = self.load_missed_entries(|cid| {
+            self.restore_conversation_under_archive_lock(cid)
+                .map(|restored| restored.accounted_seqs)
+        }) {
+            tracing::warn!(%error, "missed entries not looked for");
+        }
         let conversations = self
             .db
             .read_tx(|tx| tx.list_labyrinth_queue_conversations())?;
@@ -5847,6 +5864,7 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         self.restore_conversation_under_archive_lock(conversation_id)
+            .map(|restored| restored.count)
     }
 
     /// Ask for `conversation_id`'s earlier history to be restored by the next archive flush.
@@ -5912,7 +5930,7 @@ impl CatbirdMlsClient {
     fn restore_conversation_under_archive_lock(
         &self,
         conversation_id: &str,
-    ) -> Result<u32, MLSError> {
+    ) -> Result<RestoredHistory, MLSError> {
         self.pin_native_conversation(conversation_id)?;
         let local_has_self = match self.list_members(conversation_id) {
             Ok(members) => Some(members.iter().any(|did| did == &self.normalized_did)),
@@ -5991,7 +6009,13 @@ impl CatbirdMlsClient {
                                 "labyrinth restore (owner-only): missing I13 receipt sequence gaps detected"
                             );
                         }
-                        (page.messages, 0, page.redacted, page.deleted_for_me)
+                        (
+                            page.messages,
+                            0,
+                            page.redacted,
+                            page.deleted_for_me,
+                            page.control_seqs,
+                        )
                     })
                     .map_err(native_archive_error);
             }
@@ -6001,7 +6025,13 @@ impl CatbirdMlsClient {
                     .await
                     .map_err(native_archive_error)?;
                 if conversation_unknown && page.messages.is_empty() {
-                    return Ok((page.messages, 0, page.redacted, page.deleted_for_me));
+                    return Ok((
+                        page.messages,
+                        0,
+                        page.redacted,
+                        page.deleted_for_me,
+                        page.control_seqs,
+                    ));
                 }
                 let owner = page.messages;
                 self.pin_native_conversation_from_owner_history(conversation_id, &owner)?;
@@ -6042,9 +6072,10 @@ impl CatbirdMlsClient {
                 history.rejected,
                 history.redacted,
                 history.deleted_for_me,
+                history.control_seqs,
             ))
         })?;
-        let (mut history, rejected, redacted, deleted_for_me) = restored;
+        let (mut history, rejected, redacted, deleted_for_me, control_seqs) = restored;
         self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         if rejected > 0 {
@@ -6056,6 +6087,22 @@ impl CatbirdMlsClient {
         }
         let tombstoned_dids =
             self.apply_listed_account_deletions(conversation_id, &history, prefetched_state)?;
+        let accounted_seqs = self.db.read_tx(|tx| {
+            super::missed_history::accounted_seqs(
+                tx,
+                conversation_id,
+                history.iter().filter_map(|message| {
+                    let receipt = &message.archived_receipt.as_ref()?.signed.payload;
+                    Some(super::missed_history::ArchivedAs {
+                        sender: message.sender.as_deref(),
+                        seq: receipt.seq,
+                        issued_at_ms: receipt.issued_at_ms,
+                    })
+                }),
+                control_seqs,
+                &tombstoned_dids,
+            )
+        })?;
         let deleted =
             Self::hide_deleted_accounts(&self.db, conversation_id, &tombstoned_dids, &mut history)?;
         if deleted > 0 {
@@ -6189,7 +6236,10 @@ impl CatbirdMlsClient {
                 conversation_id: conversation_id.into(),
             });
         }
-        Ok(count)
+        Ok(RestoredHistory {
+            count,
+            accounted_seqs,
+        })
     }
 
     fn verify_restored_v6_bindings_against_local_conversation(

@@ -756,13 +756,16 @@ impl StoredAccountDeletion {
         })
     }
 
-    pub fn seq(&self) -> i64 {
+    /// Sequence number of every deletion this marker holds.
+    pub fn seqs(&self) -> impl Iterator<Item = i64> + '_ {
         self.operations()
             .iter()
             .map(|op| op.seq)
             .chain(self.legacy_seq())
-            .max()
-            .unwrap_or(0)
+    }
+
+    pub fn seq(&self) -> i64 {
+        self.seqs().max().unwrap_or(0)
     }
 
     pub fn covers(&self, seq: i64, issued_at_ms: Option<i64>) -> bool {

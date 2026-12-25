@@ -26,6 +26,8 @@ mod live_plane;
 mod live_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod message_erase;
+#[cfg(all(not(target_arch = "wasm32"), feature = "labyrinth"))]
+mod missed_history;
 #[cfg(not(target_arch = "wasm32"))]
 mod own_device_trust;
 pub mod partridge_leaf_ext;

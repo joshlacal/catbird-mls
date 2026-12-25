@@ -1027,3 +1027,145 @@ fn an_erased_only_phone_keeps_its_place_until_the_next_one_joins() {
     carol.sync().unwrap();
     assert!(has_message(&carol, &cid, &reply));
 }
+
+/// [`stopped_at_a_gone_account`], repaired: Bob is back, without what was written meanwhile.
+fn repaired_after_a_gone_account(status: u16, code: &str) -> StoppedAtGoneAccount {
+    let f = stopped_at_a_gone_account(status, code);
+    for _ in 0..4 {
+        f.bob_stops(9 * 60 * MINUTE_MS);
+    }
+    f.chat.alice.sync().expect("alice replaces bob's leaf");
+    f.chat.bob.sync().expect("bob resumes");
+    assert!(!has_message(&f.chat.bob, &f.chat.cid, &f.later));
+    f
+}
+
+impl StoppedAtGoneAccount {
+    /// Bob's phone runs its backup, `after_ms` after the last time.
+    fn bob_backs_up(&self, after_ms: i64) {
+        self.chat.world.clock.advance_ms(after_ms);
+        self.chat.bob.flush_labyrinth_queue().expect("bob backs up");
+    }
+
+    fn bob_has(&self, message: &str) -> bool {
+        has_message(&self.chat.bob, &self.chat.cid, message)
+    }
+
+    fn still_looking(&self) -> bool {
+        self.chat
+            .bob
+            .db()
+            .read_tx(|tx| tx.get_account_meta("native.missed_entries"))
+            .unwrap()
+            .is_some()
+    }
+
+    fn carol_is_back(&self) {
+        let mut ds = self.chat.world.ds.inner.lock().unwrap();
+        ds.pds_repo_status_for.remove(CAROL_DID);
+    }
+}
+
+/// What Alice wrote while Bob's chat was stopped is in the backup when he is back.
+#[test]
+fn a_repaired_phone_loads_what_it_missed_from_the_backup() {
+    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    f.chat
+        .alice
+        .flush_labyrinth_queue()
+        .expect("alice backs up");
+    f.bob_backs_up(0);
+    assert!(f.bob_has(&f.later));
+    assert!(
+        !f.bob_has(&f.unread),
+        "a deleted account's messages stay hidden"
+    );
+
+    f.bob_backs_up(11 * MINUTE_MS);
+    assert!(f.still_looking(), "her account may come back");
+
+    f.carol_is_back();
+    f.bob_backs_up(21 * MINUTE_MS);
+    assert!(
+        f.bob_has(&f.unread),
+        "her account was not deleted after all"
+    );
+    assert!(!f.still_looking(), "nothing is missing any more");
+}
+
+/// Alice's phone backs up only after Bob's first looked.
+#[test]
+fn a_repaired_phone_keeps_looking_for_what_is_not_backed_up_yet() {
+    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    f.bob_backs_up(0);
+    assert!(!f.bob_has(&f.later));
+
+    f.chat
+        .alice
+        .flush_labyrinth_queue()
+        .expect("alice backs up");
+    f.bob_backs_up(5 * MINUTE_MS);
+    assert!(
+        !f.bob_has(&f.later),
+        "every flush would read the whole archive"
+    );
+    f.bob_backs_up(6 * MINUTE_MS);
+    assert!(f.bob_has(&f.later));
+}
+
+/// Alice's phone cannot back the chat up while Carol's server is down, which can last for days.
+#[test]
+fn a_repaired_phone_finds_what_it_missed_once_a_server_is_back() {
+    let f = repaired_after_a_gone_account(503, "InternalServerError");
+    for hours in [0, 1, 24] {
+        f.chat
+            .alice
+            .flush_labyrinth_queue()
+            .expect_err("carol's devices are unproven");
+        f.bob_backs_up(hours * 60 * MINUTE_MS);
+    }
+    assert!(!f.bob_has(&f.later));
+
+    f.carol_is_back();
+    f.chat
+        .alice
+        .flush_labyrinth_queue()
+        .expect("alice backs up");
+    f.bob_backs_up(24 * 60 * MINUTE_MS);
+    assert!(f.bob_has(&f.later) && f.bob_has(&f.unread));
+    assert!(!f.still_looking());
+}
+
+/// Some entries are never backed up, so the search ends. A phone that was off for longer than
+/// that still looks.
+#[test]
+fn a_repaired_phone_looks_for_a_month_of_use() {
+    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    f.bob_backs_up(0);
+    f.bob_backs_up(60 * 24 * 60 * MINUTE_MS);
+    assert!(f.still_looking());
+    let mut looks = 1;
+    while f.still_looking() {
+        assert!(looks < 40, "it never ends");
+        f.bob_backs_up(24 * 60 * MINUTE_MS);
+        looks += 1;
+    }
+    assert!(looks > 30, "{looks} looks");
+}
+
+#[test]
+fn a_repaired_phone_stops_looking_once_its_account_left_the_chat() {
+    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    f.bob_backs_up(0);
+    f.chat
+        .bob
+        .leave_conversation(&f.chat.cid)
+        .expect("bob asks to leave");
+    f.chat
+        .alice
+        .fulfill_pending_group_leaves()
+        .expect("alice removes bob");
+    f.chat.bob.sync().expect("bob learns that he is out");
+    f.bob_backs_up(11 * MINUTE_MS);
+    assert!(!f.still_looking());
+}
