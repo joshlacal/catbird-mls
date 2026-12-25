@@ -252,6 +252,8 @@ struct MockDsState {
     rotated_sequencer_receipts: bool,
     // `getMemberDevices` answers this exact key list for the DID instead of its enrolled devices.
     member_devices_override: Option<(String, Vec<[u8; 32]>)>,
+    /// Devices that `getMemberDevices` reports as removed, with the seq that removed them.
+    removed_member_devices: BTreeMap<[u8; 32], usize>,
     // Present this key for the enrolling device in `enrollDevice` and `getOwnDevices` answers
     // (reads still verify under the registered key): a DS reporting another key.
     enroll_answer_key: Option<[u8; 32]>,
@@ -386,6 +388,7 @@ impl SharedMockDs {
                 send_attempts: Vec::new(),
                 rotated_sequencer_receipts: false,
                 member_devices_override: None,
+                removed_member_devices: BTreeMap::new(),
                 enroll_answer_key: None,
                 next_acceptance_fault: None,
                 next_group_acceptance_receipt_sequencer: None,
@@ -887,6 +890,19 @@ impl SharedMockDs {
             return ok_json(json!({ "records": page }));
         }
 
+        if url.contains("/xrpc/com.atproto.sync.getRepoStatus") {
+            let did = q.get("did").cloned().unwrap_or_default();
+            // An account's server serves this for an inactive account, unlike its repository.
+            let inactive = match g.pds_repo_status_for.get(&did) {
+                None => return ok_json(json!({ "did": did, "active": true, "rev": "mock" })),
+                Some((_, code)) if *code == "RepoDeactivated" => "deactivated",
+                Some((_, code)) if *code == "RepoSuspended" => "suspended",
+                Some((_, code)) if *code == "RepoTakendown" => "takendown",
+                Some((status, code)) => return xrpc_error(*status, code, "mock PDS repo status"),
+            };
+            return ok_json(json!({ "did": did, "active": false, "status": inactive }));
+        }
+
         if url.contains("/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities") {
             if let Err(message) = verify_read(
                 &g,
@@ -1034,6 +1050,14 @@ impl SharedMockDs {
             }
             let repo = q.get("did").cloned().unwrap_or_default();
             let rkey = q.get("rkey").cloned().unwrap_or_default();
+            // The relay reads the account's own server, and reports what that answered.
+            if let Some((status, _)) = g.pds_repo_status_for.get(&repo) {
+                return if *status == 429 || *status >= 500 {
+                    xrpc_error(503, "RelayUnavailable", "mock PDS is unavailable")
+                } else {
+                    xrpc_error(502, "UpstreamError", "mock PDS refused the read")
+                };
+            }
             let collection = labyrinth::records::nsid::MAILBOX_KEYS.to_string();
             let Some((value, cid)) = self.archive_auth.mailbox_keys_record(&repo, &rkey) else {
                 return Ok(PlatformHttpResponse {
@@ -1353,7 +1377,7 @@ impl SharedMockDs {
         }
 
         if url.contains("/xrpc/blue.catbird.partridge.getMemberDevices") {
-            // Every enrolled device of `did` has been a member since the conversation began.
+            // Every enrolled device of `did` joined when the conversation began.
             let did = q.get("did").cloned().unwrap_or_default();
             let keys: Vec<[u8; 32]> = match &g.member_devices_override {
                 Some((owner, keys)) if *owner == did => keys.clone(),
@@ -1370,6 +1394,7 @@ impl SharedMockDs {
                     json!({
                         "signingPublicKey": { "$bytes": STANDARD.encode(key) },
                         "joinedSeq": 0,
+                        "removedSeq": g.removed_member_devices.get(key),
                     })
                 })
                 .collect();

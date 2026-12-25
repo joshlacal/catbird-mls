@@ -22,7 +22,9 @@ use labyrinth::virtual_device::Mechanism;
 use zeroize::Zeroizing;
 
 pub mod circle_roster;
+pub mod member_outage;
 
+use self::member_outage::{BackupWrite, MemberOutage};
 use super::map_error;
 use super::recovery_shares::GatewayRecoveryShareStore;
 use super::signer::{ChatKeySigner, LatchedTransportSigner, SignerFault};
@@ -265,6 +267,40 @@ pub trait LocalConversationAuthority: MaybeSend + MaybeSync {
         let _ = (did, fetched, fetched_genesis_id);
         Ok(())
     }
+
+    /// Where the member epochs that a backup write may still address during an outage are kept.
+    /// `None` never addresses a member whose own server cannot be read.
+    fn member_outage(&self) -> Option<&MemberOutage> {
+        None
+    }
+
+    /// Whether this device itself finds that `did`'s own server does not serve the account: it
+    /// cannot be reached, it fails, or it says that the account is inactive or absent. The
+    /// answer of `mls-ds` about that server is never enough.
+    async fn is_member_server_down(&self, did: &str) -> bool {
+        let _ = did;
+        false
+    }
+
+    /// `did`'s chat device keys that a revocation this device verified earlier retired, each with
+    /// its cutoff in ms. Local: asks no server.
+    async fn known_revoked_chat_device_keys(&self, did: &str) -> Result<Vec<([u8; 32], u64)>> {
+        let _ = did;
+        Ok(Vec::new())
+    }
+
+    /// What [`Self::set_confirmed_epoch`] last kept for `did`.
+    async fn confirmed_epoch(&self, did: &str) -> Result<Option<Vec<u8>>> {
+        let _ = did;
+        Ok(None)
+    }
+
+    /// Keeps which mailbox epoch both sources last reported for `did`, the device that attested
+    /// it, and what this device knew of `did`'s devices by then.
+    async fn set_confirmed_epoch(&self, did: &str, confirmed: Vec<u8>) -> Result<()> {
+        let _ = (did, confirmed);
+        Ok(())
+    }
 }
 
 /// `mls-ds` reports which devices are conversation members; this device's MLS
@@ -277,6 +313,8 @@ pub trait LocalConversationAuthority: MaybeSend + MaybeSync {
 /// log would cover them.
 struct LocallyCheckedDirectory {
     inner: Box<dyn MailboxDirectory>,
+    /// The `mls-ds` half of a two-source `inner`, read alone only for [`MemberOutage`].
+    ds: Option<Box<dyn MailboxDirectory>>,
     authority: Arc<dyn LocalConversationAuthority>,
 }
 
@@ -287,14 +325,21 @@ impl MailboxDirectory for LocallyCheckedDirectory {
         &self,
         did: &str,
     ) -> labyrinth::Result<Option<labyrinth::mailbox::EpochPublic>> {
-        let fetched = self.inner.latest(did).await?;
+        if let Some(error) = self.known_outage(did) {
+            return self.epoch_during_outage(did).await.map(Some).ok_or(error);
+        }
+        let removed = self.removed_before_read(did).await;
+        let fetched = match self.inner.latest(did).await {
+            Err(error @ labyrinth::Error::Backend(_)) => {
+                return self.epoch_during_outage(did).await.map(Some).ok_or(error);
+            }
+            fetched => fetched?,
+        };
         if let Some(ref epoch) = fetched {
-            let fetched_genesis_id = epoch.is_genesis().then(|| {
-                labyrinth_protocol::leaf_extension::derive_partridge_genesis_id(&epoch.head)
-            });
-            self.authority
-                .verify_peer_mailbox_key_floor(did, epoch, fetched_genesis_id)
-                .await?;
+            self.check_epoch_floor(did, epoch).await?;
+            if let Some(removed) = removed {
+                self.epoch_reported(did, epoch, removed);
+            }
         }
         Ok(fetched)
     }
@@ -331,23 +376,52 @@ impl MailboxDirectory for LocallyCheckedDirectory {
     }
 
     async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
+        if let Some(error) = self.known_outage(did) {
+            return self.device_keys_during_outage(did).await.ok_or(error);
+        }
         // The PDS directory may be a reused proof from before the account enrolled a device or
         // published a revocation. Prove it again once before failing closed on a shared leaf or
         // leaving out a live device: that device may attest the account's newest epoch, and a
         // sender that cannot see it drops the account from the archive roster.
-        let first = self.checked_device_transport_keys(did).await?;
-        let checked = match first {
-            CheckedDeviceKeys::Keys {
-                unlisted_device: false,
-                ..
-            } => first,
-            _ if self.authority.forget_cached_chat_device_directory(did) => {
-                self.checked_device_transport_keys(did).await?
-            }
-            _ => first,
+        let mut checked = self.checked_device_transport_keys(did).await;
+        let settled = matches!(
+            checked,
+            Err(_)
+                | Ok(CheckedDeviceKeys::Keys {
+                    unlisted_device: false,
+                    ..
+                })
+        );
+        if !settled && self.authority.forget_cached_chat_device_directory(did) {
+            checked = self.checked_device_transport_keys(did).await;
+        }
+        let unproven = match &checked {
+            Err(labyrinth::Error::Backend(_)) => true,
+            // The server says that the repository is gone, which only a verified account
+            // deletion proves.
+            Ok(CheckedDeviceKeys::Keys { .. }) => self.is_unproven_tombstone(did).await?,
+            _ => false,
         };
-        match checked {
-            CheckedDeviceKeys::Keys { keys, .. } => Ok(keys),
+        if unproven {
+            if let Some(keys) = self.device_keys_during_outage(did).await {
+                return Ok(keys);
+            }
+        }
+        match checked? {
+            CheckedDeviceKeys::Keys {
+                keys,
+                proven_leaves,
+                ..
+            } => {
+                // An account that is not proven gone must not be left out of a backup either.
+                if let Some(error) = unproven.then(|| self.known_outage(did)).flatten() {
+                    return Err(error);
+                }
+                if let Some(leaves) = proven_leaves {
+                    self.devices_reported(did, &keys, &leaves).await;
+                }
+                Ok(keys)
+            }
             CheckedDeviceKeys::SharedLeafMismatch(error) => Err(error),
         }
     }
@@ -415,12 +489,27 @@ enum CheckedDeviceKeys {
         /// `mls-ds` reports a live device that the PDS directory neither lists nor revokes.
         /// It is left out of `keys`.
         unlisted_device: bool,
+        /// The device keys that live shared groups hold, if the PDS directory was read too.
+        proven_leaves: Option<std::collections::BTreeSet<[u8; 32]>>,
     },
     /// A live shared MLS leaf is missing or revoked without a PDS revocation.
     SharedLeafMismatch(labyrinth::Error),
 }
 
 impl LocallyCheckedDirectory {
+    async fn check_epoch_floor(
+        &self,
+        did: &str,
+        epoch: &labyrinth::mailbox::EpochPublic,
+    ) -> labyrinth::Result<()> {
+        let genesis_id = epoch
+            .is_genesis()
+            .then(|| labyrinth_protocol::leaf_extension::derive_partridge_genesis_id(&epoch.head));
+        self.authority
+            .verify_peer_mailbox_key_floor(did, epoch, genesis_id)
+            .await
+    }
+
     async fn checked_device_transport_keys(
         &self,
         did: &str,
@@ -496,6 +585,7 @@ impl LocallyCheckedDirectory {
                 entry.removed_at.get_or_insert(u64::MAX);
             }
         }
+        let mut proven_leaves = had_pds_device_list.then(std::collections::BTreeSet::new);
         // An old deletion cannot excuse a missing device after this account returns.
         // A terminal repository plus verified erasure is the only offline-history exception.
         if verified_deleted_ms.is_none() || !is_tombstoned || had_pds_device_list {
@@ -505,6 +595,9 @@ impl LocallyCheckedDirectory {
                 .await
                 .map_err(|error| labyrinth::Error::Backend(format!("shared MLS leaves: {error}")))?
             {
+                if let Some(leaves) = &mut proven_leaves {
+                    leaves.extend(shared_leaves.iter().map(|(_, leaf)| *leaf));
+                }
                 if is_tombstoned {
                     for (_, leaf_key) in shared_leaves {
                         if !reported.iter().any(|entry| entry.key == leaf_key) {
@@ -547,6 +640,7 @@ impl LocallyCheckedDirectory {
         Ok(CheckedDeviceKeys::Keys {
             keys: reported,
             unlisted_device,
+            proven_leaves,
         })
     }
 }
@@ -910,6 +1004,10 @@ impl SessionDeps {
         match &self.local_authority {
             Some(authority) => Box::new(LocallyCheckedDirectory {
                 inner: directory,
+                ds: self
+                    .pds
+                    .is_some()
+                    .then(|| Box::new(self.ds_directory()) as Box<dyn MailboxDirectory>),
                 authority: authority.clone(),
             }),
             None => directory,
@@ -1346,6 +1444,7 @@ impl SessionDeps {
             transport: self.transport,
             lab,
             directory,
+            local_authority: self.local_authority.clone(),
             space: self.space.clone(),
             fault,
             vault: self.vault,
@@ -2107,6 +2206,7 @@ pub struct LabyrinthSession {
     transport: Arc<GatewayXrpcTransport>,
     lab: Labyrinth,
     directory: Arc<dyn MailboxDirectory>,
+    local_authority: Option<Arc<dyn LocalConversationAuthority>>,
     space: Option<Arc<dyn SpaceRpc>>,
     fault: SignerFault,
     vault: Arc<dyn StateVault>,
@@ -3459,6 +3559,40 @@ impl LabyrinthSession {
         self.try_finish(raw)
     }
 
+    /// Lets this backup write address `members` whose own server is down under the epoch this
+    /// device last accepted for each, until the returned guard is dropped.
+    fn begin_backup_write(&self, members: &[String]) -> BackupWrite {
+        let accepted = members
+            .iter()
+            .filter_map(|did| {
+                let pin = self.lab.peer_pin(did)?;
+                Some((did.clone(), (pin.seq, pin.head)))
+            })
+            .collect();
+        BackupWrite::begin(self.local_authority.clone(), accepted)
+    }
+
+    /// Whether the last backup write stopped at a message whose sender only a server that is down
+    /// may still prove. Writes of other messages can still succeed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn awaits_sender_server(&self) -> bool {
+        self.member_outage()
+            .is_some_and(MemberOutage::refused_sender)
+    }
+
+    /// Whether the last backup write met a member whose own server is down and whom this device
+    /// may not address. Writes for other rosters can still succeed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn awaits_member_server(&self) -> bool {
+        self.member_outage()
+            .is_some_and(MemberOutage::stopped_last_write)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn member_outage(&self) -> Option<&MemberOutage> {
+        self.local_authority.as_deref()?.member_outage()
+    }
+
     /// Native queue entries keep the verified receipt and blinded frame nonce;
     /// delegate MEK verification/distribution and sender sealing to Labyrinth.
     ///
@@ -3474,6 +3608,7 @@ impl LabyrinthSession {
         items: &[crate::client::QueuedLabyrinthArchivePayload],
     ) -> Result<labyrinth::Result<bool>> {
         use base64::Engine as _;
+        let _write = self.begin_backup_write(members);
         let raw = async {
             self.sync_epochs_healing_squats().await?;
             let members: Vec<&str> = members.iter().map(String::as_str).collect();
@@ -3575,6 +3710,11 @@ impl LabyrinthSession {
             }
         }
         .await;
+        if matches!(raw, Err(labyrinth::Error::BadSignature)) {
+            if let Some(outage) = self.member_outage() {
+                outage.refuse_sender();
+            }
+        }
         let out = self.try_finish(raw);
         if !matches!(out, Ok(Ok(false))) {
             self.lab.discard_pending(conversation_id);
@@ -3657,6 +3797,7 @@ impl LabyrinthSession {
         if markers.is_empty() {
             return Ok(Ok(Vec::new()));
         }
+        let _write = self.begin_backup_write(members);
         let raw = async {
             self.sync_epochs_healing_squats().await?;
             let members: Vec<&str> = members.iter().map(String::as_str).collect();
@@ -3691,6 +3832,7 @@ impl LabyrinthSession {
         if markers.is_empty() {
             return Ok(Ok(false));
         }
+        let _write = self.begin_backup_write(members);
         let raw = async {
             self.sync_epochs_healing_squats().await?;
             let members: Vec<&str> = members.iter().map(String::as_str).collect();
@@ -4460,6 +4602,7 @@ mod history_error_tests {
         backend.register_chat_device(did, [1; 32]);
         let directory = LocallyCheckedDirectory {
             inner: Box::new(backend.directory()),
+            ds: None,
             authority: std::sync::Arc::new(ReturnedAccount),
         };
         assert!(directory.device_transport_keys(did).await.is_err());
@@ -4518,6 +4661,7 @@ mod history_error_tests {
         backend.register_chat_device(peer, live_key);
         let dir_ok = LocallyCheckedDirectory {
             inner: Box::new(backend.directory()),
+            ds: None,
             authority: std::sync::Arc::new(PeerAuthority {
                 allowed: vec![live_key],
                 revoked: vec![(pds_revoked_pre_wipe_key, 1_700_000_000_000)],
@@ -4537,6 +4681,7 @@ mod history_error_tests {
         // 2. Unrevoked leaf omitted from `mls-ds` MUST still fail closed with `omitted_from_ds`.
         let dir_omitted_ds = LocallyCheckedDirectory {
             inner: Box::new(backend.directory()),
+            ds: None,
             authority: std::sync::Arc::new(PeerAuthority {
                 allowed: vec![live_key, unrevoked_missing_key],
                 revoked: Vec::new(),
@@ -4562,6 +4707,7 @@ mod history_error_tests {
         backend_forged_revoke.remove_chat_device(peer, live_key, 1_700_000_000_001);
         let dir_forged_revoke = LocallyCheckedDirectory {
             inner: Box::new(backend_forged_revoke.directory()),
+            ds: None,
             authority: std::sync::Arc::new(PeerAuthority {
                 allowed: vec![live_key],
                 revoked: Vec::new(),
@@ -4586,6 +4732,7 @@ mod history_error_tests {
         backend_pds_missing.register_chat_device(peer, live_key);
         let dir_omitted_pds = LocallyCheckedDirectory {
             inner: Box::new(backend_pds_missing.directory()),
+            ds: None,
             authority: std::sync::Arc::new(PeerAuthority {
                 allowed: Vec::new(),
                 revoked: Vec::new(),
@@ -4664,6 +4811,7 @@ mod history_error_tests {
         });
         let directory = LocallyCheckedDirectory {
             inner: Box::new(backend.directory()),
+            ds: None,
             authority: published.clone(),
         };
         let keys = directory
@@ -4677,6 +4825,7 @@ mod history_error_tests {
         // Without a PDS revocation the fresh proof still fails closed.
         let unpublished = LocallyCheckedDirectory {
             inner: Box::new(backend.directory()),
+            ds: None,
             authority: std::sync::Arc::new(ReusedDirectory {
                 retired,
                 reused: AtomicBool::new(true),
@@ -4756,6 +4905,7 @@ mod history_error_tests {
             });
             let directory = LocallyCheckedDirectory {
                 inner: Box::new(backend.directory()),
+                ds: None,
                 authority: authority.clone(),
             };
             let mut keys: Vec<[u8; 32]> = directory

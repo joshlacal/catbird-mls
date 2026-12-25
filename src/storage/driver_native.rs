@@ -2241,6 +2241,43 @@ impl<'a> SqlReadTx<'a> {
         }
     }
 
+    /// The next queued rows of one conversation behind `after`, a row's `(seq, item_id)`.
+    pub fn list_labyrinth_queue_after(
+        &self,
+        conversation_id: &str,
+        after: Option<&(i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<LabyrinthQueueRow>, MLSError> {
+        let Some((seq, item_id)) = after else {
+            return self.list_labyrinth_queue(Some(conversation_id), limit);
+        };
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT item_id, conversation_id, group_id_hex, seq, payload_bytes, created_at_ms \
+                 FROM labyrinth_queue WHERE conversation_id = ?1 AND (seq, item_id) > (?2, ?3) \
+                 ORDER BY seq ASC, item_id ASC LIMIT ?4",
+            )
+            .map_err(|e| map_rusqlite_err("list_labyrinth_queue_after.prepare", &e))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![conversation_id, seq, item_id, limit.min(500) as i64],
+                |row| {
+                    Ok(LabyrinthQueueRow {
+                        item_id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        group_id_hex: row.get(2)?,
+                        seq: row.get(3)?,
+                        payload_bytes: row.get(4)?,
+                        created_at_ms: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| map_rusqlite_err("list_labyrinth_queue_after.query", &e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_rusqlite_err("list_labyrinth_queue_after.collect", &e))
+    }
+
     /// Return distinct pending `conversation_id`s in oldest-first order so transient
     /// errors on one conversation Space never head-of-line block healthy conversations.
     pub fn list_labyrinth_queue_conversations(&self) -> Result<Vec<String>, MLSError> {

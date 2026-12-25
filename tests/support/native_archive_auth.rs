@@ -250,6 +250,9 @@ impl NativeArchiveAuthFixture {
         if fault == Some("http_404") {
             return Ok(reply(404, json!({"error": "RecordNotFound"})));
         }
+        if fault == Some("http_429") {
+            return Ok(reply(429, json!({"error": "RateLimitExceeded"})));
+        }
         if fault == Some("malformed_car") {
             return Ok(PlatformHttpResponse {
                 status: 200,
