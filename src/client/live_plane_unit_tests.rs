@@ -8048,3 +8048,427 @@ fn p2_5a_migrate_conversation_sequencer_active_and_zero_leaf_paths() {
         vec![ALICE_DID]
     );
 }
+
+#[test]
+fn publish_typing_signs_unique_typing_id_and_posts_to_publish_typing() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+    let (_group_id, coords) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID, 1);
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let cap = captured.clone();
+        let pub_k = signer.public().to_vec();
+        let mut st = state.lock().unwrap();
+        st.seen_urls.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.publishTyping".to_string(),
+            Box::new(move |req| {
+                assert_eq!(req.method, "POST");
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let wrapper = crate::chat_v2::transcript::SignedWrapper::decode(
+                    &serde_json::to_vec(&wire["signedRequest"]).unwrap(),
+                )
+                .expect("decode signed typing wrapper");
+                assert_eq!(wrapper.kind(), Some(SignedMutationKind::Typing));
+                let projected = crate::chat_v2::transcript::project_signed_body(
+                    SignedMutationKind::Typing,
+                    &wrapper.body,
+                )
+                .expect("project typingBody");
+                crate::chat_v2::transcript::VerifiedMutation::verify(
+                    projected,
+                    wrapper.signature,
+                    &pub_k,
+                )
+                .expect("typing signedRequest must verify under enrolled signer");
+                cap.lock()
+                    .unwrap()
+                    .push(wire["signedRequest"]["body"].clone());
+                http_json(200, &json!({ "accepted": true }))
+            }),
+        ));
+    }
+
+    client.publish_typing(CONVO_ID, true).unwrap();
+    client.publish_typing(CONVO_ID, false).unwrap();
+
+    let urls = state.lock().unwrap().seen_urls.clone();
+    assert_eq!(urls.len(), 2);
+    assert!(urls
+        .iter()
+        .all(|u| u.ends_with("/xrpc/blue.catbird.chat.publishTyping")));
+
+    let bodies = captured.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["$type"], "blue.catbird.chat.defs#typingBody");
+    assert_eq!(bodies[0]["signatureDomain"], "CATBIRD-CHAT-TYPING\0");
+    assert_eq!(bodies[0]["actorDid"], ALICE_DID);
+    assert_eq!(bodies[0]["actorDeviceId"], DEV_A1);
+    assert_eq!(bodies[0]["authGeneration"], 1);
+    assert_eq!(bodies[0]["isTyping"], true);
+    assert_eq!(bodies[1]["isTyping"], false);
+    assert_eq!(
+        chat_wire::canonicalize_wire_coordinate(&bodies[0]["coordinates"], Some(CONVO_ID)).unwrap(),
+        coords
+    );
+
+    let id_1 = bodies[0]["typingId"].as_str().unwrap();
+    let id_2 = bodies[1]["typingId"].as_str().unwrap();
+    assert_ne!(
+        id_1, id_2,
+        "each publish_typing call must mint a distinct UUIDv4 typingId"
+    );
+    assert_eq!(uuid::Uuid::parse_str(id_1).unwrap().get_version_num(), 4);
+    assert_eq!(uuid::Uuid::parse_str(id_2).unwrap().get_version_num(), 4);
+
+    // Server error maps via chat_response_error.
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.publishTyping".to_string(),
+            Box::new(|_| http_json(429, &json!({ "error": "RateLimited" }))),
+        ));
+    }
+    let err = client.publish_typing(CONVO_ID, true).unwrap_err();
+    assert!(
+        err.to_string().contains("RateLimited") || err.to_string().contains("429"),
+        "expected mapped typing error, got: {err}"
+    );
+}
+
+#[test]
+fn change_participant_role_enforces_active_admin_and_last_admin_guard() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+    let (_group_id, _coords) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID, 1);
+
+    // 1. Non-admin caller fails locally with InsufficientPermissions and 0 HTTP calls.
+    client
+        .db
+        .write_tx(|tx| {
+            let non_admin_roster = json!({
+                ALICE_DID: { "role": "member", "status": "active" },
+                BOB_DID: { "role": "admin", "status": "active" },
+            });
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(CONVO_ID),
+                &non_admin_roster.to_string(),
+                100,
+            )
+        })
+        .unwrap();
+    state.lock().unwrap().seen_urls.clear();
+    let err = client
+        .change_participant_role(CONVO_ID, BOB_DID, MemberRole::Member)
+        .unwrap_err();
+    assert!(
+        matches!(err, MLSError::InsufficientPermissions { .. }),
+        "expected InsufficientPermissions for non-admin, got: {err:?}"
+    );
+    assert!(
+        state.lock().unwrap().seen_urls.is_empty(),
+        "non-admin must fail before any HTTP call"
+    );
+
+    // Restore Alice as sole active admin, Bob as active member.
+    client
+        .db
+        .write_tx(|tx| {
+            let roster = json!({
+                ALICE_DID: { "role": "admin", "status": "active" },
+                BOB_DID: { "role": "member", "status": "active" },
+            });
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(CONVO_ID),
+                &roster.to_string(),
+                101,
+            )
+        })
+        .unwrap();
+
+    // 2. Direct conversations reject role changes locally with 0 HTTP calls.
+    client
+        .db
+        .write_tx(|tx| tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", 102))
+        .unwrap();
+    let direct_err = client
+        .change_participant_role(CONVO_ID, BOB_DID, MemberRole::Admin)
+        .unwrap_err();
+    assert!(
+        direct_err
+            .to_string()
+            .contains("DirectParticipantMutationForbidden"),
+        "expected direct conversation rejection, got: {direct_err}"
+    );
+    assert!(state.lock().unwrap().seen_urls.is_empty());
+    client
+        .db
+        .write_tx(|tx| tx.delete_account_meta(&format!("conversation_kind:{CONVO_ID}")))
+        .unwrap();
+
+    // 3. Sole active admin demoting self fails locally (LastAdminRequired) with 0 HTTP calls.
+    let last_admin_err = client
+        .change_participant_role(CONVO_ID, ALICE_DID, MemberRole::Member)
+        .unwrap_err();
+    assert!(
+        last_admin_err.to_string().contains("LastAdminRequired"),
+        "expected LastAdminRequired error, got: {last_admin_err}"
+    );
+    assert!(state.lock().unwrap().seen_urls.is_empty());
+
+    // 4. Target must be active in conversation_roster:{cid} (pending/absent rejected with 0 HTTP).
+    let missing_err = client
+        .change_participant_role(CONVO_ID, CAROL_DID, MemberRole::Admin)
+        .unwrap_err();
+    assert!(
+        missing_err.to_string().contains("NotParticipant"),
+        "expected NotParticipant error, got: {missing_err}"
+    );
+    assert!(state.lock().unwrap().seen_urls.is_empty());
+
+    // 5. Valid promote (Bob -> Admin) and then demote (Alice -> Member) post policyTransitionBody
+    // with changeParticipantRole, verify own answer + receipt, and update roster + list_members_with_roles().
+    let next_seq = Arc::new(Mutex::new(2u64));
+    let seen_changes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mls_k = state.lock().unwrap().authority_mls_keys[SEQUENCER_DID].clone();
+        let pub_k = signer.public().to_vec();
+        let seq_ctr = next_seq.clone();
+        let changes_log = seen_changes.clone();
+        let mut st = state.lock().unwrap();
+        st.seen_urls.clear();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.submitTransition".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let (vbody, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &wire["signedRequest"],
+                    SignedMutationKind::PolicyTransition,
+                    &pub_k,
+                )
+                .expect("policyTransitionBody must verify");
+                assert_eq!(
+                    vbody["$type"],
+                    "blue.catbird.chat.defs#policyTransitionBody"
+                );
+                assert_eq!(vbody["signatureDomain"], "CATBIRD-CHAT-POLICY\0");
+                changes_log
+                    .lock()
+                    .unwrap()
+                    .push(vbody["participantChanges"].clone());
+                let tid = vbody["transitionId"].as_str().unwrap();
+                let seq = {
+                    let mut g = seq_ctr.lock().unwrap();
+                    let s = *g;
+                    *g += 1;
+                    s
+                };
+                let rcpt = sign_control_receipt(
+                    &mls_k,
+                    SEQUENCER_DID,
+                    CONVO_ID,
+                    &vbody["next"],
+                    seq,
+                    tid,
+                    ALICE_DID,
+                    DEV_A1,
+                    &digest,
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "coordinates": vbody["next"],
+                        "entry": {
+                            "$type": POLICY_ENTRY_KIND,
+                            "conversationId": CONVO_ID,
+                            "seq": seq,
+                            "entryId": tid,
+                            "signedRequest": wire["signedRequest"],
+                            "sequencerReceipt": rcpt,
+                        }
+                    }),
+                )
+            }),
+        ));
+    }
+
+    // Initial roles before promotion.
+    let initial = client.list_members_with_roles(CONVO_ID).unwrap();
+    assert_eq!(
+        initial
+            .iter()
+            .find(|m| m.did == ALICE_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Admin, "active"))
+    );
+    assert_eq!(
+        initial
+            .iter()
+            .find(|m| m.did == BOB_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Member, "active"))
+    );
+
+    // Promote Bob to Admin.
+    client
+        .change_participant_role(CONVO_ID, BOB_DID, MemberRole::Admin)
+        .unwrap();
+    let after_promote = client.list_members_with_roles(CONVO_ID).unwrap();
+    assert_eq!(
+        after_promote
+            .iter()
+            .find(|m| m.did == BOB_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Admin, "active"))
+    );
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        2
+    );
+
+    // Now Alice can demote herself to Member because Bob is an active admin.
+    client
+        .change_participant_role(CONVO_ID, ALICE_DID, MemberRole::Member)
+        .unwrap();
+    let after_demote = client.list_members_with_roles(CONVO_ID).unwrap();
+    assert_eq!(
+        after_demote
+            .iter()
+            .find(|m| m.did == ALICE_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Member, "active"))
+    );
+    assert_eq!(
+        after_demote
+            .iter()
+            .find(|m| m.did == BOB_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Admin, "active"))
+    );
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        3
+    );
+
+    let logged = seen_changes.lock().unwrap().clone();
+    assert_eq!(
+        logged[0],
+        json!([{
+            "$type": "blue.catbird.chat.defs#changeParticipantRole",
+            "userDid": BOB_DID,
+            "role": "admin",
+        }])
+    );
+    assert_eq!(
+        logged[1],
+        json!([{
+            "$type": "blue.catbird.chat.defs#changeParticipantRole",
+            "userDid": ALICE_DID,
+            "role": "member",
+        }])
+    );
+
+    // Unrostered active leaves default to MemberRole::Member, "active".
+    client
+        .db
+        .write_tx(|tx| tx.delete_account_meta(&chat_wire::conversation_roster_key(CONVO_ID)))
+        .unwrap();
+    let unrostered = client.list_members_with_roles(CONVO_ID).unwrap();
+    assert_eq!(unrostered.len(), 2);
+    assert!(unrostered
+        .iter()
+        .all(|m| m.role == MemberRole::Member && m.status == "active"));
+}
+
+#[test]
+fn update_group_metadata_rejects_non_admin_locally() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+    let (_group_id, _coords) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID, 1);
+
+    // Seed conversation_roster:{cid} with caller (Alice) as role="member".
+    client
+        .db
+        .write_tx(|tx| {
+            let roster = json!({
+                ALICE_DID: { "role": "member", "status": "active" },
+                BOB_DID: { "role": "admin", "status": "active" },
+            });
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(CONVO_ID),
+                &roster.to_string(),
+                100,
+            )
+        })
+        .unwrap();
+
+    state.lock().unwrap().seen_urls.clear();
+    let err = client
+        .update_group_metadata(CONVO_ID, "Unauthorized".into(), "Nope".into(), None)
+        .unwrap_err();
+    assert!(
+        matches!(err, MLSError::InsufficientPermissions { .. }),
+        "expected InsufficientPermissions for non-admin metadata edit, got: {err:?}"
+    );
+    assert!(
+        state.lock().unwrap().seen_urls.is_empty(),
+        "non-admin update_group_metadata must make 0 HTTP calls"
+    );
+    assert_eq!(
+        client
+            .get_group_metadata(CONVO_ID)
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Initial Title"),
+        "local metadata must remain unchanged on refusal"
+    );
+
+    // Also verify missing roster fails closed locally with RosterUnverified and 0 HTTP calls.
+    client
+        .db
+        .write_tx(|tx| tx.delete_account_meta(&chat_wire::conversation_roster_key(CONVO_ID)))
+        .unwrap();
+    let unverified_err = client
+        .update_group_metadata(CONVO_ID, "Unverified".into(), "Nope".into(), None)
+        .unwrap_err();
+    assert!(
+        matches!(unverified_err, MLSError::RosterUnverified { .. }),
+        "expected RosterUnverified when roster is missing, got: {unverified_err:?}"
+    );
+    assert!(state.lock().unwrap().seen_urls.is_empty());
+}

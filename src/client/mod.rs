@@ -42,6 +42,7 @@ pub mod witness;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::groups::lifecycle::MemberRole;
 pub use chat_wire::{PendingGroupCreationState, PendingGroupCreationStatus};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use live_plane::{verified_device_directory_digest, verified_device_directory_key};
@@ -698,6 +699,16 @@ pub struct QueuedLabyrinthArchivePayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_sender_attestation_json: Option<String>,
     pub created_at_ms: i64,
+}
+
+/// Conversation participant paired with verified role and membership status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMemberInfo {
+    pub did: String,
+    pub role: MemberRole,
+    pub status: String,
 }
 
 /// Verified metadata for a registered WebAuthn passkey virtual-device bundle (`U3`).
