@@ -51,17 +51,21 @@ pub fn validate_post_uri(post_uri: &str, author_did: &str) -> Result<(), CircleE
         .and_then(|r| r.strip_prefix(POST_COLLECTION))
         .and_then(|r| r.strip_prefix('/'))
         .ok_or_else(bad)?;
-    let rkey_ok = (1..=512).contains(&rkey.len())
-        && rkey != "."
-        && rkey != ".."
-        && rkey
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:~-".contains(&b));
-    if rkey_ok {
+    if is_record_key(rkey) {
         Ok(())
     } else {
         Err(bad())
     }
+}
+
+/// The atproto record key rule: 1–512 of `A-Za-z0-9._:~-`, not `.` or `..`.
+pub(super) fn is_record_key(rkey: &str) -> bool {
+    (1..=512).contains(&rkey.len())
+        && rkey != "."
+        && rkey != ".."
+        && rkey
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:~-".contains(&b))
 }
 
 /// `createdAt` is an author-supplied RFC 3339 datetime bound into the AAD.
@@ -88,6 +92,7 @@ impl Zeroize for CircleMediaKey {
     fn zeroize(&mut self) {
         self.key.zeroize();
         self.iv.zeroize();
+        self.alt.zeroize();
     }
 }
 
@@ -105,7 +110,7 @@ impl std::fmt::Debug for CircleMediaKey {
             .field("iv", &"<redacted>")
             .field("sha256", &self.sha256)
             .field("mime_type", &self.mime_type)
-            .field("alt", &self.alt)
+            .field("alt", &self.alt.as_ref().map(|_| "<redacted>"))
             .field("width", &self.width)
             .field("height", &self.height)
             .finish()
