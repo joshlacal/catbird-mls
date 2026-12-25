@@ -3241,7 +3241,7 @@ impl CatbirdMlsClient {
 
     /// Removals that were published but whose backup key change is not known to be done, as
     /// device ID to chat public key.
-    fn unfinished_device_removals(&self) -> Result<std::collections::BTreeMap<String, String>, MLSError> {
+    pub(crate) fn unfinished_device_removals(&self) -> Result<std::collections::BTreeMap<String, String>, MLSError> {
         self.db
             .read_tx(|tx| tx.get_account_meta(UNFINISHED_DEVICE_REMOVALS))?
             .map(|raw| serde_json::from_str(&raw).map_err(MLSError::from))

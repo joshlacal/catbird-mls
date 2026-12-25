@@ -134,6 +134,24 @@ const TRUST_MALFORMED: &[&str] = &[
     "directory epoch under the wrong number",
 ];
 
+/// `Malformed` texts about the answer of a server, such as an error page in
+/// place of JSON, or two reads with a new epoch between them. They say nothing
+/// about the account that was looked up.
+const UNREADABLE_ANSWER: &[&str] = &[
+    "DID document JSON",
+    "PDS get JSON",
+    "PDS getRecord missing cid",
+    "ds epoch_chain non-empty without latest",
+    "ds latest diverges from ds epoch_chain",
+    "getChatDeviceKeys response",
+    "getChatDeviceKeys status",
+    "getEpochHead JSON",
+    "getEpochHead chain",
+    "getEpochHead epoch",
+    "getEpochHead response",
+    "getMemberDevices response",
+];
+
 fn is_trust_malformed(m: &str) -> bool {
     TRUST_MALFORMED.contains(&m)
         || (m.starts_with("sequencer receipt ") && m.ends_with(" mismatch"))
@@ -172,17 +190,18 @@ pub(crate) fn is_trust_failure(error: &labyrinth::Error) -> bool {
 /// record is treated as untrusted.
 pub(crate) fn is_operational_failure(error: &labyrinth::Error) -> bool {
     use labyrinth::Error as E;
-    matches!(
-        error,
+    match error {
         E::Backend(_)
-            | E::DirectoryIncomplete { .. }
-            | E::NotFound(_)
-            | E::NotSupported(_)
-            | E::Forbidden
-            | E::Conflict
-            | E::Rng
-            | E::PendingWrites
-    )
+        | E::DirectoryIncomplete { .. }
+        | E::NotFound(_)
+        | E::NotSupported(_)
+        | E::Forbidden
+        | E::Conflict
+        | E::Rng
+        | E::PendingWrites => true,
+        E::Malformed(m) => UNREADABLE_ANSWER.contains(m),
+        _ => false,
+    }
 }
 
 /// [`is_trust_failure`] for an error already rendered by [`map_error`] into

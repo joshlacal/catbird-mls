@@ -98,7 +98,10 @@ The owner's list of approved accounts decides who receives a Circle key. It is k
 | `replace_circle_key` | Ask for a new key version |
 | `check_circle_key_recipient` | Whether an account can receive a key, without wrapping one |
 | `circle_key_generate`, `circle_key_open`, `circle_post_*` | Key and post encryption |
+| `circle_story_seal`, `circle_story_open` | A picture for the members that ends within a day |
 
 When `needs_new_key_version` is set, call `circle_key_wrap` without a `key_version`, publish the record, read it back and pass it to `record_circle_key_version`. If that call was interrupted, `uncommitted_key_version` says which record to read back.
 
 Two errors ask for the owner. `NeedsConfirmation` means the list has to be confirmed first: there is none yet, this device was restored, a removed device could have written it, or it lacks changes this device has seen. `UnrecordedKeyVersion` means the server holds a key version the list does not mention; once its `ask_owner` is set, offer `replace_circle_key`.
+
+To post a story, call `circle_story_seal` with a new address for the record. Nobody can be added afterwards, so show the owner who is in `excluded_dids` and in `missing` (approved, but the server no longer lists them); for those also in `unreachable_dids`, trying again may help. Then send `service_half` to the Circle service, and publish the record once the service has stored it. After any failure, seal again under another new address. To open one, pass the sealed part cut out of the record's raw bytes, not encoded again and without the record's other fields, along with the half from the service and the server's time.

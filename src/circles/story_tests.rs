@@ -560,6 +560,7 @@ fn a_story_lasts_at_most_a_day() {
 /// Dating a story ahead gains no more than the allowed clock difference.
 #[test]
 fn a_story_from_the_future_is_refused() {
+    assert_eq!(MAX_CLOCK_SKEW_MS, 300_000);
     let scene = Scene::new();
     let start = at(START);
     assert_eq!(
@@ -783,6 +784,7 @@ fn secrets_stay_out_of_debug_output() {
 fn golden_values() {
     let context = story_context(&header(), &[7; 32]);
     let half = ServiceHalf([9; 32]);
+    assert_eq!(half.expose(), &[9; 32]);
     let key = derive_story_key(&context, &[5; 32], &half);
     let commitment = commit_to_service_half(&context, &half);
     let list = [vec![1; 2], vec![2; 3]];

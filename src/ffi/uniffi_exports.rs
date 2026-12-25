@@ -951,6 +951,26 @@ impl CatbirdMlsClient {
     ) -> Result<Vec<u8>, super::circles_ffi::CircleFfiError> {
         self.circle_post_key(circle_key, circle_id, post_uri)
     }
+
+    #[uniffi::method(name = "circle_story_seal")]
+    pub fn ffi_circle_story_seal(
+        &self,
+        req: super::circle_story_ffi::CircleStorySealRequest,
+    ) -> Result<super::circle_story_ffi::CircleStorySealResult, super::circles_ffi::CircleFfiError>
+    {
+        self.circle_story_seal(req)
+    }
+
+    #[uniffi::method(name = "circle_story_open")]
+    pub fn ffi_circle_story_open(
+        &self,
+        req: super::circle_story_ffi::CircleStoryOpenRequest,
+    ) -> Result<
+        Option<super::circle_story_ffi::CircleStoryPicture>,
+        super::circles_ffi::CircleFfiError,
+    > {
+        self.circle_story_open(req)
+    }
 }
 
 /// UniFFI handle for a New Device running P2 hybrid PQ (`ML-KEM-768 + X25519`) QR rendezvous.

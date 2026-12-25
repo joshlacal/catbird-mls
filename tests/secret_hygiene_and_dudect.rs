@@ -17,6 +17,9 @@ use catbird_mls::circles::post::{
     derive_post_key, open_post, seal_post, CircleMediaKey, CirclePostHeader, CirclePostPayload,
 };
 use catbird_mls::client::invite_link::AdminInviteLinkSecretRecord;
+use catbird_mls::ffi::circle_story_ffi::{
+    CircleStoryOpenRequest, CircleStoryPicture, CircleStorySealRequest, CircleStorySealResult,
+};
 use catbird_mls::ffi::circles_ffi::{
     CircleFfiError, CircleKeyOpenResult, CirclePostOpenRequest, CirclePostSealRequest,
 };
@@ -755,6 +758,10 @@ fn zeroize_on_drop_scrubs_circle_key_and_ffi_carriers() {
     assert_zeroize_on_drop::<CircleKeyOpenResult>();
     assert_zeroize_on_drop::<CirclePostSealRequest>();
     assert_zeroize_on_drop::<CirclePostOpenRequest>();
+    assert_zeroize_on_drop::<CircleStoryPicture>();
+    assert_zeroize_on_drop::<CircleStorySealRequest>();
+    assert_zeroize_on_drop::<CircleStorySealResult>();
+    assert_zeroize_on_drop::<CircleStoryOpenRequest>();
 
     // 1. OpenedCircleKey: drop_in_place + read_volatile over struct slot
     let circle_key_canary = [0x9Du8; 32];
@@ -861,6 +868,66 @@ fn zeroize_on_drop_scrubs_circle_key_and_ffi_carriers() {
     unsafe {
         verify_vec_zeroized_on_call(inv_ptr, inv_cap, || inv_rec.zeroize());
     }
+
+    // 6. Stories: the picture's key and iv, and the service's half.
+    let mut picture = CircleStoryPicture {
+        cid: "bafkrei".into(),
+        key: vec![0x4Eu8; 32],
+        iv: vec![0x5Du8; 12],
+        sha256: "00".repeat(32),
+        mime_type: "image/jpeg".into(),
+        alt: Some("CANARY_STORY_ALT_SECRET".into()),
+        width: None,
+        height: None,
+    };
+    fn picture_secrets(picture: &CircleStoryPicture) -> [(*const u8, usize); 2] {
+        [
+            (picture.key.as_ptr(), picture.key.capacity()),
+            (picture.iv.as_ptr(), picture.iv.capacity()),
+        ]
+    }
+    let secrets = picture_secrets(&picture);
+    picture.zeroize();
+    // Its memory is wiped and then freed, so it can't be read here.
+    assert_eq!(picture.alt, None);
+    for (ptr, cap) in secrets {
+        unsafe { verify_vec_zeroized_on_call(ptr, cap, || ()) };
+    }
+
+    let mut story_res = CircleStorySealResult {
+        sealed_json: "{}".into(),
+        service_half: vec![0x6Cu8; 32],
+        service_half_commitment: vec![0; 32],
+        author_epoch_head: vec![0; 32],
+        recipient_dids: vec![],
+        unapproved: vec![],
+        missing: vec![],
+        excluded_dids: vec![],
+        excluded_reasons: vec![],
+        unreachable_dids: vec![],
+    };
+    let (ptr, cap) = (
+        story_res.service_half.as_ptr(),
+        story_res.service_half.capacity(),
+    );
+    unsafe { verify_vec_zeroized_on_call(ptr, cap, || story_res.zeroize()) };
+
+    let mut story_open = CircleStoryOpenRequest {
+        sealed_json: "{}".into(),
+        circle_id: "3kcircle".into(),
+        space_uri: "at:space/did:plc:alice/blue.catbird.circle.encrypted/3kcircle".into(),
+        story_uri: "at://did:plc:alice/example.test.story/3kstory".into(),
+        author_did: "did:plc:alice".into(),
+        created_at: "2026-12-13T00:00:00.000Z".into(),
+        expires_at: "2026-12-14T00:00:00.000Z".into(),
+        service_half: vec![0x7Bu8; 32],
+        now_ms: 0,
+    };
+    let (ptr, cap) = (
+        story_open.service_half.as_ptr(),
+        story_open.service_half.capacity(),
+    );
+    unsafe { verify_vec_zeroized_on_call(ptr, cap, || story_open.zeroize()) };
 }
 
 // ---------------------------------------------------------------------------
