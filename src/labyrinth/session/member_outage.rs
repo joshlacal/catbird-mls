@@ -213,9 +213,7 @@ impl LocallyCheckedDirectory {
     async fn confirmed(&self, did: &str) -> labyrinth::Result<([u8; 32], Vec<[u8; 32]>)> {
         let confirmed = self.authority.confirmed_epoch(did).await;
         let confirmed = confirmed.map_err(local_error)?.unwrap_or_default();
-        let mut keys = confirmed
-            .chunks_exact(32)
-            .filter_map(|key| key.try_into().ok());
+        let mut keys = confirmed.as_chunks::<32>().0.iter().copied();
         let digest = keys.next().ok_or_else(|| {
             labyrinth::Error::Backend("both sources never reported the accepted epoch".into())
         })?;
