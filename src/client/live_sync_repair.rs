@@ -188,7 +188,7 @@ impl CatbirdMlsClient {
 
     /// This account is not known to have left `cid`: its verified roster lists it as active, or
     /// there is none.
-    pub(super) fn is_own_participation_active(&self, cid: &str) -> Result<bool, MLSError> {
+    pub(crate) fn is_own_participation_active(&self, cid: &str) -> Result<bool, MLSError> {
         self.db.read_tx(|tx| {
             Ok(stored_roster(tx, cid)?.is_none_or(|roster| {
                 roster

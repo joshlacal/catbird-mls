@@ -596,6 +596,12 @@ pub struct HistoryPage {
     /// Missing `I13` receipt sequence numbers detected as gaps between verified
     /// application message receipts and verified control-seq markers (`P2-6`).
     pub missing_receipt_seqs: Vec<u64>,
+    /// Sequence numbers of the verified control entries in the archive.
+    pub control_seqs: Vec<u64>,
+}
+
+fn control_seqs(markers: &[labyrinth::client::LoadedControlMarker]) -> Vec<u64> {
+    markers.iter().map(|loaded| loaded.marker.seq).collect()
 }
 
 fn history_error_counts(items: &[labyrinth::client::Undecryptable]) -> (usize, usize) {
@@ -3753,6 +3759,7 @@ impl LabyrinthSession {
             messages: history.messages,
             redacted: history.redacted,
             deleted_for_me: history.deleted_for_me,
+            control_seqs: control_seqs(&history.control_markers),
             missing_receipt_seqs: history.missing_receipt_seqs,
         })
     }
@@ -3804,6 +3811,7 @@ impl LabyrinthSession {
             messages: h.messages,
             redacted: h.redacted,
             deleted_for_me: h.deleted_for_me,
+            control_seqs: control_seqs(&h.control_markers),
             missing_receipt_seqs: h.missing_receipt_seqs,
         })
     }
@@ -3844,6 +3852,7 @@ impl LabyrinthSession {
                 messages: p.history.messages,
                 redacted: p.history.redacted,
                 deleted_for_me: p.history.deleted_for_me,
+                control_seqs: control_seqs(&p.history.control_markers),
                 missing_receipt_seqs: p.history.missing_receipt_seqs,
             },
             p.next,
