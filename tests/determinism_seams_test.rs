@@ -1144,9 +1144,12 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Re-pinned 2026-12-24 (four processes agree, with and without `--features sim`): labyrinth
     // PR 45 draws the `promotionSig` nonce from the seeded entropy. The old pin also predated the
     // current wire format, because CI did not run this target.
+    // Re-pinned 2026-12-25 (macOS and Linux agree): the control-marker flush first asks for this
+    // account's member devices. That is the only added request; the others keep their order and
+    // shape, and differ only in the clock ticks and nonces drawn after it.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "bb89d7cca1b234c0c3555668473ce1ac91d56f491192b90abe563bf8b0c3ce04",
+        "8b3c779ef104d59c0430e6a53c3b7438838f4f81b7bcd392a00127090ff84c11",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }

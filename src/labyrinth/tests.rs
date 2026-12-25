@@ -137,6 +137,10 @@ struct MockDsState {
     did_docs: HashMap<String, Vec<u8>>,
     recovery_shares: HashMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     publish_epoch_failures: usize,
+    /// `(conversationId, did)` to the seq that added the leaf of that DID; 0 when absent.
+    leaf_joined_seq: HashMap<(String, String), u64>,
+    /// Conversations whose member devices the server refuses to list, with status and error.
+    refused_member_devices: HashMap<String, (u16, &'static str)>,
 }
 
 struct MockSixEndpointGateway {
@@ -356,12 +360,25 @@ impl LabyrinthGateway for MockSixEndpointGateway {
             "blue.catbird.partridge.getMemberDevices" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
                 let keys = st.chat_keys.get(&did).cloned().unwrap_or_default();
+                let thread = query_param(&request.path, "threadId").unwrap_or_default();
+                if let Some((status, error)) = st.refused_member_devices.get(&thread) {
+                    return Ok(GatewayResponse {
+                        status: *status,
+                        content_type: Some("application/json".into()),
+                        body: serde_json::to_vec(&serde_json::json!({ "error": error })).unwrap(),
+                    });
+                }
+                let joined = st
+                    .leaf_joined_seq
+                    .get(&(thread, did.clone()))
+                    .copied()
+                    .unwrap_or(0);
                 let items: Vec<_> = keys
                     .into_iter()
                     .map(|k| {
                         serde_json::json!({
                             "signingPublicKey": { "$bytes": STANDARD_NO_PAD.encode(k) },
-                            "joinedSeq": 0
+                            "joinedSeq": joined
                         })
                     })
                     .collect();
@@ -2121,6 +2138,65 @@ async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_c
         .await
         .expect("owner history gap");
     assert_eq!(owner_gap.missing_receipt_seqs, vec![3]);
+
+    // Case 3: the leaf for Bob joins at seq=3, after the control entry at seq=2 (the invitation
+    // acceptance). The native writer keeps only markers from the leaf period, so the history
+    // stays readable.
+    let conv_join = "33333333-3333-4333-8333-333333333333";
+    {
+        let mut st = ds_state.lock().unwrap();
+        st.conversations.insert(
+            conv_join.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        );
+        st.leaf_joined_seq
+            .insert((conv_join.to_owned(), bob.to_owned()), 3);
+    }
+    let j4 = make_queued_app(conv_join, "j4", 4, 1, 1_791_300_024_000, 0x44, "j4");
+    assert!(!alice_s
+        .archive_native_sender(conv_join, &members, &[j4])
+        .await
+        .expect("archive join msg")
+        .expect("not denied"));
+    let markers: Vec<_> = [2, 3]
+        .into_iter()
+        .map(|seq| {
+            make_ctrl_marker(
+                conv_join,
+                "blue.catbird.chat.defs#commitEntry",
+                seq,
+                1,
+                1_791_300_020_000 + seq as i64 * 1000,
+            )
+        })
+        .collect();
+    assert!(!bob_s
+        .archive_native_control_markers(conv_join, &members, &markers)
+        .await
+        .expect("bob archives markers")
+        .expect("not denied"));
+    let joined_hist = alice_s
+        .load_history(conv_join, TimeRange::ALL)
+        .await
+        .expect("alice load_history after join");
+    assert_eq!(joined_hist.undecryptable, 0);
+    assert_eq!(joined_hist.messages.len(), 1);
+    // The marker Bob wrote at seq=3 closes the gap before the message at seq=4.
+    assert!(joined_hist.missing_receipt_seqs.is_empty());
+
+    // Case 4: without a leaf list the markers must not count as archived.
+    for refusal in [(404, "ConversationNotFound"), (400, "NotEntitled")] {
+        ds_state
+            .lock()
+            .unwrap()
+            .refused_member_devices
+            .insert(conv_join.to_owned(), refusal);
+        assert!(bob_s
+            .archive_native_control_markers(conv_join, &members, &markers)
+            .await
+            .expect("bob asks for his leaf period")
+            .expect("reported as a denial"));
+    }
 }
 
 #[tokio::test]

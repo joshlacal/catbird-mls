@@ -3835,6 +3835,31 @@ impl LabyrinthSession {
         let _write = self.begin_backup_write(members);
         let raw = async {
             self.sync_epochs_healing_squats().await?;
+            // Readers accept a Space item only from a device that held a leaf at its seq. A
+            // joining device also sees control entries from before its leaf existed (its own
+            // invitation acceptance, for one); writing those would fail every history restore.
+            // Without a leaf list nothing can be judged: report a denial, so that the caller
+            // checks the removal and keeps the markers instead of counting them as archived.
+            let leaves = match self
+                .directory
+                .member_device_keys(conversation_id, &self.did)
+                .await
+            {
+                Ok(Some(leaves)) => leaves,
+                Ok(None) | Err(labyrinth::Error::Forbidden) => return Ok(true),
+                Err(error) => return Err(error),
+            };
+            let markers: Vec<_> = markers
+                .iter()
+                .filter(|marker| {
+                    leaves
+                        .iter()
+                        .any(|leaf| leaf.key == self.transport_key && leaf.active_at(marker.seq))
+                })
+                .collect();
+            if markers.is_empty() {
+                return Ok(false);
+            }
             let members: Vec<&str> = members.iter().map(String::as_str).collect();
             let resolved = self.lab.resolve_roster_report(&members).await?;
             for excluded in &resolved.excluded {
