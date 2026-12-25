@@ -563,7 +563,18 @@ impl NativeArchiveGateway {
                 )
                 .map_err(labyrinth::Error::Backend)?;
             if car_resp.status >= 400 {
-                return Err(labyrinth::Error::BadSignature);
+                // Only an answer about the record itself is a proof that failed. A server that
+                // serves nothing must not exclude its account from a backup.
+                return Err(
+                    if NativeLocalAuthority::is_repo_status_out_of_service(car_resp.status, &car_resp.body) {
+                        labyrinth::Error::Backend(format!(
+                            "mailboxKeys proof: the server answered {}",
+                            car_resp.status
+                        ))
+                    } else {
+                        labyrinth::Error::BadSignature
+                    },
+                );
             }
             car_resp.body
         };
@@ -845,6 +856,11 @@ use super::message_erase::{
     DeletedForMeMarker, EraseKind, PendingDeleteForMe, NATIVE_DELETE_FOR_ME_OP,
 };
 
+#[cfg(feature = "labyrinth")]
+fn confirmed_epoch_key(did: &str) -> String {
+    format!("native.confirmed_member_epoch:{did}")
+}
+
 /// This device's MLS groups: the independent authority `mls-ds` member-device
 /// answers are cross-checked against.
 #[cfg(feature = "labyrinth")]
@@ -855,6 +871,7 @@ struct NativeLocalAuthority {
     gateway: Arc<NativeArchiveGateway>,
     cached_group_rosters: Arc<Mutex<std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>>>,
     tombstoned_pds_dids: Mutex<std::collections::BTreeSet<String>>,
+    member_outage: crate::labyrinth::session::member_outage::MemberOutage,
     preverified_deleted_dids: std::collections::BTreeMap<String, u64>,
     verified_device_directories:
         Arc<super::caches::VerifiedDirectoryCache<VerifiedDeviceDirectory>>,
@@ -881,6 +898,57 @@ impl NativeLocalAuthority {
                     .map(str::to_owned)
             })
             .is_some_and(|code| matches!(code.as_str(), "RepoNotFound" | "RepoTakendown"))
+    }
+
+    /// Whether a `com.atproto.sync.getRepoStatus` answer means that no server serves the account
+    /// now. An answer that is no XRPC answer comes from something in front of a server that is
+    /// gone.
+    fn is_repo_status_out_of_service(status: u16, body: &[u8]) -> bool {
+        let body = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        match (status, body["error"].as_str()) {
+            (200, _) => body["active"] != serde_json::Value::Bool(true),
+            // The server answers, but does not have this method.
+            (501, _) => false,
+            (429 | 500.., _) | (_, None) => true,
+            (_, Some(error)) => matches!(
+                error,
+                "RepoNotFound" | "RepoTakendown" | "RepoSuspended" | "RepoDeactivated"
+            ),
+        }
+    }
+
+    /// Chat device keys of `did` that a verified revocation retired, each with its cutoff.
+    fn stored_key_cutoffs(
+        &self,
+        did: &str,
+    ) -> crate::orchestrator::error::Result<std::collections::BTreeMap<[u8; 32], u64>> {
+        let prefix = format!("native.verified_archive_key_cutoff:{did}:");
+        let stored = self
+            .db
+            .read_tx(|tx| tx.list_account_meta_prefix(&prefix))
+            .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
+        let mut cutoffs = std::collections::BTreeMap::new();
+        for (name, value) in stored {
+            let Some(suffix) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if suffix.contains(':') {
+                continue; // another did:web with this path prefix
+            }
+            let mut key = [0; 32];
+            hex::decode_to_slice(suffix, &mut key).map_err(|_| {
+                crate::orchestrator::error::OrchestratorError::Credential(
+                    "invalid stored revoked archive key".into(),
+                )
+            })?;
+            let at_ms: u64 = value.parse().map_err(|_| {
+                crate::orchestrator::error::OrchestratorError::Credential(
+                    "invalid stored archive revocation time".into(),
+                )
+            })?;
+            cutoffs.insert(key, at_ms);
+        }
+        Ok(cutoffs)
     }
 
     fn is_pds_repo_tombstoned_sync(&self, did: &str) -> bool {
@@ -1319,32 +1387,7 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
             };
         // A terminal repository cannot supply enrollments anymore. Retain the historical
         // cutoff of every previously proven transport key independently of the list response.
-        let prefix = format!("native.verified_archive_key_cutoff:{did}:");
-        let stored = self
-            .db
-            .read_tx(|tx| tx.list_account_meta_prefix(&prefix))
-            .map_err(crate::orchestrator::error::OrchestratorError::Mls)?;
-        let mut cutoffs = std::collections::BTreeMap::new();
-        for (name, value) in stored {
-            let Some(suffix) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            if suffix.contains(':') {
-                continue; // another did:web with this path prefix
-            }
-            let mut key = [0; 32];
-            hex::decode_to_slice(suffix, &mut key).map_err(|_| {
-                crate::orchestrator::error::OrchestratorError::Credential(
-                    "invalid stored revoked archive key".into(),
-                )
-            })?;
-            let at_ms: u64 = value.parse().map_err(|_| {
-                crate::orchestrator::error::OrchestratorError::Credential(
-                    "invalid stored archive revocation time".into(),
-                )
-            })?;
-            cutoffs.insert(key, at_ms);
-        }
+        let mut cutoffs = self.stored_key_cutoffs(did)?;
         for (key, at_ms) in revoked {
             cutoffs
                 .entry(key)
@@ -1418,6 +1461,74 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
         did: &str,
     ) -> crate::orchestrator::error::Result<Option<u64>> {
         self.verified_deleted_ms_sync(did)
+    }
+
+    fn member_outage(&self) -> Option<&crate::labyrinth::session::member_outage::MemberOutage> {
+        Some(&self.member_outage)
+    }
+
+    async fn is_member_server_down(&self, did: &str) -> bool {
+        let document = match super::did_resolution::resolve_did_document_observed(
+            &self.db,
+            self.gateway.transport.as_ref(),
+            self.hooks.now_ms(),
+            did,
+        ) {
+            // The member's own host serves a `did:web` document, which was not fetched now. An
+            // answer that is wrong is an identity failure and no outage.
+            Ok((Some(_), None)) if did.starts_with("did:web:") => return self.db.is_open(),
+            Ok((Some(document), _)) => document,
+            Err(error) if did.starts_with("did:web:") => {
+                return !matches!(error, MLSError::Cryptography(_)) && self.db.is_open();
+            }
+            _ => return false,
+        };
+        let Some(endpoint) = super::chat_wire::extract_pds_endpoint_from_did_doc(&document, did)
+        else {
+            return false;
+        };
+        let path = format!(
+            "/xrpc/com.atproto.sync.getRepoStatus?did={}",
+            super::chat_wire::urlencode_form_component(did)
+        );
+        match self
+            .gateway
+            .public_get(&endpoint, &path, super::chat_wire::MAX_PDS_LIST_PAGE_BYTES)
+        {
+            Ok(answer) => Self::is_repo_status_out_of_service(answer.status, &answer.body),
+            Err(_) => self.db.is_open(),
+        }
+    }
+
+    async fn known_revoked_chat_device_keys(
+        &self,
+        did: &str,
+    ) -> crate::orchestrator::error::Result<Vec<([u8; 32], u64)>> {
+        Ok(self.stored_key_cutoffs(did)?.into_iter().collect())
+    }
+
+    async fn confirmed_epoch(
+        &self,
+        did: &str,
+    ) -> crate::orchestrator::error::Result<Option<Vec<u8>>> {
+        self.db
+            .read_tx(|tx| tx.get_labyrinth_state(&confirmed_epoch_key(did)))
+            .map_err(crate::orchestrator::error::OrchestratorError::Mls)
+    }
+
+    async fn set_confirmed_epoch(
+        &self,
+        did: &str,
+        confirmed: Vec<u8>,
+    ) -> crate::orchestrator::error::Result<()> {
+        if self.confirmed_epoch(did).await?.as_ref() == Some(&confirmed) {
+            return Ok(());
+        }
+        self.db
+            .write_tx(|tx| {
+                tx.put_labyrinth_state(&confirmed_epoch_key(did), &confirmed, self.hooks.now_ms())
+            })
+            .map_err(crate::orchestrator::error::OrchestratorError::Mls)
     }
 
     async fn is_pds_repo_tombstoned(&self, did: &str) -> crate::orchestrator::error::Result<bool> {
@@ -2123,6 +2234,7 @@ impl CatbirdMlsClient {
                 gateway: gateway.clone(),
                 cached_group_rosters: Arc::clone(&self.cached_group_rosters),
                 tombstoned_pds_dids: Mutex::new(std::collections::BTreeSet::new()),
+                member_outage: Default::default(),
                 preverified_deleted_dids,
                 verified_device_directories: Arc::clone(&self.verified_device_directories),
             })),
@@ -4097,13 +4209,19 @@ impl CatbirdMlsClient {
                         },
                     };
                     let mut committed = 0;
+                    // Messages that wait for a member's server stay queued, and do not hold up
+                    // the ones behind them.
+                    let mut waiting = None;
+                    let mut waiting_roster = None;
+                    let mut last_waiting = None;
                     loop {
-                        let queued = self
-                            .db
-                            .read_tx(|tx| tx.list_labyrinth_queue(Some(&cid), 100))?;
+                        let queued = self.db.read_tx(|tx| {
+                            tx.list_labyrinth_queue_after(&cid, last_waiting.as_ref(), 100)
+                        })?;
                         if queued.is_empty() {
                             break;
                         }
+                        let mut kept = std::collections::BTreeSet::new();
                         let payloads = queued
                             .iter()
                             .map(|row| self.decode_queue_row(row))
@@ -4126,6 +4244,9 @@ impl CatbirdMlsClient {
                             Ok(kept)
                         })?;
                         let mut start = 0;
+                        // Up to here a chunk holds a message whose sender is not proven, which
+                        // must not hold back the others.
+                        let mut one_by_one_until = 0;
                         while start < payloads.len() {
                             let first = &payloads[start];
                             if first.conversation_id != cid
@@ -4138,6 +4259,7 @@ impl CatbirdMlsClient {
                             }
                             let mut end = start + 1;
                             while end < payloads.len()
+                                && start >= one_by_one_until
                                 && payloads[end].group_id_hex == first.group_id_hex
                                 && payloads[end].epoch == first.epoch
                                 && payloads[end].expected_member_dids == first.expected_member_dids
@@ -4145,6 +4267,11 @@ impl CatbirdMlsClient {
                                 end += 1;
                             }
                             let chunk = &payloads[start..end];
+                            if waiting_roster.as_ref() == Some(&first.expected_member_dids) {
+                                kept.extend(chunk.iter().map(|item| item.message_id.clone()));
+                                start = end;
+                                continue;
+                            }
                             // A verified account deletion purged that account's mailbox: its
                             // missing epoch head must not block the survivors' archive. Only the
                             // recorded `accountDeletedEntry` excludes it, never a server 404.
@@ -4183,9 +4310,27 @@ impl CatbirdMlsClient {
                                         }
                                     }
                                     Err(error) => {
-                                        return Err(MLSError::Cryptography(format!(
+                                        let error = MLSError::Cryptography(format!(
                                             "sender archive prerequisite: {error}"
-                                        )));
+                                        ));
+                                        if session.awaits_sender_server() {
+                                            if chunk.len() > 1 {
+                                                one_by_one_until = end;
+                                                continue;
+                                            }
+                                        } else if session.awaits_member_server() {
+                                            waiting_roster =
+                                                Some(first.expected_member_dids.clone());
+                                        } else {
+                                            return Err(error);
+                                        }
+                                        kept.extend(
+                                            chunk.iter().map(|item| item.message_id.clone()),
+                                        );
+                                        tracing::warn!(%error, "labyrinth: messages wait for a member's server");
+                                        waiting.get_or_insert(error);
+                                        start = end;
+                                        continue;
                                     }
                                 }
                             };
@@ -4200,12 +4345,15 @@ impl CatbirdMlsClient {
                             start = end;
                         }
                         self.db.write_tx(|tx| {
-                            for row in &queued {
+                            for row in queued.iter().filter(|row| !kept.contains(&row.item_id)) {
                                 tx.dequeue_conversation_item(&cid, &row.item_id)?;
                             }
                             Ok(())
                         })?;
-                        committed += queued.len() as u32;
+                        committed += (queued.len() - kept.len()) as u32;
+                        if let Some(row) = queued.iter().rfind(|row| kept.contains(&row.item_id)) {
+                            last_waiting = Some((row.seq, row.item_id.clone()));
+                        }
                     }
                     if let Some(markers) = pending_control_markers.remove(&cid) {
                         if let Err(error) = self
@@ -4230,7 +4378,10 @@ impl CatbirdMlsClient {
                             );
                         }
                     }
-                    Ok(committed)
+                    match waiting {
+                        Some(error) => Err(error),
+                        None => Ok(committed),
+                    }
                 }
                 .await;
                 match result {
@@ -4711,6 +4862,7 @@ impl CatbirdMlsClient {
             return Ok(0);
         }
         let mut flushed = Vec::with_capacity(markers.len());
+        let mut waiting = None;
         let mut start = 0;
         while start < markers.len() {
             let first = &markers[start];
@@ -4759,9 +4911,15 @@ impl CatbirdMlsClient {
                         }
                     },
                     Err(error) => {
-                        return Err(MLSError::Cryptography(format!(
+                        let error = MLSError::Cryptography(format!(
                             "control marker archive prerequisite: {error}"
-                        )));
+                        ));
+                        if !session.awaits_member_server() {
+                            return Err(error);
+                        }
+                        waiting.get_or_insert(error);
+                        start = end;
+                        continue;
                     }
                 }
             };
@@ -4786,7 +4944,10 @@ impl CatbirdMlsClient {
             }
             Ok(())
         })?;
-        Ok(flushed.len())
+        match waiting {
+            Some(error) => Err(error),
+            None => Ok(flushed.len()),
+        }
     }
 
     /// Queued owner tombstones not yet in the personal mailbox.
@@ -9571,6 +9732,31 @@ mod native_restore_tests {
     const ALICE: &str = "did:plc:alice";
     const BOB: &str = "did:plc:bob";
     const CAROL: &str = "did:plc:carol";
+
+    #[test]
+    fn repo_status_tells_an_outage_from_an_account_in_service() {
+        for (status, body, down) in [
+            (200, r#"{"did":"did:plc:a","active":true,"rev":"r"}"#, false),
+            (200, r#"{"active":false,"status":"deactivated"}"#, true),
+            (200, "<html>parked</html>", true),
+            (400, r#"{"error":"RepoNotFound"}"#, true),
+            (400, r#"{"error":"RepoTakendown"}"#, true),
+            (400, r#"{"error":"InvalidRequest"}"#, false),
+            (403, r#"{"error":"Forbidden"}"#, false),
+            (404, r#"{"error":"MethodNotImplemented"}"#, false),
+            (404, "404 page not found", true),
+            (429, r#"{"error":"RateLimitExceeded"}"#, true),
+            (501, r#"{"error":"MethodNotImplemented"}"#, false),
+            (502, "bad gateway", true),
+            (503, r#"{"error":"NotAvailable"}"#, true),
+        ] {
+            assert_eq!(
+                super::NativeLocalAuthority::is_repo_status_out_of_service(status, body.as_bytes()),
+                down,
+                "{status} {body}"
+            );
+        }
+    }
 
     #[test]
     fn mailbox_keys_relay_cannot_substitute_a_peer_record() {

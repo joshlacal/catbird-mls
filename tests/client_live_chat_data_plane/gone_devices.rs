@@ -230,6 +230,7 @@ struct GoneAccount {
     alice: Arc<CatbirdMlsClient>,
     bob: Arc<CatbirdMlsClient>,
     carol: Arc<CatbirdMlsClient>,
+    carol_code: String,
     cid: String,
 }
 
@@ -237,7 +238,7 @@ fn three_members() -> GoneAccount {
     let world = World::new();
     let (alice, _) = world.device("gone-a", ALICE_DID, &new_id(), None);
     let (bob, _) = world.device("gone-b", BOB_DID, &new_id(), None);
-    let (carol, _) = world.device("gone-c", CAROL_DID, &new_id(), None);
+    let (carol, carol_code) = world.device("gone-c", CAROL_DID, &new_id(), None);
     let cid = new_id();
     alice
         .create_group(
@@ -256,6 +257,7 @@ fn three_members() -> GoneAccount {
         alice,
         bob,
         carol,
+        carol_code,
         cid,
     }
 }
@@ -413,7 +415,10 @@ struct StoppedAtGoneAccount {
 }
 
 fn stopped_at_a_gone_account(status: u16, code: &str) -> StoppedAtGoneAccount {
-    let chat = three_members();
+    stop_at_a_gone_account(three_members(), status, code)
+}
+
+fn stop_at_a_gone_account(chat: GoneAccount, status: u16, code: &str) -> StoppedAtGoneAccount {
     let unread = new_id();
     chat.carol
         .send_message(&chat.cid, &unread, "from carol")
@@ -1029,8 +1034,13 @@ fn an_erased_only_phone_keeps_its_place_until_the_next_one_joins() {
 }
 
 /// [`stopped_at_a_gone_account`], repaired: Bob is back, without what was written meanwhile.
-fn repaired_after_a_gone_account(status: u16, code: &str) -> StoppedAtGoneAccount {
-    let f = stopped_at_a_gone_account(status, code);
+/// Alice's phone can back that up only if it backed `chat` up before Carol's account went away.
+fn repaired_after_a_gone_account(
+    chat: GoneAccount,
+    status: u16,
+    code: &str,
+) -> StoppedAtGoneAccount {
+    let f = stop_at_a_gone_account(chat, status, code);
     for _ in 0..4 {
         f.bob_stops(9 * 60 * MINUTE_MS);
     }
@@ -1069,7 +1079,7 @@ impl StoppedAtGoneAccount {
 /// What Alice wrote while Bob's chat was stopped is in the backup when he is back.
 #[test]
 fn a_repaired_phone_loads_what_it_missed_from_the_backup() {
-    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    let f = repaired_after_a_gone_account(backed_up_chat(), 400, "RepoNotFound");
     f.chat
         .alice
         .flush_labyrinth_queue()
@@ -1096,7 +1106,7 @@ fn a_repaired_phone_loads_what_it_missed_from_the_backup() {
 /// Alice's phone backs up only after Bob's first looked.
 #[test]
 fn a_repaired_phone_keeps_looking_for_what_is_not_backed_up_yet() {
-    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    let f = repaired_after_a_gone_account(backed_up_chat(), 400, "RepoNotFound");
     f.bob_backs_up(0);
     assert!(!f.bob_has(&f.later));
 
@@ -1116,7 +1126,7 @@ fn a_repaired_phone_keeps_looking_for_what_is_not_backed_up_yet() {
 /// Alice's phone cannot back the chat up while Carol's server is down, which can last for days.
 #[test]
 fn a_repaired_phone_finds_what_it_missed_once_a_server_is_back() {
-    let f = repaired_after_a_gone_account(503, "InternalServerError");
+    let f = repaired_after_a_gone_account(three_members(), 503, "InternalServerError");
     for hours in [0, 1, 24] {
         f.chat
             .alice
@@ -1140,7 +1150,7 @@ fn a_repaired_phone_finds_what_it_missed_once_a_server_is_back() {
 /// that still looks.
 #[test]
 fn a_repaired_phone_looks_for_a_month_of_use() {
-    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    let f = repaired_after_a_gone_account(backed_up_chat(), 400, "RepoNotFound");
     f.bob_backs_up(0);
     f.bob_backs_up(60 * 24 * 60 * MINUTE_MS);
     assert!(f.still_looking());
@@ -1155,7 +1165,7 @@ fn a_repaired_phone_looks_for_a_month_of_use() {
 
 #[test]
 fn a_repaired_phone_stops_looking_once_its_account_left_the_chat() {
-    let f = repaired_after_a_gone_account(400, "RepoNotFound");
+    let f = repaired_after_a_gone_account(backed_up_chat(), 400, "RepoNotFound");
     f.bob_backs_up(0);
     f.chat
         .bob
@@ -1168,4 +1178,345 @@ fn a_repaired_phone_stops_looking_once_its_account_left_the_chat() {
     f.chat.bob.sync().expect("bob learns that he is out");
     f.bob_backs_up(11 * MINUTE_MS);
     assert!(!f.still_looking());
+}
+
+/// How an account's server stops answering for it.
+const STOPPED_SERVERS: [(u16, &str); 6] = [
+    (503, "InternalServerError"),
+    (429, "RateLimitExceeded"),
+    (400, "RepoDeactivated"),
+    (400, "RepoSuspended"),
+    (400, "RepoTakendown"),
+    (400, "RepoNotFound"),
+];
+
+impl GoneAccount {
+    /// Alice writes `text`, and her phone queues it for the backup.
+    fn alice_writes(&self, text: &str) -> String {
+        let id = new_id();
+        self.alice
+            .send_message(&self.cid, &id, text)
+            .unwrap_or_else(|error| panic!("alice sends {text:?}: {error:?}"));
+        id
+    }
+
+    /// The messages Alice's phone has still to back up, oldest first.
+    fn alice_still_holds(&self) -> Vec<String> {
+        self.alice
+            .list_pending_labyrinth_queue(Some(&self.cid), 500)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.message_id)
+            .collect()
+    }
+
+    fn carols_server_answers(&self, status: u16, code: &'static str) {
+        self.world.repo_answers(CAROL_DID, status, code);
+        self.world.pass_directory_reuse();
+    }
+
+    fn carol_is_back(&self) {
+        self.world
+            .ds
+            .inner
+            .lock()
+            .unwrap()
+            .pds_repo_status_for
+            .remove(CAROL_DID);
+        self.world.pass_directory_reuse();
+    }
+
+    /// Alice's phone cannot back up `held`, and can once Carol's server is back.
+    fn alice_waits_for_carol(&self, held: &[String], why: &str) {
+        self.alice.flush_labyrinth_queue().expect_err(why);
+        assert_eq!(self.alice_still_holds(), held, "{why}");
+        self.carol_is_back();
+        self.alice
+            .flush_labyrinth_queue()
+            .expect("carol's server is back");
+        assert!(self.alice_still_holds().is_empty());
+    }
+}
+
+/// [`three_members`], where Alice's phone and Bob's have each backed the chat up once.
+fn backed_up_chat() -> GoneAccount {
+    let f = three_members();
+    f.alice_writes("everyone is here");
+    f.alice.flush_labyrinth_queue().expect("alice backs up");
+    f.bob.sync().expect("bob reads alice");
+    f.bob.flush_labyrinth_queue().expect("bob backs up");
+    f
+}
+
+/// One member's server going down must not stop the backup for everyone else in the chat, and
+/// that member still finds in the backup what was written meanwhile.
+#[test]
+fn a_chat_is_still_backed_up_while_a_members_server_is_down() {
+    for (status, code) in STOPPED_SERVERS {
+        let f = backed_up_chat();
+        f.carols_server_answers(status, code);
+        let meanwhile = f.alice_writes("carol's server is down");
+        f.alice
+            .update_group_metadata(&f.cid, "Meanwhile".into(), String::new(), None)
+            .expect("alice renames the chat");
+        f.alice
+            .flush_labyrinth_queue()
+            .unwrap_or_else(|error| panic!("{code}: alice still backs up: {error:?}"));
+        assert!(f.alice_still_holds().is_empty(), "{code}");
+        let markers = f
+            .alice
+            .db()
+            .read_tx(|tx| tx.list_pending_ops_by_kind("labyrinth_control_marker"))
+            .unwrap();
+        assert!(markers.is_empty(), "{code}: {markers:?}");
+
+        f.carol_is_back();
+        let (next, _) = f
+            .world
+            .device("gone-c2", CAROL_DID, &new_id(), Some(&f.carol_code));
+        next.restore_conversation_from_owner_mailbox(&f.cid)
+            .unwrap_or_else(|error| panic!("{code}: carol's next phone: {error:?}"));
+        assert!(has_message(&next, &f.cid, &meanwhile), "{code}");
+    }
+}
+
+/// Carol wrote from her second phone, whose key is not the one behind her backup keys. Once she
+/// removes it, her new keys are good for an outage as soon as Alice's phone has used them.
+#[test]
+fn a_member_with_two_phones_does_not_stop_the_backup() {
+    let f = three_members();
+    let phone = new_id();
+    let (second, _) = f
+        .world
+        .device("gone-c2", CAROL_DID, &phone, Some(&f.carol_code));
+    settle(&f.alice, &[&f.carol, &second]);
+    f.alice_writes("everyone is here");
+    f.alice.flush_labyrinth_queue().expect("alice backs up");
+    second.sync().expect("carol's second phone reads alice");
+    for (from, text) in [(&second, "from the second"), (&f.carol, "from the first")] {
+        from.send_message(&f.cid, &new_id(), text)
+            .expect("carol writes");
+        f.alice.sync().expect("alice reads carol");
+    }
+    assert_eq!(f.alice_still_holds().len(), 2, "for the backup too");
+
+    f.carols_server_answers(503, "InternalServerError");
+    f.alice_writes("carol's server is down");
+    f.alice
+        .flush_labyrinth_queue()
+        .expect("carol's phones are in the chat");
+    assert!(f.alice_still_holds().is_empty());
+
+    f.carol_is_back();
+    f.carol
+        .revoke_device(&phone)
+        .expect("carol removes a phone");
+    settle(&f.alice, &[&f.carol]);
+    f.alice_writes("after the removal");
+    f.alice
+        .flush_labyrinth_queue()
+        .expect("alice uses carol's new keys");
+    f.carols_server_answers(503, "InternalServerError");
+    f.alice_writes("down again");
+    f.alice
+        .flush_labyrinth_queue()
+        .expect("carol's new keys are confirmed");
+    assert!(f.alice_still_holds().is_empty());
+}
+
+/// Only Carol's server can prove a phone that left the chat before her keys were last used. What
+/// it wrote waits, and nothing else does.
+#[test]
+fn a_message_from_an_unproven_phone_waits_alone() {
+    let f = three_members();
+    let phone = new_id();
+    let (second, _) = f
+        .world
+        .device("gone-c2", CAROL_DID, &phone, Some(&f.carol_code));
+    settle(&f.alice, &[&f.carol, &second]);
+    f.alice.flush_labyrinth_queue().expect("alice backs up");
+    let unproven = new_id();
+    second
+        .send_message(&f.cid, &unproven, "from the second")
+        .expect("carol writes");
+    f.alice.sync().expect("alice reads carol");
+    let queued = f
+        .alice
+        .db()
+        .read_tx(|tx| tx.list_labyrinth_queue(Some(&f.cid), 500))
+        .unwrap();
+    let row = &queued[0];
+    assert_eq!(row.item_id, unproven);
+    f.carol.sync().expect("carol reads it too");
+    f.carol.revoke_device(&phone).expect("carol removes it");
+    settle(&f.alice, &[&f.carol]);
+    {
+        let mut ds = f.world.ds.inner.lock().unwrap();
+        let key = ds.device_keys[&(CAROL_DID.to_owned(), phone)];
+        let removed_at = ds.entries[&f.cid].len();
+        ds.removed_member_devices.insert(key, removed_at);
+    }
+    f.alice_writes("after the removal");
+    f.alice
+        .flush_labyrinth_queue()
+        .expect("alice uses carol's new keys");
+
+    // As if Alice's phone had neither backed that message up nor learned that the phone is gone.
+    let forget = || {
+        f.alice
+            .db()
+            .write_tx(|tx| {
+                tx.enqueue_labyrinth_item(row)?;
+                let cutoffs = format!("native.verified_archive_key_cutoff:{CAROL_DID}:");
+                for (key, _) in tx.list_account_meta_prefix(&cutoffs)? {
+                    tx.delete_account_meta(&key)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    forget();
+    f.alice_writes("both servers report carol's keys");
+    f.alice.flush_labyrinth_queue().expect("alice backs up");
+    forget();
+
+    f.carols_server_answers(503, "InternalServerError");
+    f.alice_writes("one");
+    f.alice_writes("two");
+    f.alice_waits_for_carol(&[unproven], "nobody vouches for the phone");
+}
+
+/// The relay still reads Carol's server, which refuses Alice's phone the proof.
+#[test]
+fn a_server_that_withholds_a_proof_does_not_leave_its_account_out() {
+    let f = backed_up_chat();
+    f.world.pass_directory_reuse();
+    let held = [f.alice_writes("where is the proof?")];
+    let refuse_proof = |fault| f.world.ds.archive_auth.set_repo_proof_fault(fault);
+    refuse_proof(Some((
+        CAROL_DID,
+        labyrinth::records::nsid::MAILBOX_KEYS,
+        "http_429",
+    )));
+    f.alice
+        .flush_labyrinth_queue()
+        .expect_err("carol is not left out of the backup");
+    assert_eq!(f.alice_still_holds(), held);
+
+    refuse_proof(None);
+    f.alice.flush_labyrinth_queue().expect("carol is proven");
+    assert!(f.alice_still_holds().is_empty());
+}
+
+/// Alice's phone never saw Carol's backup keys, and only `mls-ds` can tell it what they are.
+#[test]
+fn a_member_never_addressed_before_waits_for_their_server() {
+    for (status, code) in STOPPED_SERVERS {
+        let f = three_members();
+        f.carols_server_answers(status, code);
+        let held = [f.alice_writes("not yet")];
+        f.alice_waits_for_carol(&held, code);
+    }
+}
+
+/// While Carol's server is down only `mls-ds` reports that her keys changed.
+#[test]
+fn keys_that_changed_are_not_taken_on_one_servers_word() {
+    let f = three_members();
+    let phone = new_id();
+    let (_second, _) = f
+        .world
+        .device("gone-c2", CAROL_DID, &phone, Some(&f.carol_code));
+    settle(&f.alice, &[&f.carol]);
+    f.alice_writes("everyone is here");
+    f.alice.flush_labyrinth_queue().expect("alice backs up");
+    f.carol
+        .revoke_device(&phone)
+        .expect("carol removes a phone, which changes her keys");
+    settle(&f.alice, &[&f.carol]);
+
+    f.carols_server_answers(503, "InternalServerError");
+    let held = [f.alice_writes("after the change")];
+    f.alice_waits_for_carol(&held, "carol's new keys are unproven");
+}
+
+/// `mls-ds` reports that Carol's only device was removed, so her keys are not addressed any more.
+#[test]
+fn keys_of_a_removed_device_are_not_used_during_an_outage() {
+    let f = backed_up_chat();
+    let slot = (CAROL_DID.to_owned(), device_of(&f.carol));
+    f.carols_server_answers(503, "InternalServerError");
+    let held = [f.alice_writes("after the removal")];
+    let before = f
+        .world
+        .ds
+        .inner
+        .lock()
+        .unwrap()
+        .device_statuses
+        .insert(slot.clone(), "revoked".into());
+    f.alice
+        .flush_labyrinth_queue()
+        .expect_err("nothing vouches for carol's keys");
+    assert_eq!(f.alice_still_holds(), held);
+
+    let mut ds = f.world.ds.inner.lock().unwrap();
+    match before {
+        Some(status) => ds.device_statuses.insert(slot, status),
+        None => ds.device_statuses.remove(&slot),
+    };
+    drop(ds);
+    f.alice
+        .flush_labyrinth_queue()
+        .expect("her device is current again");
+}
+
+/// `mls-ds` says that it cannot read Carol's server, which answers Alice's phone.
+#[test]
+fn one_servers_word_that_another_is_down_changes_nothing() {
+    let f = backed_up_chat();
+    f.world.pass_directory_reuse();
+    let held = [f.alice_writes("is it down?")];
+    let mut ds = f.world.ds.inner.lock().unwrap();
+    for _ in 0..10 {
+        ds.xrpc_failures.push((
+            "/xrpc/blue.catbird.partridge.getMailboxKeysRecord",
+            503,
+            "RelayUnavailable",
+            None,
+        ));
+    }
+    drop(ds);
+    f.alice
+        .flush_labyrinth_queue()
+        .expect_err("carol's server is fine");
+    assert_eq!(f.alice_still_holds(), held);
+}
+
+/// What Carol's server holds up is only what was written while she was in the chat, however much
+/// of it there is.
+#[test]
+fn messages_after_a_removal_do_not_wait_for_the_removed_members_server() {
+    let f = three_members();
+    f.carols_server_answers(503, "InternalServerError");
+    let mut held: Vec<String> = (0..101)
+        .map(|n| f.alice_writes(&format!("with carol {n}")))
+        .collect();
+    f.alice
+        .remove_group_member(MemberRole::Admin, &f.cid, CAROL_DID)
+        .expect("alice removes carol");
+    f.alice_writes("without carol");
+    f.alice
+        .flush_labyrinth_queue()
+        .expect_err("the earlier messages wait");
+    held.sort();
+    let mut left = f.alice_still_holds();
+    left.sort();
+    assert_eq!(left, held, "only the earlier messages wait");
+
+    f.carol_is_back();
+    f.alice
+        .flush_labyrinth_queue()
+        .expect("carol's server is back");
+    assert!(f.alice_still_holds().is_empty());
 }

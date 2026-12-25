@@ -271,9 +271,20 @@ Rows are created as follows:
 - `getConversationState` succeeds and the local MLS roster holds this account: sender batches;
 - the state read is `Forbidden`, or the local roster lacks this account: owner batches;
 - a sender write returns `Forbidden`: that chunk goes to owner batches;
+- a member's own server is down and the member cannot be addressed without it (see below): that chunk's rows stay queued, and the chunks behind it go on;
 - anything else fails that conversation and keeps its rows. That includes `ConversationNotFound` while the local roster still holds this account, `DirectoryIncomplete` and Space verification failures.
 
 Rows are dequeued only after their page is written, so a retry can republish identical copies, which readers merge. The first error is returned after every conversation has been tried; `ContextClosed` aborts at once. Roster members that fail a trust check are excluded with a warning. A deleted account is left out of the roster only on a verified `accountDeletedEntry`, never on a 404.
+
+**A member whose server is down.** Proving a member's newest mailbox epoch takes the member's PDS and `mls-ds`. When that read fails for want of the PDS and this device itself finds the server down, a backup write may address the epoch it last pinned for the member. Down means: `com.atproto.sync.getRepoStatus` on the PDS cannot be reached, fails, or reports the account inactive or absent, or the host of a `did:web` does not serve its document. The relay's word is not enough. The rest must hold too:
+- `mls-ds` still reports exactly the pinned epoch as the newest, attested by the same chat device, and that device as current;
+- no shared group already proves a newer epoch;
+- every live shared MLS leaf is current or revoked;
+- both sources reported the epoch and its attester in an earlier backup write (`native.confirmed_member_epoch:<did>`), and since then this device saw none of the member's devices revoked or gone from a shared group.
+
+Otherwise those messages wait. Within the outage every failed check waits, and none excludes the member. Only the attesting device and the live shared leaves vouch for the member's messages: a message from any other device waits alone. Only the sender and control-marker writes of a flush do any of this (`labyrinth/session/member_outage.rs`); restore and rescue still need both sources. A server found down is not asked again in the same flush.
+
+What this gives up: until the PDS answers again, and there is no time limit, that the pinned epoch is the newest rests on `mls-ds` alone, and so does whether a device that is still in a shared group was revoked. A member's revocation is published before the rotation that follows it, so `mls-ds` could hide a rotation that this device had not seen yet from both sources.
 
 **Receiptless rows are not a production path.** A queued row without I13 evidence fails its conversation's native flush (`ReceiptCommitmentMismatch`) and stays queued, which also stalls the rows behind it. Production `create_group`, `send_message`, `add_group_members` and `remove_group_member` therefore reject a conversation, message or device ID that is not UUIDv4 with `InvalidInput` before any MLS, database or archive effect. `add_group_members` also rejects a call that names no other account with `InvalidInput`. Both membership calls fail with `GroupNotFound` for a conversation not held locally; neither returns an unchanged row or a silent `Ok`. The local-only `create_group_local_offline`, `send_message_local_offline` (the only producer of receiptless rows) and `remove_group_member_local_offline` compile only under `test`, `test-utils` or `sim`. They are taken only on a client opened with `open_offline_archive_for_test`, whose flush is `offline_flush_labyrinth_queue`, never the native flush. An ID's shape never selects them.
 
