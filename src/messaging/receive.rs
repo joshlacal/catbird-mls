@@ -345,6 +345,31 @@ pub fn verify_archive_commitment(
     }
 }
 
+/// What a receive path does with the bytes of an authenticated application payload.
+#[derive(Debug)]
+pub(crate) enum PayloadVerdict {
+    /// The canonical frame, ready to store.
+    Readable(String),
+    /// Well-formed JSON of a shape this build does not know. A newer app may have sent it,
+    /// so the entry is not consumed.
+    Unsupported(serde_json::Error),
+    /// Not UTF-8, or not JSON.
+    NeverReadable,
+}
+
+pub(crate) fn judge_application_payload(payload_bytes: &[u8]) -> PayloadVerdict {
+    let Ok(frame) = std::str::from_utf8(payload_bytes) else {
+        return PayloadVerdict::NeverReadable;
+    };
+    match serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(frame) {
+        Ok(_) => PayloadVerdict::Readable(frame.to_owned()),
+        Err(error) if serde_json::from_str::<serde_json::Value>(frame).is_ok() => {
+            PayloadVerdict::Unsupported(error)
+        }
+        Err(_) => PayloadVerdict::NeverReadable,
+    }
+}
+
 /// Parse a canonical message body (`{"text":...}` / `{"content":...}` or raw UTF-8) into
 /// `(display_body, canonical_json_string)`.
 pub fn parse_canonical_message_body(payload_bytes: &[u8]) -> Result<(String, String), MLSError> {
@@ -562,7 +587,12 @@ pub fn extract_plaintext_body_and_verify_aad(
                 "original sender attestation missing or differs between MLS body and AAD".into(),
             ));
         }
-        let (body, json_str) = parse_canonical_message_body(&inner.canonical_payload_bytes)?;
+        // Bytes that are not UTF-8 have no display text. The receive sites then judge
+        // them with `judge_application_payload`.
+        let (body, json_str) = match std::str::from_utf8(&inner.canonical_payload_bytes) {
+            Ok(_) => parse_canonical_message_body(&inner.canonical_payload_bytes)?,
+            Err(_) => Default::default(),
+        };
         return Ok((body, json_str, Some(commitment), Some(attestation)));
     }
 
@@ -805,5 +835,32 @@ mod tests {
             ct_short.len(),
             crate::push::INLINE_CIPHERTEXT_MAX_BYTES,
         );
+    }
+}
+
+#[cfg(test)]
+mod payload_verdict_tests {
+    use super::{judge_application_payload as judge, PayloadVerdict};
+
+    #[test]
+    fn payloads_are_judged_by_whether_they_can_be_read() {
+        for bytes in [&b"\xff\xfe\x00"[..], br#"{"version":1,"#] {
+            assert!(
+                matches!(judge(bytes), PayloadVerdict::NeverReadable),
+                "{bytes:?}"
+            );
+        }
+        for frame in [
+            r#"{"version":"2","messageType":"text"}"#,
+            r#"{"messageType":"text"}"#,
+            r#"[1,2]"#,
+        ] {
+            assert!(
+                matches!(judge(frame.as_bytes()), PayloadVerdict::Unsupported(_)),
+                "{frame}"
+            );
+        }
+        let good = r#"{"version":1,"messageType":"somethingNew","text":"a"}"#;
+        assert!(matches!(judge(good.as_bytes()), PayloadVerdict::Readable(f) if f == good));
     }
 }

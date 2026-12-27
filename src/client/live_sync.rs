@@ -2122,8 +2122,17 @@ impl CatbirdMlsClient {
             let frame = evidence["labyrinth_frame_json"].as_str().ok_or_else(|| {
                 MLSError::Cryptography("cached message archive frame missing".into())
             })?;
-            serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(frame)
-                .map_err(|e| MLSError::Cryptography(format!("cached archive payload: {e}")))?;
+            // Judged here, acted on only after the receipt has verified below.
+            let unreadable =
+                match crate::messaging::receive::judge_application_payload(frame.as_bytes()) {
+                    crate::messaging::receive::PayloadVerdict::Readable(_) => false,
+                    crate::messaging::receive::PayloadVerdict::Unsupported(error) => {
+                        return Err(MLSError::Cryptography(format!(
+                            "cached archive payload: {error}"
+                        )));
+                    }
+                    crate::messaging::receive::PayloadVerdict::NeverReadable => true,
+                };
             let nonce = STANDARD
                 .decode(evidence["frame_nonce_b64"].as_str().ok_or_else(|| {
                     MLSError::Cryptography("cached message archive nonce missing".into())
@@ -2233,7 +2242,19 @@ impl CatbirdMlsClient {
                 &message.sender_device_id,
                 entry_seq,
                 receipt["issuedAtMs"].as_i64(),
-            )? {
+            )? || unreadable
+            {
+                if unreadable {
+                    crate::warn_log!("[sync] unreadable payload at seq {}", entry_seq);
+                    tx.put_labyrinth_state(
+                        &format!("native.unreadable:{cid}:{entry_seq}"),
+                        b"1",
+                        now_ms,
+                    )?;
+                    if message.sender_did != self.normalized_did {
+                        convo.unread_count = convo.unread_count.saturating_sub(1);
+                    }
+                }
                 tx.conn()
                     .execute(
                         "DELETE FROM messages WHERE conversation_id=?1 AND message_id=?2",
@@ -9363,12 +9384,29 @@ impl CatbirdMlsClient {
                         crate::messaging::receive::PrivateMessagePlaintextEnvelope::from_padded_bytes(
                             &plaintext,
                         )?;
-                    let canonical_frame = String::from_utf8(inner.canonical_payload_bytes)
-                        .map_err(|e| MLSError::Cryptography(format!("archive frame UTF-8: {e}")))?;
-                    serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(
-                        &canonical_frame,
-                    )
-                    .map_err(|e| MLSError::Cryptography(format!("archive frame payload: {e}")))?;
+                    let canonical_frame =
+                        match crate::messaging::receive::judge_application_payload(
+                            &inner.canonical_payload_bytes,
+                        ) {
+                            crate::messaging::receive::PayloadVerdict::Readable(frame) => frame,
+                            crate::messaging::receive::PayloadVerdict::Unsupported(error) => {
+                                return Err(MLSError::Cryptography(format!(
+                                    "archive frame payload: {error}"
+                                )));
+                            }
+                            // Record an unreadable payload and store no message for it.
+                            crate::messaging::receive::PayloadVerdict::NeverReadable => {
+                                crate::warn_log!("[sync] unreadable payload at seq {}", entry_seq);
+                                tx.put_labyrinth_state(
+                                    &format!("native.unreadable:{cid}:{}", entry_seq),
+                                    b"1",
+                                    now_ms,
+                                )?;
+                                c.last_seq = c.last_seq.max(entry_seq);
+                                c.updated_at_ms = now_ms;
+                                return tx.upsert_conversation(&c);
+                            }
+                        };
                     let archive = QueuedLabyrinthArchivePayload {
                         version: 1,
                         message_id: msg_id.to_owned(),
@@ -10192,12 +10230,29 @@ impl CatbirdMlsClient {
                         crate::messaging::receive::PrivateMessagePlaintextEnvelope::from_padded_bytes(
                             &plaintext,
                         )?;
-                    let canonical_frame = String::from_utf8(inner.canonical_payload_bytes)
-                        .map_err(|e| MLSError::Cryptography(format!("archive frame UTF-8: {e}")))?;
-                    serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(
-                        &canonical_frame,
-                    )
-                    .map_err(|e| MLSError::Cryptography(format!("archive frame payload: {e}")))?;
+                    let canonical_frame =
+                        match crate::messaging::receive::judge_application_payload(
+                            &inner.canonical_payload_bytes,
+                        ) {
+                            crate::messaging::receive::PayloadVerdict::Readable(frame) => frame,
+                            crate::messaging::receive::PayloadVerdict::Unsupported(error) => {
+                                return Err(MLSError::Cryptography(format!(
+                                    "archive frame payload: {error}"
+                                )));
+                            }
+                            // Record an unreadable payload and store no message for it.
+                            crate::messaging::receive::PayloadVerdict::NeverReadable => {
+                                crate::warn_log!("[sync] unreadable payload at seq {}", prep.entry_seq);
+                                tx.put_labyrinth_state(
+                                    &format!("native.unreadable:{cid}:{}", prep.entry_seq),
+                                    b"1",
+                                    now_ms,
+                                )?;
+                                entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
+                                entry_c.updated_at_ms = now_ms;
+                                return tx.upsert_conversation(&entry_c);
+                            }
+                        };
                     let archive = QueuedLabyrinthArchivePayload {
                         version: 1,
                         message_id: prep.msg_id.to_owned(),
