@@ -2160,9 +2160,7 @@ impl CatbirdMlsClient {
                     .as_deref()
                     .is_some_and(|bound| bound != key_id.as_str())
             {
-                return Err(MLSError::InvalidState(
-                    "EnrollmentDeviceIdentityMismatch".into(),
-                ));
+                return Err(MLSError::EnrollmentDeviceIdentityMismatch);
             }
             if bound_key.as_deref() == Some(key_id.as_str())
                 && !matches!(
@@ -2193,9 +2191,7 @@ impl CatbirdMlsClient {
                     .and_then(Value::as_i64)
                     != auth_generation.parse::<i64>().ok()
                 {
-                    return Err(MLSError::InvalidState(
-                        "EnrollmentDeviceIdentityMismatch".into(),
-                    ));
+                    return Err(MLSError::EnrollmentDeviceIdentityMismatch);
                 }
                 self.db.write_tx(|tx| {
                     tx.put_account_meta(
@@ -2330,11 +2326,7 @@ impl CatbirdMlsClient {
             let gen_opt = dev_view["authGeneration"].as_i64().filter(|g| *g >= 1);
             match (matches_identity, gen_opt) {
                 (true, Some(g)) => (g, status_str.to_owned()),
-                _ => {
-                    return Err(MLSError::InvalidState(
-                        "EnrollmentDeviceIdentityMismatch".into(),
-                    ))
-                }
+                _ => return Err(MLSError::EnrollmentDeviceIdentityMismatch),
             }
         };
         let is_pending_approval = enrolled_status == "pending_approval";
@@ -2871,9 +2863,7 @@ impl CatbirdMlsClient {
             Ok(true) | Err(_) => return Err(first),
         }
         self.rollback_uncommitted_enrollment_meta()?;
-        Err(MLSError::InvalidState(
-            "EnrollmentDeviceIdentityMismatch".into(),
-        ))
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     }
 
     /// Whether this account's PDS lists a `blue.catbird.chat.device` record for `device_id`

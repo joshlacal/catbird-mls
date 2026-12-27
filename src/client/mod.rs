@@ -1979,6 +1979,25 @@ pub(crate) mod native_client {
             &self,
             granted_oauth_scopes: &[String],
         ) -> Result<EnrollmentReceipt, MLSError> {
+            // Keep the native Rust API compatible, but reserve the legacy marker
+            // for a decision made by our own enrollment checks.
+            self.enroll_device_checked(granted_oauth_scopes)
+                .map_err(|err| match err {
+                    MLSError::EnrollmentDeviceIdentityMismatch => {
+                        MLSError::InvalidState("EnrollmentDeviceIdentityMismatch".into())
+                    }
+                    MLSError::InvalidState(code) if code == "EnrollmentDeviceIdentityMismatch" => {
+                        MLSError::Internal("Unverified device enrollment refusal".into())
+                    }
+                    other => other,
+                })
+        }
+
+        /// Keep local identity checks distinct from untrusted protocol error strings.
+        pub(crate) fn enroll_device_checked(
+            &self,
+            granted_oauth_scopes: &[String],
+        ) -> Result<EnrollmentReceipt, MLSError> {
             let eligibility = self.check_spaces_eligibility(granted_oauth_scopes)?;
             if !eligibility.eligible {
                 return Err(MLSError::insufficient_permissions(eligibility.user_message));
@@ -2004,9 +2023,7 @@ pub(crate) mod native_client {
                         .get_account_meta("scoped_identity")?
                         .is_some_and(|identity| identity != scoped_identity)
                     {
-                        return Err(MLSError::InvalidState(
-                            "EnrollmentDeviceIdentityMismatch".into(),
-                        ));
+                        return Err(MLSError::EnrollmentDeviceIdentityMismatch);
                     }
                     let signer = match tx.get_account_meta("enrolled_signer_json")? {
                         Some(raw) => serde_json::from_str::<SignatureKeyPair>(&raw)

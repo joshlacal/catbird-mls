@@ -1009,28 +1009,28 @@ fn live_plane_primitives_did_resolution_and_enrollment_boundaries() {
     set_enrollment_meta(Some(DEV_B1), Some(&key_id), Some(&expected_scoped));
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     // bound_device is None and scoped_identity mismatches -> mismatch!
     set_enrollment_meta(None, Some(&key_id), Some(&format!("{ALICE_DID}#{DEV_B1}")));
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     // bound_device matches, bound_key mismatches -> EnrollmentDeviceIdentityMismatch (not signer missing).
     set_enrollment_meta(Some(DEV_A1), Some("wrong-key-id"), None);
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     // bound_device mismatches, bound_key matches -> EnrollmentDeviceIdentityMismatch.
     set_enrollment_meta(Some(DEV_B1), Some(&key_id), None);
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     drop((dir, dir_b));

@@ -266,6 +266,10 @@ pub enum MLSError {
         retryable: bool,
         message: String,
     },
+
+    /// Emitted only by the local enrollment checks, never by mapping a protocol code.
+    #[error("Invalid state: EnrollmentDeviceIdentityMismatch")]
+    EnrollmentDeviceIdentityMismatch,
 }
 
 /// One conversation `sync` could not finish, and why.
@@ -561,6 +565,7 @@ impl From<&MLSError> for SyncFailureCode {
             | MLSError::Panic(_)
             | MLSError::InvalidState(_)
             | MLSError::SyncIncomplete { .. }
+            | MLSError::EnrollmentDeviceIdentityMismatch
             | MLSError::GroupCreationPending { .. }
             | MLSError::GroupCreationNeedsUserAction { .. }
             | MLSError::GroupCreationRejected { .. }
@@ -690,6 +695,11 @@ pub enum MlsFfiError {
 
     #[error("Internal error: {message}")]
     Internal { message: String },
+
+    /// The SDK verified an enrollment identity mismatch. A diagnostic or server
+    /// error string with the same spelling does not constitute this result.
+    #[error("EnrollmentDeviceIdentityMismatch")]
+    EnrollmentDeviceIdentityMismatch,
 }
 
 impl From<MLSError> for MlsFfiError {
@@ -701,6 +711,7 @@ impl From<MLSError> for MlsFfiError {
             MLSError::InsufficientPermissions { operation } => {
                 Self::InsufficientPermissions { operation }
             }
+            MLSError::EnrollmentDeviceIdentityMismatch => Self::EnrollmentDeviceIdentityMismatch,
             MLSError::DeviceRevoked { reason } => Self::DeviceRevoked { reason },
             MLSError::DeviceNotRegistered { reason } => Self::DeviceNotRegistered { reason },
             MLSError::DeviceKeyMismatch { reason } | MLSError::InvalidSignature { reason } => {
@@ -1200,6 +1211,7 @@ mod decrypt_class_tests {
                 retryable: true,
                 message: "x".into(),
             },
+            MLSError::EnrollmentDeviceIdentityMismatch,
         ];
         for (index, error) in errors.into_iter().enumerate() {
             assert_eq!(
@@ -1221,6 +1233,40 @@ mod decrypt_class_tests {
             }),
             2
         );
+    }
+
+    #[test]
+    fn enrollment_identity_verdict_cannot_come_from_diagnostics() {
+        use super::{MlsFfiError, PlatformCallbackError};
+        assert_eq!(
+            MlsFfiError::from(MLSError::EnrollmentDeviceIdentityMismatch),
+            MlsFfiError::EnrollmentDeviceIdentityMismatch,
+        );
+        let code = "EnrollmentDeviceIdentityMismatch";
+        for diagnostic in [
+            MLSError::InvalidState(code.into()),
+            MLSError::InvalidState("EnrollmentSignerIdentityMismatch".into()),
+            MLSError::Internal(code.into()),
+            MLSError::Internal(format!("Invalid state: {code}")),
+            MLSError::Transport {
+                status: Some(401),
+                retryable: false,
+                message: code.into(),
+            },
+            MLSError::DeviceKeyMismatch {
+                reason: code.into(),
+            },
+            MLSError::AuthRequired {
+                reason: code.into(),
+            },
+            MLSError::from(PlatformCallbackError::internal(code)),
+            MLSError::from(PlatformCallbackError::keystore(code)),
+        ] {
+            assert_ne!(
+                MlsFfiError::from(diagnostic),
+                MlsFfiError::EnrollmentDeviceIdentityMismatch
+            );
+        }
     }
 
     #[test]

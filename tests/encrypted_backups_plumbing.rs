@@ -1551,6 +1551,45 @@ fn enroll_device_already_exists_plus_401_returns_mismatch_and_rolls_back_state()
     );
 }
 
+#[test]
+fn enrollment_identity_verdict_requires_local_evidence_on_both_apis() {
+    use catbird_mls::MlsFfiError;
+
+    for ffi in [true, false] {
+        let (world, clock) = PlumbingWorld::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+        world.push_json_fault(
+            "blue.catbird.chat.enrollDevice",
+            409,
+            json!({"error": "EnrollmentDeviceIdentityMismatch", "message": "EnrollmentDeviceIdentityMismatch"}),
+        );
+        if ffi {
+            let error = alice.ffi_enroll_device(all_scopes()).unwrap_err();
+            assert_ne!(error, MlsFfiError::EnrollmentDeviceIdentityMismatch);
+        } else {
+            let error = alice.enroll_device(&all_scopes()).unwrap_err();
+            assert!(!is_identity_mismatch(&error));
+        }
+        assert!(
+            local_signer_json(dir.path()).is_some(),
+            "a remote refusal cannot erase local identity"
+        );
+    }
+
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+    push_device_already_exists(&world);
+    push_signed_read_refusal(&world, "NotAuthorized");
+    push_signed_read_refusal(&world, "NotAuthorized");
+    assert_eq!(
+        alice.ffi_enroll_device(all_scopes()).unwrap_err(),
+        MlsFfiError::EnrollmentDeviceIdentityMismatch
+    );
+    assert!(local_signer_json(dir.path()).is_none());
+}
+
 fn push_device_already_exists(world: &PlumbingWorld) {
     world.push_json_fault(
         "blue.catbird.chat.enrollDevice",

@@ -171,7 +171,7 @@ impl CatbirdMlsClient {
         &self,
         granted_oauth_scopes: Vec<String>,
     ) -> Result<EnrollmentReceipt, MlsFfiError> {
-        self.enroll_device(&granted_oauth_scopes)
+        self.enroll_device_checked(&granted_oauth_scopes)
             .map_err(MlsFfiError::from)
     }
 
