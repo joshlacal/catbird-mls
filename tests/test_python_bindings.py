@@ -3,40 +3,40 @@
 import sys
 import os
 
-# Add build output to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'build', 'python'))
+# Add generated bindings directory to path (supports both packaged and direct layouts)
+_root = os.path.join(os.path.dirname(__file__), '..')
+sys.path.insert(0, os.path.join(_root, 'build', 'python', 'catbird_mls'))
+sys.path.insert(0, os.path.join(_root, 'build', 'python'))
+
 
 def test_import():
     """Verify the bindings can be imported."""
     try:
         import catbird_mls
-        print("✅ catbird_mls module imported successfully")
+        print("catbird_mls module imported successfully")
         return True
     except ImportError as e:
-        print(f"❌ Failed to import catbird_mls: {e}")
+        print(f"Failed to import catbird_mls: {e}")
         return False
 
+
 def test_types_available():
-    """Verify key types are available."""
+    """Verify key UniFFI-exported types are available."""
     import catbird_mls
 
     expected_types = [
-        'CatbirdMls',
-        'Conversation',
-        'ChatMessage',
-        'FfiOrchestratorConfig',
+        'CatbirdMlsClient',
+        'CatbirdMlsClientConfig',
+        'CatbirdMlsError',
     ]
 
-    missing = []
-    for t in expected_types:
-        if not hasattr(catbird_mls, t):
-            missing.append(t)
+    missing = [t for t in expected_types if not hasattr(catbird_mls, t)]
 
     if missing:
-        print(f"⚠️  Missing types: {missing}")
+        print(f"Missing types: {missing}")
         return False
 
-    print(f"✅ All {len(expected_types)} expected types found")
+    print(f"All {len(expected_types)} expected types found")
     return True
 
 if __name__ == '__main__':
