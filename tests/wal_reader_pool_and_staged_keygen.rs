@@ -68,15 +68,18 @@ fn count_open_fds_matching_prefix(prefix: &Path) -> usize {
         let Ok(fd_str) = entry.file_name().into_string() else {
             continue;
         };
-        let Ok(fd) = fd_str.parse::<i32>() else {
+        let Ok(fd) = fd_str.parse::<libc::c_int>() else {
             continue;
         };
-        let mut buf = vec![0u8; 1024];
-        extern "C" {
-            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        }
-        const F_GETPATH: i32 = 50;
-        let rc = unsafe { fcntl(fd, F_GETPATH, buf.as_mut_ptr().cast::<std::ffi::c_char>()) };
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: `libc::fcntl` with `libc::F_GETPATH` on macOS expects a writable buffer of at
+        // least `MAXPATHLEN` (`libc::PATH_MAX`) bytes (see macOS `fcntl(2)`). `buf` is a uniquely
+        // owned stack array of exact length `libc::PATH_MAX as usize`, so its mutable pointer is
+        // valid and aligned for `c_char` writes across that full length for the duration of the
+        // call. If `fd` is invalid or not a vnode, the kernel returns `-1` without writing past
+        // `MAXPATHLEN`; on `rc == 0`, the kernel writes a NUL-terminated path into `buf`.
+        let rc =
+            unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr().cast::<libc::c_char>()) };
         if rc == 0 {
             let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
             if let Ok(path_str) = std::str::from_utf8(&buf[..nul]) {
