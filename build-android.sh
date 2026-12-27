@@ -196,7 +196,6 @@ cat > "$VERSION_SCRIPT" <<'EOF'
     uniffi_*;
     ffi_catbird_mls_*;
     UNIFFI_META_*;
-    JNI_OnLoad;
   local:
     *;
 };
