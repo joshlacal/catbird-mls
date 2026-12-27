@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::sync_primitives::{
-    current_thread_id, AtomicBool, AtomicU64, Ordering, StdMutex as Mutex, ThreadId, TryLockError,
+    current_thread_id, AtomicBool, AtomicU64, AtomicUsize, Condvar, Ordering, StdMutex as Mutex,
+    ThreadId, TryLockError,
 };
 use std::time::Duration;
 
@@ -44,6 +45,11 @@ use super::schema::{
 const SQLCIPHER_SALT_HKDF_INFO: &[u8] = b"catbird-mls-sqlcipher-salt-v1";
 const APP_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const EXTENSION_BUSY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Maximum concurrent read-only WAL connections in `OpenMode::App`.
+const READER_POOL_MAX_CONNS: usize = 4;
+/// Modest per-reader SQLite page cache size in KiB (`PRAGMA cache_size = -1024`, ~1 MiB)
+/// to bound SQLCipher memory growth on mobile devices.
+const READER_CACHE_SIZE_KIB: i64 = 1024;
 
 /// Execution profile for opening a per-account SQLCipher database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +132,72 @@ pub(crate) fn open_sqlite_connection(path: &Path) -> Result<Connection, rusqlite
         return Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs_name);
     }
     Connection::open(path)
+}
+
+fn open_sqlite_connection_with_flags(
+    path: &Path,
+    flags: rusqlite::OpenFlags,
+) -> Result<Connection, rusqlite::Error> {
+    #[cfg(feature = "sim")]
+    if let Some(vfs_name) = crate::sim_hooks::sim_sqlite_vfs_name() {
+        return Connection::open_with_flags_and_vfs(path, flags, vfs_name);
+    }
+    Connection::open_with_flags(path, flags)
+}
+
+fn is_in_memory_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        s == ":memory:" || s.starts_with("file::memory:") || s.contains("mode=memory")
+    })
+}
+
+fn close_connection_quietly(conn: Connection) {
+    conn.flush_prepared_statement_cache();
+    match conn.close() {
+        Ok(()) => {}
+        Err((leaked_conn, _)) => drop(leaked_conn),
+    }
+}
+
+fn open_configured_reader_connection(
+    path: &Path,
+    db_key_32: &[u8; 32],
+) -> Result<Connection, MLSError> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_URI
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = open_sqlite_connection_with_flags(path, flags)
+        .map_err(|e| map_rusqlite_err("reader Connection::open_with_flags", &e))?;
+
+    let key_spec = Zeroizing::new(derive_sqlcipher_96hex_key_spec(db_key_32));
+    let _ = crate::kani_proofs::parse_sqlcipher_96hex_key_spec(key_spec.as_str())
+        .map_err(|e| MLSError::Internal(format!("invalid SQLCipher key spec: {e}")))?;
+
+    // Open with identical SQLCipher key spec and plaintext header size (`I8`),
+    // enforce read-only (`PRAGMA query_only = ON`) and a modest page cache.
+    conn.execute_batch(&format!(
+        "PRAGMA cipher_memory_security = OFF;\n\
+         PRAGMA key = \"{}\";\n\
+         PRAGMA cipher_plaintext_header_size = 32;\n\
+         PRAGMA query_only = ON;\n\
+         PRAGMA cache_size = -{};",
+        key_spec.as_str(),
+        READER_CACHE_SIZE_KIB,
+    ))
+    .map_err(|e| map_rusqlite_err("SQLCipher reader init", &e))?;
+
+    conn.set_prepared_statement_cache_capacity(32);
+    conn.busy_timeout(APP_BUSY_TIMEOUT)
+        .map_err(|e| map_rusqlite_err("reader busy_timeout", &e))?;
+
+    // Verify key and readability without issuing any writes.
+    let _: i64 = conn
+        .query_row("SELECT 1 FROM sqlite_master LIMIT 1;", [], |row| row.get(0))
+        .optional()
+        .map_err(|e| map_rusqlite_err("reader key verification", &e))?
+        .unwrap_or(0);
+
+    Ok(conn)
 }
 
 /// On Darwin, `synchronous=FULL` controls when SQLite calls `xSync`; these flags select
@@ -723,20 +795,50 @@ struct AccountDbConnState {
     last_reconciled_data_version: i64,
 }
 
-/// Single-connection per-account encrypted SQLite database (`Spec §6.1`).
+struct ReaderPoolState {
+    idle: Vec<Connection>,
+    in_use: usize,
+    max_conns: usize,
+    draining: bool,
+}
+
+struct ReaderPool {
+    enabled: bool,
+    state: Mutex<ReaderPoolState>,
+    cv: Condvar,
+}
+
+impl ReaderPool {
+    fn new(enabled: bool, max_conns: usize) -> Self {
+        Self {
+            enabled,
+            state: Mutex::new(ReaderPoolState {
+                idle: Vec::new(),
+                in_use: 0,
+                max_conns,
+                draining: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+/// Per-account encrypted SQLite database (`Spec §6.1`) with a serialized writer connection
+/// and a bounded read-only WAL reader pool in `OpenMode::App`.
 pub struct MlsAccountDb {
     path: PathBuf,
     db_key_32: Zeroizing<[u8; 32]>,
     mode: OpenMode,
     suspended: AtomicBool,
     conn_open: AtomicBool,
-    conn_in_tx: AtomicBool,
+    active_tx_count: AtomicUsize,
     write_tx_active: AtomicBool,
-    tx_owner_thread: Mutex<Option<ThreadId>>,
+    tx_owner_threads: Mutex<Vec<ThreadId>>,
     /// Committed write transactions that changed at least one row, i.e. each one a WAL
     /// durability barrier (`synchronous = FULL` + `fullfsync`, `I8`). Diagnostics and tests only.
     durable_commits: AtomicU64,
     state: Mutex<AccountDbConnState>,
+    reader_pool: ReaderPool,
     eviction_hooks: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     keychain: Mutex<Option<Arc<dyn KeychainAccess>>>,
     sync_keychain: Mutex<Option<Arc<dyn crate::keychain::SyncKeychainAccess>>>,
@@ -754,20 +856,22 @@ impl MlsAccountDb {
     ) -> Result<Self, MLSError> {
         let path_buf = path.as_ref().to_path_buf();
         let (conn, initial_dv) = open_configured_connection(&path_buf, db_key_32, mode)?;
+        let reader_pool_enabled = mode == OpenMode::App && !is_in_memory_path(&path_buf);
         Ok(Self {
             path: path_buf,
             db_key_32: Zeroizing::new(*db_key_32),
             mode,
             suspended: AtomicBool::new(false),
             conn_open: AtomicBool::new(true),
-            conn_in_tx: AtomicBool::new(false),
+            active_tx_count: AtomicUsize::new(0),
             write_tx_active: AtomicBool::new(false),
-            tx_owner_thread: Mutex::new(None),
+            tx_owner_threads: Mutex::new(Vec::new()),
             durable_commits: AtomicU64::new(0),
             state: Mutex::new(AccountDbConnState {
                 conn: Some(conn),
                 last_reconciled_data_version: initial_dv,
             }),
+            reader_pool: ReaderPool::new(reader_pool_enabled, READER_POOL_MAX_CONNS),
             eviction_hooks: Mutex::new(Vec::new()),
             keychain: Mutex::new(None),
             sync_keychain: Mutex::new(None),
@@ -801,14 +905,15 @@ impl MlsAccountDb {
             mode: OpenMode::App,
             suspended: AtomicBool::new(false),
             conn_open: AtomicBool::new(true),
-            conn_in_tx: AtomicBool::new(false),
+            active_tx_count: AtomicUsize::new(0),
             write_tx_active: AtomicBool::new(false),
-            tx_owner_thread: Mutex::new(None),
+            tx_owner_threads: Mutex::new(Vec::new()),
             durable_commits: AtomicU64::new(0),
             state: Mutex::new(AccountDbConnState {
                 conn: Some(conn),
                 last_reconciled_data_version: initial_dv,
             }),
+            reader_pool: ReaderPool::new(false, 0),
             eviction_hooks: Mutex::new(Vec::new()),
             keychain: Mutex::new(None),
             sync_keychain: Mutex::new(None),
@@ -886,9 +991,173 @@ impl MlsAccountDb {
         !self.suspended.load(Ordering::SeqCst) && self.conn_open.load(Ordering::SeqCst)
     }
 
-    /// Returns `true` when the underlying SQLite connection is currently inside an active
-    /// transaction (`!conn.is_autocommit()`), using safe `rusqlite::Connection::is_autocommit()`
-    /// exclusively (zero `unsafe`).
+    fn record_tx_start(&self) {
+        self.active_tx_count.fetch_add(1, Ordering::SeqCst);
+        let me = current_thread_id();
+        match self.tx_owner_threads.lock() {
+            Ok(mut owners) => owners.push(me),
+            Err(poisoned) => poisoned.into_inner().push(me),
+        }
+    }
+
+    fn record_tx_end(&self) {
+        let mut cur = self.active_tx_count.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.active_tx_count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        let me = current_thread_id();
+        let remove_one = |owners: &mut Vec<ThreadId>| {
+            if let Some(pos) = owners.iter().rposition(|tid| *tid == me) {
+                owners.swap_remove(pos);
+            }
+        };
+        match self.tx_owner_threads.lock() {
+            Ok(mut owners) => remove_one(&mut owners),
+            Err(poisoned) => remove_one(&mut poisoned.into_inner()),
+        }
+    }
+
+    fn acquire_reader(&self) -> Result<Connection, MLSError> {
+        loop {
+            let need_open = {
+                let mut st = self
+                    .reader_pool
+                    .state
+                    .lock()
+                    .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.reader_pool"))?;
+                if st.draining || self.suspended.load(Ordering::SeqCst) {
+                    return Err(MLSError::ContextClosed);
+                }
+                if let Some(conn) = st.idle.pop() {
+                    st.in_use += 1;
+                    return Ok(conn);
+                }
+                if st.in_use < st.max_conns {
+                    st.in_use += 1;
+                    true
+                } else {
+                    drop(
+                        self.reader_pool
+                            .cv
+                            .wait(st)
+                            .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.reader_pool"))?,
+                    );
+                    false
+                }
+            };
+
+            if need_open {
+                match open_configured_reader_connection(&self.path, &self.db_key_32) {
+                    Ok(conn) => {
+                        let closing = {
+                            let st =
+                                self.reader_pool.state.lock().map_err(|_| {
+                                    MLSError::lock_poisoned("MlsAccountDb.reader_pool")
+                                })?;
+                            st.draining || self.suspended.load(Ordering::SeqCst)
+                        };
+                        if closing {
+                            close_connection_quietly(conn);
+                            let mut st = match self.reader_pool.state.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            st.in_use = st.in_use.saturating_sub(1);
+                            self.reader_pool.cv.notify_all();
+                            return Err(MLSError::ContextClosed);
+                        }
+                        return Ok(conn);
+                    }
+                    Err(e) => {
+                        let mut st = match self.reader_pool.state.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        st.in_use = st.in_use.saturating_sub(1);
+                        self.reader_pool.cv.notify_all();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn release_reader(&self, conn: Connection) {
+        let should_close = {
+            let mut st = match self.reader_pool.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if st.draining || self.suspended.load(Ordering::SeqCst) {
+                // Keep `in_use` elevated until `conn` is fully closed so
+                // `prepare_for_background` never returns with an open reader FD.
+                true
+            } else {
+                st.idle.push(conn);
+                st.in_use = st.in_use.saturating_sub(1);
+                self.reader_pool.cv.notify_all();
+                return;
+            }
+        };
+        if should_close {
+            close_connection_quietly(conn);
+            let mut st = match self.reader_pool.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            st.in_use = st.in_use.saturating_sub(1);
+            self.reader_pool.cv.notify_all();
+        }
+    }
+
+    fn drain_reader_pool(&self) -> Result<(), MLSError> {
+        if !self.reader_pool.enabled {
+            return Ok(());
+        }
+        let idle = {
+            let mut st = self
+                .reader_pool
+                .state
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.reader_pool"))?;
+            st.draining = true;
+            self.reader_pool.cv.notify_all();
+            std::mem::take(&mut st.idle)
+        };
+        for conn in idle {
+            close_connection_quietly(conn);
+        }
+        let mut st = self
+            .reader_pool
+            .state
+            .lock()
+            .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.reader_pool"))?;
+        while st.in_use > 0 {
+            st = self
+                .reader_pool
+                .cv
+                .wait(st)
+                .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.reader_pool"))?;
+        }
+        let leftover = std::mem::take(&mut st.idle);
+        drop(st);
+        for conn in leftover {
+            close_connection_quietly(conn);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when any SQLite connection (reader or writer) on this database is
+    /// currently inside an active transaction (`!conn.is_autocommit()`), using safe
+    /// `rusqlite::Connection::is_autocommit()` exclusively (zero `unsafe`).
     ///
     /// Safe to call both from outside a transaction (e.g. inside `PlatformTransport::execute_http`
     /// to assert `I6`) and re-entrantly from inside `read_tx` / `write_tx` on the same thread.
@@ -896,12 +1165,15 @@ impl MlsAccountDb {
         if !self.is_open() {
             return false;
         }
+        if self.active_tx_count.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         match self.state.try_lock() {
             Ok(guard) => guard
                 .conn
                 .as_ref()
                 .is_some_and(|conn| !conn.is_autocommit()),
-            Err(TryLockError::WouldBlock) => self.conn_in_tx.load(Ordering::SeqCst),
+            Err(TryLockError::WouldBlock) => self.active_tx_count.load(Ordering::SeqCst) > 0,
             Err(TryLockError::Poisoned(poisoned)) => poisoned
                 .into_inner()
                 .conn
@@ -917,12 +1189,13 @@ impl MlsAccountDb {
     }
 
     /// Returns `true` when the calling thread currently owns an open SQLite transaction
-    /// on this database (`I6`/`O1` thread-scoped check free of cross-thread false positives).
+    /// on this database (`I6`/`O1` thread-scoped check free of cross-thread false positives)
+    /// across both reader and writer connections.
     pub fn is_current_thread_in_transaction(&self) -> bool {
         let me = current_thread_id();
-        self.tx_owner_thread
+        self.tx_owner_threads
             .lock()
-            .map(|g| *g == Some(me))
+            .map(|g| g.contains(&me))
             .unwrap_or(false)
     }
 
@@ -957,6 +1230,11 @@ impl MlsAccountDb {
     }
 
     /// Execute a read-only snapshot without updating `last_reconciled_data_version` (`I7`).
+    ///
+    /// In `OpenMode::App` on a file-backed WAL database, executes on a dedicated read-only
+    /// connection from the bounded reader pool without acquiring the writer mutex (`self.state`).
+    /// In `OpenMode::PushExtension` or `:memory:` databases, falls back to the single writer
+    /// connection with `PRAGMA query_only = ON` enforced for the duration of the transaction.
     pub fn read_tx<T>(
         &self,
         f: impl FnOnce(&SqlReadTx<'_>) -> Result<T, MLSError>,
@@ -966,42 +1244,99 @@ impl MlsAccountDb {
         }
         let keychain = self.keychain();
         let sync_keychain = self.sync_keychain();
+
+        if self.reader_pool.enabled {
+            let conn = self.acquire_reader()?;
+            struct PooledReadGuard<'a> {
+                db: &'a MlsAccountDb,
+                conn: Option<Connection>,
+                tx_started: bool,
+            }
+            impl Drop for PooledReadGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(conn) = self.conn.take() {
+                        if !conn.is_autocommit() {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                        }
+                        if self.tx_started {
+                            self.db.record_tx_end();
+                            self.tx_started = false;
+                        }
+                        self.db.release_reader(conn);
+                    }
+                }
+            }
+            let mut guard = PooledReadGuard {
+                db: self,
+                conn: Some(conn),
+                tx_started: false,
+            };
+            {
+                let conn = guard.conn.as_ref().expect("reader connection present");
+                conn.prepare_cached("BEGIN DEFERRED;")
+                    .and_then(|mut s| s.execute([]))
+                    .map_err(|e| map_rusqlite_err("read_tx BEGIN DEFERRED", &e))?;
+                if !conn.is_autocommit() {
+                    self.record_tx_start();
+                    guard.tx_started = true;
+                }
+                let rx = SqlReadTx {
+                    conn,
+                    keychain,
+                    sync_keychain,
+                };
+                let out = f(&rx)?;
+                conn.prepare_cached("COMMIT;")
+                    .and_then(|mut s| s.execute([]))
+                    .map_err(|e| map_rusqlite_err("read_tx COMMIT", &e))?;
+                if guard.tx_started {
+                    self.record_tx_end();
+                    guard.tx_started = false;
+                }
+                return Ok(out);
+            }
+        }
+
         let guard = self
             .state
             .lock()
             .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.state"))?;
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(MLSError::ContextClosed);
+        }
         let conn = guard.conn.as_ref().ok_or(MLSError::ContextClosed)?;
 
-        conn.prepare_cached("BEGIN DEFERRED;")
-            .and_then(|mut s| s.execute([]))
-            .map_err(|e| map_rusqlite_err("read_tx BEGIN DEFERRED", &e))?;
-        self.conn_in_tx
-            .store(!conn.is_autocommit(), Ordering::SeqCst);
-        if let Ok(mut owner) = self.tx_owner_thread.lock() {
-            *owner = Some(current_thread_id());
-        }
-        struct EndRead<'a> {
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| map_rusqlite_err("read_tx PRAGMA query_only = ON", &e))?;
+        struct EndFallbackRead<'a> {
+            db: &'a MlsAccountDb,
             conn: &'a Connection,
-            conn_in_tx: &'a AtomicBool,
-            tx_owner_thread: &'a Mutex<Option<ThreadId>>,
+            tx_started: bool,
         }
-        impl Drop for EndRead<'_> {
+        impl Drop for EndFallbackRead<'_> {
             fn drop(&mut self) {
                 if !self.conn.is_autocommit() {
                     let _ = self.conn.execute_batch("ROLLBACK;");
                 }
-                self.conn_in_tx
-                    .store(!self.conn.is_autocommit(), Ordering::SeqCst);
-                if let Ok(mut owner) = self.tx_owner_thread.lock() {
-                    *owner = None;
+                let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
+                if self.tx_started {
+                    self.db.record_tx_end();
+                    self.tx_started = false;
                 }
             }
         }
-        let end_guard = EndRead {
+        let mut end_guard = EndFallbackRead {
+            db: self,
             conn,
-            conn_in_tx: &self.conn_in_tx,
-            tx_owner_thread: &self.tx_owner_thread,
+            tx_started: false,
         };
+        conn.prepare_cached("BEGIN DEFERRED;")
+            .and_then(|mut s| s.execute([]))
+            .map_err(|e| map_rusqlite_err("read_tx BEGIN DEFERRED", &e))?;
+        if !conn.is_autocommit() {
+            self.record_tx_start();
+            end_guard.tx_started = true;
+        }
         let rx = SqlReadTx {
             conn,
             keychain,
@@ -1011,10 +1346,10 @@ impl MlsAccountDb {
         conn.prepare_cached("COMMIT;")
             .and_then(|mut s| s.execute([]))
             .map_err(|e| map_rusqlite_err("read_tx COMMIT", &e))?;
-        self.conn_in_tx
-            .store(!conn.is_autocommit(), Ordering::SeqCst);
-        if let Ok(mut owner) = self.tx_owner_thread.lock() {
-            *owner = None;
+        let _ = conn.execute_batch("PRAGMA query_only = OFF;");
+        if end_guard.tx_started {
+            self.record_tx_end();
+            end_guard.tx_started = false;
         }
         std::mem::forget(end_guard);
         Ok(out)
@@ -1044,12 +1379,8 @@ impl MlsAccountDb {
             conn.prepare_cached("BEGIN IMMEDIATE;")
                 .and_then(|mut s| s.execute([]))
                 .map_err(|e| map_rusqlite_err("write_tx BEGIN IMMEDIATE", &e))?;
-            self.conn_in_tx
-                .store(!conn.is_autocommit(), Ordering::SeqCst);
+            self.record_tx_start();
             self.write_tx_active.store(true, Ordering::SeqCst);
-            if let Ok(mut owner) = self.tx_owner_thread.lock() {
-                *owner = Some(current_thread_id());
-            }
             match conn
                 .prepare_cached("PRAGMA data_version;")
                 .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
@@ -1057,12 +1388,8 @@ impl MlsAccountDb {
                 Ok(dv) => dv,
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK;");
-                    self.conn_in_tx
-                        .store(!conn.is_autocommit(), Ordering::SeqCst);
                     self.write_tx_active.store(false, Ordering::SeqCst);
-                    if let Ok(mut owner) = self.tx_owner_thread.lock() {
-                        *owner = None;
-                    }
+                    self.record_tx_end();
                     return Err(map_rusqlite_err("write_tx PRAGMA data_version", &e));
                 }
             }
@@ -1080,10 +1407,8 @@ impl MlsAccountDb {
         let result = {
             let conn = guard.conn.as_ref().ok_or(MLSError::ContextClosed)?;
             struct UnwindWrite<'a> {
+                db: &'a MlsAccountDb,
                 conn: &'a Connection,
-                conn_in_tx: &'a AtomicBool,
-                write_tx_active: &'a AtomicBool,
-                tx_owner_thread: &'a Mutex<Option<ThreadId>>,
                 disarmed: bool,
             }
             impl Drop for UnwindWrite<'_> {
@@ -1092,20 +1417,14 @@ impl MlsAccountDb {
                         if !self.conn.is_autocommit() {
                             let _ = self.conn.execute_batch("ROLLBACK;");
                         }
-                        self.conn_in_tx
-                            .store(!self.conn.is_autocommit(), Ordering::SeqCst);
-                        self.write_tx_active.store(false, Ordering::SeqCst);
-                        if let Ok(mut owner) = self.tx_owner_thread.lock() {
-                            *owner = None;
-                        }
+                        self.db.write_tx_active.store(false, Ordering::SeqCst);
+                        self.db.record_tx_end();
                     }
                 }
             }
             let mut unwind_guard = UnwindWrite {
+                db: self,
                 conn,
-                conn_in_tx: &self.conn_in_tx,
-                write_tx_active: &self.write_tx_active,
-                tx_owner_thread: &self.tx_owner_thread,
                 disarmed: false,
             };
             let tx = SqlTx {
@@ -1129,22 +1448,14 @@ impl MlsAccountDb {
                         .and_then(|mut s| s.execute([]))
                     {
                         let _ = conn.execute_batch("ROLLBACK;");
-                        self.conn_in_tx
-                            .store(!conn.is_autocommit(), Ordering::SeqCst);
                         self.write_tx_active.store(false, Ordering::SeqCst);
-                        if let Ok(mut owner) = self.tx_owner_thread.lock() {
-                            *owner = None;
-                        }
+                        self.record_tx_end();
                         guard.last_reconciled_data_version = 0;
                         self.fire_eviction_hooks();
                         return Err(map_rusqlite_err("write_tx COMMIT", &e));
                     }
-                    self.conn_in_tx
-                        .store(!conn.is_autocommit(), Ordering::SeqCst);
                     self.write_tx_active.store(false, Ordering::SeqCst);
-                    if let Ok(mut owner) = self.tx_owner_thread.lock() {
-                        *owner = None;
-                    }
+                    self.record_tx_end();
                     if conn.total_changes() != changes_before {
                         self.durable_commits.fetch_add(1, Ordering::SeqCst);
                     }
@@ -1158,15 +1469,9 @@ impl MlsAccountDb {
             Err(err) => {
                 if let Some(conn) = guard.conn.as_ref() {
                     let _ = conn.execute_batch("ROLLBACK;");
-                    self.conn_in_tx
-                        .store(!conn.is_autocommit(), Ordering::SeqCst);
-                } else {
-                    self.conn_in_tx.store(false, Ordering::SeqCst);
                 }
                 self.write_tx_active.store(false, Ordering::SeqCst);
-                if let Ok(mut owner) = self.tx_owner_thread.lock() {
-                    *owner = None;
-                }
+                self.record_tx_end();
                 guard.last_reconciled_data_version = 0;
                 self.fire_eviction_hooks();
                 Err(err)
@@ -1204,21 +1509,25 @@ impl MlsAccountDb {
     }
 
     /// Non-blocking suspend path (`I9` — eliminates iOS `0xdead10cc` kills):
-    /// 1. Stop new admissions (`suspended = true`).
-    /// 2. Set `busy_timeout = 0`.
-    /// 3. Run `PRAGMA wal_checkpoint(PASSIVE)` (never `TRUNCATE` or `RESTART`).
-    /// 4. Flush statement cache and close the SQLite handle synchronously so zero FDs remain.
+    /// 1. Stop new read and write admissions (`suspended = true`).
+    /// 2. Wait for active writer and all pooled reader transactions to finish and close all reader handles.
+    /// 3. Set `busy_timeout = 0` and run `PRAGMA wal_checkpoint(PASSIVE)` (never `TRUNCATE` or `RESTART`).
+    /// 4. Flush statement cache and close the writer SQLite handle synchronously so zero FDs remain.
     pub fn prepare_for_background(&self) -> Result<BackgroundCheckpointReport, MLSError> {
         self.suspended.store(true, Ordering::SeqCst);
         let mut guard = self
             .state
             .lock()
             .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.state"))?;
+        self.drain_reader_pool()?;
         guard.last_reconciled_data_version = 0;
 
         let Some(conn) = guard.conn.take() else {
-            self.conn_in_tx.store(false, Ordering::SeqCst);
+            self.active_tx_count.store(0, Ordering::SeqCst);
             self.write_tx_active.store(false, Ordering::SeqCst);
+            if let Ok(mut owners) = self.tx_owner_threads.lock() {
+                owners.clear();
+            }
             self.conn_open.store(false, Ordering::SeqCst);
             drop(guard);
             self.fire_eviction_hooks();
@@ -1245,13 +1554,12 @@ impl MlsAccountDb {
                 .unwrap_or((1, 0, 0))
             };
 
-        conn.flush_prepared_statement_cache();
-        match conn.close() {
-            Ok(()) => {}
-            Err((leaked_conn, _)) => drop(leaked_conn),
-        }
-        self.conn_in_tx.store(false, Ordering::SeqCst);
+        close_connection_quietly(conn);
+        self.active_tx_count.store(0, Ordering::SeqCst);
         self.write_tx_active.store(false, Ordering::SeqCst);
+        if let Ok(mut owners) = self.tx_owner_threads.lock() {
+            owners.clear();
+        }
         self.conn_open.store(false, Ordering::SeqCst);
 
         drop(guard);
@@ -1266,6 +1574,10 @@ impl MlsAccountDb {
     }
 
     /// Reopen `<did_hash>.db` on foreground resume after [`Self::prepare_for_background`].
+    ///
+    /// Reopens the writer connection immediately and re-enables the bounded reader pool
+    /// (which reopens read-only WAL connections lazily on subsequent `read_tx` calls)
+    /// before re-enabling admissions.
     pub fn resume_from_background(&self) -> Result<(), MLSError> {
         let mut guard = self
             .state
@@ -1276,6 +1588,15 @@ impl MlsAccountDb {
             guard.conn = Some(conn);
             // Force first post-resume write_tx to reconcile against any NSE writes made while closed.
             guard.last_reconciled_data_version = 0;
+        }
+        if self.reader_pool.enabled {
+            let mut st = self
+                .reader_pool
+                .state
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("MlsAccountDb.reader_pool"))?;
+            st.draining = false;
+            self.reader_pool.cv.notify_all();
         }
         self.conn_open.store(true, Ordering::SeqCst);
         self.suspended.store(false, Ordering::SeqCst);

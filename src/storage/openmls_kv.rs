@@ -520,6 +520,62 @@ impl KvWriteBatch {
     }
 }
 
+/// Read-only empty [`KvBackend`] base for in-memory staging with [`KvWriteOverlay`].
+///
+/// All reads report an empty store; writes are expected to be intercepted by a wrapping
+/// [`KvWriteOverlay`] and later applied atomically to a persistent backend via [`KvWriteBatch::apply`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmptyKvBackend;
+
+impl KvBackend for EmptyKvBackend {
+    fn kv_get(
+        &self,
+        _version: u16,
+        _scope: &str,
+        _key: &[u8],
+    ) -> Result<Option<Vec<u8>>, OpenMlsKvError> {
+        Ok(None)
+    }
+
+    fn kv_put(
+        &self,
+        _version: u16,
+        _scope: &str,
+        _key: &[u8],
+        _value: &[u8],
+    ) -> Result<(), OpenMlsKvError> {
+        Err(OpenMlsKvError::Sql(
+            "EmptyKvBackend does not accept direct writes; wrap in KvWriteOverlay".to_string(),
+        ))
+    }
+
+    fn kv_delete(&self, _version: u16, _scope: &str, _key: &[u8]) -> Result<(), OpenMlsKvError> {
+        Err(OpenMlsKvError::Sql(
+            "EmptyKvBackend does not accept direct deletes; wrap in KvWriteOverlay".to_string(),
+        ))
+    }
+
+    fn kv_list_keys_in_scope(
+        &self,
+        _version: u16,
+        _scope: &str,
+    ) -> Result<Vec<Vec<u8>>, OpenMlsKvError> {
+        Ok(Vec::new())
+    }
+
+    fn kv_list_entries_in_scope(
+        &self,
+        _version: u16,
+        _scope: &str,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OpenMlsKvError> {
+        Ok(Vec::new())
+    }
+
+    fn kv_count_all(&self) -> Result<usize, OpenMlsKvError> {
+        Ok(0)
+    }
+}
+
 /// Copy-on-write `KvBackend` overlay reading unmodified keys from `base` and
 /// buffering all `kv_put`/`kv_delete` calls in memory.
 pub struct KvWriteOverlay<B> {
