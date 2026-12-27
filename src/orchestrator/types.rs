@@ -3,7 +3,9 @@ use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[cfg(feature = "legacy-orchestrator")]
 use super::event_observer::EngineEvent;
+#[cfg(feature = "legacy-orchestrator")]
 pub use super::projection_commit::{
     AliasRetirementAuthority, ConversationProjectionCommitMode,
     ConversationProjectionCommitOutcome, ConversationProjectionCommitRequest,
@@ -404,6 +406,7 @@ pub struct DebugWipeLocalGroupResult {
     pub deleted_local_group: bool,
 }
 
+#[cfg(feature = "legacy-orchestrator")]
 #[derive(Debug, Clone)]
 pub struct MessageProcessingResult {
     pub message: Option<Message>,

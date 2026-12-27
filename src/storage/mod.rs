@@ -9,7 +9,7 @@
 pub mod driver_native;
 pub mod driver_wasm;
 pub mod openmls_kv;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub mod orchestrator_backend;
 mod packed_bytes_reader;
 mod packed_bytes_writer;

@@ -409,7 +409,7 @@ fn normalize_bytes(value: Value) -> Value {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) mod native {
     use super::*;
     use crate::{error::MLSError, mls_context::ManifestStorage};
@@ -1140,6 +1140,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
     #[test]
     fn legacy_generic_entry_label_reopens_without_changing_signed_request() {
         let base = fixture();
@@ -1306,6 +1307,7 @@ mod tests {
             .is_err());
     }
 
+    #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
     #[test]
     fn legacy_v1_rejections_remain_readable_and_cannot_authorize_removal() {
         for legacy in [Value::Null, json!([403, b"forbidden".to_vec()])] {
@@ -1355,6 +1357,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
     #[test]
     fn encrypted_native_journal_survives_context_recreation_and_rejects_replacement() {
         let dir = tempfile::tempdir().unwrap();

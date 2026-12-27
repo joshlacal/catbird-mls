@@ -326,6 +326,42 @@ required-features = ["legacy-orchestrator"]
 name = "ws5_recovery_persistence_tests"
 required-features = ["legacy-orchestrator"]
 
+[[test]]
+name = "epoch_secret_test_support"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "external_commit_epoch_test"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "ffi_bridge_classifier_tests"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "group_metadata_test"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "identity_key_persistence_tests"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "key_package_contract_lock_test"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "key_package_replenish_crash_boundaries"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "mls_delete_fail_closed_tests"
+required-features = ["legacy-orchestrator"]
+
+[[test]]
+name = "welcome_epoch_secret_fail_closed_tests"
+required-features = ["legacy-orchestrator"]
+
 [dependencies]
 # Petrel Rust: AT Protocol data model + generated `com.atproto.*` and the
 # Catbird `blue.catbird.*` overlay (sibling checkouts; CI checks them out).

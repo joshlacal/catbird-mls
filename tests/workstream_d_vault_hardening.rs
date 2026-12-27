@@ -30,12 +30,15 @@ use std::sync::{Arc, Mutex};
 use atproto_spaces::lthash::compute_dagcbor_cid;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
+#[cfg(feature = "legacy-orchestrator")]
+use catbird_mls::client::partridge_leaf_ext::{
+    extract_leaf_partridge_epoch_floor, partridge_epoch_floor_extension_type,
+};
 use catbird_mls::client::partridge_leaf_ext::{
     apply_partridge_leaf_ext_to_group_config_builder, apply_partridge_leaf_ext_to_kp_builder,
     clean_chat_capabilities, derive_partridge_epoch_pk_hash, derive_partridge_genesis_id,
     enforce_partridge_mailbox_key_floor, enforce_partridge_mailbox_key_floor_fields,
-    extract_leaf_partridge_epoch_floor, extract_peer_mls_tree_epoch_floor,
-    leaf_node_parameters_for_partridge, partridge_epoch_floor_extension_type,
+    extract_peer_mls_tree_epoch_floor, leaf_node_parameters_for_partridge,
     verify_loaded_message_mls_binding, PartridgeEpochFloorExt, PartridgeFloorRollbackError,
     PartridgeLocalAnchor, PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
 };
@@ -45,7 +48,9 @@ use catbird_mls::client::{
 };
 use catbird_mls::sim_hooks::{FixedStepClock, SimClientHooks, SimClock};
 use catbird_mls::storage::{MlsAccountDb, OpenMode};
-use catbird_mls::{KeychainAccess, MLSContext, MLSError, CLEAN_CHAT_CIPHERSUITE};
+#[cfg(feature = "legacy-orchestrator")]
+use catbird_mls::{KeychainAccess, MLSContext};
+use catbird_mls::{MLSError, CLEAN_CHAT_CIPHERSUITE};
 use labyrinth::message::{
     open_sender_committed_with_binding, seal_sender_mls_bound, sequencer_receipt_hash,
     ArchivedReceipt, MlsTranscriptBinding, OriginalSenderArchiveAttestation,
@@ -53,10 +58,12 @@ use labyrinth::message::{
 };
 use labyrinth::sign::TransportSigner;
 use labyrinth::vault_key_table::{GgmBucket, VaultKeyTable};
+#[cfg(feature = "legacy-orchestrator")]
+use openmls::prelude::ProtocolVersion;
 use openmls::prelude::{
     BasicCredential, CredentialWithKey, Extension, Extensions, GroupId, KeyPackage,
     LeafNodeParameters, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsMessageBodyIn, MlsMessageIn,
-    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, StagedWelcome, UnknownExtension,
+    ProcessedMessageContent, ProtocolMessage, StagedWelcome, UnknownExtension,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
@@ -123,6 +130,8 @@ fn scenario1_openmls_0x0010_0xff02_creator_joiner_self_update_and_legacy_interop
 
     // Verify MLSContext legacy default remains clean (0 extensions), while explicit 0xFF02 helper
     // declares capabilities.extensions = [0xFF02], leaf.extensions = [0xFF02], outer KP empty.
+    #[cfg(feature = "legacy-orchestrator")]
+    {
     struct TestKeychain(Mutex<HashMap<String, Vec<u8>>>);
     #[async_trait::async_trait]
     impl KeychainAccess for TestKeychain {
@@ -188,6 +197,7 @@ fn scenario1_openmls_0x0010_0xff02_creator_joiner_self_update_and_legacy_interop
         extract_leaf_partridge_epoch_floor(upgraded_kp.leaf_node()).unwrap(),
         Some(carol_ext7)
     );
+    }
 
     // Real 3-member 0x0010 group: upgraded creator Alice (0xFF02@0), legacy joiner Bob (no 0xFF02),
     // upgraded joiner Carol (0xFF02@7).
