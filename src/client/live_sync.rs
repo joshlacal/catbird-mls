@@ -2650,6 +2650,7 @@ impl CatbirdMlsClient {
                             welcomed.contains(&convo.conversation_id),
                             page,
                             absent_from_inventory,
+                            &retired_keys,
                         )
                     };
                     match outcome {
@@ -2736,6 +2737,7 @@ impl CatbirdMlsClient {
     /// none to a device whose membership the reset closed. It owes only this device's own
     /// recovery request, unless a Welcome of it is pending ([`Self::ensure_own_leaf_recovery`]),
     /// from the state mls-ds presents; while this device may not read that state, nothing.
+    #[allow(clippy::too_many_arguments)]
     fn sync_one_conversation(
         &self,
         canonical_dev_id: &str,
@@ -2745,6 +2747,7 @@ impl CatbirdMlsClient {
         welcome_pending: bool,
         prefetched: Option<PrefetchedEntryPage>,
         allow_mark_server_missing: bool,
+        retired_keys: &directories::RetiredDeviceKeys,
     ) -> Result<u32, MLSError> {
         let cid = convo.conversation_id.as_str();
         let mut applied = 0;
@@ -2793,7 +2796,7 @@ impl CatbirdMlsClient {
                     state_for_recovery,
                 )?);
                 // After the recovery above: a request is bound to the coordinate this moves.
-                self.remove_retired_leaves(cid, &self.all_retired_device_keys()?)?;
+                self.remove_retired_leaves(cid, retired_keys)?;
                 self.maybe_auto_self_update(cid)?;
                 return Ok(applied);
             }
@@ -6124,43 +6127,62 @@ impl CatbirdMlsClient {
     /// so rotated Partridge epoch floors propagate onto active MLS LeafNodes. A missing epoch
     /// marker is initialized without treating pre-install wall time as age.
     fn maybe_auto_self_update(&self, cid: &str) -> Result<(), MLSError> {
-        let Some(convo) = self.db.read_tx(|tx| tx.get_conversation(cid))? else {
-            return Ok(());
-        };
-        if self.is_retired(&convo)? || self.is_conversation_closed(cid)? {
-            return Ok(());
+        enum AutoSelfUpdatePlan {
+            Skip,
+            SelfUpdate,
+            Check {
+                init_marker: Option<(String, i64)>,
+                should_self_update: bool,
+            },
         }
-        let refresh_needed = self.partridge_leaf_ext_emission_enabled()
-            && self.db.read_tx(|tx| {
+
+        let check_partridge_refresh = self.partridge_leaf_ext_emission_enabled()
+            && self.canonical_uuid_v4_device_id().is_some();
+        let pcs_max_age_ms = self.hooks.pcs_max_age_ms;
+        let pcs_max_messages = self.hooks.pcs_max_messages;
+
+        let plan = self.db.read_tx(|tx| {
+            let Some(convo) = tx.get_conversation(cid)? else {
+                return Ok(AutoSelfUpdatePlan::Skip);
+            };
+            if Self::is_conversation_closed_tx(tx, cid)? {
+                return Ok(AutoSelfUpdatePlan::Skip);
+            }
+            let is_active = self
+                .load_cached_group_roster(tx, &convo.group_id, convo.epoch)?
+                .is_some_and(|roster| roster.is_active);
+            if !is_active {
+                return Ok(AutoSelfUpdatePlan::Skip);
+            }
+            if check_partridge_refresh {
                 let key = super::partridge_leaf_ext::partridge_leaf_refresh_needed_key(cid);
-                Ok(tx.get_account_meta(&key)?.is_some()
-                    && tx.get_account_meta("enrolled_signer_json")?.is_some())
-            })?;
-        if refresh_needed && self.canonical_uuid_v4_device_id().is_some() {
-            self.self_update(cid)?;
-            return Ok(());
-        }
-        if self.hooks.pcs_max_age_ms == 0 && self.hooks.pcs_max_messages == 0 {
-            return Ok(());
-        }
-        let is_group = self.db.read_tx(|tx| {
-            Ok(tx
+                if tx.get_account_meta(&key)?.is_some()
+                    && tx.get_account_meta("enrolled_signer_json")?.is_some()
+                {
+                    return Ok(AutoSelfUpdatePlan::SelfUpdate);
+                }
+            }
+            if pcs_max_age_ms == 0 && pcs_max_messages == 0 {
+                return Ok(AutoSelfUpdatePlan::Skip);
+            }
+            let is_group = tx
                 .get_account_meta(&format!("conversation_kind:{cid}"))?
-                .is_some_and(|kind| kind == "group"))
-        })?;
-        if !is_group {
-            return Ok(());
-        }
-        let now_ms = self.hooks.now_ms();
-        let marker = format!(
-            "pcs_epoch_started_at:{cid}:{}:{}",
-            convo.generation, convo.epoch
-        );
-        let read_started_and_count =
-            |tx: &crate::storage::SqlReadTx<'_>| -> Result<(Option<i64>, u64), MLSError> {
-                let started = tx
-                    .get_account_meta(&marker)?
-                    .and_then(|raw| raw.parse::<i64>().ok());
+                .is_some_and(|kind| kind == "group");
+            if !is_group {
+                return Ok(AutoSelfUpdatePlan::Skip);
+            }
+            let now_ms = self.hooks.now_ms();
+            let marker = format!(
+                "pcs_epoch_started_at:{cid}:{}:{}",
+                convo.generation, convo.epoch
+            );
+            let started_opt = tx
+                .get_account_meta(&marker)?
+                .and_then(|raw| raw.parse::<i64>().ok());
+            let started_at = started_opt.unwrap_or(now_ms);
+            let due_to_age =
+                pcs_max_age_ms > 0 && now_ms.saturating_sub(started_at) > pcs_max_age_ms;
+            let due_to_messages = if pcs_max_messages > 0 && !due_to_age {
                 let count: i64 = tx
                     .conn()
                     .prepare_cached(
@@ -6174,25 +6196,34 @@ impl CatbirdMlsClient {
                         )
                     })
                     .map_err(|e| map_rusqlite_err("count PCS epoch messages", &e))?;
-                Ok((started, count.max(0) as u64))
+                (count.max(0) as u64) > pcs_max_messages
+            } else {
+                false
             };
-        let (started_opt, message_count) = self.db.read_tx(read_started_and_count)?;
-        let started_at = match started_opt {
-            Some(ts) => ts,
-            None => {
-                self.db
-                    .write_tx(|tx| tx.put_account_meta(&marker, &now_ms.to_string(), now_ms))?;
-                now_ms
+            let init_marker = started_opt.is_none().then_some((marker, now_ms));
+            Ok(AutoSelfUpdatePlan::Check {
+                init_marker,
+                should_self_update: due_to_age || due_to_messages,
+            })
+        })?;
+
+        match plan {
+            AutoSelfUpdatePlan::Skip => Ok(()),
+            AutoSelfUpdatePlan::SelfUpdate => self.self_update(cid),
+            AutoSelfUpdatePlan::Check {
+                init_marker,
+                should_self_update,
+            } => {
+                if let Some((marker, now_ms)) = init_marker {
+                    self.db
+                        .write_tx(|tx| tx.put_account_meta(&marker, &now_ms.to_string(), now_ms))?;
+                }
+                if should_self_update {
+                    self.self_update(cid)?;
+                }
+                Ok(())
             }
-        };
-        let due_to_age = self.hooks.pcs_max_age_ms > 0
-            && now_ms.saturating_sub(started_at) > self.hooks.pcs_max_age_ms;
-        let due_to_messages =
-            self.hooks.pcs_max_messages > 0 && message_count > self.hooks.pcs_max_messages;
-        if due_to_age || due_to_messages {
-            self.self_update(cid)?;
         }
-        Ok(())
     }
 
     /// Verify a generic control entry's I13 receipt against its signed request and post-entry
@@ -10304,6 +10335,7 @@ impl CatbirdMlsClient {
             return self.sync_untracked_conversation(&cid, &canonical_dev_id);
         };
         let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
+        let retired_keys = self.all_retired_device_keys()?;
         let applied = self.sync_one_conversation(
             &canonical_dev_id,
             &signer,
@@ -10312,6 +10344,7 @@ impl CatbirdMlsClient {
             false,
             None,
             false,
+            &retired_keys,
         )?;
         if applied > 0 {
             self.notify_change(PlatformChangeEvent::ConversationsUpdated);
@@ -10400,13 +10433,19 @@ impl CatbirdMlsClient {
 
                 let (convo_opt, has_pending_receipt, local_coords_raw) = self.db.read_tx(|tx| {
                     let convo = tx.get_conversation(&cid)?;
-                    let pending_count: i64 = tx
+                    let has_pending: bool = tx
                         .conn()
                         .prepare_cached(
-                            "SELECT COUNT(1) FROM pending_ops \
-                                 WHERE op_kind = ?1 \
-                                   AND json_extract(payload_json, '$.conversation_id') = ?2 \
-                                   AND json_extract(payload_json, '$.seq') <= ?3;",
+                            "SELECT EXISTS( \
+                                 SELECT 1 FROM pending_ops \
+                                  WHERE op_kind = ?1 \
+                                    AND message_conversation = ?2 \
+                                    AND CASE WHEN json_valid(payload_json) THEN \
+                                        json_type(payload_json, '$.conversation_id') = 'text' \
+                                        AND json_type(payload_json, '$.seq') = 'integer' \
+                                        AND json_extract(payload_json, '$.seq') <= ?3 \
+                                    ELSE 0 END \
+                             );",
                         )
                         .and_then(|mut s| {
                             s.query_row(
@@ -10416,7 +10455,7 @@ impl CatbirdMlsClient {
                         })
                         .map_err(|e| map_rusqlite_err("live push pending_ops check", &e))?;
                     let coords = tx.get_account_meta(&format!("conversation_coords:{cid}"))?;
-                    Ok((convo, pending_count > 0, coords))
+                    Ok((convo, has_pending, coords))
                 })?;
 
                 let Some(convo) = convo_opt else {
@@ -10902,6 +10941,7 @@ impl CatbirdMlsClient {
         )?;
         if failures.is_empty() && welcomed.contains(&cid) {
             if let Some(convo) = self.db.read_tx(|tx| tx.get_conversation(&cid))? {
+                let retired_keys = self.all_retired_device_keys()?;
                 match self.sync_one_conversation(
                     canonical_dev_id,
                     &signer,
@@ -10910,6 +10950,7 @@ impl CatbirdMlsClient {
                     true,
                     None,
                     false,
+                    &retired_keys,
                 ) {
                     Ok(count) => applied = applied.saturating_add(count),
                     Err(error) => failures.push(ConversationSyncFailure {
