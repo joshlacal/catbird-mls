@@ -268,13 +268,24 @@ build_for_target "i686-linux-android" "x86" "i686-linux-android21"
 build_for_target "x86_64-linux-android" "x86_64" "x86_64-linux-android21"
 
 log_warn "Generating Kotlin bindings..."
+# uniffi-bindgen 0.28 reads .symtab (not .dynsym), while [profile.release-android]
+# sets strip = "symbols". Build the matching host cdylib (same feature set) for metadata.
+case "$(uname -s)" in
+  Darwin) HOST_DYLIB="target/debug/libcatbird_mls.dylib" ;;
+  *)      HOST_DYLIB="target/debug/libcatbird_mls.so" ;;
+esac
+cargo build --lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 cargo run --bin uniffi-bindgen -- generate \
-  --library "target/aarch64-linux-android/$CATBIRD_MLS_ANDROID_PROFILE/libcatbird_mls.so" \
+  --library "$HOST_DYLIB" \
   --language kotlin \
   --config uniffi.toml \
   --out-dir "$KOTLIN_DIR"
 
 KOTLIN_BINDINGS_FILE="$KOTLIN_DIR/blue/catbird/mls/catbird_mls.kt"
+if [[ ! -s "$KOTLIN_BINDINGS_FILE" ]]; then
+  log_error "Expected Kotlin bindings not generated: $KOTLIN_BINDINGS_FILE"
+  exit 1
+fi
 python3 - "$KOTLIN_BINDINGS_FILE" <<'PY'
 from pathlib import Path
 import sys
