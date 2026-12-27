@@ -16,7 +16,7 @@ ed25519-dalek = "3"
 libfuzzer-sys = "0.4"
 catbird_mls = { path = "..", features = ["sim"] }
 atproto-spaces = { path = "../../catbird-atproto/atproto-spaces", default-features = false }
-labyrinth = { path = "../../labyrinth", features = ["space"] }
+labyrinth = { path = "../../labyrinth" }
 labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
 openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution", "draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
