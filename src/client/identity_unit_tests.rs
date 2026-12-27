@@ -79,27 +79,27 @@ impl IdentityMockTransport {
 }
 
 impl PlatformTransport for IdentityMockTransport {
-    fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
         let mut st = self.state.lock().unwrap();
         st.requests.push(req.clone());
         if let Some(queue) = st.queued.get_mut(&req.url) {
             if let Some(resp) = queue.pop_front() {
-                return resp;
+                return resp.map_err(Into::into);
             }
         }
         for (needle, handler) in &mut st.handlers {
             if req.url.contains(needle.as_str()) {
-                return handler(&req);
+                return handler(&req).map_err(Into::into);
             }
         }
-        json_response(404, &json!({ "error": "NotFound", "url": req.url }))
+        json_response(404, &json!({ "error": "NotFound", "url": req.url })).map_err(Into::into)
     }
 
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 }
@@ -107,7 +107,7 @@ impl PlatformTransport for IdentityMockTransport {
 pub(crate) struct MemKeyStore(Mutex<HashMap<String, Vec<u8>>>);
 
 impl PlatformKeyStore for MemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
         Ok(self
             .0
             .lock()
@@ -116,20 +116,20 @@ impl PlatformKeyStore for MemKeyStore {
             .or_insert_with(|| vec![0x5a; 32])
             .clone())
     }
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
         Ok(self.0.lock().unwrap().get(&key_id).cloned())
     }
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
         self.0.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
-    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), MLSError> {
+    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
-    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, crate::error::PlatformCallbackError> {
         Ok(None)
     }
-    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
+    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 }

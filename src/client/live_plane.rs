@@ -515,15 +515,44 @@ pub(super) fn chat_response_error(
     resp: &PlatformHttpResponse,
 ) -> MLSError {
     match serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body) {
-        Ok(failure) if failure.error == "DevicePendingApproval" => MLSError::PendingDeviceAccess {
-            reason: failure.error.into_owned(),
+        Ok(failure) => match failure.error.as_ref() {
+            "DevicePendingApproval" => MLSError::PendingDeviceAccess {
+                reason: failure.error.into_owned(),
+            },
+            "NotAuthorized" => MLSError::NotAuthorized {
+                reason: failure.error.into_owned(),
+            },
+            "AuthRequired" => MLSError::AuthRequired {
+                reason: failure.error.into_owned(),
+            },
+            "InsufficientPermissions" => MLSError::InsufficientPermissions {
+                operation: failure.error.into_owned(),
+            },
+            "InvalidSignature" => MLSError::InvalidSignature {
+                reason: failure.error.into_owned(),
+            },
+            "DeviceKeyMismatch" => MLSError::DeviceKeyMismatch {
+                reason: failure.error.into_owned(),
+            },
+            "DeviceNotRegistered" => MLSError::DeviceNotRegistered {
+                reason: failure.error.into_owned(),
+            },
+            "DeviceRevoked" => MLSError::DeviceRevoked {
+                reason: failure.error.into_owned(),
+            },
+            _ => MLSError::InvalidState(failure.error.into_owned()),
         },
-        Ok(failure) => MLSError::InvalidState(failure.error.into_owned()),
-        Err(_) => MLSError::Internal(format!(
-            "{context} failed with HTTP {}: {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body),
-        )),
+        Err(_) => {
+            let status = resp.status;
+            let body_preview = String::from_utf8_lossy(&resp.body);
+            let bounded_preview: String = body_preview.chars().take(256).collect();
+            let retryable = matches!(status, 408 | 425 | 429 | 500..=599);
+            MLSError::Transport {
+                status: Some(status),
+                retryable,
+                message: format!("{context} failed with HTTP {status}: {bounded_preview}"),
+            }
+        }
     }
 }
 
@@ -537,8 +566,9 @@ pub(super) fn chat_response_error(
 pub(super) fn is_device_key_rejection(error: &MLSError) -> bool {
     matches!(
         error,
-        MLSError::InvalidState(code)
-            if matches!(code.as_str(), "NotAuthorized" | "InvalidSignature" | "DeviceKeyMismatch")
+        MLSError::NotAuthorized { .. }
+            | MLSError::InvalidSignature { .. }
+            | MLSError::DeviceKeyMismatch { .. }
     )
 }
 
@@ -546,21 +576,20 @@ pub(super) fn is_device_key_rejection(error: &MLSError) -> bool {
 /// (device key, account session, scope or gateway). Callers surface it instead of falling
 /// back to unsigned data; it is not evidence that the device key is wrong.
 pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
-    match error {
-        MLSError::InsufficientPermissions { .. } => true,
-        MLSError::InvalidState(code) => matches!(
-            code.as_str(),
-            "NotAuthorized"
-                | "InsufficientPermissions"
-                | "AuthRequired"
-                | "InvalidSignature"
-                | "DeviceKeyMismatch"
-                | "DeviceNotRegistered"
-                | "DeviceRevoked"
-        ),
-        MLSError::Internal(msg) => msg.contains("HTTP 401"),
-        _ => false,
-    }
+    matches!(
+        error,
+        MLSError::InsufficientPermissions { .. }
+            | MLSError::AuthRequired { .. }
+            | MLSError::NotAuthorized { .. }
+            | MLSError::InvalidSignature { .. }
+            | MLSError::DeviceKeyMismatch { .. }
+            | MLSError::DeviceNotRegistered { .. }
+            | MLSError::DeviceRevoked { .. }
+            | MLSError::Transport {
+                status: Some(401),
+                ..
+            }
+    )
 }
 
 /// Terminal caller-device auth refusal codes returned by `mls-ds` when this device itself is
@@ -568,12 +597,8 @@ pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
 fn device_auth_refusal_code(error: &MLSError) -> Option<&'static str> {
     match error {
         MLSError::PendingDeviceAccess { .. } => Some("DevicePendingApproval"),
-        MLSError::InvalidState(code) => match code.as_str() {
-            "DeviceNotRegistered" => Some("DeviceNotRegistered"),
-            "DeviceRevoked" => Some("DeviceRevoked"),
-            "DevicePendingApproval" => Some("DevicePendingApproval"),
-            _ => None,
-        },
+        MLSError::DeviceNotRegistered { .. } => Some("DeviceNotRegistered"),
+        MLSError::DeviceRevoked { .. } => Some("DeviceRevoked"),
         _ => None,
     }
 }
@@ -821,9 +846,10 @@ impl CatbirdMlsClient {
         };
         if crate::planted::is_planted_bug_active(crate::planted::PlantedBug::P3NetworkInsideWriteTx)
         {
-            self.db.write_tx(|_tx| self.transport.execute_http(req))
+            self.db
+                .write_tx(|_tx| self.transport.execute_http(req).map_err(MLSError::from))
         } else {
-            self.transport.execute_http(req)
+            self.transport.execute_http(req).map_err(MLSError::from)
         }
     }
 
@@ -2391,7 +2417,7 @@ impl CatbirdMlsClient {
     /// Record that `mls-ds` explicitly reported `DeviceNotRegistered` for this locally enrolled
     /// device so the next `enroll_device` call re-registers it instead of taking the local no-op.
     pub(super) fn mark_device_unregistered_if_applicable(&self, error: &MLSError) {
-        if !matches!(error, MLSError::InvalidState(code) if code == "DeviceNotRegistered") {
+        if !matches!(error, MLSError::DeviceNotRegistered { .. }) {
             return;
         }
         let now_ms = self.hooks.now_ms();
@@ -2421,7 +2447,9 @@ impl CatbirdMlsClient {
             .read_tx(|tx| tx.get_account_meta(&revoked_key))?
             .is_some()
         {
-            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+            return Err(MLSError::DeviceRevoked {
+                reason: "DeviceRevoked".into(),
+            });
         }
         let get_url = format!(
             "{}/xrpc/com.atproto.repo.getRecord?repo={}&collection={}&rkey={}",
@@ -2449,7 +2477,9 @@ impl CatbirdMlsClient {
                         )
                         .is_ok()
                         {
-                            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+                            return Err(MLSError::DeviceRevoked {
+                                reason: "DeviceRevoked".into(),
+                            });
                         }
                         if self
                             .fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)
@@ -2459,7 +2489,9 @@ impl CatbirdMlsClient {
                                 .read_tx(|tx| tx.get_account_meta(&revoked_key))?
                                 .is_some()
                         {
-                            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+                            return Err(MLSError::DeviceRevoked {
+                                reason: "DeviceRevoked".into(),
+                            });
                         }
                     }
                 }
@@ -4503,6 +4535,14 @@ impl CatbirdMlsClient {
         pending.retry_at_ms = self.hooks.now_ms().saturating_add(delay_ms as i64);
         pending.retry_code = match &error {
             MLSError::InvalidState(code) => Some(code.clone()),
+            MLSError::AuthRequired { reason }
+            | MLSError::NotAuthorized { reason }
+            | MLSError::InvalidSignature { reason }
+            | MLSError::DeviceKeyMismatch { reason }
+            | MLSError::DeviceNotRegistered { reason }
+            | MLSError::DeviceRevoked { reason }
+            | MLSError::PendingDeviceAccess { reason } => Some(reason.clone()),
+            MLSError::InsufficientPermissions { operation } => Some(operation.clone()),
             _ => None,
         };
         match self.save_direct_request_creation(peer_did, pending, expected_raw) {
@@ -11293,19 +11333,19 @@ mod verification_boundary_tests {
         //    and ignores any forged response from own PDS `resolveDid`.
         struct MockKeyStore;
         impl PlatformKeyStore for MockKeyStore {
-            fn load_or_create_db_key(&self, _: String) -> Result<Vec<u8>, MLSError> {
+            fn load_or_create_db_key(&self, _: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
                 Ok(vec![0x33u8; 32])
             }
-            fn store_signature_keypair(&self, _: String, _: Vec<u8>) -> Result<(), MLSError> {
+            fn store_signature_keypair(&self, _: String, _: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
                 Ok(())
             }
-            fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, MLSError> {
+            fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
                 Ok(None)
             }
-            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
+            fn delete_account_keys(&self, _: String) -> Result<(), crate::error::PlatformCallbackError> {
                 Ok(())
             }
-            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, crate::error::PlatformCallbackError> {
                 Ok(None)
             }
             fn store_cached_chat_dpop_token(
@@ -11313,7 +11353,7 @@ mod verification_boundary_tests {
                 _: String,
                 _: String,
                 _: i64,
-            ) -> Result<(), MLSError> {
+            ) -> Result<(), crate::error::PlatformCallbackError> {
                 Ok(())
             }
         }
@@ -11325,7 +11365,7 @@ mod verification_boundary_tests {
             fn execute_http(
                 &self,
                 request: PlatformHttpRequest,
-            ) -> Result<PlatformHttpResponse, MLSError> {
+            ) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
                 self.urls.lock().unwrap().push(request.url.clone());
                 if request
                     .url
@@ -11374,10 +11414,10 @@ mod verification_boundary_tests {
                     body: b"{}".to_vec(),
                 })
             }
-            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
                 Ok(())
             }
-            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+            fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
                 Ok(())
             }
         }

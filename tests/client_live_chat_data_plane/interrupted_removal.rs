@@ -21,7 +21,7 @@ struct EpochWriteOutage {
 }
 
 impl PlatformTransport for EpochWriteOutage {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
         let epoch_write = request.url.ends_with("/xrpc/com.atproto.space.applyWrites")
             && body.contains("partridge.epochMember");
@@ -43,11 +43,11 @@ impl PlatformTransport for EpochWriteOutage {
         self.inner.execute_http(request)
     }
 
-    fn connect_realtime_stream(&self, url: String, cursor: Option<i64>) -> Result<(), MLSError> {
+    fn connect_realtime_stream(&self, url: String, cursor: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.inner.connect_realtime_stream(url, cursor)
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.inner.disconnect_realtime_stream()
     }
 }

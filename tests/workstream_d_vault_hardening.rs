@@ -763,7 +763,7 @@ struct MemKeyStore {
 }
 
 impl PlatformKeyStore for MemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
         Ok(self
             .map
             .lock()
@@ -772,24 +772,24 @@ impl PlatformKeyStore for MemKeyStore {
             .or_insert_with(|| vec![0x5c; 32])
             .clone())
     }
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
         Ok(self.map.lock().unwrap().get(&key_id).cloned())
     }
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.map.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.map
             .lock()
             .unwrap()
             .retain(|k, _| !k.contains(&account_did_hash));
         Ok(())
     }
-    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
         Ok(None)
     }
-    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
+    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 }
@@ -845,7 +845,10 @@ fn parse_query(q: Option<&str>) -> HashMap<String, String> {
         .collect()
 }
 
-fn json_resp(status: u16, body: Value) -> Result<PlatformHttpResponse, MLSError> {
+fn json_resp(
+    status: u16,
+    body: Value,
+) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
     Ok(PlatformHttpResponse {
         status,
         headers: Vec::new(),
@@ -862,7 +865,7 @@ fn record_cid(value: &Value) -> Result<String, MLSError> {
 }
 
 impl PlatformTransport for ShredTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         if request.url.ends_with("/.well-known/did.json") {
             let seq_key = p256::ecdsa::SigningKey::from_slice(&[0x33u8; 32]).unwrap();
             let mut multikey = vec![0x80, 0x24];
@@ -920,13 +923,16 @@ impl PlatformTransport for ShredTransport {
                 .filter(|((owner, _, _), _)| *owner == did)
                 .map(|((_, c, k), (v, _))| (c.clone(), k.clone(), v.clone()))
                 .collect();
-            return self.auth.build_signed_car_response_in_repo(
-                &did,
-                &collection,
-                &rkey,
-                stored.as_ref(),
-                &records,
-            );
+            return self
+                .auth
+                .build_signed_car_response_in_repo(
+                    &did,
+                    &collection,
+                    &rkey,
+                    stored.as_ref(),
+                    &records,
+                )
+                .map_err(Into::into);
         }
         if base == PDS_URL
             && nsid.starts_with("com.atproto.repo.")
@@ -1002,9 +1008,13 @@ impl PlatformTransport for ShredTransport {
         if base == PDS_URL
             && (nsid.starts_with("com.atproto.space.") || nsid == "com.atproto.repo.uploadBlob")
         {
-            return self.auth.execute_for(&self.did, &request, |_| {
-                json_resp(501, json!({ "error": "Unmocked", "url": request.url }))
-            });
+            return self
+                .auth
+                .execute_for(&self.did, &request, |_| {
+                    json_resp(501, json!({ "error": "Unmocked", "url": request.url }))
+                        .map_err(MLSError::from)
+                })
+                .map_err(Into::into);
         }
         if base == DS_URL {
             let mut st = self.state.lock().unwrap();
@@ -1202,11 +1212,11 @@ impl PlatformTransport for ShredTransport {
         &self,
         _url: String,
         _after_seq: Option<i64>,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 }

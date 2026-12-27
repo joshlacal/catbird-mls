@@ -38,7 +38,7 @@ use catbird_mls::storage::{
     OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
 };
 use catbird_mls::{
-    get_ffi_build_id, get_ffi_build_info, CatbirdMlsClient, CatbirdMlsClientConfig, MLSError,
+    get_ffi_build_id, get_ffi_build_info, CatbirdMlsClient, CatbirdMlsClientConfig,
     PlatformChangeEvent, PlatformChangeObserver, PlatformHttpRequest, PlatformHttpResponse,
     PlatformKeyStore, PlatformTransport,
 };
@@ -61,7 +61,7 @@ struct InMemKeystore {
 }
 
 impl PlatformKeyStore for InMemKeystore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
         Ok(self
             .entries
             .lock()
@@ -71,7 +71,7 @@ impl PlatformKeyStore for InMemKeystore {
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
         Ok(self.entries.lock().unwrap().get(&key_id).cloned())
     }
 
@@ -79,12 +79,12 @@ impl PlatformKeyStore for InMemKeystore {
         &self,
         key_id: String,
         keypair_bytes: Vec<u8>,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.entries.lock().unwrap().insert(key_id, keypair_bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.entries
             .lock()
             .unwrap()
@@ -95,7 +95,7 @@ impl PlatformKeyStore for InMemKeystore {
     fn load_cached_chat_dpop_token(
         &self,
         account_did_hash: String,
-    ) -> Result<Option<String>, MLSError> {
+    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
         Ok(self
             .entries
             .lock()
@@ -109,7 +109,7 @@ impl PlatformKeyStore for InMemKeystore {
         account_did_hash: String,
         token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.entries
             .lock()
             .unwrap()
@@ -124,24 +124,24 @@ struct InMemPushKeystore {
 }
 
 impl PushKeystore for InMemPushKeystore {
-    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
         if account_did_hash == self.expected_hash {
             Ok(self.db_key.to_vec())
         } else {
-            Err(MLSError::InvalidInput {
-                message: "unknown account_did_hash".to_owned(),
-            })
+            Err(catbird_mls::PlatformCallbackError::invalid_input(
+                "unknown account_did_hash",
+            ))
         }
     }
 
-    fn load_signature_keypair(&self, _key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, _key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
         Ok(None)
     }
 
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, MLSError> {
+    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
         Ok(None)
     }
 }
@@ -149,7 +149,7 @@ impl PushKeystore for InMemPushKeystore {
 struct DummyTransport;
 
 impl PlatformTransport for DummyTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         let body = if request.url.contains("getConversations")
             || request.url.contains("listConversations")
         {
@@ -168,11 +168,11 @@ impl PlatformTransport for DummyTransport {
         &self,
         _home_ds_endpoint: String,
         _cursor_seq: Option<i64>,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 }
@@ -322,7 +322,7 @@ fn asan_ubsan_sqlcipher_and_client_lifecycle_ffi() {
     // While backgrounded, handle_darwin_push_wakeup must fail closed cleanly with ContextClosed.
     assert!(matches!(
         client.ffi_handle_darwin_push_wakeup(),
-        Err(MLSError::ContextClosed)
+        Err(catbird_mls::MlsFfiError::ContextClosed)
     ));
     client
         .ffi_resume_from_background()
@@ -834,7 +834,7 @@ fn tsan_concurrent_client_sqlcipher_and_ffi_stress() {
                 let h = ffi_account_did_hash_hex(OWNER_DID.to_owned()).unwrap();
                 assert_eq!(h, client.ffi_account_did_hash());
                 match client.ffi_list_conversations(None, 10) {
-                    Ok(_) | Err(MLSError::ContextClosed) => {}
+                    Ok(_) | Err(catbird_mls::MlsFfiError::ContextClosed) => {}
                     Err(e) => panic!("unexpected list_conversations error: {e:?}"),
                 }
                 let key = client.ffi_circle_key_generate();

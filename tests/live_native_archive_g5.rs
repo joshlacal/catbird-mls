@@ -81,27 +81,27 @@ struct LiveKeys {
 }
 
 impl PlatformKeyStore for LiveKeys {
-    fn load_or_create_db_key(&self, _account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_or_create_db_key(&self, _account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
         Ok(self.database_key.clone())
     }
 
-    fn load_signature_keypair(&self, _key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, _key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
         Ok(Some(self.signer.clone()))
     }
 
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.tokens.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), MLSError> {
+    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 
     fn load_cached_chat_dpop_token(
         &self,
         account_did_hash: String,
-    ) -> Result<Option<String>, MLSError> {
+    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
         Ok(self
             .tokens
             .lock()
@@ -115,7 +115,7 @@ impl PlatformKeyStore for LiveKeys {
         account_did_hash: String,
         token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.tokens
             .lock()
             .unwrap()
@@ -135,7 +135,7 @@ impl PlatformTransport for LoopbackTransport {
     fn execute_http(
         &self,
         mut request: PlatformHttpRequest,
-    ) -> Result<PlatformHttpResponse, MLSError> {
+    ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         if !request
             .headers
             .iter()
@@ -152,17 +152,18 @@ impl PlatformTransport for LoopbackTransport {
             &request.headers,
             request.body.as_deref(),
         )
+        .map_err(Into::into)
     }
 
     fn connect_realtime_stream(
         &self,
         _home_ds_endpoint: String,
         _cursor_seq: Option<i64>,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 }

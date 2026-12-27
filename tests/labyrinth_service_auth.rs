@@ -356,7 +356,7 @@ async fn a_token_for_another_account_is_refused() {
 struct BrokenPds(u16, &'static str);
 
 impl PlatformTransport for BrokenPds {
-    fn execute_http(&self, _: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, _: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         Ok(PlatformHttpResponse {
             status: self.0,
             headers: Vec::new(),
@@ -364,11 +364,11 @@ impl PlatformTransport for BrokenPds {
         })
     }
 
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
         unreachable!("no realtime stream in these tests")
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
         unreachable!("no realtime stream in these tests")
     }
 }

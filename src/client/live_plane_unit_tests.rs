@@ -50,23 +50,23 @@ impl PlaneMemKeyStore {
 }
 
 impl PlatformKeyStore for PlaneMemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
         let mut g = self.map.lock().unwrap();
         Ok(g.entry(format!("db:{account_did_hash}"))
             .or_insert_with(|| vec![0x53; 32])
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
         Ok(self.map.lock().unwrap().get(&key_id).cloned())
     }
 
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
         self.map.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), crate::error::PlatformCallbackError> {
         let mut g = self.map.lock().unwrap();
         g.remove(&format!("db:{account_did_hash}"));
         g.remove(&format!("mls-signer:{account_did_hash}"));
@@ -76,7 +76,7 @@ impl PlatformKeyStore for PlaneMemKeyStore {
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, MLSError> {
+    ) -> Result<Option<String>, crate::error::PlatformCallbackError> {
         Ok(None)
     }
 
@@ -85,7 +85,7 @@ impl PlatformKeyStore for PlaneMemKeyStore {
         _account_did_hash: String,
         _token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 }
@@ -204,26 +204,26 @@ fn plc_did_doc(did: &str) -> Value {
 }
 
 impl PlatformTransport for PlaneMockTransport {
-    fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
         let mut st = self.state.lock().unwrap();
         st.seen_urls.push(req.url.clone());
 
         if req.method == "GET" {
             if let Some(q) = st.exact_get.get_mut(&req.url) {
                 if let Some(resp) = q.pop_front() {
-                    return resp;
+                    return resp.map_err(Into::into);
                 }
             }
         }
 
         for (needle, handler) in &mut st.route_handlers {
             if req.url.contains(needle.as_str()) {
-                return handler(&req);
+                return handler(&req).map_err(Into::into);
             }
         }
 
         if let Some(plc_did) = req.url.strip_prefix("https://plc.directory/") {
-            return http_json(200, &plc_did_doc(plc_did));
+            return http_json(200, &plc_did_doc(plc_did)).map_err(Into::into);
         }
 
         if req.url.ends_with("/.well-known/did.json") {
@@ -239,9 +239,9 @@ impl PlatformTransport for PlaneMockTransport {
                 st.authority_mls_keys.get(&did),
                 st.authority_dr_keys.get(&did),
             ) {
-                return http_json(200, &authority_did_doc(&did, mls_k, dr_k));
+                return http_json(200, &authority_did_doc(&did, mls_k, dr_k)).map_err(Into::into);
             }
-            return http_json(404, &json!({ "error": "NotFound" }));
+            return http_json(404, &json!({ "error": "NotFound" })).map_err(Into::into);
         }
 
         if req.url.contains("/xrpc/com.atproto.identity.resolveDid") {
@@ -259,12 +259,14 @@ impl PlatformTransport for PlaneMockTransport {
                 return http_json(
                     200,
                     &json!({ "didDoc": authority_did_doc(&decoded, mls_k, dr_k) }),
-                );
+                )
+                .map_err(Into::into);
             }
             if decoded.starts_with("did:plc:") {
-                return http_json(200, &json!({ "didDoc": plc_did_doc(&decoded) }));
+                return http_json(200, &json!({ "didDoc": plc_did_doc(&decoded) }))
+                    .map_err(Into::into);
             }
-            return http_json(404, &json!({ "error": "DidNotFound" }));
+            return http_json(404, &json!({ "error": "DidNotFound" })).map_err(Into::into);
         }
 
         if req.url.contains("/xrpc/com.atproto.repo.listRecords")
@@ -272,7 +274,7 @@ impl PlatformTransport for PlaneMockTransport {
                 .url
                 .contains("collection=blue.catbird.chat.deviceRevocation")
         {
-            return http_json(200, &json!({ "records": st.revocations }));
+            return http_json(200, &json!({ "records": st.revocations })).map_err(Into::into);
         }
 
         if req.url.contains("/xrpc/com.atproto.repo.listRecords")
@@ -286,20 +288,21 @@ impl PlatformTransport for PlaneMockTransport {
                 .unwrap_or_default();
             let did = repo_param.replace("%3A", ":").replace("%3a", ":");
             let records = st.pds_raw_records.get(&did).cloned().unwrap_or_default();
-            return http_json(200, &json!({ "records": records }));
+            return http_json(200, &json!({ "records": records })).map_err(Into::into);
         }
 
         http_json(
             404,
             &json!({ "error": "UnhandledMockRoute", "url": req.url }),
         )
+        .map_err(Into::into)
     }
 
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 }
@@ -4585,18 +4588,126 @@ fn group_creation_refusal_summary_keeps_only_short_ascii_codes() {
 }
 
 #[test]
+fn chat_response_error_and_auth_classifiers_use_typed_variants() {
+    let json_resp = |status: u16, error: &str| PlatformHttpResponse {
+        status,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({ "error": error })).unwrap(),
+    };
+
+    let not_auth = chat_response_error("GET /x", &json_resp(401, "NotAuthorized"));
+    assert!(matches!(not_auth, MLSError::NotAuthorized { .. }));
+    assert!(is_device_key_rejection(&not_auth));
+    assert!(is_chat_ds_auth_error(&not_auth));
+    assert_eq!(device_auth_refusal_code(&not_auth), None);
+
+    let auth_req = chat_response_error("GET /x", &json_resp(401, "AuthRequired"));
+    assert!(matches!(auth_req, MLSError::AuthRequired { .. }));
+    assert!(!is_device_key_rejection(&auth_req));
+    assert!(is_chat_ds_auth_error(&auth_req));
+    assert_eq!(device_auth_refusal_code(&auth_req), None);
+
+    let invalid_sig = chat_response_error("GET /x", &json_resp(401, "InvalidSignature"));
+    assert!(matches!(invalid_sig, MLSError::InvalidSignature { .. }));
+    assert!(is_device_key_rejection(&invalid_sig));
+    assert!(is_chat_ds_auth_error(&invalid_sig));
+    assert_eq!(device_auth_refusal_code(&invalid_sig), None);
+
+    let key_mismatch = chat_response_error("GET /x", &json_resp(401, "DeviceKeyMismatch"));
+    assert!(matches!(key_mismatch, MLSError::DeviceKeyMismatch { .. }));
+    assert!(is_device_key_rejection(&key_mismatch));
+    assert!(is_chat_ds_auth_error(&key_mismatch));
+    assert_eq!(device_auth_refusal_code(&key_mismatch), None);
+
+    let not_reg = chat_response_error("GET /x", &json_resp(401, "DeviceNotRegistered"));
+    assert!(matches!(not_reg, MLSError::DeviceNotRegistered { .. }));
+    assert!(!is_device_key_rejection(&not_reg));
+    assert!(is_chat_ds_auth_error(&not_reg));
+    assert_eq!(
+        device_auth_refusal_code(&not_reg),
+        Some("DeviceNotRegistered")
+    );
+
+    let revoked = chat_response_error("GET /x", &json_resp(401, "DeviceRevoked"));
+    assert!(matches!(revoked, MLSError::DeviceRevoked { .. }));
+    assert!(!is_device_key_rejection(&revoked));
+    assert!(is_chat_ds_auth_error(&revoked));
+    assert_eq!(device_auth_refusal_code(&revoked), Some("DeviceRevoked"));
+
+    let pending = chat_response_error("GET /x", &json_resp(403, "DevicePendingApproval"));
+    assert!(matches!(pending, MLSError::PendingDeviceAccess { .. }));
+    assert!(!is_device_key_rejection(&pending));
+    assert!(!is_chat_ds_auth_error(&pending));
+    assert_eq!(
+        device_auth_refusal_code(&pending),
+        Some("DevicePendingApproval")
+    );
+
+    // Non-JSON HTTP 401 -> typed Transport with status Some(401), non-retryable, recognized as auth error
+    let raw_401 = chat_response_error(
+        "GET /x",
+        &PlatformHttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: b"Unauthorized".to_vec(),
+        },
+    );
+    assert!(matches!(
+        raw_401,
+        MLSError::Transport {
+            status: Some(401),
+            retryable: false,
+            ..
+        }
+    ));
+    assert!(!is_device_key_rejection(&raw_401));
+    assert!(is_chat_ds_auth_error(&raw_401));
+
+    // Non-JSON HTTP 503 -> typed Transport with status Some(503), retryable, not an auth error
+    let raw_503 = chat_response_error(
+        "GET /x",
+        &PlatformHttpResponse {
+            status: 503,
+            headers: Vec::new(),
+            body: b"Service Unavailable".to_vec(),
+        },
+    );
+    assert!(matches!(
+        raw_503,
+        MLSError::Transport {
+            status: Some(503),
+            retryable: true,
+            ..
+        }
+    ));
+    assert!(!is_chat_ds_auth_error(&raw_503));
+}
+
+#[test]
 fn device_not_registered_auth_classification_self_heal_and_group_creation_handling() {
     // 1. Auth error classification surfaces DeviceNotRegistered and DeviceRevoked without
     // treating them as device-key mismatches.
-    for code in ["DeviceNotRegistered", "DeviceRevoked"] {
-        let err = MLSError::InvalidState(code.into());
+    for (label, err) in [
+        (
+            "DeviceNotRegistered",
+            MLSError::DeviceNotRegistered {
+                reason: "DeviceNotRegistered".into(),
+            },
+        ),
+        (
+            "DeviceRevoked",
+            MLSError::DeviceRevoked {
+                reason: "DeviceRevoked".into(),
+            },
+        ),
+    ] {
         assert!(
             is_chat_ds_auth_error(&err),
-            "{code} must be treated as a DS auth error so list_devices surfaces it"
+            "{label} must be treated as a DS auth error so list_devices surfaces it"
         );
         assert!(
             !is_device_key_rejection(&err),
-            "{code} is not proof of a signing-key mismatch"
+            "{label} is not proof of a signing-key mismatch"
         );
     }
 
@@ -4725,7 +4836,7 @@ fn device_not_registered_auth_classification_self_heal_and_group_creation_handli
         .enroll_device_live(DEV_A1, &signer_pub)
         .expect_err("revoked device must not re-enroll");
     assert!(
-        matches!(rev_err, MLSError::InvalidState(ref c) if c == "DeviceRevoked"),
+        matches!(rev_err, MLSError::DeviceRevoked { .. }),
         "{rev_err:?}"
     );
     assert_eq!(*enroll_calls.lock().unwrap(), 1);
@@ -4767,7 +4878,7 @@ fn device_not_registered_auth_classification_self_heal_and_group_creation_handli
         )
         .expect_err("unregistered device cannot create group");
     assert!(
-        matches!(create_err, MLSError::InvalidState(ref c) if c == "DeviceNotRegistered"),
+        matches!(create_err, MLSError::DeviceNotRegistered { .. }),
         "expected direct DeviceNotRegistered, got {create_err:?}"
     );
     assert!(
@@ -5599,12 +5710,13 @@ fn p1_4a_send_message_live_serializes_same_conversation_across_http_and_allows_p
     }
 
     impl PlatformTransport for ConcurrentSendTransport {
-        fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
             if req.url.ends_with("/.well-known/did.json") {
                 return http_json(
                     200,
                     &authority_did_doc(SEQUENCER_DID, &self.mls_key, &self.dr_key),
-                );
+                )
+                .map_err(Into::into);
             }
             if req.url.contains("/xrpc/blue.catbird.chat.sendMessage") {
                 let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
@@ -5678,23 +5790,24 @@ fn p1_4a_send_message_live_serializes_same_conversation_across_http_and_allows_p
                             "signature": { "$bytes": STANDARD.encode(signed.signature) },
                         }
                     }),
-                );
+                )
+                .map_err(Into::into);
             }
             if req.url.contains("/xrpc/blue.catbird.chat.getEntries") {
-                return http_json(200, &json!({ "entries": [] }));
+                return http_json(200, &json!({ "entries": [] })).map_err(Into::into);
             }
-            http_json(404, &json!({ "error": "NotFound" }))
+            http_json(404, &json!({ "error": "NotFound" })).map_err(Into::into)
         }
 
         fn connect_realtime_stream(
             &self,
             _url: String,
             _cursor_seq: Option<i64>,
-        ) -> Result<(), MLSError> {
+        ) -> Result<(), crate::error::PlatformCallbackError> {
             Ok(())
         }
 
-        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
             Ok(())
         }
     }

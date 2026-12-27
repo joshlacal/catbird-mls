@@ -75,21 +75,21 @@ impl TailKeystore {
 }
 
 impl PlatformKeyStore for TailKeystore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
         let mut map = self.keys.lock().unwrap();
         Ok(map
             .entry(format!("db:{account_did_hash}"))
             .or_insert_with(|| vec![0x51; 32])
             .clone())
     }
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
         Ok(self.keys.lock().unwrap().get(&key_id).cloned())
     }
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
         self.keys.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), crate::error::PlatformCallbackError> {
         let mut map = self.keys.lock().unwrap();
         map.remove(&format!("db:{account_did_hash}"));
         map.remove(&format!("mls-signer:{account_did_hash}"));
@@ -98,7 +98,7 @@ impl PlatformKeyStore for TailKeystore {
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, MLSError> {
+    ) -> Result<Option<String>, crate::error::PlatformCallbackError> {
         Ok(None)
     }
     fn store_cached_chat_dpop_token(
@@ -106,7 +106,7 @@ impl PlatformKeyStore for TailKeystore {
         _account_did_hash: String,
         _token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 }
@@ -207,7 +207,7 @@ fn sign_i13_receipt_json(
 }
 
 impl PlatformTransport for TailTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
         if let Some(plc_did) = request.url.strip_prefix("https://plc.directory/") {
             return Ok(PlatformHttpResponse {
                 status: 200,
@@ -371,10 +371,10 @@ impl PlatformTransport for TailTransport {
         })
     }
 
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
         Ok(())
     }
 }
@@ -2070,14 +2070,14 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
         token: Option<String>,
     }
     impl PushKeystore for SimplePushKeystore {
-        fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+        fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
             assert_eq!(account_did_hash, self.hash);
             Ok(self.db_key.to_vec())
         }
-        fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, MLSError> {
+        fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
             Ok(None)
         }
-        fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+        fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, crate::error::PlatformCallbackError> {
             Ok(self.token.clone())
         }
     }
@@ -2092,9 +2092,9 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
             _query: String,
             _headers: Vec<crate::client::PlatformHttpHeader>,
             _: String,
-        ) -> Result<PushFetchBundle, MLSError> {
+        ) -> Result<PushFetchBundle, crate::error::PlatformCallbackError> {
             if let Some(reason) = &self.fail_with {
-                return Err(MLSError::InvalidState(reason.clone()));
+                return Err(crate::error::PlatformCallbackError::internal(reason.clone()));
             }
             Ok(self.bundle.clone())
         }
@@ -2102,7 +2102,7 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
             &self,
             _: String,
             _: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, crate::error::PlatformCallbackError> {
             panic!("push authorization must use the repository-proven directory")
         }
     }
@@ -2243,16 +2243,20 @@ fn process_push_notification_verified_fetch_offline_preview_error_propagation_an
             _query: String,
             _headers: Vec<crate::client::PlatformHttpHeader>,
             _: String,
-        ) -> Result<PushFetchBundle, MLSError> {
-            Err(MLSError::Internal("offline".into()))
+        ) -> Result<PushFetchBundle, crate::error::PlatformCallbackError> {
+            Err(crate::error::PlatformCallbackError::transport(
+                None,
+                true,
+                "offline",
+            ))
         }
         fn get_authorized_device_keys(
             &self,
             _: String,
             _: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
-            Err(MLSError::Internal(
-                "must not query keys during preview_only fallback".into(),
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, crate::error::PlatformCallbackError> {
+            Err(crate::error::PlatformCallbackError::internal(
+                "must not query keys during preview_only fallback",
             ))
         }
     }

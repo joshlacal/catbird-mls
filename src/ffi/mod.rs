@@ -22,4 +22,7 @@ pub use circles_ffi::{
     CircleFfiError, CircleKeyWrapRequest, CircleKeyWrapResult, CirclePostOpenRequest,
     CirclePostSealRequest, CircleUnapprovedAccount,
 };
+pub use crate::error::{
+    ConversationSyncFailureItem, MlsFfiError, PlatformCallbackError, SyncFailureCode,
+};
 pub use uniffi_exports::*;

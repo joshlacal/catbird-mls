@@ -968,11 +968,15 @@ pub(crate) mod native_client {
     #[async_trait::async_trait]
     impl KeychainAccess for ClientKeychainBridge {
         async fn read(&self, key: String) -> Result<Option<Vec<u8>>, MLSError> {
-            self.keystore.load_signature_keypair(key)
+            self.keystore
+                .load_signature_keypair(key)
+                .map_err(MLSError::from)
         }
 
         async fn write(&self, key: String, value: Vec<u8>) -> Result<(), MLSError> {
-            self.keystore.store_signature_keypair(key, value)
+            self.keystore
+                .store_signature_keypair(key, value)
+                .map_err(MLSError::from)
         }
 
         async fn delete(&self, _key: String) -> Result<(), MLSError> {
@@ -982,11 +986,15 @@ pub(crate) mod native_client {
 
     impl crate::keychain::SyncKeychainAccess for ClientKeychainBridge {
         fn read_sync(&self, key: String) -> Result<Option<Vec<u8>>, MLSError> {
-            self.keystore.load_signature_keypair(key)
+            self.keystore
+                .load_signature_keypair(key)
+                .map_err(MLSError::from)
         }
 
         fn write_sync(&self, key: String, value: Vec<u8>) -> Result<(), MLSError> {
-            self.keystore.store_signature_keypair(key, value)
+            self.keystore
+                .store_signature_keypair(key, value)
+                .map_err(MLSError::from)
         }
 
         fn delete_sync(&self, _key: String) -> Result<(), MLSError> {
@@ -2097,19 +2105,22 @@ pub(crate) mod native_client {
                 has_live_session: bool,
             }
             impl crate::push::PushKeystore for ClientPushKeystoreAdapter {
-                fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+                fn load_db_key(
+                    &self,
+                    account_did_hash: String,
+                ) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
                     self.keystore.load_or_create_db_key(account_did_hash)
                 }
                 fn load_signature_keypair(
                     &self,
                     key_id: String,
-                ) -> Result<Option<Vec<u8>>, MLSError> {
+                ) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
                     self.keystore.load_signature_keypair(key_id)
                 }
                 fn load_cached_chat_dpop_token(
                     &self,
                     account_did_hash: String,
-                ) -> Result<Option<String>, MLSError> {
+                ) -> Result<Option<String>, crate::error::PlatformCallbackError> {
                     if let Some(tok) = self
                         .keystore
                         .load_cached_chat_dpop_token(account_did_hash)?
@@ -2135,14 +2146,14 @@ pub(crate) mod native_client {
                     _query: String,
                     _headers: Vec<crate::client::PlatformHttpHeader>,
                     _chat_dpop_token: String,
-                ) -> Result<crate::push::PushFetchBundle, MLSError> {
+                ) -> Result<crate::push::PushFetchBundle, crate::error::PlatformCallbackError> {
                     Ok(self.bundle.clone())
                 }
                 fn get_authorized_device_keys(
                     &self,
                     _did: String,
                     _chat_dpop_token: Option<String>,
-                ) -> Result<Vec<crate::push::AuthorizedPeerDeviceKey>, MLSError> {
+                ) -> Result<Vec<crate::push::AuthorizedPeerDeviceKey>, crate::error::PlatformCallbackError> {
                     // Directory refreshes are already in SQLite. A missing row here may be a
                     // newer foreground invalidation, so never replay a prefetched key.
                     Ok(Vec::new())

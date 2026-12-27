@@ -51,13 +51,13 @@ impl DeterministicKeyStore {
 }
 
 impl PlatformKeyStore for DeterministicKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
         let mut guard = self.items.lock().unwrap();
         let key = format!("db:{account_did_hash}");
         Ok(guard.entry(key).or_insert_with(|| vec![0x5a; 32]).clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
         Ok(self.items.lock().unwrap().get(&key_id).cloned())
     }
 
@@ -65,12 +65,12 @@ impl PlatformKeyStore for DeterministicKeyStore {
         &self,
         key_id: String,
         keypair_bytes: Vec<u8>,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.items.lock().unwrap().insert(key_id, keypair_bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), MLSError> {
+    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.items.lock().unwrap().clear();
         self.dpop_tokens.lock().unwrap().clear();
         Ok(())
@@ -79,7 +79,7 @@ impl PlatformKeyStore for DeterministicKeyStore {
     fn load_cached_chat_dpop_token(
         &self,
         account_did_hash: String,
-    ) -> Result<Option<String>, MLSError> {
+    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
         Ok(self
             .dpop_tokens
             .lock()
@@ -93,7 +93,7 @@ impl PlatformKeyStore for DeterministicKeyStore {
         account_did_hash: String,
         token: String,
         expires_at_ms: i64,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.dpop_tokens
             .lock()
             .unwrap()
@@ -767,7 +767,7 @@ impl DeterministicMockTransport {
 }
 
 impl PlatformTransport for DeterministicMockTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         let method = &request.method;
         let url = &request.url;
         if let Some(probe) = self.probe.get() {
@@ -798,10 +798,11 @@ impl PlatformTransport for DeterministicMockTransport {
         {
             self.archive_auth
                 .execute(&request, |request| self.execute_http_raw(request))
+                .map_err(Into::into)
         }
         #[cfg(not(feature = "labyrinth"))]
         {
-            self.execute_http_raw(&request)
+            self.execute_http_raw(&request).map_err(Into::into)
         }
     }
 
@@ -809,11 +810,11 @@ impl PlatformTransport for DeterministicMockTransport {
         &self,
         _home_ds_endpoint: String,
         _cursor_seq: Option<i64>,
-    ) -> Result<(), MLSError> {
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
         Ok(())
     }
 }

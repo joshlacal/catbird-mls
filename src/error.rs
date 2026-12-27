@@ -229,6 +229,43 @@ pub enum MLSError {
     /// or Labyrinth pairing/recovery unlock before chat mutations or leaf fulfillment proceed.
     #[error("DevicePendingApproval: {reason}")]
     PendingDeviceAccess { reason: String },
+
+    /// Authentication or session authorization is required (e.g. `AuthRequired` from `mls-ds`
+    /// or host auth callback failure).
+    #[error("AuthRequired: {reason}")]
+    AuthRequired { reason: String },
+
+    /// Signed request was refused with `NotAuthorized` by `mls-ds`.
+    #[error("NotAuthorized: {reason}")]
+    NotAuthorized { reason: String },
+
+    /// Signed request signature did not verify (`InvalidSignature` from `mls-ds`).
+    #[error("InvalidSignature: {reason}")]
+    InvalidSignature { reason: String },
+
+    /// Device signing key does not match the key held by `mls-ds` (`DeviceKeyMismatch`).
+    #[error("DeviceKeyMismatch: {reason}")]
+    DeviceKeyMismatch { reason: String },
+
+    /// This device is not registered with `mls-ds` (`DeviceNotRegistered`).
+    #[error("DeviceNotRegistered: {reason}")]
+    DeviceNotRegistered { reason: String },
+
+    /// This device has been revoked (`DeviceRevoked`).
+    #[error("DeviceRevoked: {reason}")]
+    DeviceRevoked { reason: String },
+
+    /// Archive restore is waiting on an authority-signed denial before concluding removal.
+    #[error("ArchiveRestorePending")]
+    ArchiveRestorePending,
+
+    /// Network or HTTP transport failure with optional HTTP status and retryability.
+    #[error("Transport error (status={status:?}, retryable={retryable}): {message}")]
+    Transport {
+        status: Option<u16>,
+        retryable: bool,
+        message: String,
+    },
 }
 
 /// One conversation `sync` could not finish, and why.
@@ -425,6 +462,470 @@ impl From<MLSError> for MLSCommitError {
                 MLSCommitError::EpochMismatch { local, remote }
             }
             other => MLSCommitError::Generic {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+/// Typed classification of a per-conversation failure inside [`MlsFfiError::SyncIncomplete`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum SyncFailureCode {
+    AuthRequired,
+    DeviceRevoked,
+    DeviceNotRegistered,
+    DeviceKeyMismatch,
+    PendingDeviceAccess,
+    EpochMismatch,
+    ForkDetected,
+    RosterUnverified,
+    LocalStateFormatUnsupported,
+    ContextClosed,
+    ArchiveRestorePending,
+    Transport,
+    InvalidInput,
+    Cryptography,
+    Internal,
+}
+
+/// Non-recursive per-conversation sync failure record exported across UniFFI.
+///
+/// Replaces recursive `ConversationSyncFailure { error: Box<MLSError> }` at the FFI boundary
+/// with a flat `conversation_id`, typed [`SyncFailureCode`], and safe diagnostic `message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct ConversationSyncFailureItem {
+    pub conversation_id: String,
+    pub code: SyncFailureCode,
+    pub message: String,
+}
+
+impl From<&MLSError> for SyncFailureCode {
+    fn from(err: &MLSError) -> Self {
+        match err {
+            MLSError::AuthRequired { .. }
+            | MLSError::NotAuthorized { .. }
+            | MLSError::InsufficientPermissions { .. } => Self::AuthRequired,
+            MLSError::DeviceRevoked { .. } => Self::DeviceRevoked,
+            MLSError::DeviceNotRegistered { .. } => Self::DeviceNotRegistered,
+            MLSError::DeviceKeyMismatch { .. } | MLSError::InvalidSignature { .. } => {
+                Self::DeviceKeyMismatch
+            }
+            MLSError::PendingDeviceAccess { .. } => Self::PendingDeviceAccess,
+            MLSError::EpochMismatch { .. } => Self::EpochMismatch,
+            MLSError::ForkDetected { .. } => Self::ForkDetected,
+            MLSError::RosterUnverified { .. } => Self::RosterUnverified,
+            MLSError::LocalStateFormatUnsupported { .. } => Self::LocalStateFormatUnsupported,
+            MLSError::ContextClosed => Self::ContextClosed,
+            MLSError::ArchiveRestorePending => Self::ArchiveRestorePending,
+            MLSError::Transport { .. } => Self::Transport,
+            MLSError::InvalidInput { .. }
+            | MLSError::InvalidArgument(_)
+            | MLSError::InvalidGroupId
+            | MLSError::InvalidData
+            | MLSError::InvalidKeyPackage
+            | MLSError::InvalidCommit
+            | MLSError::InvalidProposalRef
+            | MLSError::NullPointer(_)
+            | MLSError::InvalidUtf8(_)
+            | MLSError::Serialization(_)
+            | MLSError::SerializationError
+            | MLSError::OperationNotSupported { .. }
+            | MLSError::CannotRemoveLastAdmin
+            | MLSError::GroupNotFound { .. }
+            | MLSError::MemberNotFound { .. }
+            | MLSError::RequestImportExpired
+            | MLSError::WelcomeConsumed => Self::InvalidInput,
+            MLSError::EncryptionFailed
+            | MLSError::DecryptionFailed
+            | MLSError::OpenMLSError
+            | MLSError::OpenMLS(_)
+            | MLSError::SecretExportFailed
+            | MLSError::CommitProcessingFailed { .. }
+            | MLSError::WireFormatPolicyViolation { .. }
+            | MLSError::MergeFailed
+            | MLSError::NoMatchingKeyPackage { .. }
+            | MLSError::KeyPackageDesyncDetected { .. }
+            | MLSError::TlsCodec(_)
+            | MLSError::Cryptography(_)
+            | MLSError::AdmissionProofUnavailable { .. } => Self::Cryptography,
+            MLSError::ContextNotInitialized
+            | MLSError::InvalidContext
+            | MLSError::StorageError
+            | MLSError::StorageFailed
+            | MLSError::AddMembersFailed { .. }
+            | MLSError::LockPoisoned { .. }
+            | MLSError::Internal(_)
+            | MLSError::ThreadSafety(_)
+            | MLSError::Panic(_)
+            | MLSError::InvalidState(_)
+            | MLSError::SyncIncomplete { .. }
+            | MLSError::GroupCreationPending { .. }
+            | MLSError::GroupCreationNeedsUserAction { .. }
+            | MLSError::GroupCreationRejected { .. }
+            | MLSError::GroupCreationCancellationUnproven { .. } => Self::Internal,
+        }
+    }
+}
+
+impl From<ConversationSyncFailure> for ConversationSyncFailureItem {
+    fn from(failure: ConversationSyncFailure) -> Self {
+        let code = SyncFailureCode::from(failure.error.as_ref());
+        let message = failure.error.to_string();
+        Self {
+            conversation_id: failure.conversation_id,
+            code,
+            message,
+        }
+    }
+}
+
+/// Dedicated structured UniFFI error boundary enum for mobile callers.
+///
+/// Unlike internal [`MLSError`] (which uses `uniffi(flat_error)` and wraps Rust-only payloads),
+/// `MlsFfiError` exposes typed variants and structured fields directly to Swift and Kotlin so
+/// clients can route auth recovery, device revocation, sync catch-up, group creation lifecycle,
+/// archive restore, and transport retries without string parsing.
+///
+/// All text fields carry protocol codes or short diagnostic text safe to log — never plaintext
+/// messages, keys, or raw payload bytes.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Error))]
+pub enum MlsFfiError {
+    // --- Auth and device refusals ---
+    #[error("Authentication required: {reason}")]
+    AuthRequired { reason: String },
+
+    #[error("Device revoked: {reason}")]
+    DeviceRevoked { reason: String },
+
+    #[error("Device not registered: {reason}")]
+    DeviceNotRegistered { reason: String },
+
+    #[error("Device key mismatch: {reason}")]
+    DeviceKeyMismatch { reason: String },
+
+    #[error("Pending device access: {reason}")]
+    PendingDeviceAccess { reason: String },
+
+    // --- Sync and state recovery ---
+    #[error("Epoch mismatch: local={local}, remote={remote}")]
+    EpochMismatch { local: u64, remote: u64 },
+
+    #[error(
+        "Fork detected for conversation {conversation_id} at generation {generation}, epoch {epoch}"
+    )]
+    ForkDetected {
+        conversation_id: String,
+        generation: i64,
+        epoch: i64,
+    },
+
+    #[error("Sync incomplete ({applied} applied, {} failed)", .failures.len())]
+    SyncIncomplete {
+        applied: u32,
+        failures: Vec<ConversationSyncFailureItem>,
+    },
+
+    #[error("No verified roster for conversation {conversation_id}")]
+    RosterUnverified { conversation_id: String },
+
+    #[error("Local state format {found} is unsupported; format {required} is required")]
+    LocalStateFormatUnsupported { found: u32, required: u32 },
+
+    #[error("Context closed")]
+    ContextClosed,
+
+    // --- Group creation lifecycle ---
+    #[error("Group creation {conversation_id} is pending until {retry_at_ms} ({last_error_code})")]
+    GroupCreationPending {
+        conversation_id: String,
+        retry_at_ms: i64,
+        last_error_code: String,
+    },
+
+    #[error("Group creation {conversation_id} needs user action: {reason}")]
+    GroupCreationNeedsUserAction {
+        conversation_id: String,
+        reason: String,
+    },
+
+    #[error("Group creation {conversation_id} was rejected: {code}")]
+    GroupCreationRejected {
+        conversation_id: String,
+        code: String,
+    },
+
+    #[error("Cannot cancel group creation {conversation_id}: {reason}")]
+    GroupCreationCancellationUnproven {
+        conversation_id: String,
+        reason: String,
+    },
+
+    // --- Archive restore ---
+    #[error("Archive restore pending")]
+    ArchiveRestorePending,
+
+    // --- Transport failures ---
+    #[error("Transport error (status={status:?}, retryable={retryable}): {message}")]
+    Transport {
+        status: Option<u16>,
+        retryable: bool,
+        message: String,
+    },
+
+    // --- Generic fallback categories ---
+    #[error("Invalid input: {message}")]
+    InvalidInput { message: String },
+
+    #[error("Cryptography error: {message}")]
+    Cryptography { message: String },
+
+    #[error("Internal error: {message}")]
+    Internal { message: String },
+}
+
+impl From<MLSError> for MlsFfiError {
+    fn from(err: MLSError) -> Self {
+        match err {
+            MLSError::AuthRequired { reason } | MLSError::NotAuthorized { reason } => {
+                Self::AuthRequired { reason }
+            }
+            MLSError::InsufficientPermissions { operation } => Self::AuthRequired {
+                reason: operation,
+            },
+            MLSError::DeviceRevoked { reason } => Self::DeviceRevoked { reason },
+            MLSError::DeviceNotRegistered { reason } => Self::DeviceNotRegistered { reason },
+            MLSError::DeviceKeyMismatch { reason } | MLSError::InvalidSignature { reason } => {
+                Self::DeviceKeyMismatch { reason }
+            }
+            MLSError::PendingDeviceAccess { reason } => Self::PendingDeviceAccess { reason },
+            MLSError::EpochMismatch { local, remote } => Self::EpochMismatch { local, remote },
+            MLSError::ForkDetected {
+                conversation_id,
+                generation,
+                epoch,
+            } => Self::ForkDetected {
+                conversation_id,
+                generation,
+                epoch,
+            },
+            MLSError::SyncIncomplete { applied, failures } => Self::SyncIncomplete {
+                applied,
+                failures: failures
+                    .into_iter()
+                    .map(ConversationSyncFailureItem::from)
+                    .collect(),
+            },
+            MLSError::RosterUnverified { conversation_id } => {
+                Self::RosterUnverified { conversation_id }
+            }
+            MLSError::LocalStateFormatUnsupported { found, required } => {
+                Self::LocalStateFormatUnsupported { found, required }
+            }
+            MLSError::ContextClosed => Self::ContextClosed,
+            MLSError::GroupCreationPending {
+                conversation_id,
+                retry_at_ms,
+                last_error_code,
+            } => Self::GroupCreationPending {
+                conversation_id,
+                retry_at_ms,
+                last_error_code,
+            },
+            MLSError::GroupCreationNeedsUserAction {
+                conversation_id,
+                reason,
+            } => Self::GroupCreationNeedsUserAction {
+                conversation_id,
+                reason,
+            },
+            MLSError::GroupCreationRejected {
+                conversation_id,
+                code,
+            } => Self::GroupCreationRejected {
+                conversation_id,
+                code,
+            },
+            MLSError::GroupCreationCancellationUnproven {
+                conversation_id,
+                reason,
+            } => Self::GroupCreationCancellationUnproven {
+                conversation_id,
+                reason,
+            },
+            MLSError::ArchiveRestorePending => Self::ArchiveRestorePending,
+            MLSError::Transport {
+                status,
+                retryable,
+                message,
+            } => Self::Transport {
+                status,
+                retryable,
+                message,
+            },
+            MLSError::InvalidInput { message } => Self::InvalidInput { message },
+            MLSError::InvalidArgument(message) => Self::InvalidInput { message },
+            e @ (MLSError::InvalidGroupId
+            | MLSError::InvalidData
+            | MLSError::InvalidKeyPackage
+            | MLSError::InvalidCommit
+            | MLSError::InvalidProposalRef
+            | MLSError::NullPointer(_)
+            | MLSError::InvalidUtf8(_)
+            | MLSError::Serialization(_)
+            | MLSError::SerializationError
+            | MLSError::OperationNotSupported { .. }
+            | MLSError::CannotRemoveLastAdmin
+            | MLSError::GroupNotFound { .. }
+            | MLSError::MemberNotFound { .. }
+            | MLSError::RequestImportExpired
+            | MLSError::WelcomeConsumed) => Self::InvalidInput {
+                message: e.to_string(),
+            },
+            MLSError::Cryptography(message) => Self::Cryptography { message },
+            e @ (MLSError::EncryptionFailed
+            | MLSError::DecryptionFailed
+            | MLSError::OpenMLSError
+            | MLSError::OpenMLS(_)
+            | MLSError::SecretExportFailed
+            | MLSError::CommitProcessingFailed { .. }
+            | MLSError::WireFormatPolicyViolation { .. }
+            | MLSError::MergeFailed
+            | MLSError::NoMatchingKeyPackage { .. }
+            | MLSError::KeyPackageDesyncDetected { .. }
+            | MLSError::TlsCodec(_)
+            | MLSError::AdmissionProofUnavailable { .. }) => Self::Cryptography {
+                message: e.to_string(),
+            },
+            MLSError::Internal(message) => Self::Internal { message },
+            e @ (MLSError::ContextNotInitialized
+            | MLSError::InvalidContext
+            | MLSError::StorageError
+            | MLSError::StorageFailed
+            | MLSError::AddMembersFailed { .. }
+            | MLSError::LockPoisoned { .. }
+            | MLSError::ThreadSafety(_)
+            | MLSError::Panic(_)
+            | MLSError::InvalidState(_)) => Self::Internal {
+                message: e.to_string(),
+            },
+        }
+    }
+}
+
+/// Compact structured error returned by host-implemented UniFFI callback traits
+/// (`PlatformKeyStore`, `PlatformTransport`, `PushKeystore`, `PushFetchTransport`).
+///
+/// Allows Swift and Kotlin hosts to report keystore, auth, or network failures back to Rust
+/// without constructing internal Rust-only [`MLSError`] variants.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Error))]
+pub enum PlatformCallbackError {
+    /// Host authentication/session is missing, expired, or rejected before reaching the server.
+    #[error("Auth required: {message}")]
+    AuthRequired { message: String },
+
+    /// Network or HTTP transport failure on the host platform.
+    #[error("Transport error (status={status:?}, retryable={retryable}): {message}")]
+    Transport {
+        status: Option<u16>,
+        retryable: bool,
+        message: String,
+    },
+
+    /// Keychain / Keystore operation failed or is unavailable (e.g. device locked).
+    #[error("Keystore error: {message}")]
+    Keystore { message: String },
+
+    /// Invalid argument or malformed input supplied to the callback.
+    #[error("Invalid input: {message}")]
+    InvalidInput { message: String },
+
+    /// Any other unexpected host-side failure.
+    #[error("Internal callback error: {message}")]
+    Internal { message: String },
+}
+
+impl PlatformCallbackError {
+    pub fn auth_required(message: impl Into<String>) -> Self {
+        Self::AuthRequired {
+            message: message.into(),
+        }
+    }
+
+    pub fn transport(status: Option<u16>, retryable: bool, message: impl Into<String>) -> Self {
+        Self::Transport {
+            status,
+            retryable,
+            message: message.into(),
+        }
+    }
+
+    pub fn keystore(message: impl Into<String>) -> Self {
+        Self::Keystore {
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::InvalidInput {
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal {
+            message: message.into(),
+        }
+    }
+}
+
+impl From<PlatformCallbackError> for MLSError {
+    fn from(err: PlatformCallbackError) -> Self {
+        match err {
+            PlatformCallbackError::AuthRequired { message } => {
+                MLSError::AuthRequired { reason: message }
+            }
+            PlatformCallbackError::Transport {
+                status,
+                retryable,
+                message,
+            } => MLSError::Transport {
+                status,
+                retryable,
+                message,
+            },
+            PlatformCallbackError::Keystore { message } => MLSError::Internal(message),
+            PlatformCallbackError::InvalidInput { message } => MLSError::InvalidInput { message },
+            PlatformCallbackError::Internal { message } => MLSError::Internal(message),
+        }
+    }
+}
+
+impl From<MLSError> for PlatformCallbackError {
+    fn from(err: MLSError) -> Self {
+        match err {
+            MLSError::AuthRequired { reason } | MLSError::NotAuthorized { reason } => {
+                Self::AuthRequired { message: reason }
+            }
+            MLSError::Transport {
+                status,
+                retryable,
+                message,
+            } => Self::Transport {
+                status,
+                retryable,
+                message,
+            },
+            MLSError::InvalidInput { message } | MLSError::InvalidArgument(message) => {
+                Self::InvalidInput { message }
+            }
+            MLSError::StorageError | MLSError::StorageFailed => Self::Keystore {
+                message: err.to_string(),
+            },
+            other => Self::Internal {
                 message: other.to_string(),
             },
         }
@@ -681,6 +1182,18 @@ mod decrypt_class_tests {
                 required: 1,
             },
             MLSError::PendingDeviceAccess { reason: "x".into() },
+            MLSError::AuthRequired { reason: "x".into() },
+            MLSError::NotAuthorized { reason: "x".into() },
+            MLSError::InvalidSignature { reason: "x".into() },
+            MLSError::DeviceKeyMismatch { reason: "x".into() },
+            MLSError::DeviceNotRegistered { reason: "x".into() },
+            MLSError::DeviceRevoked { reason: "x".into() },
+            MLSError::ArchiveRestorePending,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                message: "x".into(),
+            },
         ];
         for (index, error) in errors.into_iter().enumerate() {
             assert_eq!(
@@ -701,6 +1214,273 @@ mod decrypt_class_tests {
                 message: "x".into(),
             }),
             2
+        );
+    }
+
+    #[test]
+    fn mls_error_to_ffi_error_preserves_every_structured_variant() {
+        use super::{ConversationSyncFailureItem, MlsFfiError, PlatformCallbackError, SyncFailureCode};
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::EpochMismatch {
+                local: 7,
+                remote: 9,
+            }),
+            MlsFfiError::EpochMismatch {
+                local: 7,
+                remote: 9,
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::ForkDetected {
+                conversation_id: "convo-1".into(),
+                generation: 2,
+                epoch: 5,
+            }),
+            MlsFfiError::ForkDetected {
+                conversation_id: "convo-1".into(),
+                generation: 2,
+                epoch: 5,
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::SyncIncomplete {
+                applied: 3,
+                failures: vec![
+                    ConversationSyncFailure {
+                        conversation_id: "convo-a".into(),
+                        error: Box::new(MLSError::ForkDetected {
+                            conversation_id: "convo-a".into(),
+                            generation: 1,
+                            epoch: 4,
+                        }),
+                    },
+                    ConversationSyncFailure {
+                        conversation_id: "convo-b".into(),
+                        error: Box::new(MLSError::DeviceRevoked {
+                            reason: "DeviceRevoked".into(),
+                        }),
+                    },
+                ],
+            }),
+            MlsFfiError::SyncIncomplete {
+                applied: 3,
+                failures: vec![
+                    ConversationSyncFailureItem {
+                        conversation_id: "convo-a".into(),
+                        code: SyncFailureCode::ForkDetected,
+                        message: "fork detected for conversation convo-a at generation 1, epoch 4"
+                            .into(),
+                    },
+                    ConversationSyncFailureItem {
+                        conversation_id: "convo-b".into(),
+                        code: SyncFailureCode::DeviceRevoked,
+                        message: "DeviceRevoked: DeviceRevoked".into(),
+                    },
+                ],
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::RosterUnverified {
+                conversation_id: "convo-r".into(),
+            }),
+            MlsFfiError::RosterUnverified {
+                conversation_id: "convo-r".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::LocalStateFormatUnsupported {
+                found: 3,
+                required: 5,
+            }),
+            MlsFfiError::LocalStateFormatUnsupported {
+                found: 3,
+                required: 5,
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::ContextClosed),
+            MlsFfiError::ContextClosed
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::GroupCreationPending {
+                conversation_id: "gc-1".into(),
+                retry_at_ms: 12345,
+                last_error_code: "RateLimited".into(),
+            }),
+            MlsFfiError::GroupCreationPending {
+                conversation_id: "gc-1".into(),
+                retry_at_ms: 12345,
+                last_error_code: "RateLimited".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::GroupCreationNeedsUserAction {
+                conversation_id: "gc-2".into(),
+                reason: "confirm".into(),
+            }),
+            MlsFfiError::GroupCreationNeedsUserAction {
+                conversation_id: "gc-2".into(),
+                reason: "confirm".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::GroupCreationRejected {
+                conversation_id: "gc-3".into(),
+                code: "Blocked".into(),
+            }),
+            MlsFfiError::GroupCreationRejected {
+                conversation_id: "gc-3".into(),
+                code: "Blocked".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::GroupCreationCancellationUnproven {
+                conversation_id: "gc-4".into(),
+                reason: "timeout".into(),
+            }),
+            MlsFfiError::GroupCreationCancellationUnproven {
+                conversation_id: "gc-4".into(),
+                reason: "timeout".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::PendingDeviceAccess {
+                reason: "DevicePendingApproval".into(),
+            }),
+            MlsFfiError::PendingDeviceAccess {
+                reason: "DevicePendingApproval".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::AuthRequired {
+                reason: "AuthRequired".into(),
+            }),
+            MlsFfiError::AuthRequired {
+                reason: "AuthRequired".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::NotAuthorized {
+                reason: "NotAuthorized".into(),
+            }),
+            MlsFfiError::AuthRequired {
+                reason: "NotAuthorized".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::DeviceRevoked {
+                reason: "DeviceRevoked".into(),
+            }),
+            MlsFfiError::DeviceRevoked {
+                reason: "DeviceRevoked".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::DeviceNotRegistered {
+                reason: "DeviceNotRegistered".into(),
+            }),
+            MlsFfiError::DeviceNotRegistered {
+                reason: "DeviceNotRegistered".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::DeviceKeyMismatch {
+                reason: "DeviceKeyMismatch".into(),
+            }),
+            MlsFfiError::DeviceKeyMismatch {
+                reason: "DeviceKeyMismatch".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::InvalidSignature {
+                reason: "InvalidSignature".into(),
+            }),
+            MlsFfiError::DeviceKeyMismatch {
+                reason: "InvalidSignature".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::ArchiveRestorePending),
+            MlsFfiError::ArchiveRestorePending
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                message: "service unavailable".into(),
+            }),
+            MlsFfiError::Transport {
+                status: Some(503),
+                retryable: true,
+                message: "service unavailable".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::InvalidInput {
+                message: "bad arg".into(),
+            }),
+            MlsFfiError::InvalidInput {
+                message: "bad arg".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::Cryptography("aead".into())),
+            MlsFfiError::Cryptography {
+                message: "aead".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::Internal("boom".into())),
+            MlsFfiError::Internal {
+                message: "boom".into(),
+            }
+        );
+
+        // PlatformCallbackError -> MLSError -> MlsFfiError round-trip
+        let cb_transport = PlatformCallbackError::transport(Some(502), true, "bad gateway");
+        assert_eq!(
+            MlsFfiError::from(MLSError::from(cb_transport)),
+            MlsFfiError::Transport {
+                status: Some(502),
+                retryable: true,
+                message: "bad gateway".into(),
+            }
+        );
+        let cb_auth = PlatformCallbackError::auth_required("token expired");
+        assert_eq!(
+            MlsFfiError::from(MLSError::from(cb_auth)),
+            MlsFfiError::AuthRequired {
+                reason: "token expired".into(),
+            }
+        );
+        let cb_keystore = PlatformCallbackError::keystore("keychain locked");
+        assert_eq!(
+            MlsFfiError::from(MLSError::from(cb_keystore)),
+            MlsFfiError::Internal {
+                message: "keychain locked".into(),
+            }
         );
     }
 }

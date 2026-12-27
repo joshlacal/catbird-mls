@@ -28,7 +28,7 @@ struct InviteAnswerTransport {
 }
 
 impl PlatformTransport for InviteAnswerTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         let deferred = {
             let mut pending = self.deferred.lock().unwrap();
             if pending
@@ -48,11 +48,11 @@ impl PlatformTransport for InviteAnswerTransport {
         Ok(response)
     }
 
-    fn connect_realtime_stream(&self, url: String, cursor: Option<i64>) -> Result<(), MLSError> {
+    fn connect_realtime_stream(&self, url: String, cursor: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.inner.connect_realtime_stream(url, cursor)
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.inner.disconnect_realtime_stream()
     }
 }

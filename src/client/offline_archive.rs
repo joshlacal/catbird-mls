@@ -1542,15 +1542,17 @@ impl CatbirdMlsClient {
             "writes": writes,
         }))
         .map_err(|e| MLSError::Internal(format!("serialize Space applyWrites: {e}")))?;
-        self.transport.execute_http(PlatformHttpRequest {
-            method: "POST".to_string(),
-            url: endpoint,
-            headers: vec![PlatformHttpHeader {
-                name: "content-type".to_string(),
-                value: "application/json".to_string(),
-            }],
-            body: Some(body),
-        })
+        self.transport
+            .execute_http(PlatformHttpRequest {
+                method: "POST".to_string(),
+                url: endpoint,
+                headers: vec![PlatformHttpHeader {
+                    name: "content-type".to_string(),
+                    value: "application/json".to_string(),
+                }],
+                body: Some(body),
+            })
+            .map_err(MLSError::from)
     }
 
     fn verify_existing_space_record_matches(

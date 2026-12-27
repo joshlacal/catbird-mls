@@ -3113,7 +3113,7 @@ mod native_archive_space_auth {
             fn execute_http(
                 &self,
                 request: PlatformHttpRequest,
-            ) -> Result<PlatformHttpResponse, crate::MLSError> {
+            ) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
                 self.requests.lock().unwrap().push(request.clone());
                 let fault = *self.fault.lock().unwrap();
                 if let Some(did) =
@@ -3642,10 +3642,10 @@ mod native_archive_space_auth {
                 &self,
                 _: String,
                 _: Option<i64>,
-            ) -> Result<(), crate::MLSError> {
+            ) -> Result<(), crate::error::PlatformCallbackError> {
                 Ok(())
             }
-            fn disconnect_realtime_stream(&self) -> Result<(), crate::MLSError> {
+            fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
                 Ok(())
             }
         }
@@ -4262,7 +4262,7 @@ mod native_archive_space_auth {
                     *host.fault.lock().unwrap() = fault;
                     let error = restore_outcome(refused).expect_err(fault);
                     assert!(
-                        matches!(&error, crate::MLSError::InvalidState(code) if code == "ArchiveRestorePending"),
+                        matches!(&error, crate::MLSError::ArchiveRestorePending),
                         "{home_ds_did} {fault}: {error}"
                     );
                 }
@@ -4308,7 +4308,7 @@ mod native_archive_space_auth {
                     "{home_ds_did}: the read followed a granted credential"
                 );
                 assert!(
-                    matches!(&error, crate::MLSError::InvalidState(code) if code == "ArchiveRestorePending"),
+                    matches!(&error, crate::MLSError::ArchiveRestorePending),
                     "{home_ds_did}: {error}"
                 );
             }

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::MLSError;
+use crate::error::PlatformCallbackError;
 
 /// HTTP header pair preserved across FFI (critically including `Atproto-Space-Mac` and `Atproto-Space-Credential`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,26 +106,32 @@ pub enum PlatformChangeEvent {
 #[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PlatformKeyStore: Send + Sync {
     /// Load or generate the 32-byte raw SQLCipher key for `<account_did_hash>.db`.
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError>;
+    fn load_or_create_db_key(
+        &self,
+        account_did_hash: String,
+    ) -> Result<Vec<u8>, PlatformCallbackError>;
 
     /// Load a serialized OpenMLS signature keypair by canonical key ID.
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError>;
+    fn load_signature_keypair(
+        &self,
+        key_id: String,
+    ) -> Result<Option<Vec<u8>>, PlatformCallbackError>;
 
     /// Persist a serialized OpenMLS signature keypair by canonical key ID.
     fn store_signature_keypair(
         &self,
         key_id: String,
         keypair_bytes: Vec<u8>,
-    ) -> Result<(), MLSError>;
+    ) -> Result<(), PlatformCallbackError>;
 
     /// Delete all Keychain/Keystore secrets for `account_did_hash` on sign-out.
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError>;
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), PlatformCallbackError>;
 
     /// Load a non-expired cached `chat-dpop` / service-auth token (`I10`).
     fn load_cached_chat_dpop_token(
         &self,
         account_did_hash: String,
-    ) -> Result<Option<String>, MLSError>;
+    ) -> Result<Option<String>, PlatformCallbackError>;
 
     /// Cache a fresh `chat-dpop` / service-auth token for NSE / background push catch-up (`I10`).
     fn store_cached_chat_dpop_token(
@@ -133,7 +139,7 @@ pub trait PlatformKeyStore: Send + Sync {
         account_did_hash: String,
         token: String,
         expires_at_ms: i64,
-    ) -> Result<(), MLSError>;
+    ) -> Result<(), PlatformCallbackError>;
 }
 
 /// Platform network transport trait (`Spec §6.3`, `D1`, `Gate 7`).
@@ -141,17 +147,20 @@ pub trait PlatformKeyStore: Send + Sync {
 pub trait PlatformTransport: Send + Sync + std::any::Any {
     /// Execute an HTTP request against the user's home `mls-ds` or ATProto PDS,
     /// preserving `Atproto-Space-Mac` and `Atproto-Space-Credential` headers.
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError>;
+    fn execute_http(
+        &self,
+        request: PlatformHttpRequest,
+    ) -> Result<PlatformHttpResponse, PlatformCallbackError>;
 
     /// Start or reconnect the single home-`mls-ds` realtime WebSocket stream (`D1`).
     fn connect_realtime_stream(
         &self,
         home_ds_endpoint: String,
         cursor_seq: Option<i64>,
-    ) -> Result<(), MLSError>;
+    ) -> Result<(), PlatformCallbackError>;
 
     /// Close the realtime WebSocket stream cleanly (e.g. on backgrounding or sign-out).
-    fn disconnect_realtime_stream(&self) -> Result<(), MLSError>;
+    fn disconnect_realtime_stream(&self) -> Result<(), PlatformCallbackError>;
 }
 
 /// Platform UI invalidation observer (`Spec §6.3`).
