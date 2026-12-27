@@ -2978,6 +2978,90 @@ pub(crate) mod native_client {
             })
         }
 
+        /// Normalize a conversation ID to hyphenated UUID form when it parses as a UUID,
+        /// preserving non-UUID identifiers as-is.
+        pub(crate) fn normalize_conversation_id(conversation_id: &str) -> String {
+            let trimmed = conversation_id.trim();
+            uuid::Uuid::parse_str(trimmed)
+                .map(|uuid| uuid.hyphenated().to_string())
+                .unwrap_or_else(|_| trimmed.to_string())
+        }
+
+        /// Reconcile local `conversations.unread_count` for `conversation_id` against
+        /// `read_through_seq` within an existing SQLite write transaction.
+        ///
+        /// Monotonically lowers `unread_count` to at most the number of stored peer messages with
+        /// `seq > read_through_seq`. Returns `Ok(None)` if no conversation row exists, or
+        /// `Ok(Some((remaining_unread, changed)))` where `changed` is `true` iff `unread_count`
+        /// strictly decreased.
+        pub(crate) fn reconcile_local_read_state_tx(
+            tx: &crate::storage::SqlTx<'_>,
+            conversation_id: &str,
+            read_through_seq: i64,
+        ) -> Result<Option<(i64, bool)>, MLSError> {
+            let conv_id_db = Self::normalize_conversation_id(conversation_id);
+            if conv_id_db.is_empty() {
+                return Ok(None);
+            }
+            let read_through_seq = read_through_seq.max(0);
+            let current_unread: Option<i64> = tx
+                .conn()
+                .prepare_cached(
+                    "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
+                )
+                .and_then(|mut s| {
+                    s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
+            let Some(unread) = current_unread else {
+                return Ok(None);
+            };
+            if unread <= 0 {
+                return Ok(Some((0, false)));
+            }
+            tx.conn()
+                .prepare_cached(
+                    "UPDATE conversations SET unread_count = MIN(unread_count, ( \
+                        SELECT COUNT(*) FROM messages \
+                        WHERE messages.conversation_id = ?1 AND messages.is_own = 0 AND messages.seq > ?2 \
+                     )) WHERE conversation_id = ?1;",
+                )
+                .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))
+                .map_err(|e| MLSError::Internal(format!("mark conversation read: {e}")))?;
+            let remaining: Option<i64> = tx
+                .conn()
+                .prepare_cached(
+                    "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
+                )
+                .and_then(|mut s| {
+                    s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
+            let remaining = remaining.unwrap_or(0);
+            Ok(Some((remaining, remaining < unread)))
+        }
+
+        /// Reconcile local `conversations.unread_count` for `conversation_id` against
+        /// `read_through_seq` in a single SQLite write transaction.
+        ///
+        /// Returns `(remaining_unread, changed)` where `changed` is `true` iff `unread_count`
+        /// strictly decreased.
+        #[allow(dead_code)]
+        pub(crate) fn reconcile_local_read_state(
+            &self,
+            conversation_id: &str,
+            read_through_seq: i64,
+        ) -> Result<(i64, bool), MLSError> {
+            self.db.write_tx(|tx| {
+                Ok(
+                    Self::reconcile_local_read_state_tx(tx, conversation_id, read_through_seq)?
+                        .unwrap_or((0, false)),
+                )
+            })
+        }
+
         /// Record that the user has read `conversation_id` through `read_through_seq` and
         /// return the conversation's remaining unread count.
         ///
@@ -2988,7 +3072,9 @@ pub(crate) mod native_client {
         /// cannot bring already-read messages back.
         /// This is purely local state; it needs no network, signer or archive session, so a
         /// failed server acknowledgement or a disabled archive never leaves a read
-        /// conversation marked unread. The recount runs in one write transaction, so it never
+        /// conversation marked unread. When Labyrinth backup is enabled, advancing past the
+        /// stored `native.read_watermark:` queues a coalesced `pending_ops` entry drained on
+        /// `flush_labyrinth_queue_report`. The recount runs in one write transaction, so it never
         /// races the read-modify-write increments, which also hold a write transaction.
         pub fn mark_conversation_read(
             &self,
@@ -3001,49 +3087,22 @@ pub(crate) mod native_client {
                     "mark_conversation_read requires a conversation_id",
                 ));
             }
-            let conv_id_db = uuid::Uuid::parse_str(trimmed)
-                .map(|uuid| uuid.hyphenated().to_string())
-                .unwrap_or_else(|_| trimmed.to_string());
+            let conv_id_db = Self::normalize_conversation_id(trimmed);
             let read_through_seq = read_through_seq.max(0);
-            let current_unread: Option<i64> = self.db.read_tx(|tx| {
-                tx.conn()
-                    .prepare_cached(
-                        "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
-                    )
-                    .and_then(|mut s| {
-                        s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
-                            .optional()
-                    })
-                    .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))
+            let (remaining, changed) = self.db.write_tx(|tx| {
+                let Some((remaining, changed)) =
+                    Self::reconcile_local_read_state_tx(tx, &conv_id_db, read_through_seq)?
+                else {
+                    return Ok((0, false));
+                };
+                #[cfg(feature = "labyrinth")]
+                self.maybe_enqueue_pending_read_state_tx(tx, &conv_id_db, read_through_seq as u64)?;
+                Ok((remaining, changed))
             })?;
-            let Some(unread) = current_unread else {
-                return Ok(0);
-            };
-            if unread <= 0 {
-                return Ok(0);
+            if changed {
+                self.notify(PlatformChangeEvent::ConversationsUpdated);
             }
-            self.db.write_tx(|tx| {
-                tx.conn()
-                    .prepare_cached(
-                        "UPDATE conversations SET unread_count = MIN(unread_count, ( \
-                            SELECT COUNT(*) FROM messages \
-                            WHERE messages.conversation_id = ?1 AND messages.is_own = 0 AND messages.seq > ?2 \
-                         )) WHERE conversation_id = ?1;",
-                    )
-                    .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))
-                    .map_err(|e| MLSError::Internal(format!("mark conversation read: {e}")))?;
-                let remaining: Option<i64> = tx
-                    .conn()
-                    .prepare_cached(
-                        "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
-                    )
-                    .and_then(|mut s| {
-                        s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
-                            .optional()
-                    })
-                    .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
-                Ok(remaining.unwrap_or(0))
-            })
+            Ok(remaining)
         }
 
         /// Lowest `seq >= 1` of this conversation's `native_archive_receipt` pending ops (NSE/push

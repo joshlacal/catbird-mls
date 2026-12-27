@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE INDEX IF NOT EXISTS idx_conversations_updated_at
+    ON conversations (updated_at_ms DESC, conversation_id ASC);
+
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
@@ -93,6 +96,9 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_convo_seq
     ON messages (conversation_id, seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_convo_group_epoch
+    ON messages (conversation_id, group_id, epoch);
 
 CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
@@ -209,12 +215,18 @@ CREATE INDEX IF NOT EXISTS idx_labyrinth_queue_convo_seq
 
 /// Native-only secondary indexes, created on fresh databases and on first open of an existing one.
 /// `idx_pending_ops_kind_conversation` serves the per-conversation `pending_ops` lookups (for
-/// example the `native_archive_receipt` ack clamp) through the `message_conversation` generated
-/// column instead of a full scan that parses every payload.
+/// example the `native_archive_receipt` ack clamp and live push checks) through the
+/// `message_conversation` generated column instead of a full scan that parses every payload.
+/// `idx_conversations_updated_at` serves timestamp-ordered conversation listing and pagination,
+/// and `idx_messages_convo_group_epoch` covers per-epoch PCS message counts.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const NATIVE_INDEXES_DDL: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_pending_ops_kind_conversation
     ON pending_ops (op_kind, message_conversation);
+CREATE INDEX IF NOT EXISTS idx_conversations_updated_at
+    ON conversations (updated_at_ms DESC, conversation_id ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_convo_group_epoch
+    ON messages (conversation_id, group_id, epoch);
 "#;
 
 /// `account_meta` key naming the `openmls_kv` value codec generation this database may contain.

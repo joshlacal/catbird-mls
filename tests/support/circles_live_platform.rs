@@ -48,6 +48,10 @@ pub struct LiveState {
     /// DIDs whose mls-ds chat-device reads fail (HTTP 500), as when the
     /// directory cross-check refuses a peer's device list.
     pub fail_device_keys_for: std::collections::BTreeSet<String>,
+    /// When true, all HTTP requests fail as if the device is offline.
+    pub offline: bool,
+    /// Number of `blue.catbird.partridge.readState` writes sent to Space storage.
+    pub read_state_writes: usize,
 }
 
 #[derive(Clone)]
@@ -77,9 +81,24 @@ impl LiveWorld {
 
     /// A live (UUIDv4 device) client for `did` on this world.
     pub fn client(&self, did: &str, storage_root: &std::path::Path) -> Arc<CatbirdMlsClient> {
-        self.client_with_hooks(
+        self.client_with_observer_and_hooks(
             did,
             storage_root,
+            None,
+            catbird_mls::sim_hooks::SimClientHooks::system_default(),
+        )
+    }
+
+    pub fn client_with_observer(
+        &self,
+        did: &str,
+        storage_root: &std::path::Path,
+        observer: Option<Arc<dyn catbird_mls::client::PlatformChangeObserver>>,
+    ) -> Arc<CatbirdMlsClient> {
+        self.client_with_observer_and_hooks(
+            did,
+            storage_root,
+            observer,
             catbird_mls::sim_hooks::SimClientHooks::system_default(),
         )
     }
@@ -89,6 +108,16 @@ impl LiveWorld {
         &self,
         did: &str,
         storage_root: &std::path::Path,
+        hooks: catbird_mls::sim_hooks::SimClientHooks,
+    ) -> Arc<CatbirdMlsClient> {
+        self.client_with_observer_and_hooks(did, storage_root, None, hooks)
+    }
+
+    pub fn client_with_observer_and_hooks(
+        &self,
+        did: &str,
+        storage_root: &std::path::Path,
+        observer: Option<Arc<dyn catbird_mls::client::PlatformChangeObserver>>,
         hooks: catbird_mls::sim_hooks::SimClientHooks,
     ) -> Arc<CatbirdMlsClient> {
         let decl_value = json!({
@@ -126,10 +155,18 @@ impl LiveWorld {
             },
             Arc::new(MemKeyStore::default()),
             catbird_mls::client::traits::in_memory_public_reads(transport),
-            None,
+            observer,
             hooks,
         )
         .expect("open client")
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.state.lock().unwrap().offline = offline;
+    }
+
+    pub fn read_state_write_count(&self) -> usize {
+        self.state.lock().unwrap().read_state_writes
     }
 
     /// Clear `did`'s epoch heads, chat keys, and `mailboxKeys` so a fresh device simulates a full-chain reset.
@@ -669,11 +706,13 @@ impl LiveTransport {
         &self,
         request: PlatformHttpRequest,
     ) -> Result<PlatformHttpResponse, MLSError> {
-        self.state
-            .lock()
-            .unwrap()
-            .log
-            .push(format!("{} {}", request.method, request.url));
+        {
+            let mut st = self.state.lock().unwrap();
+            st.log.push(format!("{} {}", request.method, request.url));
+            if st.offline {
+                return Err(MLSError::Internal("simulated offline".into()));
+            }
+        }
         if let Some(did) = request.url.strip_prefix(PLC_URL) {
             return ok(self.archive_auth.did_document(did, PDS_URL)?);
         }
@@ -738,6 +777,17 @@ impl LiveTransport {
                 if nsid.starts_with("com.atproto.space.")
                     || nsid == "com.atproto.repo.uploadBlob" =>
             {
+                if nsid == "com.atproto.space.applyWrites" {
+                    if let Some(writes) = body["writes"].as_array() {
+                        let count = writes
+                            .iter()
+                            .filter(|w| {
+                                w["collection"].as_str() == Some("blue.catbird.partridge.readState")
+                            })
+                            .count();
+                        self.state.lock().unwrap().read_state_writes += count;
+                    }
+                }
                 self.archive_auth.execute_for(&self.did, &request, |_| {
                     reply(501, json!({ "error": "Unmocked", "message": request.url }))
                 })

@@ -1222,3 +1222,348 @@ async fn resolving_space_thread_store_find_meks_probes_batch_author_first_o1_wit
         "BOB must not be re-probed during fallback sweep"
     );
 }
+
+#[derive(Default)]
+struct CountingConversationsObserver {
+    conversations_updated: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingConversationsObserver {
+    fn take(&self) -> usize {
+        self.conversations_updated
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl catbird_mls::client::PlatformChangeObserver for CountingConversationsObserver {
+    fn on_change(&self, event: catbird_mls::client::PlatformChangeEvent) {
+        if matches!(
+            event,
+            catbird_mls::client::PlatformChangeEvent::ConversationsUpdated
+        ) {
+            self.conversations_updated
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+fn seed_unread_conversation(
+    storage_root: &std::path::Path,
+    account_did: &str,
+    conversation_id: &str,
+    peer_seqs: &[i64],
+) {
+    let db_path = account_db_path(storage_root, account_did).unwrap();
+    let db = MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+    let group_id = conversation_id.as_bytes();
+    let last_seq = peer_seqs.iter().copied().max().unwrap_or(0);
+    let unread_count = peer_seqs.len() as i64;
+    db.write_tx(|tx| {
+        tx.conn()
+            .execute(
+                "INSERT OR REPLACE INTO conversations \
+                 (conversation_id, group_id, last_seq, unread_count, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, 1000);",
+                rusqlite::params![conversation_id, group_id, last_seq, unread_count],
+            )
+            .map_err(|e| MLSError::Internal(e.to_string()))?;
+        for &seq in peer_seqs {
+            let msg_id = format!("{conversation_id}-msg-{seq}");
+            tx.conn()
+                .execute(
+                    "INSERT OR REPLACE INTO messages \
+                     (message_id, conversation_id, group_id, epoch, seq, sender_did, \
+                      sender_device_id, plaintext_json, created_at_ms, is_own) \
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, 'peer-dev', '{\"text\":\"hi\"}', 1000, 0);",
+                    rusqlite::params![msg_id, conversation_id, group_id, seq, BOB],
+                )
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+        }
+        Ok(())
+    })
+    .expect("seed unread conversation");
+}
+
+fn read_unread_count(
+    storage_root: &std::path::Path,
+    account_did: &str,
+    conversation_id: &str,
+) -> i64 {
+    let db_path = account_db_path(storage_root, account_did).unwrap();
+    let db = MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+    db.read_tx(|tx| {
+        tx.conn()
+            .query_row(
+                "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
+                [conversation_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MLSError::Internal(e.to_string()))
+    })
+    .expect("read unread_count")
+}
+
+fn read_pending_read_state_ops(
+    storage_root: &std::path::Path,
+    account_did: &str,
+) -> Vec<(String, u64)> {
+    let db_path = account_db_path(storage_root, account_did).unwrap();
+    let db = MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+    db.read_tx(|tx| {
+        let rows = tx.list_pending_ops_by_kind("native_read_state_advance")?;
+        Ok(rows
+            .into_iter()
+            .map(|(k, raw)| {
+                let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                (k, v["read_through_seq"].as_u64().unwrap())
+            })
+            .collect())
+    })
+    .expect("read pending_ops")
+}
+
+fn read_stored_watermark(
+    storage_root: &std::path::Path,
+    account_did: &str,
+    conversation_id: &str,
+) -> Option<u64> {
+    let db_path = account_db_path(storage_root, account_did).unwrap();
+    let db = MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+    let key = format!("native.read_watermark:{conversation_id}");
+    db.read_tx(|tx| {
+        Ok(tx.get_account_meta(&key)?.map(|raw| {
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            v["read_through_seq"].as_u64().unwrap()
+        }))
+    })
+    .expect("read watermark")
+}
+
+#[test]
+fn mark_conversation_read_offline_coalescing_flush_retry_and_multi_device_reconciliation() {
+    let world = LiveWorld::default();
+    let d1_dir = tempfile::tempdir().unwrap();
+    let d2_dir = tempfile::tempdir().unwrap();
+
+    let d1_obs = Arc::new(CountingConversationsObserver::default());
+    let d2_obs = Arc::new(CountingConversationsObserver::default());
+
+    let alice_d1 = world.client_with_observer(ALICE, d1_dir.path(), Some(d1_obs.clone()));
+    alice_d1.enroll_device(&all_scopes()).unwrap();
+    let cred_id = b"cred-unified-read".to_vec();
+    let prf = vec![0x61_u8; 32];
+    alice_d1
+        .register_passkey_prf(cred_id.clone(), prf.clone())
+        .unwrap();
+
+    let alice_d2 = world.client_with_observer(ALICE, d2_dir.path(), Some(d2_obs.clone()));
+    alice_d2.ffi_restore_with_passkey_prf(cred_id, prf).unwrap();
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    seed_unread_conversation(d1_dir.path(), ALICE, cid_a, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation(d1_dir.path(), ALICE, cid_b, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation(d2_dir.path(), ALICE, cid_a, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation(d2_dir.path(), ALICE, cid_b, &[1, 2, 3, 4, 5]);
+    d1_obs.take();
+    d2_obs.take();
+
+    // 1. Offline read marking succeeds synchronously, emits ConversationsUpdated only when
+    // unread_count drops, and coalesces pending_ops via MAX(read_through_seq).
+    world.set_offline(true);
+
+    assert_eq!(alice_d1.mark_conversation_read(cid_a, 2).unwrap(), 3);
+    assert_eq!(read_unread_count(d1_dir.path(), ALICE, cid_a), 3);
+    assert_eq!(d1_obs.take(), 1);
+    assert_eq!(
+        read_pending_read_state_ops(d1_dir.path(), ALICE),
+        vec![(cid_a.to_owned(), 2)]
+    );
+
+    // Older read_through_seq must not raise unread_count, emit an event, or regress pending_ops.
+    assert_eq!(alice_d1.mark_conversation_read(cid_a, 1).unwrap(), 3);
+    assert_eq!(d1_obs.take(), 0);
+    assert_eq!(
+        read_pending_read_state_ops(d1_dir.path(), ALICE),
+        vec![(cid_a.to_owned(), 2)]
+    );
+
+    // Higher read_through_seq lowers unread_count to 0 and coalesces into the single pending_ops row.
+    assert_eq!(alice_d1.mark_conversation_read(cid_a, 5).unwrap(), 0);
+    assert_eq!(read_unread_count(d1_dir.path(), ALICE, cid_a), 0);
+    assert_eq!(d1_obs.take(), 1);
+    assert_eq!(
+        read_pending_read_state_ops(d1_dir.path(), ALICE),
+        vec![(cid_a.to_owned(), 5)]
+    );
+
+    // Repeated call with equal seq produces no event and no extra queue row.
+    assert_eq!(alice_d1.mark_conversation_read(cid_a, 5).unwrap(), 0);
+    assert_eq!(d1_obs.take(), 0);
+    assert_eq!(
+        read_pending_read_state_ops(d1_dir.path(), ALICE),
+        vec![(cid_a.to_owned(), 5)]
+    );
+
+    // Queue a second conversation while offline.
+    assert_eq!(alice_d1.mark_conversation_read(cid_b, 3).unwrap(), 2);
+    assert_eq!(d1_obs.take(), 1);
+    assert_eq!(read_pending_read_state_ops(d1_dir.path(), ALICE).len(), 2);
+
+    // 2. Flush fails while offline and leaves pending_ops queued for retry.
+    assert!(
+        alice_d1.flush_labyrinth_queue_report().is_err(),
+        "flush must fail while offline"
+    );
+    assert_eq!(
+        read_pending_read_state_ops(d1_dir.path(), ALICE).len(),
+        2,
+        "failed flush must preserve pending read-state ops"
+    );
+
+    // 3. Reconnect and flush: publishes queued watermarks, updates account_meta, deletes pending_ops.
+    world.set_offline(false);
+    let writes_before_flush = world.read_state_write_count();
+    let report = alice_d1.flush_labyrinth_queue_report().unwrap();
+    assert_eq!(
+        report.state,
+        catbird_mls::client::LabyrinthFlushState::Flushed
+    );
+    assert!(
+        world.read_state_write_count() >= writes_before_flush + 2,
+        "flush must publish both queued read watermarks to OwnerMailbox"
+    );
+    assert!(
+        read_pending_read_state_ops(d1_dir.path(), ALICE).is_empty(),
+        "completed pending_ops rows must be deleted after flush"
+    );
+    assert_eq!(read_stored_watermark(d1_dir.path(), ALICE, cid_a), Some(5));
+    assert_eq!(read_stored_watermark(d1_dir.path(), ALICE, cid_b), Some(3));
+
+    // Repeated mark/advance at or below stored watermark produces zero redundant mailbox writes
+    // and zero spurious ConversationsUpdated events.
+    let writes_after_flush = world.read_state_write_count();
+    assert_eq!(alice_d1.mark_conversation_read(cid_a, 5).unwrap(), 0);
+    assert_eq!(alice_d1.mark_conversation_read(cid_a, 3).unwrap(), 0);
+    assert!(read_pending_read_state_ops(d1_dir.path(), ALICE).is_empty());
+    assert_eq!(
+        alice_d1
+            .advance_read_state(cid_a, 5)
+            .unwrap()
+            .read_through_seq,
+        5
+    );
+    assert_eq!(
+        alice_d1
+            .advance_read_state(cid_a, 2)
+            .unwrap()
+            .read_through_seq,
+        5
+    );
+    assert_eq!(world.read_state_write_count(), writes_after_flush);
+    assert_eq!(d1_obs.take(), 0);
+
+    // 4. Multi-device reconciliation on device 2 via get_read_state, list_read_states, and advance_read_state.
+    assert_eq!(read_unread_count(d2_dir.path(), ALICE, cid_a), 5);
+    assert_eq!(read_unread_count(d2_dir.path(), ALICE, cid_b), 5);
+
+    // get_read_state lowers cid_a unread_count from 5 -> 0 and emits ConversationsUpdated once.
+    let fetched_a = alice_d2
+        .get_read_state(cid_a)
+        .unwrap()
+        .expect("d2 sees cid_a read state from mailbox");
+    assert_eq!(fetched_a.read_through_seq, 5);
+    assert_eq!(read_unread_count(d2_dir.path(), ALICE, cid_a), 0);
+    assert_eq!(d2_obs.take(), 1);
+
+    // Repeated get_read_state with same watermark emits no spurious ConversationsUpdated.
+    assert_eq!(
+        alice_d2
+            .get_read_state(cid_a)
+            .unwrap()
+            .unwrap()
+            .read_through_seq,
+        5
+    );
+    assert_eq!(d2_obs.take(), 0);
+
+    // list_read_states lowers cid_b unread_count from 5 -> 2 and emits ConversationsUpdated once.
+    let listed = alice_d2.list_read_states().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(read_unread_count(d2_dir.path(), ALICE, cid_b), 2);
+    assert_eq!(d2_obs.take(), 1);
+
+    // Repeated list_read_states emits no spurious ConversationsUpdated.
+    assert_eq!(alice_d2.list_read_states().unwrap().len(), 2);
+    assert_eq!(d2_obs.take(), 0);
+
+    // advance_read_state on d2 lowers cid_b unread_count from 2 -> 0 and emits ConversationsUpdated once.
+    let advanced_b = alice_d2.advance_read_state(cid_b, 5).unwrap();
+    assert_eq!(advanced_b.read_through_seq, 5);
+    assert_eq!(read_unread_count(d2_dir.path(), ALICE, cid_b), 0);
+    assert_eq!(d2_obs.take(), 1);
+
+    // Repeated advance_read_state with equal or lower seq makes zero mailbox writes and emits no event.
+    let writes_before_repeat = world.read_state_write_count();
+    assert_eq!(
+        alice_d2
+            .advance_read_state(cid_b, 5)
+            .unwrap()
+            .read_through_seq,
+        5
+    );
+    assert_eq!(
+        alice_d2
+            .advance_read_state(cid_b, 2)
+            .unwrap()
+            .read_through_seq,
+        5
+    );
+    assert_eq!(world.read_state_write_count(), writes_before_repeat);
+    assert_eq!(d2_obs.take(), 0);
+}
+
+#[test]
+fn mark_conversation_read_with_backup_disabled_updates_locally_without_queuing() {
+    let world = LiveWorld::default();
+    let dir = tempfile::tempdir().unwrap();
+    let obs = Arc::new(CountingConversationsObserver::default());
+    let alice = world.client_with_observer(ALICE, dir.path(), Some(obs.clone()));
+    alice.enroll_device(&all_scopes()).unwrap();
+
+    // Disable Labyrinth backup in status_json.
+    let db_path = account_db_path(dir.path(), ALICE).unwrap();
+    let db = MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+    db.write_tx(|tx| {
+        let raw = tx
+            .get_labyrinth_state("status_json")?
+            .expect("status_json initialized");
+        let mut status: catbird_mls::client::LabyrinthBackupStatus =
+            serde_json::from_slice(&raw).unwrap();
+        status.backup_enabled = false;
+        tx.put_labyrinth_state("status_json", &serde_json::to_vec(&status).unwrap(), 1000)
+    })
+    .unwrap();
+
+    let cid = "33333333-3333-4333-8333-333333333333";
+    seed_unread_conversation(dir.path(), ALICE, cid, &[1, 2, 3]);
+    obs.take();
+
+    assert_eq!(alice.mark_conversation_read(cid, 2).unwrap(), 1);
+    assert_eq!(read_unread_count(dir.path(), ALICE, cid), 1);
+    assert_eq!(obs.take(), 1);
+    assert!(
+        read_pending_read_state_ops(dir.path(), ALICE).is_empty(),
+        "no pending_ops entries may accumulate when backup is disabled"
+    );
+
+    assert_eq!(alice.mark_conversation_read(cid, 3).unwrap(), 0);
+    assert_eq!(read_unread_count(dir.path(), ALICE, cid), 0);
+    assert_eq!(obs.take(), 1);
+    assert!(read_pending_read_state_ops(dir.path(), ALICE).is_empty());
+
+    // Repeated call emits no spurious event and queues nothing.
+    assert_eq!(alice.mark_conversation_read(cid, 3).unwrap(), 0);
+    assert_eq!(obs.take(), 0);
+    assert!(read_pending_read_state_ops(dir.path(), ALICE).is_empty());
+}
