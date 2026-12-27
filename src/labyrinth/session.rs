@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use labyrinth::client::{
     delete_account_remote, Backends, CompositeDirectory, Labyrinth, LoadedMessage, PurgeReport,
-    RecoveryMethod, RedactedMessage, RepinProposal, ResolvedRoster, RosterExclusion,
-    RotationReport, ThreadCursor, ThreadList,
+    RecoveryMethod, RecoveryRekeyPlan, RedactedMessage, RepinProposal, ResolvedRoster,
+    RosterExclusion, RotationReport, ThreadCursor, ThreadList,
 };
 use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::recovery_share::RecoveryShares;
@@ -86,9 +86,15 @@ fn rotation_report(
     report: RotationReport,
     recovery_methods: &[RecoveryMethod],
 ) -> SessionRotationReport {
-    let rekeyed_recovery_code = report.rekeyed_recovery.map(|setup| setup.code.to_string());
+    // Only a code replacement belongs in the user-visible code receipt.
+    // Passkey and keychain setup material is never a printable recovery code.
+    let rekeyed_recovery_code = report
+        .rekeyed_recoveries
+        .iter()
+        .find(|method| method.mechanism == Mechanism::Code)
+        .map(|method| method.setup.code.to_string());
     let rekeyed_passkeys = report
-        .invalidated_recovery_methods
+        .unreplaced_recovery_methods
         .iter()
         .filter(|m| m.mechanism == Mechanism::Passkey)
         .map(|m| m.vdevice_id)
@@ -1052,6 +1058,10 @@ impl SessionDeps {
         })
     }
 
+    fn recovery_stages_key(did: &str) -> String {
+        format!("recovery_share_stages:{did}")
+    }
+
     pub(crate) fn writer_rev_floors_key(did: &str) -> String {
         format!("writer_rev_floors:{did}")
     }
@@ -1433,8 +1443,11 @@ impl SessionDeps {
         lab.set_recovery_shares(Some(self.recovery_shares()));
         let persisted = Arc::new(std::sync::Mutex::new(persisted));
         let directory = Arc::from(self.directory());
+        let device_key = lab.device_public().device_key_pub.0;
         lab.set_state_sink(Box::new(VaultStateSink {
             did: self.did.clone(),
+            device_key,
+            placements: self.placements.clone(),
             vault: self.vault.clone(),
             persisted: persisted.clone(),
         }));
@@ -1702,6 +1715,9 @@ impl SessionDeps {
                 .map_err(OrchestratorError::Mls)?;
             self.placements
                 .delete(&self.did)
+                .map_err(OrchestratorError::Mls)?;
+            self.placements
+                .delete(&Self::recovery_stages_key(&self.did))
                 .map_err(OrchestratorError::Mls)?;
             self.clear_mailbox_writer_rev_floors()?;
             circle_roster::clear_cache(&*self.placements, &self.did)?;
@@ -2131,13 +2147,88 @@ pub enum OtcReplyPoll {
     },
 }
 
+// Device-scoped recovery staging stays outside both frozen LBYS layouts.
+// No recovery secrets are persisted here, only ownership and the earliest
+// epoch at which the client may check whether a setup was abandoned.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoveryStage {
+    device_key: [u8; 32],
+    id: [u8; 16],
+    after_epoch: u64,
+}
+
 struct VaultStateSink {
     did: String,
+    device_key: [u8; 32],
+    placements: Arc<dyn StateVault>,
     vault: Arc<dyn StateVault>,
     persisted: Arc<std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>>,
 }
 
+impl VaultStateSink {
+    fn read_stages(&self, key: &str) -> labyrinth::Result<Option<Vec<u8>>> {
+        self.placements
+            .load(key)
+            .map_err(|e| labyrinth::Error::Backend(format!("recovery journal: {e}")))
+    }
+
+    fn decode_stages(raw: Option<&[u8]>) -> labyrinth::Result<Vec<RecoveryStage>> {
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_slice(raw)
+            .map_err(|_| labyrinth::Error::Malformed("invalid recovery journal"))
+    }
+}
+
 impl labyrinth::client::StateSink for VaultStateSink {
+    fn staged_recovery_shares(
+        &self,
+    ) -> labyrinth::Result<std::collections::BTreeMap<[u8; 16], u64>> {
+        let key = SessionDeps::recovery_stages_key(&self.did);
+        let raw = self.read_stages(&key)?;
+        Ok(Self::decode_stages(raw.as_deref())?
+            .into_iter()
+            .filter(|entry| entry.device_key == self.device_key)
+            .map(|entry| (entry.id, entry.after_epoch))
+            .collect())
+    }
+
+    fn checkpoint_recovery_share(
+        &self,
+        id: [u8; 16],
+        after_epoch: Option<u64>,
+    ) -> labyrinth::Result<()> {
+        let key = SessionDeps::recovery_stages_key(&self.did);
+        // Different handles can have active uploads. Update one entry via
+        // compare/exchange, re-reading the other entries after a conflict.
+        for _ in 0..8 {
+            let raw = self.read_stages(&key)?;
+            let mut stages = Self::decode_stages(raw.as_deref())?;
+            let before = stages.len();
+            stages.retain(|entry| entry.device_key != self.device_key || entry.id != id);
+            if let Some(after_epoch) = after_epoch {
+                stages.push(RecoveryStage {
+                    device_key: self.device_key,
+                    id,
+                    after_epoch,
+                });
+            } else if before == stages.len() {
+                return Ok(());
+            }
+            let encoded = serde_json::to_vec(&stages)
+                .map_err(|_| labyrinth::Error::Malformed("cannot encode recovery journal"))?;
+            if self
+                .placements
+                .compare_exchange(&key, raw.as_deref(), &encoded)
+                .map_err(|e| labyrinth::Error::Backend(format!("recovery journal: {e}")))?
+            {
+                return Ok(());
+            }
+        }
+        Err(labyrinth::Error::Conflict)
+    }
+
     // Select the writer on the vault so a crash before finish() cannot
     // leave an intermediate security checkpoint in a different format.
     #[cfg(feature = "state-v4-compat")]
@@ -2533,10 +2624,17 @@ impl LabyrinthSession {
         finished: Option<SessionRotationReport>,
     ) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.hard_shred_compaction_cut_with_report(table).await {
+        let plan = RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self
+            .lab
+            .hard_shred_compaction_cut_with_plan_and_report(table, &plan)
+            .await
+        {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
-                    self.lab.hard_shred_compaction_cut_with_report(table).await
+                    self.lab
+                        .hard_shred_compaction_cut_with_plan_and_report(table, &plan)
+                        .await
                 } else {
                     Err(labyrinth::Error::EpochSquatted { seq, reason })
                 }
@@ -2837,6 +2935,9 @@ impl LabyrinthSession {
             .delete(&thread_placement_key(&self.did))
             .map_err(OrchestratorError::Mls)?;
         self.placements
+            .delete(&SessionDeps::recovery_stages_key(&self.did))
+            .map_err(OrchestratorError::Mls)?;
+        self.placements
             .delete(&SessionDeps::writer_rev_floors_key(&self.did))
             .map_err(OrchestratorError::Mls)?;
         circle_roster::clear_cache(&*self.placements, &self.did)?;
@@ -2977,10 +3078,17 @@ impl LabyrinthSession {
         finished: Option<SessionRotationReport>,
     ) -> Result<Vec<SessionRotationReport>> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.revoke_chat_device(&chat_key).await {
+        let plan = RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self
+            .lab
+            .revoke_chat_device_with_plan(&chat_key, &plan)
+            .await
+        {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
-                    self.lab.revoke_chat_device(&chat_key).await
+                    self.lab
+                        .revoke_chat_device_with_plan(&chat_key, &plan)
+                        .await
                 } else {
                     Err(labyrinth::Error::EpochSquatted { seq, reason })
                 }
@@ -3109,11 +3217,12 @@ impl LabyrinthSession {
 
     async fn finish_pending_removals_only(&mut self) -> Result<Option<SessionRotationReport>> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.finish_pending_revocations().await {
+        let plan = RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self.lab.finish_pending_revocations_with_plan(&plan).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason: _ })
                 if self.try_heal_squat(seq).await =>
             {
-                self.lab.finish_pending_revocations().await
+                self.lab.finish_pending_revocations_with_plan(&plan).await
             }
             other => other,
         };
@@ -3129,7 +3238,11 @@ impl LabyrinthSession {
     /// Deletes recovery shares that outlived a committed key change because an earlier deletion
     /// failed or the app stopped first.
     pub async fn finish_revoked_recovery_deletions(&mut self) -> Result<usize> {
-        let out = self.lab.finish_revoked_recovery_deletions().await;
+        let out = async {
+            let removed = self.lab.finish_revoked_recovery_deletions().await?;
+            Ok(removed + self.lab.reconcile_recovery_shares().await?)
+        }
+        .await;
         self.finish(out)
     }
 
@@ -3204,7 +3317,13 @@ impl LabyrinthSession {
             {
                 Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                     if self.try_heal_squat(seq).await {
-                        self.lab.rotate_epoch().await.map(|_| ())
+                        // Enrollment now rolls back its staged bundle on a
+                        // failed commit. Retrying a bare rotation would report
+                        // success without the requested passkey.
+                        self.lab
+                            .create_passkey_recovery_with_rp_id(prf_output, credential_id, rp_id)
+                            .await
+                            .map(|_| ())
                     } else {
                         Err(labyrinth::Error::EpochSquatted { seq, reason })
                     }
@@ -3213,7 +3332,18 @@ impl LabyrinthSession {
             }
         }
         .await;
-        self.finish(out)
+        match out {
+            Err(error)
+                if matches!(&error, labyrinth::Error::EpochUnanchored { report, .. }
+                if report.staged_passkey_recovery.is_some()) =>
+            {
+                // The mailbox already contains this passkey. Persist the
+                // pending publication instead of prompting for a second setup.
+                self.note_directory_publication(&Err(error));
+                self.finish(Ok(()))
+            }
+            other => self.finish(other),
+        }
     }
 
     /// Sign a canonical `PARTRIDGE-PROMOTE-V1:` `promotionSig` for the latest
@@ -4099,10 +4229,17 @@ impl LabyrinthSession {
 
     async fn revoke_device_only(&mut self, device_key: [u8; 32]) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.revoke_device(&XVerifyingKey(device_key)).await {
+        let plan = RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self
+            .lab
+            .revoke_device_with_plan(&XVerifyingKey(device_key), &plan)
+            .await
+        {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
-                    self.lab.revoke_device(&XVerifyingKey(device_key)).await
+                    self.lab
+                        .revoke_device_with_plan(&XVerifyingKey(device_key), &plan)
+                        .await
                 } else {
                     Err(labyrinth::Error::EpochSquatted { seq, reason })
                 }
@@ -4971,6 +5108,46 @@ mod history_error_tests {
     }
 
     #[test]
+    fn recovery_journal_survives_reopen_and_preserves_other_devices() {
+        use labyrinth::client::StateSink;
+        let placements = std::sync::Arc::new(crate::labyrinth::tests::MemoryVault::default());
+        let sink = |device| super::VaultStateSink {
+            did: "did:plc:recoveryjournal".into(),
+            device_key: [device; 32],
+            placements: placements.clone(),
+            vault: std::sync::Arc::new(crate::labyrinth::tests::MemoryVault::default()),
+            persisted: Default::default(),
+        };
+        sink(1).checkpoint_recovery_share([7; 16], Some(4)).unwrap();
+        sink(2).checkpoint_recovery_share([8; 16], Some(5)).unwrap();
+        sink(1).checkpoint_recovery_share([9; 16], Some(6)).unwrap();
+        sink(1).checkpoint_recovery_share([7; 16], Some(0)).unwrap();
+        sink(1).checkpoint_recovery_share([9; 16], None).unwrap();
+        assert_eq!(
+            sink(1).staged_recovery_shares().unwrap(),
+            [([7; 16], 0)].into()
+        );
+        assert_eq!(
+            sink(2).staged_recovery_shares().unwrap(),
+            [([8; 16], 5)].into()
+        );
+        sink(1).checkpoint_recovery_share([7; 16], None).unwrap();
+        assert!(sink(1).staged_recovery_shares().unwrap().is_empty());
+        assert_eq!(sink(2).staged_recovery_shares().unwrap().len(), 1);
+        let key = super::SessionDeps::recovery_stages_key("did:plc:recoveryjournal");
+        let vault = sink(1).placements;
+        let raw = vault.load(&key).unwrap();
+        assert!(vault
+            .compare_exchange(&key, raw.as_deref(), b"invalid")
+            .unwrap());
+        assert!(sink(1).checkpoint_recovery_share([4; 16], Some(8)).is_err());
+        assert_eq!(
+            vault.load(&key).unwrap().as_deref(),
+            Some(b"invalid".as_slice())
+        );
+    }
+
+    #[test]
     fn rotation_exclusions_keep_recovery_method_identity() {
         let key = labyrinth::sign::XVerifyingKey([7; 32]);
         let report = labyrinth::client::RotationReport {
@@ -4987,8 +5164,15 @@ mod history_error_tests {
                     reason: labyrinth::client::ExclusionReason::MalformedMember,
                 },
             ],
-            invalidated_recovery_methods: Vec::new(),
+            invalidated_recovery_methods: vec![labyrinth::client::InvalidatedRecoveryMethod {
+                vdevice_id: [4; 16],
+                mechanism: labyrinth::virtual_device::Mechanism::Passkey,
+                device_key: key,
+            }],
             rekeyed_recovery: None,
+            rekeyed_recoveries: Vec::new(),
+            staged_passkey_recovery: None,
+            unreplaced_recovery_methods: Vec::new(),
         };
         let methods = [labyrinth::client::RecoveryMethod {
             vdevice_id: [4; 16],
@@ -5004,6 +5188,10 @@ mod history_error_tests {
 
         let mapped = super::rotation_report(report, &methods);
         assert_eq!(mapped.new_epoch, 9);
+        assert!(
+            mapped.rekeyed_passkeys.is_empty(),
+            "successfully rewrapped passkeys need no reminder"
+        );
         assert_eq!(
             mapped.exclusions[0].recovery_method,
             Some(labyrinth::virtual_device::Mechanism::Passkey)

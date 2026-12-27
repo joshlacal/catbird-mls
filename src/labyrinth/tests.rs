@@ -46,7 +46,7 @@ impl ChatKeySigner for TestChatSigner {
 }
 
 #[derive(Default)]
-struct MemoryVault {
+pub(super) struct MemoryVault {
     entries: Mutex<HashMap<String, Vec<u8>>>,
 }
 
