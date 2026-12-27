@@ -85,11 +85,13 @@ jobs:
           persist-credentials: false
       - name: Check changed security-critical files
         id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          changed_files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs)"
+          changed_files="$(git diff --name-only "origin/${BASE_REF}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs)"
           if [ -n "${changed_files}" ]; then
-            git diff "origin/${{ github.base_ref }}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs > "${RUNNER_TEMP}/mutants.diff"
+            git diff "origin/${BASE_REF}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs > "${RUNNER_TEMP}/mutants.diff"
             echo "changed=true" >> "${GITHUB_OUTPUT}"
           else
             echo "changed=false" >> "${GITHUB_OUTPUT}"

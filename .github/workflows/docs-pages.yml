@@ -40,6 +40,7 @@ env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
   MDBOOK_VERSION: 0.4.52
+  MDBOOK_SHA256: c0b903f01dd8f4edc644372ad2b80b1fdddd12552d37b6a098657cbd8eddd768
   # Sibling repositories that Cargo.toml takes by path. These are the at:space/
   # commits the next CatbirdMLSCore release is built from
   # (Scripts/ffi-release-inputs.json); move them together with it.
@@ -76,8 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -sSfL "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/bin"
+          archive="$RUNNER_TEMP/mdbook-v${MDBOOK_VERSION}.tar.gz"
+          curl -sSfL "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$MDBOOK_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin"
+          rm -f "$archive"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Build the book
         run: mdbook build docs/book
