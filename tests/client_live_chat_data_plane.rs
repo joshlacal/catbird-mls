@@ -17276,3 +17276,147 @@ fn archive_reaches_a_contact_whose_new_epoch_was_opened_by_a_device_linked_momen
     assert_eq!(page.undecryptable, 0);
     assert!(page.missing_receipt_seqs.is_empty());
 }
+
+#[test]
+fn live_sync_single_and_batched_gate_unread_count_and_mark_read_excludes_control_rows() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice", ALICE_DID, &new_id());
+    let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
+    let cid = new_id();
+    alice
+        .create_group(
+            &cid,
+            DS_DID,
+            vec![BOB_DID.to_string()],
+            None,
+            Some("opening".into()),
+        )
+        .expect("alice creates group");
+    bob.sync().expect("bob imports request");
+    let request = bob
+        .list_requests(Some("incomingPending"))
+        .unwrap()
+        .remove(0);
+    bob.accept_direct_request(&request.request_id)
+        .expect("bob accepts");
+    alice.sync().expect("alice syncs acceptance");
+
+    fn unread(client: &CatbirdMlsClient, cid: &str) -> i64 {
+        client
+            .list_conversations(None, 20)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.conversation_id == cid)
+            .expect("conversation listed")
+            .unread_count
+    }
+
+    // Clear initial unread count from opening message.
+    let initial_max_seq = bob
+        .list_messages(&cid, None, 50)
+        .unwrap()
+        .iter()
+        .map(|m| m.seq)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        bob.mark_conversation_read(&cid, initial_max_seq).unwrap(),
+        0
+    );
+    assert_eq!(unread(&bob, &cid), 0);
+
+    // 1. Single-entry live sync: reaction must NOT increment unread_count.
+    let reaction_json = serde_json::to_string(&catbird_mls::MLSMessagePayload::reaction(
+        &new_id(),
+        "👍",
+        catbird_mls::ReactionAction::Add,
+    ))
+    .unwrap();
+    alice
+        .send_message(&cid, &new_id(), &reaction_json)
+        .expect("alice sends reaction");
+    bob.sync().expect("bob syncs single reaction");
+    assert_eq!(
+        unread(&bob, &cid),
+        0,
+        "single-entry reaction must not increment unread_count"
+    );
+
+    // Single-entry live sync: displayable text message increments unread_count by 1.
+    let msg1_id = new_id();
+    alice
+        .send_message(&cid, &msg1_id, "real message one")
+        .expect("alice sends real message one");
+    bob.sync().expect("bob syncs single real message");
+    assert_eq!(unread(&bob, &cid), 1);
+
+    let seq_after_msg1 = bob
+        .list_messages(&cid, None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.message_id == msg1_id)
+        .expect("msg1 stored")
+        .seq;
+
+    // 2. Batched live sync: send 1 displayable message + 3 control/Unknown frames before syncing.
+    let msg2_id = new_id();
+    alice
+        .send_message(&cid, &msg2_id, "real message two")
+        .expect("alice sends real message two");
+    alice
+        .send_message(&cid, &new_id(), r#"{"version":1,"messageType":"typing"}"#)
+        .expect("alice sends typing");
+    alice
+        .send_message(
+            &cid,
+            &new_id(),
+            r#"{"version":1,"messageType":"readReceipt"}"#,
+        )
+        .expect("alice sends readReceipt");
+    alice
+        .send_message(
+            &cid,
+            &new_id(),
+            r#"{"version":1,"messageType":"futureUnknownControl","x":1}"#,
+        )
+        .expect("alice sends unknown control");
+    bob.sync().expect("bob syncs batch of 4 entries");
+    assert_eq!(
+        unread(&bob, &cid),
+        2,
+        "batched sync must increment unread_count only for displayable peer messages"
+    );
+
+    // Own messages must never increment own unread_count.
+    bob.send_message(&cid, &new_id(), "bob own reply")
+        .expect("bob sends own reply");
+    assert_eq!(unread(&bob, &cid), 2);
+
+    // 3. mark_conversation_read through msg1 must count ONLY msg2 (excluding the 3 control rows after msg1).
+    let remaining = bob
+        .mark_conversation_read(&cid, seq_after_msg1)
+        .expect("mark read through msg1");
+    assert_eq!(
+        remaining, 1,
+        "mark_conversation_read must exclude stored control/Unknown rows when recalculating unread_count"
+    );
+    assert_eq!(unread(&bob, &cid), 1);
+
+    // Reading through msg2 brings unread_count to 0 even though control rows exist at higher seqs.
+    let seq_of_msg2 = bob
+        .list_messages(&cid, None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.message_id == msg2_id)
+        .expect("msg2 stored")
+        .seq;
+    let remaining_after_msg2 = bob
+        .mark_conversation_read(&cid, seq_of_msg2)
+        .expect("mark read through msg2");
+    assert_eq!(
+        remaining_after_msg2, 0,
+        "control rows with seq > msg2.seq must not leave phantom unread_count"
+    );
+    assert_eq!(unread(&bob, &cid), 0);
+}

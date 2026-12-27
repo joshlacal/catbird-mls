@@ -3016,7 +3016,8 @@ pub(crate) mod native_client {
                     .prepare_cached(
                         "UPDATE conversations SET unread_count = MIN(unread_count, ( \
                             SELECT COUNT(*) FROM messages \
-                            WHERE messages.conversation_id = ?1 AND messages.is_own = 0 AND messages.seq > ?2 \
+                            WHERE messages.conversation_id = ?1 AND messages.is_own = 0 \
+                              AND messages.is_displayable = 1 AND messages.seq > ?2 \
                          )) WHERE conversation_id = ?1;",
                     )
                     .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))

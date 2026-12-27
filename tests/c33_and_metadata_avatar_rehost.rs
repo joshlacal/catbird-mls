@@ -55,10 +55,17 @@ fn c33_generic_receive_preserves_the_authenticated_opening_frame_and_rejects_leg
         &opening.archive_commitment,
     )
     .unwrap();
-    let (text, frame, commitment, attestation) =
+    let (parsed, commitment, attestation) =
         extract_plaintext_body_and_verify_aad(&plaintext, &aad).unwrap();
-    assert_eq!(text, "C33 exact archive frame");
-    assert_eq!(frame.as_bytes(), opening.canonical_payload_bytes);
+    assert_eq!(
+        parsed.display_body.as_deref(),
+        Some("C33 exact archive frame")
+    );
+    assert!(parsed.is_displayable);
+    assert_eq!(
+        parsed.canonical_json.as_bytes(),
+        opening.canonical_payload_bytes
+    );
     assert_eq!(commitment, Some(opening.archive_commitment));
     assert!(attestation.is_none());
     let wrong_aad =

@@ -206,7 +206,7 @@ fn open_v1_message_fixture(path: &std::path::Path, key: &[u8; 32]) -> rusqlite::
     conn.execute_batch(
         r#"INSERT INTO account_meta VALUES ('local_state_format_version', '2', 0);
            INSERT INTO account_meta VALUES ('chat_data_generation', '2026-12-pq0010', 0);
-           INSERT INTO messages VALUES ('message', 'first', X'01', 2, 3, 'alice', 'phone', 'original', X'AA', 'receipt', 4, 0);
+           INSERT INTO messages (message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id, plaintext_json, archive_commitment, receipt_json, created_at_ms, is_own) VALUES ('message', 'first', X'01', 2, 3, 'alice', 'phone', 'original', X'AA', 'receipt', 4, 0);
            INSERT INTO labyrinth_queue VALUES ('message', 'first', '01', 3, X'AB', 4);
            INSERT INTO pending_ops VALUES ('application_send', 'message', '{"archive":{"conversation_id":"first"}}', 4);
            INSERT INTO pending_ops VALUES ('native_archive_receipt', 'message', '{"conversation_id":"first","seq":3}', 4);
@@ -241,7 +241,7 @@ fn legacy_group_alias_moves_only_when_its_conversation_is_unambiguous() {
         .unwrap();
     }
     for alias in ["group", "shared", "canonical"] {
-        conn.execute(r#"INSERT INTO messages VALUES (?1,?1,X'',2,3,'did','','{"timestamp_rfc3339":"2026-01-01T00:00:00Z"}',NULL,NULL,4,1)"#, [alias]).unwrap();
+        conn.execute(r#"INSERT INTO messages (message_id, conversation_id, group_id, epoch, seq, sender_did, sender_device_id, plaintext_json, archive_commitment, receipt_json, created_at_ms, is_own) VALUES (?1,?1,X'',2,3,'did','','{"timestamp_rfc3339":"2026-01-01T00:00:00Z"}',NULL,NULL,4,1)"#, [alias]).unwrap();
     }
     drop(conn);
     let db = MlsAccountDb::open_native(&path, &key, OpenMode::App).unwrap();

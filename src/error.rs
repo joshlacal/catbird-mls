@@ -526,6 +526,7 @@ mod decrypt_class_tests {
             darwin_notification_name: "darwin".into(),
             receipt_verified: true,
             is_own_sibling_sender: false,
+            is_displayable: true,
         };
         let mut expected_preview = Vec::new();
         append_lowered(&mut expected_preview, preview.message_id.clone());
@@ -544,6 +545,7 @@ mod decrypt_class_tests {
         );
         append_lowered(&mut expected_preview, preview.receipt_verified);
         append_lowered(&mut expected_preview, preview.is_own_sibling_sender);
+        append_lowered(&mut expected_preview, preview.is_displayable);
         assert_eq!(lower_bytes(preview), expected_preview);
 
         let status = PendingGroupCreationStatus {

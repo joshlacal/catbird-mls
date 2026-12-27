@@ -9280,13 +9280,10 @@ impl CatbirdMlsClient {
                         ));
                     };
                     let plaintext = app_msg.into_bytes();
-                    let (
-                        display_body,
-                        json_str,
-                        verified_commitment_opt,
-                        original_sender_attestation,
-                    ) = extract_plaintext_body_and_verify_aad(&plaintext, &aad_bytes)?;
-                    let _ = display_body;
+                    let (parsed, verified_commitment_opt, original_sender_attestation) =
+                        extract_plaintext_body_and_verify_aad(&plaintext, &aad_bytes)?;
+                    let json_str = parsed.canonical_json;
+                    let is_displayable = parsed.is_displayable;
                     let verified_commitment = verified_commitment_opt.ok_or_else(|| {
                         MLSError::Cryptography(
                             "I13: applicationEntry missing verified AAD archiveCommitment"
@@ -9427,7 +9424,7 @@ impl CatbirdMlsClient {
                         is_own: sender_did == self.normalized_did,
                     })?;
                     c.last_seq = c.last_seq.max(entry_seq);
-                    if sender_did != self.normalized_did {
+                    if sender_did != self.normalized_did && is_displayable {
                         c.unread_count = c.unread_count.saturating_add(1);
                     }
                     c.updated_at_ms = now_ms;
@@ -10109,12 +10106,10 @@ impl CatbirdMlsClient {
                         ));
                     };
                     let plaintext = app_msg.into_bytes();
-                    let (
-                        _display_body,
-                        json_str,
-                        verified_commitment_opt,
-                        original_sender_attestation,
-                    ) = extract_plaintext_body_and_verify_aad(&plaintext, &aad_bytes)?;
+                    let (parsed, verified_commitment_opt, original_sender_attestation) =
+                        extract_plaintext_body_and_verify_aad(&plaintext, &aad_bytes)?;
+                    let json_str = parsed.canonical_json;
+                    let is_displayable = parsed.is_displayable;
                     let verified_commitment = verified_commitment_opt.ok_or_else(|| {
                         MLSError::Cryptography(
                             "I13: applicationEntry missing verified AAD archiveCommitment"
@@ -10253,7 +10248,7 @@ impl CatbirdMlsClient {
                         is_own: sender_did == self.normalized_did,
                     })?;
                     entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
-                    if sender_did != self.normalized_did {
+                    if sender_did != self.normalized_did && is_displayable {
                         entry_c.unread_count = entry_c.unread_count.saturating_add(1);
                     }
                     entry_c.updated_at_ms = now_ms;
