@@ -355,6 +355,40 @@ fn replay_reconciled_retry_witness() {
 
 #[test]
 fn reordered_json_retries_preserve_the_original_pending_and_settled_send() {
+    let f = send_order_fixture(false);
+    let id = new_id();
+    let original = r#"{"version":1,"messageType":"text","text":"caption","embed":{"type":"image","data":{"blob_id":"photo-a","alt_text":"cat"}}}"#;
+    let reordered = r#"{"embed":{"data":{"alt_text":"cat","blob_id":"photo-a"},"type":"image"},"text":"caption","messageType":"text","version":1}"#;
+    let changed = reordered.replace("photo-a", "photo-b");
+    f.ds.inner.lock().unwrap().lose_next_send_response = true;
+    assert!(f.bob.send_message(&f.cid, &id, original).is_err());
+    let requests = send_requests(&f.ds);
+    assert!(f.bob.send_message(&f.cid, &id, &changed).is_err());
+    assert_eq!(send_requests(&f.ds), requests);
+    let row = f.bob.send_message(&f.cid, &id, reordered).unwrap();
+    assert_eq!(
+        send_requests(&f.ds),
+        requests + 1,
+        "pending retry reaches sequencer"
+    );
+    let attempts = f.ds.send_attempts(&id);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0].2, attempts[1].2,
+        "pending retry reused ciphertext"
+    );
+    let requests = send_requests(&f.ds);
+    assert_eq!(f.bob.send_message(&f.cid, &id, reordered).unwrap(), row);
+    assert!(f.bob.send_message(&f.cid, &id, &changed).is_err());
+    assert_eq!(
+        send_requests(&f.ds),
+        requests,
+        "settled requests stay local"
+    );
+}
+
+#[test]
+fn typed_image_retries_preserve_the_original_pending_and_settled_send() {
     use catbird_mls::{OutgoingImageAttachment, OutgoingMessagePayload};
 
     let f = send_order_fixture(false);

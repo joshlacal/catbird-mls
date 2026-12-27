@@ -3,8 +3,9 @@
 
 use super::*;
 use catbird_mls::client::{
-    OutgoingImageAttachment, OutgoingMessagePayload, OutgoingReactionAction,
-    OutgoingReplyReference, OutgoingVoiceAttachment, QueuedLabyrinthArchivePayload,
+    OutgoingImageAttachment, OutgoingMessagePayload, OutgoingPostAttachment,
+    OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment,
+    QueuedLabyrinthArchivePayload,
 };
 use catbird_mls::{ffi_prepare_voice_message, MLSMessagePayload, MLSMessageType, ReactionAction};
 
@@ -68,6 +69,90 @@ fn send_message_preserves_literal_json_without_stripping_or_divergence() {
         .expect("recipient frame decodes as MLSMessagePayload");
     assert_eq!(decoded.message_type, MLSMessageType::Text);
     assert_eq!(decoded.text.as_deref(), Some(literal_json));
+}
+
+#[test]
+fn typed_text_and_legacy_application_frames_remain_distinct_over_ffi() {
+    let f = send_order_fixture(false);
+    let cid = f.cid.as_str();
+    let reaction = r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m","emoji":"👍","action":"add"}}"#;
+    let typed_id = new_id();
+    let legacy_id = new_id();
+    f.alice
+        .ffi_send_payload(
+            cid.into(),
+            typed_id.clone(),
+            OutgoingMessagePayload::Text {
+                text: reaction.into(),
+            },
+        )
+        .unwrap();
+    f.alice
+        .ffi_send_message(cid.into(), legacy_id.clone(), reaction.into())
+        .unwrap();
+    f.bob.sync().unwrap();
+    let typed = find_message(&f.bob, cid, &typed_id);
+    let literal = MLSMessagePayload::decode(typed.plaintext_json.as_bytes()).unwrap();
+    assert_eq!(literal.message_type, MLSMessageType::Text);
+    assert_eq!(literal.text.as_deref(), Some(reaction));
+    let legacy = find_message(&f.bob, cid, &legacy_id);
+    let decoded = MLSMessagePayload::decode(legacy.plaintext_json.as_bytes()).unwrap();
+    assert_eq!(decoded.message_type, MLSMessageType::Reaction);
+    assert_eq!(decoded.reaction.unwrap().message_id, "m");
+}
+
+fn shared_post_snapshot() -> serde_json::Value {
+    serde_json::json!({
+        "uri": "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3jzfcijpj2z2a",
+        "author_did": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        "author_handle": "example.test",
+        "text": "Shared post",
+        "created_at": "2026-12-20T10:05:30Z",
+        "like_count": 3,
+        "images": [{"thumb": "https://example.test/thumb.jpg", "alt": "sunrise"}]
+    })
+}
+
+#[test]
+fn apple_post_shares_preserve_preview_and_caption_on_both_send_paths() {
+    let f = send_order_fixture(false);
+    let cid = f.cid.as_str();
+    let post = shared_post_snapshot();
+    for caption in ["", "Look at this"] {
+        // PostShareServices caches this exact encoded envelope for retries.
+        let legacy = serde_json::json!({
+            "version": 1, "messageType": "text", "text": caption,
+            "embed": {"type": "post", "data": post}
+        });
+        let legacy_id = new_id();
+        let typed_id = new_id();
+        f.alice
+            .ffi_send_message(cid.into(), legacy_id.clone(), legacy.to_string())
+            .unwrap();
+        f.alice
+            .ffi_send_payload(
+                cid.into(),
+                typed_id.clone(),
+                OutgoingMessagePayload::Post {
+                    caption: caption.into(),
+                    post: serde_json::from_value(post.clone()).unwrap(),
+                },
+            )
+            .unwrap();
+        f.bob.sync().unwrap();
+        // The engine stamps its own history policy after validating the application payload.
+        let mut expected = legacy;
+        expected["backupPolicy"] = serde_json::json!(1);
+        for id in [&typed_id, &legacy_id] {
+            let sender = find_message(&f.alice, cid, id);
+            let recipient = find_message(&f.bob, cid, id);
+            assert_eq!(sender.plaintext_json, recipient.plaintext_json);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&recipient.plaintext_json).unwrap(),
+                expected
+            );
+        }
+    }
 }
 
 #[test]
@@ -252,6 +337,28 @@ fn invalid_typed_inputs_fail_before_advancing_mls_state_or_local_rows() {
         .db()
         .read_tx(|tx| tx.get_account_meta(&counter_key))
         .unwrap();
+
+    // A public share cannot be redirected to a different author or a private record.
+    for uri in [
+        "at://did:web:other.example/app.bsky.feed.post/rkey",
+        "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/blue.catbird.circle.post/rkey",
+    ] {
+        let mut post: OutgoingPostAttachment =
+            serde_json::from_value(shared_post_snapshot()).unwrap();
+        post.uri = uri.into();
+        let err = f
+            .alice
+            .ffi_send_payload(
+                cid.into(),
+                new_id(),
+                OutgoingMessagePayload::Post {
+                    caption: String::new(),
+                    post,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, MLSError::InvalidInput { .. }));
+    }
 
     // Empty reaction target
     let err = f

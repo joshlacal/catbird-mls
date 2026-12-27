@@ -688,7 +688,7 @@ impl CatbirdMlsClient {
                     operation_id: write.operation_id.clone(),
                     actor_device_id: Some(write.actor_device_id.clone()),
                 };
-                self.db.write_tx(|tx| {
+                let deleted_group_id = self.db.write_tx(|tx| {
                     // Recheck the operation inside the transaction. Independent
                     // erasures retain independent sequence and signed-time bounds.
                     let marker_key = chat_wire::account_deletion_key(cid, deleted_did);
@@ -718,11 +718,12 @@ impl CatbirdMlsClient {
                             entry: entry.clone(),
                             recorded_at_ms: now_ms,
                         };
-                        return tx.put_labyrinth_state(
+                        tx.put_labyrinth_state(
                             &authority::unverified_deletion_key(cid, deleted_did, *seq),
                             &serde_json::to_vec(&evidence)?,
                             now_ms,
-                        );
+                        )?;
+                        return Ok(None);
                     }
                     let merged =
                         StoredAccountDeletion::merge_verified(existing.as_ref(), applied.clone())
@@ -749,10 +750,12 @@ impl CatbirdMlsClient {
                         cid,
                         deleted_did,
                         &StoredAccountDeletion::Signed(applied.clone()),
-                    )
-                    .map(|_| ())
+                    )?;
+                    Ok(tx.get_conversation(cid)?.map(|c| c.group_id))
                 })?;
-                self.clear_cached_groups();
+                if let Some(group_id) = deleted_group_id {
+                    self.evict_cached_group(&group_id);
+                }
                 self.notify_change(super::PlatformChangeEvent::MessagesUpdated {
                     conversation_id: cid.to_owned(),
                 });

@@ -83,13 +83,14 @@ pub use client::{
     ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, DeviceRevocationReport,
     LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome, MailboxReadStateRecord,
     OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome, OutgoingImageAttachment,
-    OutgoingMessagePayload, OutgoingReactionAction, OutgoingReplyReference,
-    OutgoingVoiceAttachment, PartridgeEpochFloorExt, PartridgeFloorRollbackError,
-    PartridgeLocalAnchor, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
-    PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse,
-    PlatformKeyStore, PlatformTransport, RegisteredDeviceInfo, ResetSequencerMigration,
-    SequencerCandidate, SequencerEquivocationAlert, SequencerPrecedenceDecision,
-    UploadedConversationAttachment, PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+    OutgoingMessagePayload, OutgoingPostAttachment, OutgoingPostImage, OutgoingReactionAction,
+    OutgoingReplyReference, OutgoingVoiceAttachment, PartridgeEpochFloorExt,
+    PartridgeFloorRollbackError, PartridgeLocalAnchor, PeerRepinProposalInfo,
+    PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
+    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+    RegisteredDeviceInfo, ResetSequencerMigration, SequencerCandidate, SequencerEquivocationAlert,
+    SequencerPrecedenceDecision, UploadedConversationAttachment,
+    PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
 };
 #[cfg(feature = "labyrinth")]
 pub use client::{

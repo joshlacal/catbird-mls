@@ -108,9 +108,13 @@ impl QrRendezvousQrPayload {
     }
 }
 
-/// Validate a rendezvous channel locator (`https://`, local test `http://127.0.0.1` / `[::1]`,
-/// or `at:space/<did>/blue.catbird.partridge.mailbox/self#...`).
+/// Validate a rendezvous channel locator (public `https://` relay URL, test-only plaintext
+/// loopback under `cfg(any(test, feature = "fixture-public-reads"))`, or
+/// `at:space/<did>/blue.catbird.partridge.mailbox/self#...`).
 pub fn classify_and_validate_channel_url(url: &str) -> Result<QrRendezvousChannelKind, MLSError> {
+    if url.bytes().any(|b| b.is_ascii_control()) {
+        return Err(MLSError::invalid_input("invalid rendezvous channel URL"));
+    }
     let trimmed = url.trim();
     if trimmed.starts_with("at:space/") {
         if !trimmed.contains("/blue.catbird.partridge.mailbox/") {
@@ -120,19 +124,7 @@ pub fn classify_and_validate_channel_url(url: &str) -> Result<QrRendezvousChanne
         }
         return Ok(QrRendezvousChannelKind::OwnerMailboxSpace);
     }
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1:")
-        || trimmed.starts_with("http://127.0.0.1/")
-        || trimmed.starts_with("http://[::1]:")
-        || trimmed.starts_with("http://[::1]/")
-        || trimmed.starts_with("http://localhost:")
-        || trimmed.starts_with("http://localhost/")
-    {
-        if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
-            return Err(MLSError::invalid_input(
-                "rendezvous channel URL must not contain userinfo, query, or fragment",
-            ));
-        }
+    if super::did_url::validated_public_endpoint(url).is_some() {
         return Ok(QrRendezvousChannelKind::StatelessRelay);
     }
     Err(MLSError::invalid_input("invalid rendezvous channel URL"))
@@ -708,12 +700,44 @@ pub enum RendezvousPollResult {
     ExpiredOrNotFound,
 }
 
-/// Stateless relay HTTP client over [`super::traits::PlatformTransport`] (`POST /rendezvous`,
-/// `GET/PUT/DELETE /rendezvous/:id`, zero auth, zero DIDs).
+/// Stateless relay HTTP client routed over the anonymous SSRF-checked public HTTP client
+/// (`POST /rendezvous`, `GET/PUT/DELETE /rendezvous/:id`, zero auth, zero DIDs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod relay_http {
+    use std::time::Duration;
+
     use super::*;
     use crate::client::traits::{PlatformHttpHeader, PlatformHttpRequest, PlatformTransport};
+
+    const RELAY_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn validated_relay_url(raw: &str, err_msg: &'static str) -> Result<String, MLSError> {
+        crate::client::did_url::validated_public_endpoint(raw)
+            .ok_or_else(|| MLSError::invalid_input(err_msg))
+    }
+
+    fn verify_created_channel_url(relay_base_url: &str, created_url: &str) -> Result<(), MLSError> {
+        let normalized_created = crate::client::did_url::validated_public_endpoint(created_url)
+            .ok_or_else(|| {
+                MLSError::invalid_input("relay returned invalid rendezvous channel URL")
+            })?;
+        let base_parsed = url::Url::parse(relay_base_url)
+            .map_err(|_| MLSError::invalid_input("invalid relay_base_url"))?;
+        let created_parsed = url::Url::parse(&normalized_created).map_err(|_| {
+            MLSError::invalid_input("relay returned invalid rendezvous channel URL")
+        })?;
+        let same_origin = base_parsed.scheme() == created_parsed.scheme()
+            && base_parsed.host_str() == created_parsed.host_str()
+            && base_parsed.port_or_known_default() == created_parsed.port_or_known_default();
+        let path = created_parsed.path();
+        let valid_path = path.starts_with("/rendezvous/") && path.len() > "/rendezvous/".len();
+        if !same_origin || !valid_path {
+            return Err(MLSError::invalid_input(
+                "relay returned mismatched rendezvous channel URL",
+            ));
+        }
+        Ok(())
+    }
 
     /// `POST <relay_origin>/rendezvous` with opaque `offer_bytes` (`seq = 1`).
     pub fn post_rendezvous_offer(
@@ -721,32 +745,34 @@ pub mod relay_http {
         relay_base_url: &str,
         offer_bytes: &[u8],
     ) -> Result<RendezvousChannelCreated, MLSError> {
-        let base = relay_base_url.trim().trim_end_matches('/');
-        if classify_and_validate_channel_url(base)? != QrRendezvousChannelKind::StatelessRelay {
-            return Err(MLSError::invalid_input(
-                "relay_base_url must be an HTTPS stateless relay URL",
-            ));
-        }
+        let base = validated_relay_url(
+            relay_base_url,
+            "relay_base_url must be an HTTPS stateless relay URL",
+        )?;
         if offer_bytes.is_empty() || offer_bytes.len() > MAX_RENDEZVOUS_FRAME_BYTES {
             return Err(MLSError::invalid_input(
                 "offer_bytes must be 1..=16384 bytes",
             ));
         }
-        let resp = transport.execute_http(PlatformHttpRequest {
-            method: "POST".to_owned(),
-            url: format!("{base}/rendezvous"),
-            headers: vec![
-                PlatformHttpHeader {
-                    name: "Content-Type".to_owned(),
-                    value: "application/octet-stream".to_owned(),
-                },
-                PlatformHttpHeader {
-                    name: "Accept".to_owned(),
-                    value: "application/json".to_owned(),
-                },
-            ],
-            body: Some(offer_bytes.to_vec()),
-        })?;
+        let resp = transport.request_public(
+            PlatformHttpRequest {
+                method: "POST".to_owned(),
+                url: format!("{base}/rendezvous"),
+                headers: vec![
+                    PlatformHttpHeader {
+                        name: "Content-Type".to_owned(),
+                        value: "application/octet-stream".to_owned(),
+                    },
+                    PlatformHttpHeader {
+                        name: "Accept".to_owned(),
+                        value: "application/json".to_owned(),
+                    },
+                ],
+                body: Some(offer_bytes.to_vec()),
+            },
+            MAX_RENDEZVOUS_FRAME_BYTES,
+            RELAY_HTTP_TIMEOUT,
+        )?;
         if resp.status != 201 && resp.status != 200 {
             return Err(MLSError::Internal(format!(
                 "POST /rendezvous failed with HTTP {}",
@@ -755,7 +781,7 @@ pub mod relay_http {
         }
         let created: RendezvousChannelCreated = serde_json::from_slice(&resp.body)
             .map_err(|e| MLSError::Internal(format!("parse POST /rendezvous response: {e}")))?;
-        let _ = classify_and_validate_channel_url(&created.url)?;
+        verify_created_channel_url(&base, &created.url)?;
         Ok(created)
     }
 
@@ -765,13 +791,8 @@ pub mod relay_http {
         channel_url: &str,
         if_none_match: Option<&str>,
     ) -> Result<RendezvousPollResult, MLSError> {
-        if classify_and_validate_channel_url(channel_url)?
-            != QrRendezvousChannelKind::StatelessRelay
-        {
-            return Err(MLSError::invalid_input(
-                "channel_url must be a stateless relay URL",
-            ));
-        }
+        let normalized_url =
+            validated_relay_url(channel_url, "channel_url must be a stateless relay URL")?;
         let mut headers = Vec::new();
         if let Some(etag) = if_none_match {
             headers.push(PlatformHttpHeader {
@@ -779,12 +800,16 @@ pub mod relay_http {
                 value: etag.to_owned(),
             });
         }
-        let resp = transport.execute_http(PlatformHttpRequest {
-            method: "GET".to_owned(),
-            url: channel_url.to_owned(),
-            headers,
-            body: None,
-        })?;
+        let resp = transport.request_public(
+            PlatformHttpRequest {
+                method: "GET".to_owned(),
+                url: normalized_url,
+                headers,
+                body: None,
+            },
+            MAX_RENDEZVOUS_FRAME_BYTES,
+            RELAY_HTTP_TIMEOUT,
+        )?;
         let etag = resp.header("etag").unwrap_or("").to_owned();
         let expires_in = resp
             .header("x-rendezvous-expires-in")
@@ -817,33 +842,32 @@ pub mod relay_http {
         expected_etag: &str,
         body: &[u8],
     ) -> Result<String, MLSError> {
-        if classify_and_validate_channel_url(channel_url)?
-            != QrRendezvousChannelKind::StatelessRelay
-        {
-            return Err(MLSError::invalid_input(
-                "channel_url must be a stateless relay URL",
-            ));
-        }
+        let normalized_url =
+            validated_relay_url(channel_url, "channel_url must be a stateless relay URL")?;
         if body.is_empty() || body.len() > MAX_RENDEZVOUS_FRAME_BYTES {
             return Err(MLSError::invalid_input(
                 "rendezvous frame must be 1..=16384 bytes",
             ));
         }
-        let resp = transport.execute_http(PlatformHttpRequest {
-            method: "PUT".to_owned(),
-            url: channel_url.to_owned(),
-            headers: vec![
-                PlatformHttpHeader {
-                    name: "Content-Type".to_owned(),
-                    value: "application/octet-stream".to_owned(),
-                },
-                PlatformHttpHeader {
-                    name: "If-Match".to_owned(),
-                    value: expected_etag.to_owned(),
-                },
-            ],
-            body: Some(body.to_vec()),
-        })?;
+        let resp = transport.request_public(
+            PlatformHttpRequest {
+                method: "PUT".to_owned(),
+                url: normalized_url,
+                headers: vec![
+                    PlatformHttpHeader {
+                        name: "Content-Type".to_owned(),
+                        value: "application/octet-stream".to_owned(),
+                    },
+                    PlatformHttpHeader {
+                        name: "If-Match".to_owned(),
+                        value: expected_etag.to_owned(),
+                    },
+                ],
+                body: Some(body.to_vec()),
+            },
+            MAX_RENDEZVOUS_FRAME_BYTES,
+            RELAY_HTTP_TIMEOUT,
+        )?;
         if resp.status != 200 {
             return Err(MLSError::Internal(format!(
                 "PUT /rendezvous failed with HTTP {}",
@@ -862,19 +886,18 @@ pub mod relay_http {
         transport: &dyn PlatformTransport,
         channel_url: &str,
     ) -> Result<(), MLSError> {
-        if classify_and_validate_channel_url(channel_url)?
-            != QrRendezvousChannelKind::StatelessRelay
-        {
-            return Err(MLSError::invalid_input(
-                "channel_url must be a stateless relay URL",
-            ));
-        }
-        let _ = transport.execute_http(PlatformHttpRequest {
-            method: "DELETE".to_owned(),
-            url: channel_url.to_owned(),
-            headers: Vec::new(),
-            body: None,
-        });
+        let normalized_url =
+            validated_relay_url(channel_url, "channel_url must be a stateless relay URL")?;
+        let _ = transport.request_public(
+            PlatformHttpRequest {
+                method: "DELETE".to_owned(),
+                url: normalized_url,
+                headers: Vec::new(),
+                body: None,
+            },
+            MAX_RENDEZVOUS_FRAME_BYTES,
+            RELAY_HTTP_TIMEOUT,
+        );
         Ok(())
     }
 }
@@ -1022,6 +1045,14 @@ mod tests {
             format!("https://chat.catbird.blue/rendezvous/{secret_token}#frag"),
             format!("https://user@chat.catbird.blue/rendezvous/{secret_token}"),
             format!("http://evil.example/rendezvous/{secret_token}"),
+            format!("https://127.0.0.1/rendezvous/{secret_token}"),
+            format!("https://169.254.169.254/rendezvous/{secret_token}"),
+            format!("https://10.0.0.1/rendezvous/{secret_token}"),
+            format!("https://[::1]/rendezvous/{secret_token}"),
+            format!("https://relay.local/rendezvous/{secret_token}"),
+            format!("https://relay.internal/rendezvous/{secret_token}"),
+            format!("https://singlelabel/rendezvous/{secret_token}"),
+            format!("https://chat.catbird.blue/rendezvous/{secret_token}\r\n"),
         ] {
             let err = classify_and_validate_channel_url(&bad_url).unwrap_err();
             let msg = err.to_string();
@@ -1030,5 +1061,171 @@ mod tests {
                 "channel URL error must not leak capability token: {msg}"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn post_rendezvous_offer_rejects_mismatched_origin_or_non_rendezvous_path() {
+        use crate::client::traits::{
+            PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformTransport,
+        };
+
+        struct StaticCreatedRelay {
+            created_url: String,
+        }
+        impl PlatformTransport for StaticCreatedRelay {
+            fn execute_http(
+                &self,
+                _request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                let body = serde_json::to_vec(&RendezvousChannelCreated {
+                    id: "chan-1".to_owned(),
+                    url: self.created_url.clone(),
+                    expires_in: 180,
+                    etag: "\"1\"".to_owned(),
+                })
+                .unwrap();
+                Ok(PlatformHttpResponse {
+                    status: 201,
+                    headers: vec![PlatformHttpHeader {
+                        name: "ETag".to_owned(),
+                        value: "\"1\"".to_owned(),
+                    }],
+                    body,
+                })
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let base = "https://relay.catbird.blue";
+        let secret = "CAPABILITY_SECRET_TOKEN";
+        for bad_created in [
+            format!("https://other.catbird.blue/rendezvous/{secret}"),
+            format!("https://relay.catbird.blue:8443/rendezvous/{secret}"),
+            format!("http://127.0.0.1:8080/rendezvous/{secret}"),
+            format!("https://relay.catbird.blue/other/{secret}"),
+            "https://relay.catbird.blue/rendezvous/".to_owned(),
+            format!("https://relay.catbird.blue/rendezvous/../admin/{secret}"),
+            format!("https://relay.catbird.blue/rendezvous/{secret}?x=1"),
+        ] {
+            let transport = StaticCreatedRelay {
+                created_url: bad_created.clone(),
+            };
+            let err = relay_http::post_rendezvous_offer(&transport, base, b"offer")
+                .expect_err(&format!("must reject created.url `{bad_created}`"));
+            assert!(
+                matches!(err, MLSError::InvalidInput { .. }),
+                "expected InvalidInput for `{bad_created}`, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(secret),
+                "error must not leak capability token: {err}"
+            );
+        }
+
+        let good_transport = StaticCreatedRelay {
+            created_url: "https://relay.catbird.blue:443/rendezvous/chan-1".to_owned(),
+        };
+        let created = relay_http::post_rendezvous_offer(&good_transport, base, b"offer").unwrap();
+        assert_eq!(created.id, "chan-1");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn relay_http_roundtrip_preserves_allowlisted_headers() {
+        use crate::client::traits::{
+            PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformTransport,
+        };
+
+        struct RoundtripRelay;
+        impl PlatformTransport for RoundtripRelay {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                match request.method.as_str() {
+                    "GET" => {
+                        let status = if request
+                            .headers
+                            .iter()
+                            .any(|h| h.name == "If-None-Match" && h.value == "\"1\"")
+                        {
+                            304
+                        } else {
+                            200
+                        };
+                        Ok(PlatformHttpResponse {
+                            status,
+                            headers: vec![
+                                PlatformHttpHeader {
+                                    name: "ETag".to_owned(),
+                                    value: "\"2\"".to_owned(),
+                                },
+                                PlatformHttpHeader {
+                                    name: "X-Rendezvous-Expires-In".to_owned(),
+                                    value: "150".to_owned(),
+                                },
+                                PlatformHttpHeader {
+                                    name: "Set-Cookie".to_owned(),
+                                    value: "leak=1".to_owned(),
+                                },
+                            ],
+                            body: if status == 304 {
+                                vec![]
+                            } else {
+                                b"frame-2".to_vec()
+                            },
+                        })
+                    }
+                    "PUT" => Ok(PlatformHttpResponse {
+                        status: 200,
+                        headers: vec![PlatformHttpHeader {
+                            name: "ETag".to_owned(),
+                            value: "\"3\"".to_owned(),
+                        }],
+                        body: vec![],
+                    }),
+                    "DELETE" => Ok(PlatformHttpResponse {
+                        status: 204,
+                        headers: vec![],
+                        body: vec![],
+                    }),
+                    other => Err(MLSError::Internal(format!("unexpected {other}"))),
+                }
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let url = "https://relay.catbird.blue/rendezvous/chan-ok";
+        assert_eq!(
+            relay_http::get_rendezvous_frame(&RoundtripRelay, url, Some("\"1\"")).unwrap(),
+            RendezvousPollResult::NotModified {
+                etag: "\"2\"".to_owned(),
+                expires_in: Some(150),
+            }
+        );
+        assert_eq!(
+            relay_http::get_rendezvous_frame(&RoundtripRelay, url, None).unwrap(),
+            RendezvousPollResult::Payload {
+                etag: "\"2\"".to_owned(),
+                expires_in: Some(150),
+                body: b"frame-2".to_vec(),
+            }
+        );
+        assert_eq!(
+            relay_http::put_rendezvous_frame(&RoundtripRelay, url, "\"2\"", b"frame-3").unwrap(),
+            "\"3\""
+        );
+        relay_http::delete_rendezvous_channel(&RoundtripRelay, url).unwrap();
     }
 }

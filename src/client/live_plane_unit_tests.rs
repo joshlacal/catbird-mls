@@ -8474,6 +8474,34 @@ fn update_group_metadata_rejects_non_admin_locally() {
 }
 
 #[test]
+fn legacy_send_accepts_application_frames_only() {
+    for input in [
+        r#"{"version":1,"messageType":"text","text":"caption","replyTo":{"messageId":"m"}}"#,
+        r#"{"version":1,"messageType":"text","text":"plain","embed":null,"replyTo":null}"#,
+        r#"{"version":1,"messageType":"text","text":"","embed":{"type":"audio","data":{"waveform":[0.25]}}}"#,
+        r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m","emoji":"❤️","action":"add"}}"#,
+        r#"{"version":1,"messageType":"reaction","messageId":"m","emoji":"👍","action":"remove","text":"👍"}"#,
+        r#"{"version":1,"messageType":"edit","edit":{"targetMessageId":"m","newText":"fixed"}}"#,
+    ] {
+        assert!(is_legacy_application_frame(input), "{input}");
+    }
+    for input in [
+        "literal",
+        r#"{"text":"hello","extra":1}"#,
+        r#"{"version":2,"messageType":"text","text":"hello"}"#,
+        r#"{"version":1,"messageType":"text","text":"hello","noBackup":true}"#,
+        r#"{"version":1,"messageType":"text","text":"hello","noBackup":null}"#,
+        r#"{"version":1,"messageType":"text","text":"hello","historyBackupChange":false}"#,
+        r#"{"version":1,"messageType":"system","text":"hello","backupPolicy":1}"#,
+        r#"{"version":1,"messageType":"reaction"}"#,
+        r#"{"version":1,"messageType":"edit","edit":{"newText":"empty target"}}"#,
+        r#"{"version":1,"messageType":"deliveryAck","deliveryAck":{"messageId":"m"}}"#,
+    ] {
+        assert!(!is_legacy_application_frame(input), "{input}");
+    }
+}
+
+#[test]
 fn canonical_labyrinth_frame_for_text_never_parses_or_strips_literal_json() {
     let inputs = [
         "plain hello",

@@ -27,8 +27,8 @@ pub use driver_native::{
 };
 pub use driver_wasm::{wasm_sqlite3mc_init_pragmas, WasmAccountDb, WasmSqlBackend};
 pub use openmls_kv::{
-    KvBackend, KvWriteBatch, KvWriteOverlay, OpenMlsKvError, OpenMlsKvProvider, OpenMlsKvStorage,
-    DIRECT_GROUP_SCOPES, SCOPE_APPLICATION_EXPORT_TREE, SCOPE_CONFIRMATION_TAG,
+    EmptyKvBackend, KvBackend, KvWriteBatch, KvWriteOverlay, OpenMlsKvError, OpenMlsKvProvider,
+    OpenMlsKvStorage, DIRECT_GROUP_SCOPES, SCOPE_APPLICATION_EXPORT_TREE, SCOPE_CONFIRMATION_TAG,
     SCOPE_ENCRYPTION_KEY_PAIR, SCOPE_EPOCH_KEY_PAIRS, SCOPE_EPOCH_SECRETS, SCOPE_GROUP_CONTEXT,
     SCOPE_GROUP_STATE, SCOPE_INTERIM_TRANSCRIPT_HASH, SCOPE_JOIN_CONFIG, SCOPE_KEY_PACKAGE,
     SCOPE_MESSAGE_SECRETS, SCOPE_OWN_LEAF_NODES, SCOPE_OWN_LEAF_NODE_INDEX,
