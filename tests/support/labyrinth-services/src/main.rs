@@ -18,11 +18,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey;
 use labyrinth_recovery::{
-    RecoveryConfig, RecoveryServer, RecoveryState, DEFAULT_LOCKOUT_SECS, MAX_BAD_ATTEMPTS,
+    RecoveryConfig, RecoveryServer, RecoveryState, DEFAULT_LOCKOUT_SECS,
+    DEFAULT_MAX_TOMBSTONES_PER_DID, DEFAULT_MAX_TOMBSTONES_TOTAL, DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+    MAX_BAD_ATTEMPTS,
 };
 use labyrinth_service_auth::test_support::TestCaller;
 use labyrinth_service_auth::ServiceAuthKeyResolver;
-use labyrinth_witness::{WitnessServer, WitnessState};
+use labyrinth_witness::{WitnessConfig, WitnessServer, WitnessState};
 use petrel_crypto::rt::BoxFuture;
 use petrel_crypto::{PublicKey, ServiceAuthError};
 use serde::Deserialize;
@@ -110,12 +112,14 @@ async fn start_witness(
     State(harness): State<Arc<Harness>>,
     Json(input): Json<StartWitness>,
 ) -> Json<Value> {
-    let state = WitnessState::open(
-        &input.service_did,
-        Some(&input.db_path),
-        Some(input.signing_key),
-        harness.accounts.clone(),
-    )
+    let state = WitnessState::open(WitnessConfig {
+        service_did: input.service_did,
+        service_endpoint: None,
+        db_path: Some(input.db_path),
+        signing_seed: input.signing_key.into(),
+        scrub_legacy_keys: false,
+        key_resolver: harness.accounts.clone(),
+    })
     .expect("open witness");
     let server = WitnessServer::serve_on("127.0.0.1:0", state)
         .await
@@ -135,14 +139,28 @@ async fn start_recovery(
     State(harness): State<Arc<Harness>>,
     Json(input): Json<StartRecovery>,
 ) -> Json<Value> {
+    let mut ed_signing_seed = [0u8; 32];
+    let mut kem_secret = [0u8; 32];
+    for (i, &b) in input.kek_bytes.iter().take(32).enumerate() {
+        ed_signing_seed[i] = b ^ 0x11;
+        kem_secret[i] = b ^ 0x22;
+    }
     let state = RecoveryState::open(RecoveryConfig {
         service_did: input.service_did,
+        service_endpoint: None,
         db_path: Some(input.db_path),
         tombstone_path: input.tombstone_path,
+        ed_signing_seed: ed_signing_seed.into(),
+        kem_secret: kem_secret.into(),
+        scrub_legacy_keys: false,
         kek_id: "kek-test-1".to_owned(),
         kek_bytes: input.kek_bytes.into(),
         max_bad_attempts: MAX_BAD_ATTEMPTS,
         lockout_secs: DEFAULT_LOCKOUT_SECS,
+        rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+        trusted_proxies: Vec::new(),
+        max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+        max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
         key_resolver: harness.accounts.clone(),
     })
     .expect("open recovery");
