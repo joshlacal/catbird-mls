@@ -27,7 +27,6 @@ mod native_archive_auth;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use atproto_spaces::lthash::compute_dagcbor_cid;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use catbird_mls::client::partridge_leaf_ext::{
@@ -60,6 +59,7 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
+use petrel_core::Cid as PetrelCid;
 use serde_json::{json, Value};
 use tls_codec::{Deserialize as _, Serialize as _};
 
@@ -858,7 +858,7 @@ fn record_cid(value: &Value) -> Result<String, MLSError> {
     let typed: petrel_core::Value =
         petrel_core::from_json(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
     let cbor = petrel_core::to_dag_cbor(&typed).map_err(|e| MLSError::Internal(e.to_string()))?;
-    Ok(compute_dagcbor_cid(&cbor).to_string())
+    Ok(PetrelCid::for_dag_cbor(&cbor).to_string())
 }
 
 impl PlatformTransport for ShredTransport {
@@ -866,7 +866,7 @@ impl PlatformTransport for ShredTransport {
         if request.url.ends_with("/.well-known/did.json") {
             let seq_key = p256::ecdsa::SigningKey::from_slice(&[0x33u8; 32]).unwrap();
             let mut multikey = vec![0x80, 0x24];
-            multikey.extend(seq_key.verifying_key().to_encoded_point(true).as_bytes());
+            multikey.extend(seq_key.verifying_key().to_sec1_point(true).as_bytes());
             let encoded = multibase::encode(multibase::Base::Base58Btc, multikey);
             let i13_method = labyrinth::protocol::receipt::expected_receipt_key_id(DS_DID);
             return json_resp(

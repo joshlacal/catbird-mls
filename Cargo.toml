@@ -332,7 +332,8 @@ required-features = ["legacy-orchestrator"]
 petrel-core = { path = "../Petrel/rust/petrel-core" }
 petrel-api = { path = "../Petrel/rust/petrel-api", default-features = false, features = ["com_atproto"] }
 petrel-catbird = { path = "../PetrelCatbird/rust/petrel-catbird" }
-atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }
+petrel-spaces = { path = "../Petrel/rust/petrel-spaces", default-features = false }
+petrel-crypto = { path = "../Petrel/rust/petrel-crypto", default-features = false }
 labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
 # OpenMLS 0.10 release-candidate cutover (draft PQ suite 0x0010). The exact
 # revision keeps every OpenMLS crate on one coherent source snapshot.
@@ -366,9 +367,7 @@ unicode-segmentation = "1.13"
 unicode-normalization = "0.1"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
-# The receipt API still exposes 0.13 keys. Spaces uses the 0.14 curve types.
-p256 = { version = "0.13", features = ["ecdsa"] }
-p256-spaces = { package = "p256", version = "0.14", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
 uuid = { version = "1.11", features = ["v4", "js"] }
 uniffi = { version = "0.28", features = ["cli"] }
 once_cell = "1.21"

@@ -46,7 +46,7 @@ use serde_json::json;
 const FOREIGN_AUTHORITY: &str = "did:web:chat.federation.catbird.blue";
 
 fn authority_document(authority_id: &str, key: &p256::ecdsa::SigningKey) -> Vec<u8> {
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     let method_id = protocol::direct_request_receipt_key_id(point.as_bytes()).unwrap();
     let mut multikey = vec![0x80, 0x24];
     multikey.extend(point.as_bytes());
@@ -239,7 +239,7 @@ async fn c33_foreign_authority_document_never_accepted() {
             p256::ecdsa::SigningKey::from_slice(&[0x5c; 32])
                 .unwrap()
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
         )
         .unwrap()
@@ -336,7 +336,7 @@ fn deterministic_coordinator_derivation_contract() {
 }
 
 fn authority_doc_for_authority(authority_id: &str, key: &p256::ecdsa::SigningKey) -> Vec<u8> {
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     let method_id =
         protocol::direct_request_receipt_key_id_for_authority(authority_id, point.as_bytes())
             .unwrap();
@@ -362,7 +362,7 @@ fn foreign_valid_authority_vs_forged_receipt_and_retained_trust() {
 
     let foreign_key = p256::ecdsa::SigningKey::from_slice(&[0x42; 32]).unwrap();
     let foreign_doc = authority_doc_for_authority(FOREIGN_AUTHORITY, &foreign_key);
-    let point = foreign_key.verifying_key().to_encoded_point(true);
+    let point = foreign_key.verifying_key().to_sec1_point(true);
     let foreign_key_id =
         protocol::direct_request_receipt_key_id_for_authority(FOREIGN_AUTHORITY, point.as_bytes())
             .unwrap();
@@ -411,7 +411,7 @@ fn foreign_valid_authority_vs_forged_receipt_and_retained_trust() {
     let sig: p256::ecdsa::Signature = foreign_key.sign(&transcript);
     let signed_receipt = json!({
         "body": receipt_body,
-        "signature": STANDARD.encode(sig.normalize_s().unwrap_or(sig).to_bytes()),
+        "signature": STANDARD.encode(sig.normalize_s().to_bytes()),
     });
     let raw_signed_receipt = serde_json::to_vec(&signed_receipt).unwrap();
 
@@ -438,7 +438,7 @@ fn foreign_valid_authority_vs_forged_receipt_and_retained_trust() {
 
     // 6. Attacker forging receipt: attacker claims evil authority or tampers with authorityDid
     let attacker_key = p256::ecdsa::SigningKey::from_slice(&[0x66; 32]).unwrap();
-    let attacker_point = attacker_key.verifying_key().to_encoded_point(true);
+    let attacker_point = attacker_key.verifying_key().to_sec1_point(true);
     let evil_authority = "did:web:attacker.catbird.blue";
     let evil_doc = authority_doc_for_authority(evil_authority, &attacker_key);
     let evil_key_id = protocol::direct_request_receipt_key_id_for_authority(
@@ -475,7 +475,7 @@ fn foreign_valid_authority_vs_forged_receipt_and_retained_trust() {
     let forged_sig: p256::ecdsa::Signature = attacker_key.sign(&forged_transcript);
     let forged_receipt = json!({
         "body": forged_receipt_body,
-        "signature": STANDARD.encode(forged_sig.normalize_s().unwrap_or(forged_sig).to_bytes()),
+        "signature": STANDARD.encode(forged_sig.normalize_s().to_bytes()),
     });
     let raw_forged = serde_json::to_vec(&forged_receipt).unwrap();
 

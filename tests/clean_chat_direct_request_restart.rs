@@ -165,7 +165,7 @@ fn tampered_signed_attempt_and_forged_cancel_state_fail_local_validation() {
 
 fn authority_document() -> Vec<u8> {
     let signer = p256::ecdsa::SigningKey::from_slice(&[41; 32]).unwrap();
-    let point = signer.verifying_key().to_encoded_point(true);
+    let point = signer.verifying_key().to_sec1_point(true);
     let id = catbird_mls::chat_v2::transcript::direct_request::direct_request_receipt_key_id(
         point.as_bytes(),
     )

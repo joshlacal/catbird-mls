@@ -240,7 +240,7 @@ fn setup_alice_and_bob_group(authorize_bob_in_alice_db: bool) -> TwoPeerGroupFix
     let conversation_id = "a1234567-89ab-4cde-8123-456789abcdef".to_string();
     let group_id_bytes = b"push-group-id-32-bytes-000000001".to_vec();
     let sequencer_signer = P256SigningKey::from_bytes((&[0x34u8; 32]).into()).unwrap();
-    let sequencer_point = sequencer_signer.verifying_key().to_encoded_point(true);
+    let sequencer_point = sequencer_signer.verifying_key().to_sec1_point(true);
     let mut codec_prefixed = vec![0x80, 0x24];
     codec_prefixed.extend_from_slice(sequencer_point.as_bytes());
     let sequencer_pub_multibase = multibase::encode(multibase::Base::Base58Btc, &codec_prefixed);
@@ -1859,15 +1859,10 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
                                     &v["record"],
                                 )
                                 .unwrap();
-                            let secret = p256_spaces::SecretKey::from_slice(
+                            let signing_key = petrel_spaces::SigningKeyPair::from_p256_bytes(
                                 &self.sequencer_signing_key.to_bytes(),
                             )
                             .unwrap();
-                            let signing_key =
-                                atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-                                    &secret,
-                                    format!("{repo}#atproto"),
-                                );
                             let (_, proof) = catbird_mls::sim_hooks::build_repo_proof_car_v1(
                                 repo,
                                 "3lb2zzzzzzzzz",
@@ -2094,7 +2089,7 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
         keys: Mutex::new(HashMap::new()),
     });
     let sequencer_signing_key = P256SigningKey::from_bytes((&[0x34u8; 32]).into()).unwrap();
-    let sec1_compressed = sequencer_signing_key.verifying_key().to_encoded_point(true);
+    let sec1_compressed = sequencer_signing_key.verifying_key().to_sec1_point(true);
     let mut codec_prefixed = vec![0x80, 0x24];
     codec_prefixed.extend_from_slice(sec1_compressed.as_bytes());
     let sequencer_pub_multibase = multibase::encode(multibase::Base::Base58Btc, &codec_prefixed);

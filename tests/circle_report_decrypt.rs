@@ -5,8 +5,6 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use atproto_spaces::kem::encode_p256_did_key;
-use atproto_spaces::tokens::SpaceSigningKey;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use catbird_mls::circles::post::{derive_post_key, seal_post, CirclePostHeader, CirclePostPayload};
@@ -16,6 +14,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use labyrinth::records::MailboxKeysRecord;
 use labyrinth::sign::TransportSigner;
+use petrel_spaces::SigningKeyPair as SpaceSigningKey;
 use serde_json::{json, Value};
 
 const AUTHOR: &str = "did:plc:circleauthor0000000000000";
@@ -43,11 +42,7 @@ fn random32() -> [u8; 32] {
 }
 
 fn did_doc_json(did: &str, signing_key: &SpaceSigningKey) -> Vec<u8> {
-    let SpaceSigningKey::P256 { signing_key, .. } = signing_key else {
-        panic!("expected P-256 test key");
-    };
-    let did_key = encode_p256_did_key(&(*signing_key.verifying_key()).into());
-    let multibase = did_key.strip_prefix("did:key:").expect("did:key prefix");
+    let multibase = signing_key.public_key().multikey();
     serde_json::to_vec(&json!({
         "id": did,
         "verificationMethod": [{
@@ -79,7 +74,7 @@ impl Fixture {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let atproto_signer = SpaceSigningKey::random_p256();
+        let atproto_signer = SpaceSigningKey::generate_p256().unwrap();
         let did_doc_bytes = did_doc_json(AUTHOR, &atproto_signer);
 
         let root = random32();
@@ -359,7 +354,7 @@ fn epoch_record_from_another_collection_is_refused() {
 fn forged_self_signed_epoch_under_wrong_atproto_key_is_refused() {
     let f = Fixture::new("forgedcar");
     f.write(&f.record);
-    let attacker_key = SpaceSigningKey::random_p256();
+    let attacker_key = SpaceSigningKey::generate_p256().unwrap();
     let epoch_val = serde_json::from_str::<Value>(&f.epoch_json).unwrap()["value"].clone();
     let (_, epoch_cbor) = encode_atproto_json_record_dagcbor(&epoch_val).unwrap();
     let (_, forged_car) = build_repo_proof_car_v1(
@@ -381,7 +376,7 @@ fn unattested_epoch_transport_device_is_refused() {
     let f = Fixture::new("unattesteddev");
     f.write(&f.record);
     // Replace device-proof.car with a valid CAR signed by a different key or wrong device pubkey
-    let other_signer = SpaceSigningKey::random_p256();
+    let other_signer = SpaceSigningKey::generate_p256().unwrap();
     let other_dev_val = json!({
         "$type": "blue.catbird.chat.device",
         "algorithm": "ed25519",

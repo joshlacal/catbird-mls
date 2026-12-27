@@ -24,7 +24,6 @@ use catbird_mls::storage::schema::{
     CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, KV_CODEC_KEY, KV_CODEC_VERSION,
     LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION,
 };
-use catbird_mls::storage::space_uri_rewrite::SPACE_URI_REWRITE_MARKER_KEY;
 use catbird_mls::storage::{MlsAccountDb, OpenMode};
 use catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 use openmls::prelude::*;
@@ -179,11 +178,11 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
             }
             let auth = group.epoch_authenticator().as_slice().to_vec();
             let gid_hex = hex::encode(gid.as_slice());
-            let legacy_space = if spec.include_non_space_uri {
+            let canonical_space = if spec.include_non_space_uri {
                 format!("at://{}/app.bsky.feed.post/{}", spec.did, spec.rkey)
             } else {
                 format!(
-                    "at://{}/space/blue.catbird.partridge.thread/{}",
+                    "at:space/{}/blue.catbird.partridge.thread/{}",
                     spec.did, spec.rkey
                 )
             };
@@ -195,7 +194,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 epoch: group.epoch().as_u64() as i64,
                 last_seq: spec.msg_count as i64,
                 sequencer_did: "did:web:ds.catbird.example".to_owned(),
-                space_uri: Some(legacy_space.clone()),
+                space_uri: Some(canonical_space.clone()),
                 title: Some(format!("Circle {idx}")),
                 unread_count: 1,
                 updated_at_ms: 1_760_000_000_000 + idx as i64,
@@ -277,7 +276,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 &json!({
                     "archive": {
                         "conversation_id": cid,
-                        "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
+                        "space_uri": format!("at:space/{}/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                         "ciphertext_b64": STANDARD.encode(b"opaque-encrypted-bytes"),
                     }
                 })
@@ -285,25 +284,25 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
                 1_760_000_000_000,
             )?;
 
-            // Labyrinth queue carrying legacy top-level space_uri
+            // Labyrinth queue carrying canonical top-level space_uri
             tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
                 item_id: format!("lq-{idx}"),
                 conversation_id: cid.clone(),
                 group_id_hex: gid_hex.clone(),
                 seq: 1,
                 payload_bytes: serde_json::to_vec(&json!({
-                    "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
+                    "space_uri": format!("at:space/{}/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                     "sealed": "do-not-touch"
                 }))
                 .unwrap(),
                 created_at_ms: 1_760_000_000_000,
             })?;
 
-            // Labyrinth state pins & writer floors carrying legacy space URIs
+            // Labyrinth state pins & writer floors carrying canonical space URIs
             tx.put_labyrinth_state(
                 &format!("native.placements:{cid}"),
                 &serde_json::to_vec(&json!({
-                    "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
+                    "space_uri": format!("at:space/{}/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                     "generation": 0
                 }))
                 .unwrap(),
@@ -312,7 +311,7 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
             tx.put_account_meta(
                 &format!("c33_pending_opening:{cid}"),
                 &json!({
-                    "space_uri": format!("at://{}/space/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
+                    "space_uri": format!("at:space/{}/blue.catbird.partridge.thread/{}", spec.did, spec.rkey),
                     "seq": 1
                 })
                 .to_string(),
@@ -428,10 +427,6 @@ fn build_historical_db_and_verify(specs: Vec<HistoricalConvoSpec>) -> Result<(),
             assert_eq!(
                 tx.get_account_meta(KV_CODEC_KEY)?,
                 Some(KV_CODEC_VERSION.to_owned())
-            );
-            assert_eq!(
-                tx.get_account_meta(SPACE_URI_REWRITE_MARKER_KEY)?,
-                Some("1".to_owned())
             );
 
             let has_native_idx: i64 = tx

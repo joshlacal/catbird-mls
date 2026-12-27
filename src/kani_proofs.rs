@@ -23,8 +23,8 @@
 //! | `kani_unpad_arbitrary_strict_canonical` | `labyrinth::padding::{unpad, padme_len}` |
 //! | `kani_epoch_and_send_counter_overflow_bounds` | `labyrinth::records::check_epoch_number`, `catbird_mls::client::chat_wire::{next_send_counter, confirmed_send_counter}` |
 //! | `kani_peer_send_counter_strict_continuity` | `catbird_mls::client::send_counter::{classify_peer_send_counter, select_peer_counter_prior, advance_epoch_chain, EpochChain::covers}` |
-//! | `kani_atproto_spaces_uri_and_hedged_normalization` | `atproto_spaces::{SpaceUri::record_uri, is_atproto_did, is_valid_did, is_valid_nsid, is_valid_rkey}` |
-//! | `kani_atproto_spaces_accept_signature_sf_roundtrip` | `atproto_spaces::mac::{format_accept_signature, MacProfile}` (`parse_accept_signature` round-trip in `kani_proofs::tests`) |
+//! | `kani_petrel_spaces_uri_validation` | `petrel_spaces::{Did, Nsid, RecordKey, SpaceRef}` |
+//! | `kani_petrel_spaces_accept_signature_sf_roundtrip` | `petrel_spaces::mac_header::{format_accept_signature, MacProfile}` (`parse_accept_signature` round-trip in `kani_proofs::tests`) |
 //! | `kani_circle_bucket_size_and_cap` | `catbird_mls::circles::keys::{bucket_size, BUCKETS}` |
 //! | `kani_circle_rejection_sampling_unbiased` | `catbird_mls::circles::keys::{rejection_sampling_zone, rejection_sample_step}` (symbolic `bound in 1..=512`) |
 //! | `kani_circle_key_aad_injective` | `catbird_mls::circles::keys::circle_key_aad_from_encoded` (production framing kernel invoked by `circle_key_aad`) |
@@ -1499,15 +1499,10 @@ mod proofs {
     #[kani::stub(core::slice::memchr::memrchr, kani_memrchr)]
     #[kani::stub(std::fmt::format, kani_err_fmt_stub)]
     #[kani::stub(core::fmt::write, kani_fmt_write_noop)]
-    fn kani_atproto_spaces_uri_and_hedged_normalization() {
-        // Directly exercises `atproto_spaces::{is_atproto_did, is_valid_did, is_valid_nsid, is_valid_rkey, SpaceUri::record_uri}`
+    fn kani_petrel_spaces_uri_validation() {
+        // Directly exercises `petrel_spaces::{Did, Nsid, RecordKey, SpaceRef}`
         // over zero-alloc symbolic stack `&str` rkeys (`0..=3` bytes).
-        // Note: `SpaceUri::record_uri` validates `is_valid_did && is_valid_nsid && is_valid_rkey`
-        // before invoking `format!` in either `Ok` or `Err`, so `rec_res.is_ok()` verifies the
-        // exact unstubbed acceptance guard.
-        use atproto_spaces::{
-            is_atproto_did, is_valid_did, is_valid_nsid, is_valid_rkey, SpaceUri,
-        };
+        use petrel_spaces::{Did, Nsid, RecordKey, SpaceRef};
 
         let raw_skey: [u8; 3] = kani::any();
         let skey_len: usize = kani::any();
@@ -1517,28 +1512,23 @@ mod proofs {
 
         let authority = "did:web:a.b";
         let space_type = "a.b.c";
-        assert!(is_atproto_did(authority) && is_valid_did(authority));
-        assert!(is_valid_nsid(space_type));
-        assert!(!is_atproto_did("did:key:z6Mk"));
+        assert!(Did::parse(authority).is_ok());
+        assert!(Nsid::parse(space_type).is_ok());
 
-        let rkey_ok = is_valid_rkey(skey);
-        kani::cover!(rkey_ok, "valid ATProto rkey/skey accepted by is_valid_rkey");
+        let rkey_ok = RecordKey::parse(skey).is_ok();
+        kani::cover!(
+            rkey_ok,
+            "valid ATProto rkey/skey accepted by RecordKey::parse"
+        );
         kani::cover!(
             !rkey_ok,
-            "invalid ATProto rkey/skey (empty, '.', '..', or bad char) rejected by is_valid_rkey"
+            "invalid ATProto rkey/skey (empty, '.', '..', or bad char) rejected by RecordKey::parse"
         );
 
-        let base_uri = SpaceUri {
-            raw: String::from("at:space/did:web:a.b/a.b.c/x"),
-            authority: String::from(authority),
-            space_type: String::from(space_type),
-            rkey: String::from("x"),
-        };
-        let rec_res = base_uri.record_uri(authority, "a.b.m", skey);
-        let rec_ok = rec_res.is_ok();
-        core::mem::forget((base_uri, rec_res));
-        assert!(rec_ok == rkey_ok);
-        if rec_ok {
+        let base_uri = SpaceRef::parse("at:space/did:web:a.b/a.b.c/x").unwrap();
+        assert!(base_uri.space_did().as_str() == authority);
+        core::mem::forget(base_uri);
+        if rkey_ok {
             assert!(!skey.is_empty() && skey != "." && skey != "..");
         }
     }
@@ -1550,15 +1540,15 @@ mod proofs {
     #[kani::stub(core::slice::memchr::memrchr, kani_memrchr)]
     #[kani::stub(std::fmt::format, kani_err_fmt_stub)]
     #[kani::stub(core::fmt::write, kani_fmt_write_noop)]
-    fn kani_atproto_spaces_accept_signature_sf_roundtrip() {
-        // Directly exercises `atproto_spaces::mac::{format_accept_signature, MacProfile}`:
+    fn kani_petrel_spaces_accept_signature_sf_roundtrip() {
+        // Directly exercises `petrel_spaces::mac_header::{format_accept_signature, MacProfile}`:
         //   1. Profile domain separation (`MacProfile::{Commit, Record}` tags and covered header names);
         //   2. Fail-closed rejection of ASCII control/DEL boundaries (`0x00`, `0x1f`, `0x7f`),
         //      symbolic 2-byte UTF-8 (`U+0080..=U+00BF`), and symbolic 3-byte UTF-8
         //      (`U+2000..=U+203F` Unicode spaces/bidirectional marks) in `format_accept_signature`.
         //      `parse_accept_signature` grammar and full `format_accept_signature` ->
         //      `parse_accept_signature` round-trips are verified in `kani_proofs::tests`.
-        use atproto_spaces::mac::{format_accept_signature, MacProfile};
+        use petrel_spaces::mac_header::{format_accept_signature, MacProfile};
 
         assert!(MacProfile::Commit.as_str().len() == 20 && MacProfile::Record.as_str().len() == 20);
         assert!(
@@ -2379,9 +2369,11 @@ mod tests {
     #[cfg(feature = "labyrinth")]
     #[test]
     fn padme_epoch_send_counter_and_spaces_bounds_property() {
-        use atproto_spaces::mac::{format_accept_signature, parse_accept_signature, MacProfile};
-        use atproto_spaces::SpaceUri;
         use labyrinth::padding::{pad, padme_len, unpad};
+        use petrel_spaces::mac_header::{
+            format_accept_signature, parse_accept_signature_for_profile, MacProfile,
+        };
+        use petrel_spaces::SpaceRef;
 
         for l in [0usize, 1, 9, 10, 11, 63, 64, 65, 4095, 4096, 65537] {
             let plain = vec![0x5au8; l];
@@ -2464,17 +2456,17 @@ mod tests {
         assert!(select_peer_counter_prior(None, Some((3, 0, 3)), Some(chain), 5).is_none());
         assert_eq!(confirmed_send_counter(Some("10"), 11).unwrap(), 11);
 
-        let uri = SpaceUri::parse_hedged("at:space/did:plc:abc123xyz/app.bsky.space/3lb7skey")
-            .expect("hedged URI must normalize");
+        let uri = SpaceRef::parse("at:space/did:plc:abc123xyz/app.bsky.space/3lb7skey")
+            .expect("canonical Space URI must parse");
         assert_eq!(
             uri.as_str(),
             "at:space/did:plc:abc123xyz/app.bsky.space/3lb7skey"
         );
-        let hdr = format_accept_signature(MacProfile::Record, "did:key:zDnaerDaTF5BXEavCrfRZEk")
+        let valid_p256_did_key = "did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169";
+        let hdr = format_accept_signature(MacProfile::Record, valid_p256_did_key)
             .expect("format Accept-Signature");
-        let (lbl, kid) = parse_accept_signature(&hdr, MacProfile::Record).unwrap();
-        assert_eq!(lbl, "mac");
-        assert_eq!(kid, "did:key:zDnaerDaTF5BXEavCrfRZEk");
+        let parsed = parse_accept_signature_for_profile(&hdr, MacProfile::Record).unwrap();
+        assert_eq!(parsed.keyid(), valid_p256_did_key);
     }
 
     #[cfg(feature = "labyrinth")]

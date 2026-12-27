@@ -862,9 +862,9 @@ impl ResolvingSpaceThreadStore {
                 .or_else(|| entry["uri"].as_str())
                 .or_else(|| entry["space"].as_str());
             if let Some(u) = uri {
-                if let Ok(parsed) = atproto_spaces::SpaceUri::parse_hedged(u) {
-                    if parsed.space_type == "blue.catbird.partridge.conversation" {
-                        out.push(parsed.to_string());
+                if let Ok(parsed) = petrel_spaces::SpaceRef::parse(u) {
+                    if parsed.space_type().as_str() == "blue.catbird.partridge.conversation" {
+                        out.push(parsed.as_str().to_owned());
                     }
                 }
             }

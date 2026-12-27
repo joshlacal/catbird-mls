@@ -141,10 +141,7 @@ fn http_json(status: u16, val: &Value) -> Result<PlatformHttpResponse, MLSError>
 }
 
 fn sec1_bytes(key: &P256SigningKey) -> Vec<u8> {
-    key.verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .to_vec()
+    key.verifying_key().to_sec1_point(true).as_bytes().to_vec()
 }
 
 fn p256_multikey(key: &P256SigningKey) -> String {
@@ -177,16 +174,18 @@ fn authority_did_doc(did: &str, mls_key: &P256SigningKey, dr_key: &P256SigningKe
     })
 }
 
-fn plc_atproto_secret(did: &str) -> p256_spaces::SecretKey {
+fn plc_atproto_secret(did: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"catbird-plane-mock-atproto:");
     hasher.update(did.as_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
-    p256_spaces::SecretKey::from_slice(&digest).unwrap()
+    hasher.finalize().into()
 }
 
 fn plc_did_doc(did: &str) -> Value {
-    let did_key = atproto_spaces::kem::encode_p256_did_key(&plc_atproto_secret(did).public_key());
+    let did_key = petrel_spaces::SigningKeyPair::from_p256_bytes(&plc_atproto_secret(did))
+        .unwrap()
+        .did_key()
+        .unwrap();
     json!({
         "id": did,
         "verificationMethod": [{
@@ -327,10 +326,8 @@ fn register_pds_device(st: &mut PlaneMockState, did: &str, dev_id: &str, pub_key
 }
 
 fn sign_directory_rows(did: &str, records: &mut [Value], other: &[(String, Vec<u8>)]) {
-    let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-        &plc_atproto_secret(did),
-        format!("{did}#atproto"),
-    );
+    let signing_key =
+        petrel_spaces::SigningKeyPair::from_p256_bytes(&plc_atproto_secret(did)).unwrap();
     let mut entries = other.to_vec();
     for record in records.iter_mut() {
         let (cid, bytes) =
@@ -1336,8 +1333,11 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
-        let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig: p256::ecdsa::Signature = {
+            use p256::ecdsa::signature::Signer as _;
+            dr_key.sign(&signing_bytes)
+        };
+        let sig = sig.normalize_s();
         json!({
             "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
             "body": body,
@@ -3304,8 +3304,11 @@ fn live_plane_direct_request_consent_close_and_reset_boundaries() {
         &serde_json::to_vec(&commit_body).unwrap(),
     )
     .unwrap();
-    let commit_sig: p256::ecdsa::Signature = dr_key.sign(&commit_signing);
-    let commit_sig = commit_sig.normalize_s().unwrap_or(commit_sig);
+    let commit_sig: p256::ecdsa::Signature = {
+        use p256::ecdsa::signature::Signer as _;
+        dr_key.sign(&commit_signing)
+    };
+    let commit_sig = commit_sig.normalize_s();
     let signed_commit_rcpt = json!({
         "body": commit_body,
         "signature": STANDARD.encode(commit_sig.to_bytes()),
@@ -4270,10 +4273,8 @@ fn directory_read_is_repeated_when_the_repository_commits_between_record_proofs(
                 (path.to_owned(), bytes)
             })
             .collect();
-        let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-            &plc_atproto_secret(BOB_DID),
-            format!("{BOB_DID}#atproto"),
-        );
+        let signing_key =
+            petrel_spaces::SigningKeyPair::from_p256_bytes(&plc_atproto_secret(BOB_DID)).unwrap();
         let mut fetches = 0;
         st.route_handlers.push((
             "/xrpc/com.atproto.sync.getRecord".into(),
@@ -5203,10 +5204,8 @@ fn live_plane_explicit_retry_skips_backoff_but_honors_rate_limit_deadline() {
 }
 
 fn signed_declaration_car(did: &str, rev: &str, ds_did: &str) -> Vec<u8> {
-    let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-        &plc_atproto_secret(did),
-        format!("{did}#atproto"),
-    );
+    let signing_key =
+        petrel_spaces::SigningKeyPair::from_p256_bytes(&plc_atproto_secret(did)).unwrap();
     let record = json!({
         "$type": "blue.catbird.chat.declaration",
         "deliveryService": ds_did,
@@ -5902,8 +5901,11 @@ fn p1_4c_existing_direct_tie_preserves_and_delivers_intro_text() {
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
-        let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig: p256::ecdsa::Signature = {
+            use p256::ecdsa::signature::Signer as _;
+            dr_key.sign(&signing_bytes)
+        };
+        let sig = sig.normalize_s();
         json!({
             "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
             "body": body,

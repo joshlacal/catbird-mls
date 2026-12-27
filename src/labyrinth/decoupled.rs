@@ -21,21 +21,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use atproto_spaces::capability::{
-    derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
-    SPACE_READ_CAP_MAX_LIFETIME_SECS,
-};
-use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver};
-use atproto_spaces::http_signature::sign_credential_request_minimal;
-use atproto_spaces::kem::{encapsulate_p256, encode_p256_did_key, P256SecretKey};
-use atproto_spaces::mac::{
-    format_accept_signature, verify_commit_mac, verify_record_mac, MacProfile,
-    ACCEPT_SIGNATURE_HEADER, SIGNATURE_HEADER, SIGNATURE_INPUT_HEADER,
-};
-use atproto_spaces::tokens::{
-    verify_delegated_space_credential, SpaceSigningKey, SpaceTokenClaims, SpaceVerifyingKey,
-    DELEGATION_JWT_TYP,
-};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use ed25519_dalek::{
@@ -71,12 +56,31 @@ use labyrinth::store::{
 use labyrinth::virtual_device::OtcPayload;
 use labyrinth::virtual_device::{seal_virtual_device_with_share, Mechanism};
 use labyrinth::{Error, Result};
-use p256_spaces::elliptic_curve::Generate;
+use labyrinth_protocol::capability::{
+    derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
+    SPACE_READ_CAP_MAX_LIFETIME_SECS,
+};
+use petrel_crypto::{ATProtoJWTVerificationKey, PublicKey as SpaceVerifyingKey};
+use petrel_spaces::http_signature::sign_credential_request_minimal;
+use petrel_spaces::kem::encapsulate_p256;
+use petrel_spaces::mac_header::{
+    format_accept_signature, verify_commit_mac, verify_record_mac, MacProfile,
+};
+use petrel_spaces::{
+    extract_kem_key, extract_signing_key, mint_delegation_token, CredentialClaims, Did, JwtHeader,
+    SigningKeyPair as SpaceSigningKey, SpaceDidDocument, SpaceRef as PetrelSpaceRef,
+    CLOCK_SKEW_SECS, CREDENTIAL_JWT_TYP, DELEGATION_JWT_TYP,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest as _;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+const ACCEPT_SIGNATURE_HEADER: &str = "accept-signature";
+const SIGNATURE_HEADER: &str = "signature";
+const SIGNATURE_INPUT_HEADER: &str = "signature-input";
+const MAX_COMPACT_JWT_BYTES: usize = 8 * 1024;
 
 use super::recovery_shares::{
     load_pinned_custodian_binding, open_hpke_sealed_share, prepare_hpke_ephemeral,
@@ -267,9 +271,9 @@ impl OwnerJwtSigner {
             }
             Self::Space(sk) => {
                 let hdr = json!({
-                    "alg": sk.alg(),
+                    "alg": sk.algorithm().as_str(),
                     "typ": "at+jwt",
-                    "kid": sk.kid(),
+                    "kid": "#atproto",
                 });
                 let claims = json!({
                     "iss": iss,
@@ -288,17 +292,9 @@ impl OwnerJwtSigner {
                         .map_err(|e| Error::Backend(format!("jwt claims: {e}")))?,
                 );
                 let signing_input = format!("{hdr_b64}.{claims_b64}");
-                let sig_bytes = match sk {
-                    SpaceSigningKey::P256 { signing_key, .. } => {
-                        use p256_spaces::ecdsa::signature::Signer as _;
-                        let sig: p256_spaces::ecdsa::Signature =
-                            signing_key.sign(signing_input.as_bytes());
-                        sig.normalize_s().to_bytes().to_vec()
-                    }
-                    SpaceSigningKey::K256 { .. } => {
-                        return Err(Error::NotSupported("ES256K owner JWT signing"));
-                    }
-                };
+                let sig_bytes = sk
+                    .sign(signing_input.as_bytes())
+                    .map_err(|e| Error::Backend(format!("owner JWT sign: {e}")))?;
                 Ok(format!(
                     "{signing_input}.{}",
                     URL_SAFE_NO_PAD.encode(sig_bytes)
@@ -316,20 +312,25 @@ impl OwnerJwtSigner {
     ) -> Result<String> {
         let jti = Uuid::new_v4().to_string();
         match self {
-            Self::Space(sk) => atproto_spaces::tokens::mint_space_token(
-                atproto_spaces::tokens::SpaceTokenKind::Delegation,
-                sk,
-                &SpaceTokenClaims {
-                    iss: iss.to_owned(),
-                    sub: space_uri.to_owned(),
-                    aud: Some(aud.to_owned()),
-                    iat: now_secs,
-                    exp: now_secs.saturating_add(60),
-                    jti,
-                    cnf_kid: None,
-                },
-            )
-            .map_err(|e| Error::Backend(format!("mint delegation token: {e}"))),
+            Self::Space(sk) => {
+                let iss_did =
+                    Did::parse(iss).map_err(|e| Error::Backend(format!("delegation iss: {e}")))?;
+                let aud_did =
+                    Did::parse(aud).map_err(|e| Error::Backend(format!("delegation aud: {e}")))?;
+                let sub_ref = PetrelSpaceRef::parse(space_uri)
+                    .map_err(|e| Error::Backend(format!("delegation sub: {e}")))?;
+                mint_delegation_token(
+                    sk,
+                    &iss_did,
+                    &aud_did,
+                    &sub_ref,
+                    now_secs as i64,
+                    now_secs.saturating_add(60) as i64,
+                    Some(&jti),
+                    Some("#atproto"),
+                )
+                .map_err(|e| Error::Backend(format!("mint delegation token: {e}")))
+            }
             Self::Ed25519(sk) => {
                 let hdr = json!({
                     "alg": "EdDSA",
@@ -373,33 +374,103 @@ pub struct SpaceHostInfo {
 }
 
 impl SpaceHostInfo {
-    pub fn from_did_document(doc: &DidDocument, fallback_endpoint: &str) -> Self {
-        let endpoint = doc
-            .service_endpoint("#atproto_spaces")
-            .or_else(|| doc.service_endpoint("#atproto_space_host"))
-            .or_else(|| doc.service_endpoint("#atproto_pds"))
+    pub fn from_did_document(doc: &SpaceDidDocument, fallback_endpoint: &str) -> Self {
+        let endpoint = did_doc_service_endpoint(doc, "#atproto_spaces")
+            .or_else(|| did_doc_service_endpoint(doc, "#atproto_space_host"))
+            .or_else(|| did_doc_service_endpoint(doc, "#atproto_pds"))
             .unwrap_or(fallback_endpoint)
             .trim_end_matches('/')
             .to_owned();
         Self {
-            service_did: doc.id.clone(),
+            service_did: doc.id.as_str().to_owned(),
             endpoint,
-            atproto_key: doc.atproto_key.clone(),
-            atproto_kem_did_key: doc.atproto_kem_did_key.clone(),
+            atproto_key: extract_atproto_public_key(doc),
+            atproto_kem_did_key: extract_kem_key(doc).ok().map(|(_, k)| k),
         }
     }
+}
 
-    pub fn to_did_document(&self) -> DidDocument {
-        let mut services = BTreeMap::new();
-        services.insert("#atproto_spaces".to_owned(), self.endpoint.clone());
-        services.insert("#atproto_space_host".to_owned(), self.endpoint.clone());
-        DidDocument {
-            id: self.service_did.clone(),
-            atproto_key: self.atproto_key.clone(),
-            atproto_kem_did_key: self.atproto_kem_did_key.clone(),
-            services,
-        }
+pub(crate) fn parse_did_document(
+    expected_did: &str,
+    bytes: &[u8],
+) -> std::result::Result<SpaceDidDocument, String> {
+    let doc = SpaceDidDocument::from_json_bytes(bytes).map_err(|e| e.to_string())?;
+    if doc.id.as_str() != expected_did {
+        return Err(format!(
+            "DID document id {} does not match expected {expected_did}",
+            doc.id.as_str()
+        ));
     }
+    Ok(doc)
+}
+
+pub(crate) fn extract_atproto_public_key(doc: &SpaceDidDocument) -> Option<SpaceVerifyingKey> {
+    extract_signing_key(doc, "#atproto")
+        .ok()
+        .and_then(|k| k.public_key().ok())
+}
+
+pub(crate) fn did_doc_service_endpoint<'a>(
+    doc: &'a SpaceDidDocument,
+    fragment: &str,
+) -> Option<&'a str> {
+    doc.service(fragment, None)
+        .and_then(|s| s.service_endpoint.as_deref())
+}
+
+pub(crate) fn verify_delegated_space_credential_with_key(
+    cred_jwt: &str,
+    expected_issuer: &str,
+    verifying_key: &SpaceVerifyingKey,
+    now_secs: u64,
+) -> std::result::Result<CredentialClaims, String> {
+    if cred_jwt.is_empty() || cred_jwt.len() > MAX_COMPACT_JWT_BYTES {
+        return Err("credential JWT size out of bounds".into());
+    }
+    let (signing_input, sig_b64) = cred_jwt
+        .rsplit_once('.')
+        .ok_or_else(|| "malformed credential JWT".to_owned())?;
+    let (hdr_b64, claims_b64) = signing_input
+        .split_once('.')
+        .ok_or_else(|| "malformed credential JWT".to_owned())?;
+    let hdr_bytes = URL_SAFE_NO_PAD
+        .decode(hdr_b64)
+        .map_err(|_| "malformed credential JWT header".to_owned())?;
+    let claims_bytes = URL_SAFE_NO_PAD
+        .decode(claims_b64)
+        .map_err(|_| "malformed credential JWT claims".to_owned())?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "malformed credential JWT signature".to_owned())?;
+    let header: JwtHeader = serde_json::from_slice(&hdr_bytes)
+        .map_err(|_| "invalid credential JWT header JSON".to_owned())?;
+    if header.typ != CREDENTIAL_JWT_TYP {
+        return Err(format!("unexpected credential typ {}", header.typ));
+    }
+    let claims: CredentialClaims = serde_json::from_slice(&claims_bytes)
+        .map_err(|_| "invalid credential JWT claims JSON".to_owned())?;
+    if claims.iss != expected_issuer {
+        return Err("credential issuer mismatch".into());
+    }
+    PetrelSpaceRef::parse(&claims.sub).map_err(|e| format!("invalid credential sub: {e}"))?;
+    if claims.cnf.kid.is_empty() {
+        return Err("credential missing cnf.kid".into());
+    }
+    let now_i64 = now_secs as i64;
+    if claims.exp <= claims.iat
+        || claims.iat > now_i64.saturating_add(CLOCK_SKEW_SECS)
+        || claims.exp < now_i64.saturating_sub(CLOCK_SKEW_SECS)
+    {
+        return Err("credential outside valid time window".into());
+    }
+    let verifier = ATProtoJWTVerificationKey::from_public_key(verifying_key);
+    let valid = verifier
+        .verify(&sig_bytes, signing_input.as_bytes(), &header.alg)
+        .map_err(|e| format!("credential signature verification failed: {e}"))?;
+    if !valid {
+        return Err("credential signature verification failed".into());
+    }
+    Ok(claims)
 }
 
 /// Fetch and parse a `SpaceHostInfo` directly from `{base_url}/.well-known/did.json`.
@@ -434,7 +505,7 @@ pub async fn fetch_space_host_info(
             return Err(Error::Malformed("DID document id mismatch"));
         }
     }
-    let doc = DidDocument::parse_json(id, &resp.body)
+    let doc = parse_did_document(id, &resp.body)
         .map_err(|e| Error::Backend(format!("parse DID document: {e}")))?;
     Ok(SpaceHostInfo::from_did_document(&doc, base))
 }
@@ -493,7 +564,7 @@ pub fn parse_did_doc_ed25519_key(
 #[derive(Clone)]
 struct CachedDelegatedCredential {
     jwt: Zeroizing<String>,
-    key: P256SecretKey,
+    key: SpaceSigningKey,
     expires_at: u64,
     host_service_did: String,
     host_endpoint: String,
@@ -536,28 +607,10 @@ fn verify_credential_sync(
     cred_jwt: &str,
     host: &SpaceHostInfo,
     now_secs: u64,
-) -> Result<SpaceTokenClaims> {
-    use std::future::Future;
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-    fn clone_noop(p: *const ()) -> RawWaker {
-        RawWaker::new(p, &VTABLE)
-    }
-    fn noop(_: *const ()) {}
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_noop, noop, noop, noop);
-    let resolver = StaticDidResolver::new();
-    resolver.insert(host.to_did_document());
-    let mut fut = std::pin::pin!(verify_delegated_space_credential(
-        cred_jwt,
-        &host.service_did,
-        &resolver,
-        now_secs,
-    ));
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
-    match fut.as_mut().poll(&mut cx) {
-        Poll::Ready(res) => res.map_err(|_| Error::BadSignature),
-        Poll::Pending => Err(Error::Backend("StaticDidResolver yielded Pending".into())),
-    }
+) -> Result<CredentialClaims> {
+    let key = host.atproto_key.as_ref().ok_or(Error::BadSignature)?;
+    verify_delegated_space_credential_with_key(cred_jwt, &host.service_did, key, now_secs)
+        .map_err(|_| Error::BadSignature)
 }
 
 async fn exchange_capability_credential(
@@ -573,8 +626,11 @@ async fn exchange_capability_credential(
     let (sk_seed, _) =
         derive_space_read_capability_keypair(gen_secret, conversation_id, generation);
     let sk_seed = Zeroizing::new(sk_seed);
-    let cred_key = P256SecretKey::generate();
-    let cred_kid = encode_p256_did_key(&cred_key.public_key());
+    let cred_key = SpaceSigningKey::generate_p256()
+        .map_err(|e| Error::Backend(format!("generate credential key: {e}")))?;
+    let cred_kid = cred_key
+        .did_key()
+        .map_err(|e| Error::Backend(format!("encode credential key: {e}")))?;
     let claims = SpaceReadCapClaims {
         iss: reader_did.to_owned(),
         aud: host.service_did.clone(),
@@ -621,9 +677,7 @@ async fn exchange_capability_credential(
     );
 
     let verified = verify_credential_sync(&cred_jwt, host, now_secs)?;
-    if verified.sub != space_uri
-        || verified.cnf_kid.as_deref() != Some(cred_kid.as_str())
-        || verified.exp <= now_secs
+    if verified.sub != space_uri || verified.cnf.kid != cred_kid || verified.exp <= now_secs as i64
     {
         return Err(Error::BadSignature);
     }
@@ -631,7 +685,7 @@ async fn exchange_capability_credential(
     Ok(CachedDelegatedCredential {
         jwt: cred_jwt,
         key: cred_key,
-        expires_at: verified.exp,
+        expires_at: verified.exp as u64,
         host_service_did: host.service_did.clone(),
         host_endpoint: host.endpoint.clone(),
         host_kem_did_key: host.atproto_kem_did_key.clone(),
@@ -646,8 +700,11 @@ async fn exchange_owner_credential(
     host: &SpaceHostInfo,
     now_secs: u64,
 ) -> Result<CachedDelegatedCredential> {
-    let cred_key = P256SecretKey::generate();
-    let cred_kid = encode_p256_did_key(&cred_key.public_key());
+    let cred_key = SpaceSigningKey::generate_p256()
+        .map_err(|e| Error::Backend(format!("generate credential key: {e}")))?;
+    let cred_kid = cred_key
+        .did_key()
+        .map_err(|e| Error::Backend(format!("encode credential key: {e}")))?;
     let delegation_jwt =
         owner_signer.mint_delegation_jwt(owner_did, space_uri, &host.service_did, now_secs)?;
     let payload = serde_json::to_vec(&json!({
@@ -686,9 +743,7 @@ async fn exchange_owner_credential(
     );
 
     let verified = verify_credential_sync(&cred_jwt, host, now_secs)?;
-    if verified.sub != space_uri
-        || verified.cnf_kid.as_deref() != Some(cred_kid.as_str())
-        || verified.exp <= now_secs
+    if verified.sub != space_uri || verified.cnf.kid != cred_kid || verified.exp <= now_secs as i64
     {
         return Err(Error::BadSignature);
     }
@@ -696,7 +751,7 @@ async fn exchange_owner_credential(
     Ok(CachedDelegatedCredential {
         jwt: cred_jwt,
         key: cred_key,
-        expires_at: verified.exp,
+        expires_at: verified.exp as u64,
         host_service_did: host.service_did.clone(),
         host_endpoint: host.endpoint.clone(),
         host_kem_did_key: host.atproto_kem_did_key.clone(),
@@ -711,30 +766,26 @@ async fn authenticated_space_get(
     extra_headers: &[(String, String)],
     mac_profile: Option<MacProfile>,
 ) -> std::result::Result<(Vec<(String, String)>, Vec<u8>), SpaceError> {
-    let signed = sign_credential_request_minimal(&cred.key, &cred.jwt, &cred.host_service_did)
+    let signed = sign_credential_request_minimal(&cred.jwt, &cred.key, &cred.host_service_did)
         .map_err(|e| SpaceError::named(401, "InvalidSpaceSignature", e.to_string()))?;
 
     let mut headers = extra_headers.to_vec();
-    headers.push(("authorization".into(), signed.authorization));
+    headers.push(("authorization".into(), signed.authorization.clone()));
     headers.push((
         "atproto-space-audience".into(),
-        signed.atproto_space_audience,
+        signed.atproto_space_audience.clone(),
     ));
-    headers.push(("signature-input".into(), signed.signature_input));
-    headers.push(("signature".into(), signed.signature));
+    headers.push(("signature-input".into(), signed.signature_input.clone()));
+    headers.push(("signature".into(), signed.signature.clone()));
 
     let negotiated = if let Some(profile) = mac_profile {
         if let Some(ref kem) = cred.host_kem_did_key {
             let enc = encapsulate_p256(kem)
                 .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
-            let accept = format_accept_signature(profile, &enc.key_share_did_key)
+            let accept = format_accept_signature(profile, &enc.key_share)
                 .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
             headers.push((ACCEPT_SIGNATURE_HEADER.into(), accept));
-            Some((
-                profile,
-                enc.key_share_did_key,
-                Zeroizing::new(enc.shared_secret),
-            ))
+            Some((profile, enc.key_share, enc.shared_secret))
         } else {
             None
         }
@@ -786,8 +837,36 @@ async fn authenticated_space_get(
                 let cid = parsed["cid"]
                     .as_str()
                     .ok_or_else(|| SpaceError::named(400, "InvalidSpaceMac", "missing cid"))?;
-                verify_record_mac(&shared_secret, &key_share, &header_map, uri, cid)
+                let covered = header_map
+                    .get(profile.response_header())
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        SpaceError::named(400, "InvalidSpaceMac", "missing record MAC header")
+                    })?;
+                let sig_input = header_map
+                    .get(SIGNATURE_INPUT_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        SpaceError::named(400, "InvalidSpaceMac", "missing Signature-Input")
+                    })?;
+                let sig = header_map
+                    .get(SIGNATURE_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        SpaceError::named(400, "InvalidSpaceMac", "missing Signature")
+                    })?;
+                let verified = verify_record_mac(&shared_secret, covered, sig_input, sig)
                     .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
+                if verified.keyid != key_share
+                    || verified.uri.as_str() != uri
+                    || verified.cid.to_string() != cid
+                {
+                    return Err(SpaceError::named(
+                        400,
+                        "InvalidSpaceMac",
+                        "record MAC binding mismatch",
+                    ));
+                }
             }
             MacProfile::Commit => {
                 if let Some(commit) = parsed.get("commit").filter(|c| !c.is_null()) {
@@ -812,16 +891,38 @@ async fn authenticated_space_get(
                     let data_32: [u8; 32] = data_vec.try_into().map_err(|_| {
                         SpaceError::named(400, "InvalidSpaceMac", "commit.data not 32 bytes")
                     })?;
-                    verify_commit_mac(
-                        &shared_secret,
-                        &key_share,
-                        &header_map,
-                        space,
-                        repo,
-                        rev,
-                        &data_32,
-                    )
-                    .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
+                    let covered = header_map
+                        .get(profile.response_header())
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            SpaceError::named(400, "InvalidSpaceMac", "missing commit MAC header")
+                        })?;
+                    let sig_input = header_map
+                        .get(SIGNATURE_INPUT_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            SpaceError::named(400, "InvalidSpaceMac", "missing Signature-Input")
+                        })?;
+                    let sig = header_map
+                        .get(SIGNATURE_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            SpaceError::named(400, "InvalidSpaceMac", "missing Signature")
+                        })?;
+                    let verified = verify_commit_mac(&shared_secret, covered, sig_input, sig)
+                        .map_err(|e| SpaceError::named(400, "InvalidSpaceMac", e.to_string()))?;
+                    if verified.keyid != key_share
+                        || verified.space.as_str() != space
+                        || verified.repo.as_str() != repo
+                        || verified.rev.as_str() != rev
+                        || verified.data != data_32
+                    {
+                        return Err(SpaceError::named(
+                            400,
+                            "InvalidSpaceMac",
+                            "commit MAC binding mismatch",
+                        ));
+                    }
                 }
             }
         }

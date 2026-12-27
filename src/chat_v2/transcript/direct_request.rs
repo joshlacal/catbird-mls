@@ -247,7 +247,7 @@ pub fn verify_signed_request_for_authority(
             return Err(error("receipt method fingerprint mismatch"));
         }
         let sig = p256::ecdsa::Signature::from_slice(&signature).map_err(error)?;
-        if sig.normalize_s().is_some() {
+        if sig.normalize_s() != sig {
             return Err(error("noncanonical high-S receipt"));
         }
         key.verify(&transcript, &sig).map_err(error)?;
@@ -522,7 +522,7 @@ mod tests {
         {
             let mut body = row["body"].clone();
             body["keyId"] = json!(direct_request_receipt_key_id(
-                key.verifying_key().to_encoded_point(true).as_bytes()
+                key.verifying_key().to_sec1_point(true).as_bytes()
             )
             .unwrap());
             let bytes = direct_request_signing_bytes(
@@ -531,19 +531,19 @@ mod tests {
             )
             .unwrap();
             let sig: p256::ecdsa::Signature = key.sign(&bytes);
-            let sig = sig.normalize_s().unwrap_or(sig);
+            let sig = sig.normalize_s();
             let mut wrapper = json!({"body":body,"signature":STANDARD.encode(sig.to_bytes())});
             verify_signed_request(
                 DirectRequestKind::Outcome,
                 &serde_json::to_vec(&wrapper).unwrap(),
-                key.verifying_key().to_encoded_point(true).as_bytes(),
+                key.verifying_key().to_sec1_point(true).as_bytes(),
             )
             .unwrap();
             wrapper["$type"] = json!("blue.catbird.chat.defs#signedDirectRequestReceipt");
             verify_signed_request(
                 DirectRequestKind::Outcome,
                 &serde_json::to_vec(&wrapper).unwrap(),
-                key.verifying_key().to_encoded_point(true).as_bytes(),
+                key.verifying_key().to_sec1_point(true).as_bytes(),
             )
             .unwrap();
             wrapper["$type"] =
@@ -551,7 +551,7 @@ mod tests {
             assert!(verify_signed_request(
                 DirectRequestKind::Outcome,
                 &serde_json::to_vec(&wrapper).unwrap(),
-                key.verifying_key().to_encoded_point(true).as_bytes()
+                key.verifying_key().to_sec1_point(true).as_bytes()
             )
             .is_err());
             wrapper.as_object_mut().unwrap().remove("$type");
@@ -559,7 +559,7 @@ mod tests {
             assert!(verify_signed_request(
                 DirectRequestKind::Outcome,
                 &serde_json::to_vec(&wrapper).unwrap(),
-                key.verifying_key().to_encoded_point(true).as_bytes()
+                key.verifying_key().to_sec1_point(true).as_bytes()
             )
             .is_err());
         }
@@ -591,7 +591,7 @@ pub fn direct_request_receipt_key_id_for_authority(
 ) -> Result<String> {
     crate::chat_v2::ids::BareDid::parse(authority_did).map_err(|e| error(e.to_string()))?;
     let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(error)?;
-    let hash = Sha256::digest(key.to_encoded_point(true).as_bytes());
+    let hash = Sha256::digest(key.to_sec1_point(true).as_bytes());
     Ok(format!(
         "{authority_did}#chat-request-receipt-{}",
         hex::encode(hash)
@@ -645,7 +645,7 @@ pub fn verify_direct_request_preparation_for_authority(
         )
         .map_err(error)?;
     let sig = p256::ecdsa::Signature::from_slice(&sig).map_err(error)?;
-    if sig.normalize_s().is_some() {
+    if sig.normalize_s() != sig {
         return Err(error("noncanonical high-S receipt"));
     }
     p256::ecdsa::VerifyingKey::from_sec1_bytes(trusted_public_key)
@@ -735,7 +735,7 @@ fn strict_document(raw: &[u8]) -> Result<()> {
 mod receipt_rotation_tests {
     use super::*;
     fn method(key: &p256::ecdsa::SigningKey) -> Value {
-        let point = key.verifying_key().to_encoded_point(true);
+        let point = key.verifying_key().to_sec1_point(true);
         let mut multikey = vec![0x80, 0x24];
         multikey.extend_from_slice(point.as_bytes());
         json!({"id":direct_request_receipt_key_id(point.as_bytes()).unwrap(),"controller":"did:web:chat.catbird.blue","type":"Multikey","publicKeyMultibase":multibase::encode(multibase::Base::Base58Btc,multikey)})
@@ -751,7 +751,7 @@ mod receipt_rotation_tests {
             json!({"id":"did:web:chat.catbird.blue","verificationMethod":[old_method,new_method]});
         assert_eq!(
             resolve_direct_request_receipt_key(&serde_json::to_vec(&doc).unwrap(), id).unwrap(),
-            old.verifying_key().to_encoded_point(true).as_bytes()
+            old.verifying_key().to_sec1_point(true).as_bytes()
         );
         let baseline = doc.clone();
         doc["verificationMethod"][0]["controller"] = json!("did:web:attacker.example");
@@ -1344,13 +1344,16 @@ mod preparation_publication_binding_tests {
         )
         .unwrap();
         let authority = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
-        let public = authority.verifying_key().to_encoded_point(true);
+        let public = authority.verifying_key().to_sec1_point(true);
         let mut preparation = json!({"protocolVersion":"2","requestId":publication["requestId"],"firstMessageId":publication["firstMessageId"],"conversationId":publication["conversationId"],"recipientDid":publication["recipientDid"],"origin":publication["origin"],"profile":publication["profile"],"creator":{"actorDid":publication["actorDid"],"actorDeviceId":publication["actorDeviceId"],"keyId":publication["keyId"],"authGeneration":publication["authGeneration"]},"selectedDevices":[{"actorDid":grant["actorDid"],"actorDeviceId":grant["actorDeviceId"],"keyId":grant["keyId"],"authGeneration":grant["authGeneration"],"keyPackage":{"framing":"mlsMessage","contentType":"keyPackage","bytes":STANDARD.encode([1;8]),"sha256":STANDARD.encode(Sha256::digest([1;8])),"keyPackageRef":grant["keyPackageRef"]},"grant":signed_grant}],"preparedAt":"2026-09-19T12:00:00.000Z","leaseExpiresAt":"2026-09-19T12:05:00.000Z","minimumImportUntil":"2026-09-26T12:05:00.000Z","preparationRequestDigest":publication["preparationRequestDigest"],"authorityDid":"did:web:chat.catbird.blue","receiptKeyId":direct_request_receipt_key_id(public.as_bytes()).unwrap()});
         let bytes =
             direct_request_preparation_signing_bytes(&serde_json::to_vec(&preparation).unwrap())
                 .unwrap();
-        let signature: p256::ecdsa::Signature = authority.sign(&bytes);
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature: p256::ecdsa::Signature = {
+            use p256::ecdsa::signature::Signer as _;
+            authority.sign(&bytes)
+        };
+        let signature = signature.normalize_s();
         preparation["preparationDigest"] = json!(STANDARD.encode(Sha256::digest(bytes)));
         preparation["preparationSignature"] = json!(STANDARD.encode(signature.to_bytes()));
         let preparation = verify_direct_request_preparation(
@@ -1624,7 +1627,7 @@ mod read_presentation_tests {
         let public = if is_receipt {
             authority
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec()
         } else {
@@ -1638,8 +1641,9 @@ mod read_presentation_tests {
         let bytes =
             direct_request_signing_bytes(kind, &serde_json::to_vec(&body).unwrap()).unwrap();
         let signature = if is_receipt {
+            use p256::ecdsa::signature::Signer as _;
             let signature: p256::ecdsa::Signature = authority.sign(&bytes);
-            STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes())
+            STANDARD.encode(signature.normalize_s().to_bytes())
         } else {
             STANDARD.encode(device.sign(&bytes).to_bytes())
         };

@@ -1104,7 +1104,7 @@ async fn fault_line_5_federated_ds_directory_resolves_per_thread_sequencer_and_d
     let home_p256_sk = P256SigningKey::from_bytes((&[62u8; 32]).into()).unwrap();
     let home_p256: [u8; 33] = home_p256_sk
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .try_into()
         .unwrap();
@@ -1112,7 +1112,7 @@ async fn fault_line_5_federated_ds_directory_resolves_per_thread_sequencer_and_d
     let foreign_p256_sk = P256SigningKey::from_bytes((&[72u8; 32]).into()).unwrap();
     let foreign_p256: [u8; 33] = foreign_p256_sk
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .try_into()
         .unwrap();
@@ -1287,14 +1287,14 @@ async fn fault_line_5_did_document_url_ssrf_and_fail_closed_on_403_503_with_plac
     let home_p256 = P256SigningKey::from_bytes((&[0x32u8; 32]).into())
         .unwrap()
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
 
     let foreign_p256 = P256SigningKey::from_bytes((&[0x42u8; 32]).into())
         .unwrap()
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
 
@@ -1875,7 +1875,7 @@ async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_c
     let seq_sk = SigningKey::from_bytes((&[0x61u8; 32]).into()).expect("valid p256 key");
     let seq_pk_sec1 = seq_sk
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let seq_rk = SequencerReceiptKey {
@@ -2225,7 +2225,7 @@ async fn workstream_d_v6_mls_bound_archive_restore_tamper_rejection_and_v4_v5_co
         did: ds_did.to_owned(),
         public_key_sec1: seq_sk
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec(),
     };

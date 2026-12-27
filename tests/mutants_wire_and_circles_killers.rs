@@ -86,10 +86,7 @@ fn sample_coord(cid: &str, gen: i64, sv: i64, ep: i64, gid_byte: u8) -> Value {
 }
 
 fn sec1(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
-    key.verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .to_vec()
+    key.verifying_key().to_sec1_point(true).as_bytes().to_vec()
 }
 
 fn signed_receipt(key: &p256::ecdsa::SigningKey, kid: &str, seq: u64, gid: &[u8]) -> Value {

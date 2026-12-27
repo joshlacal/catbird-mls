@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 fn receipt_authority() -> (p256::ecdsa::SigningKey, Vec<u8>, String) {
     let key = p256::ecdsa::SigningKey::from_slice(&[41; 32]).unwrap();
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     let id = protocol::direct_request_receipt_key_id(point.as_bytes()).unwrap();
     let mut multikey = vec![0x80, 0x24];
     multikey.extend(point.as_bytes());
@@ -112,7 +112,7 @@ async fn c09_no_eligible_recipient_retains_draft_and_emits_no_invitation() {
         )
         .unwrap(),
     );
-    let signature = STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes());
+    let signature = STANDARD.encode(signature.normalize_s().to_bytes());
     world.delivery_service().queue_request_operation_response(
         Op::PrepareDirectRequest,
         200,

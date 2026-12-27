@@ -105,10 +105,10 @@ impl std::fmt::Debug for OpenedCircleKey {
     }
 }
 
-/// Parse current Space URIs and the direct Circle record URI stored by older clients.
-fn circle_space_uri(raw: &str) -> Option<atproto_spaces::SpaceUri> {
-    use atproto_spaces::SpaceUri;
-    if let Ok(space) = SpaceUri::parse_hedged(raw) {
+/// Parse canonical `at:space/...` Space URIs and the direct Circle record URI stored by older clients.
+fn circle_space_uri(raw: &str) -> Option<petrel_spaces::SpaceRef> {
+    use petrel_spaces::SpaceRef;
+    if let Ok(space) = SpaceRef::parse(raw) {
         return Some(space);
     }
     let mut parts = raw.strip_prefix("at://")?.split('/');
@@ -116,7 +116,7 @@ fn circle_space_uri(raw: &str) -> Option<atproto_spaces::SpaceUri> {
     if collection != "blue.catbird.circle.encrypted" || parts.next().is_some() {
         return None;
     }
-    SpaceUri::new(authority, collection, rkey).ok()
+    SpaceRef::parse(format!("at:space/{authority}/{collection}/{rkey}")).ok()
 }
 
 /// The caller's owner DID is only trusted when it is the Space's authority.
@@ -125,7 +125,7 @@ pub fn require_owner_is_space_authority(
     space_uri: &str,
     owner_did: &str,
 ) -> Result<(), CircleError> {
-    if circle_space_uri(space_uri).is_some_and(|space| space.authority == owner_did) {
+    if circle_space_uri(space_uri).is_some_and(|space| space.space_did().as_str() == owner_did) {
         Ok(())
     } else {
         Err(CircleError::UntrustedSender {

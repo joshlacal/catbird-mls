@@ -321,7 +321,7 @@ fn invitation_provenance_fulfillment_welcome_receipt_actor_and_leaf_slice_guards
     let receipt_key = p256::ecdsa::SigningKey::from_slice(&[5u8; 32]).expect("p256 key");
     let receipt_sec1 = receipt_key
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let payload = labyrinth_protocol::receipt::SequencerReceiptPayload {

@@ -619,9 +619,14 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         AtprotoSpaceMacVerifier::new(Arc::new(StaticMacLookup(secret, key_share.into())));
     let record_uri = format!("{space_uri}/blue.catbird.partridge.epoch/000000000000");
     let cid_str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    let (hdrs, valid_mac) =
-        atproto_spaces::mac::sign_record_mac(&secret, key_share, "mac", &record_uri, cid_str)
-            .expect("sign_record_mac");
+    let hdrs = petrel_spaces::mac_header::sign_record_mac(
+        &secret,
+        &petrel_core::AtUri::parse(&record_uri).expect("valid record uri"),
+        &petrel_core::Cid::parse(cid_str).expect("valid cid"),
+        key_share,
+    )
+    .expect("sign_record_mac");
+    let valid_mac = hdrs.mac;
     let mac_req = LabyrinthSpaceRequest {
         nsid: "com.atproto.space.getRecord".into(),
         method: "GET".into(),
@@ -640,7 +645,10 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         content_type: Some("application/json".into()),
         body: body.clone(),
         headers: vec![
-            ("Atproto-Space-Record".into(), hdrs.covered_header.clone()),
+            (
+                "Atproto-Space-Record".into(),
+                hdrs.covered_signature.clone(),
+            ),
             ("Signature-Input".into(), hdrs.signature_input.clone()),
             ("Signature".into(), hdrs.signature.clone()),
         ],
@@ -664,7 +672,10 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
             content_type: Some("application/json".into()),
             body: body.clone(),
             headers: vec![
-                ("Atproto-Space-Record".into(), hdrs.covered_header.clone()),
+                (
+                    "Atproto-Space-Record".into(),
+                    hdrs.covered_signature.clone(),
+                ),
                 ("Signature-Input".into(), hdrs.signature_input.clone()),
                 ("Signature".into(), sig0.clone()),
             ],
@@ -676,7 +687,10 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
             content_type: Some("application/json".into()),
             body: body.clone(),
             headers: vec![
-                ("Atproto-Space-Record".into(), hdrs.covered_header.clone()),
+                (
+                    "Atproto-Space-Record".into(),
+                    hdrs.covered_signature.clone(),
+                ),
                 ("Signature-Input".into(), hdrs.signature_input.clone()),
                 ("Signature".into(), sig1.clone()),
             ],

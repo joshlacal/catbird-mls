@@ -57,7 +57,7 @@ impl Proof {
             .sign_with_identity_key(actor, signing.clone())
             .unwrap();
         let publication = json!({"body":self.body,"signature":STANDARD.encode(signature)});
-        let key = self.authority.verifying_key().to_encoded_point(true);
+        let key = self.authority.verifying_key().to_sec1_point(true);
         let receipt_body = json!({"$type":"blue.catbird.chat.defs#directRequestReceiptBody","signatureDomain":"CATBIRD-DIRECT-REQUEST-OUTCOME\0","protocolVersion":"2","authorityDid":"did:web:chat.catbird.blue","keyId":protocol::direct_request_receipt_key_id(key.as_bytes()).unwrap(),"receipt":{"$type":"blue.catbird.chat.defs#directRequestPublishedReceipt","requestId":self.body["requestId"],"requestKind":"publish","requestDigest":STANDARD.encode(Sha256::digest(signing)),"preparationRequestDigest":self.body["preparationRequestDigest"],"actorDid":self.body["actorDid"],"actorDeviceId":self.body["actorDeviceId"],"actorKeyId":self.body["keyId"],"authGeneration":1,"conversationId":self.body["conversationId"],"firstMessageId":self.body["firstMessageId"],"coordinates":self.body["next"],"recordedAt":self.body["signedAt"],"sequencerReceipt":direct_request_i13::receipt(&self.authority,&self.body,1,"did:web:chat.catbird.blue")}});
         let signature: p256::ecdsa::Signature = self.authority.sign(
             &protocol::direct_request_signing_bytes(
@@ -66,7 +66,7 @@ impl Proof {
             )
             .unwrap(),
         );
-        let receipt = json!({"body":receipt_body,"signature":STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes())});
+        let receipt = json!({"body":receipt_body,"signature":STANDARD.encode(signature.normalize_s().to_bytes())});
         self.entry = json!({"$type":"blue.catbird.chat.defs#directRequestEntry","entryId":self.body["firstMessageId"],"conversationId":self.body["conversationId"],"seq":1,"signedRequest":publication,"receivedAt":self.body["signedAt"],"sequencerReceipt":receipt_body["receipt"]["sequencerReceipt"],"publicationReceipt":{"$type":"blue.catbird.chat.defs#signedDirectRequestReceipt","body":receipt_body,"signature":receipt["signature"]}});
         // The accepted Welcome provenance is the receiver's normalized read of this exact
         // entry (`direct_request_receive.rs`): its signed request and bare publication receipt.
@@ -149,7 +149,7 @@ async fn proof(world: &TestWorld) -> Proof {
         .unwrap();
     let now = chrono::Utc::now().timestamp() as u64;
     let authority = p256::ecdsa::SigningKey::from_slice(&[63; 32]).unwrap();
-    let point = authority.verifying_key().to_encoded_point(true);
+    let point = authority.verifying_key().to_sec1_point(true);
     let authority_key = point.as_bytes().to_vec();
     let method = protocol::direct_request_receipt_key_id(&authority_key).unwrap();
     let authority_doc =
@@ -556,7 +556,7 @@ async fn sender_other_device_verifies_receipt_against_pair_coordinator() {
 
     let mut proof = proof(&world).await;
     let mut body = proof.entry["publicationReceipt"]["body"].clone();
-    let key = proof.authority.verifying_key().to_encoded_point(true);
+    let key = proof.authority.verifying_key().to_sec1_point(true);
     let method =
         protocol::direct_request_receipt_key_id_for_authority(RECIPIENT_AUTHORITY, key.as_bytes())
             .unwrap();
@@ -573,7 +573,7 @@ async fn sender_other_device_verifies_receipt_against_pair_coordinator() {
         )
         .unwrap(),
     );
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     proof.entry["publicationReceipt"]["body"] = body;
     proof.entry["publicationReceipt"]["signature"] = json!(STANDARD.encode(signature.to_bytes()));
 

@@ -4,16 +4,20 @@
 
 use std::sync::Arc;
 
-use atproto_spaces::mac::{
-    parse_accept_signature, verify_commit_mac, verify_record_mac, MacProfile,
-    ACCEPT_SIGNATURE_HEADER, COMMIT_MAC_HEADER, RECORD_MAC_HEADER, SIGNATURE_HEADER,
-    SIGNATURE_INPUT_HEADER,
-};
 use base64::Engine as _;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use labyrinth::mek::Mek;
 use labyrinth::store::{MaybeSend, MaybeSync};
+use petrel_spaces::mac_header::{
+    parse_accept_signature_for_profile, verify_commit_mac, verify_record_mac, MacProfile,
+};
 use subtle::ConstantTimeEq;
+
+const ACCEPT_SIGNATURE_HEADER: &str = "accept-signature";
+const COMMIT_MAC_HEADER: &str = "atproto-space-commit";
+const RECORD_MAC_HEADER: &str = "atproto-space-record";
+const SIGNATURE_HEADER: &str = "signature";
+const SIGNATURE_INPUT_HEADER: &str = "signature-input";
 
 use super::space::{LabyrinthSpaceRequest, LabyrinthSpaceResponse, SpaceResponseMacVerifier};
 use crate::MLSError;
@@ -52,8 +56,8 @@ impl AtprotoSpaceMacVerifier {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(ACCEPT_SIGNATURE_HEADER))
             .map(|(_, v)| {
-                parse_accept_signature(v, profile)
-                    .map(|(_, ks)| ks)
+                parse_accept_signature_for_profile(v, profile)
+                    .map(|req| req.keyid().to_owned())
                     .map_err(|e| format!("Gate 7: invalid request Accept-Signature: {e}"))
             })
             .transpose()?;
@@ -128,8 +132,29 @@ impl SpaceResponseMacVerifier for AtprotoSpaceMacVerifier {
                 multibase::decode(cid_str)
                     .map_err(|e| format!("Gate 7: getRecord invalid multibase CID: {e}"))?;
 
-                verify_record_mac(&secret, &key_share, &header_map, uri, cid_str)
-                    .map_err(|e| format!("Gate 7: record MAC failed: {e}"))
+                let covered = header_map
+                    .get(RECORD_MAC_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        "Gate 7: missing Atproto-Space-Record on getRecord".to_owned()
+                    })?;
+                let sig_input = header_map
+                    .get(SIGNATURE_INPUT_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "Gate 7: missing Signature-Input on getRecord".to_owned())?;
+                let sig = header_map
+                    .get(SIGNATURE_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "Gate 7: missing Signature on getRecord".to_owned())?;
+                let verified = verify_record_mac(&secret, covered, sig_input, sig)
+                    .map_err(|e| format!("Gate 7: record MAC failed: {e}"))?;
+                if verified.keyid != key_share {
+                    return Err("Gate 7: record MAC keyid mismatch".into());
+                }
+                if verified.uri.as_str() != uri || verified.cid.to_string() != cid_str {
+                    return Err("Gate 7: record MAC uri/cid mismatch".into());
+                }
+                Ok(())
             }
             "com.atproto.space.listRepoOps"
             | "com.atproto.space.getRepo"
@@ -154,13 +179,12 @@ impl SpaceResponseMacVerifier for AtprotoSpaceMacVerifier {
                 let key_share = self.resolve_key_share(request, &space_uri, MacProfile::Commit)?;
 
                 let (rev, data_32) = if request.nsid == "com.atproto.space.getRepo" {
-                    let meta = atproto_spaces::star::read_star_metadata(
-                        &response.body,
-                        &space_uri,
-                        &repo_did,
-                    )
-                    .map_err(|e| format!("Gate 7: getRepo invalid STAR metadata: {e}"))?;
-                    (meta.rev, meta.data)
+                    let meta = petrel_spaces::star::read_star_metadata(&response.body)
+                        .map_err(|e| format!("Gate 7: getRepo invalid STAR metadata: {e}"))?;
+                    if meta.space.as_str() != space_uri || meta.repo.as_str() != repo_did {
+                        return Err("Gate 7: getRepo STAR metadata space/repo mismatch".to_owned());
+                    }
+                    (meta.rev.as_str().to_owned(), meta.data)
                 } else {
                     let parsed: serde_json::Value = serde_json::from_slice(&response.body)
                         .map_err(|e| format!("Gate 7: {} invalid JSON: {e}", request.nsid))?;
@@ -181,16 +205,35 @@ impl SpaceResponseMacVerifier for AtprotoSpaceMacVerifier {
                     (rev, data_32)
                 };
 
-                verify_commit_mac(
-                    &secret,
-                    &key_share,
-                    &header_map,
-                    &space_uri,
-                    &repo_did,
-                    &rev,
-                    &data_32,
-                )
-                .map_err(|e| format!("Gate 7: commit MAC failed: {e}"))
+                let covered = header_map
+                    .get(COMMIT_MAC_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        format!("Gate 7: missing Atproto-Space-Commit on {}", request.nsid)
+                    })?;
+                let sig_input = header_map
+                    .get(SIGNATURE_INPUT_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        format!("Gate 7: missing Signature-Input on {}", request.nsid)
+                    })?;
+                let sig = header_map
+                    .get(SIGNATURE_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| format!("Gate 7: missing Signature on {}", request.nsid))?;
+                let verified = verify_commit_mac(&secret, covered, sig_input, sig)
+                    .map_err(|e| format!("Gate 7: commit MAC failed: {e}"))?;
+                if verified.keyid != key_share {
+                    return Err("Gate 7: commit MAC keyid mismatch".into());
+                }
+                if verified.space.as_str() != space_uri
+                    || verified.repo.as_str() != repo_did
+                    || verified.rev.as_str() != rev
+                    || verified.data != data_32
+                {
+                    return Err("Gate 7: commit MAC payload mismatch".into());
+                }
+                Ok(())
             }
             _ => {
                 if (header_map.contains_key(COMMIT_MAC_HEADER)

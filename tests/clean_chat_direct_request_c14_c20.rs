@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 fn receipt_authority() -> (p256::ecdsa::SigningKey, Vec<u8>, String) {
     let key = p256::ecdsa::SigningKey::from_slice(&[41; 32]).unwrap();
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     let id = protocol::direct_request_receipt_key_id(point.as_bytes()).unwrap();
     let mut multikey = vec![0x80, 0x24];
     multikey.extend(point.as_bytes());
@@ -41,7 +41,7 @@ fn receipt_authority() -> (p256::ecdsa::SigningKey, Vec<u8>, String) {
 
 fn es256(key: &p256::ecdsa::SigningKey, bytes: &[u8]) -> String {
     let sig: p256::ecdsa::Signature = key.sign(bytes);
-    STANDARD.encode(sig.normalize_s().unwrap_or(sig).to_bytes())
+    STANDARD.encode(sig.normalize_s().to_bytes())
 }
 
 fn utc(delta: i64) -> String {

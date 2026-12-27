@@ -1511,7 +1511,7 @@ impl CatbirdMlsClient {
         collection: &str,
         rkey: &str,
         record_entry: &Value,
-        atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+        atproto_key: &petrel_crypto::PublicKey,
         prefetched: Option<Result<PlatformHttpResponse, MLSError>>,
     ) -> Result<(Vec<u8>, cid::Cid, String), MLSError> {
         let expected_uri = format!("at://{target_did}/{collection}/{rkey}");
@@ -1650,7 +1650,7 @@ impl CatbirdMlsClient {
         proof: &[u8],
         root: &str,
         rev: &str,
-        key: &atproto_spaces::tokens::SpaceVerifyingKey,
+        key: &petrel_crypto::PublicKey,
     ) -> Result<Vec<(String, String)>, MLSError> {
         use crate::repo_proof::{verify_revocation_inventory, RevocationInventory};
         if let Ok(inventory) = verify_revocation_inventory(proof, did, root, rev, key) {
@@ -1743,10 +1743,7 @@ impl CatbirdMlsClient {
         let resolved = self.resolve_did_document(target_did)?;
         let atproto_key = resolved
             .as_deref()
-            .and_then(|bytes| {
-                atproto_spaces::did_resolver::DidDocument::parse_json(target_did, bytes).ok()
-            })
-            .and_then(|d| d.atproto_key)
+            .and_then(|bytes| chat_wire::extract_atproto_key_from_did_doc(target_did, bytes))
             .ok_or_else(|| {
                 MLSError::Cryptography(format!(
                     "I4 missing #atproto repository signing key in DID document for `{target_did}`"
@@ -1818,7 +1815,7 @@ impl CatbirdMlsClient {
         now_ms: i64,
         target_did: &str,
         pds_endpoint: &str,
-        atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+        atproto_key: &petrel_crypto::PublicKey,
         raw_device_records: &[Value],
         raw_revocation_records: &[Value],
     ) -> Result<DeviceDirectoryRead<(Vec<AuthorizedPeerDeviceKey>, Vec<([u8; 32], u64)>)>, MLSError>

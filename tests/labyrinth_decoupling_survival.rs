@@ -220,7 +220,7 @@ fn encode_ed25519_multibase(vk: &[u8; 32]) -> String {
 }
 
 fn encode_p256_multibase(sk: &P256SigningKey) -> String {
-    let pt = sk.verifying_key().to_encoded_point(true);
+    let pt = sk.verifying_key().to_sec1_point(true);
     let mut raw = Vec::with_capacity(35);
     raw.extend_from_slice(&[0x80, 0x24]);
     raw.extend_from_slice(pt.as_bytes());
@@ -458,7 +458,7 @@ impl MockSequencerServer {
         let kid_c = key_id.clone();
         let sk_c = sk.clone();
         let pub_mb = encode_p256_multibase(&sk);
-        let sec1_b64 = STANDARD_NO_PAD.encode(sk.verifying_key().to_encoded_point(true).as_bytes());
+        let sec1_b64 = STANDARD_NO_PAD.encode(sk.verifying_key().to_sec1_point(true).as_bytes());
 
         let (addr, tx, task) = spawn_http_server(move |req| {
             req_cnt.fetch_add(1, Ordering::SeqCst);
@@ -532,7 +532,7 @@ impl MockSequencerServer {
     fn public_key_sec1(&self) -> Vec<u8> {
         self.sk
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec()
     }
@@ -1196,9 +1196,13 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         .register_own_read_capability(conv_id)
         .await
         .expect("register capability");
-    use p256_spaces::elliptic_curve::Generate;
-    let spy_key = atproto_spaces::kem::P256SecretKey::generate();
-    let spy_did_key = atproto_spaces::kem::encode_p256_did_key(&spy_key.public_key());
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
+    use p256::elliptic_curve::Generate;
+    let spy_key = p256::SecretKey::generate();
+    let spy_did_key = petrel_spaces::kem::encode_p256_did_key(
+        spy_key.public_key().to_sec1_point(true).as_bytes(),
+    )
+    .unwrap();
     let unauth_resp = http
         .send(HttpRequest {
             method: "POST".into(),

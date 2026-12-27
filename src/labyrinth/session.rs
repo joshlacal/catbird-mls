@@ -1362,10 +1362,10 @@ impl SessionDeps {
                 .or_else(|| entry["space"].as_str());
             uri.is_some_and(|u| {
                 u == expected_mailbox
-                    || atproto_spaces::SpaceUri::parse_hedged(u).is_ok_and(|parsed| {
-                        parsed.authority == self.did
-                            && parsed.space_type == "blue.catbird.partridge.mailbox"
-                            && parsed.rkey == "self"
+                    || petrel_spaces::SpaceRef::parse(u).is_ok_and(|parsed| {
+                        parsed.space_did().as_str() == self.did
+                            && parsed.space_type().as_str() == "blue.catbird.partridge.mailbox"
+                            && parsed.skey().as_str() == "self"
                     })
             })
         });

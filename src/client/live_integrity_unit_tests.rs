@@ -689,7 +689,7 @@ fn deletion_entry(
     let transcript = chat_wire::account_deletion_authority_signing_bytes(&key_id, &fields).unwrap();
     use p256::ecdsa::signature::Signer as _;
     let sig: p256::ecdsa::Signature = sk.sign(&transcript);
-    let sig = sig.normalize_s().unwrap_or(sig).to_bytes().to_vec();
+    let sig = sig.normalize_s().to_bytes().to_vec();
     let mut entry = json!({
         "$type": crate::chat_v2::wire::ACCOUNT_DELETED_ENTRY_KIND,
         "conversationId": cid,
@@ -1379,10 +1379,9 @@ fn a_fresh_device_verifies_a_deletion_through_its_key_proof() {
     });
     let (_, cbor) =
         crate::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(&record).unwrap();
-    let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-        &plc_atproto_secret(BOB_DID),
-        format!("{BOB_DID}#atproto"),
-    );
+    let signing_key =
+        petrel_spaces::SigningKeyPair::from_p256_bytes(&plc_atproto_secret(BOB_DID).to_bytes())
+            .unwrap();
     let (_, proof) = crate::labyrinth::repo_proof::build_repo_proof_car_v1(
         BOB_DID,
         "3lb2zzzzzzzzz",

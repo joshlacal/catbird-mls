@@ -17,7 +17,6 @@ mod native_archive_auth;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use atproto_spaces::lthash::compute_dagcbor_cid;
 use base64::Engine as _;
 use catbird_mls::client::chat_wire::StoredArchivedReceipt;
 use catbird_mls::client::{
@@ -33,6 +32,7 @@ use catbird_mls::storage::{LabyrinthQueueRow, MessageRow, MlsAccountDb, OpenMode
 use catbird_mls::{MLSError, MLSMessagePayload};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer as _;
+use petrel_core::Cid as PetrelCid;
 use serde_json::{json, Value};
 
 const ALICE: &str = "did:plc:backupaliceaaaaaaaaaaaaa";
@@ -299,7 +299,7 @@ fn canonical_record_cid(value: &Value) -> Result<String, MLSError> {
         .map_err(|e| MLSError::Internal(format!("record decode: {e}")))?;
     let dagcbor = petrel_core::to_dag_cbor(&typed)
         .map_err(|e| MLSError::Internal(format!("record encode: {e}")))?;
-    Ok(compute_dagcbor_cid(&dagcbor).to_string())
+    Ok(PetrelCid::for_dag_cbor(&dagcbor).to_string())
 }
 
 impl PlumbingTransport {
@@ -744,7 +744,7 @@ impl PlatformTransport for PlumbingTransport {
         if request.url.ends_with("/.well-known/did.json") {
             let seq_key = p256::ecdsa::SigningKey::from_slice(&[0x33u8; 32]).unwrap();
             let mut multikey = vec![0x80, 0x24];
-            multikey.extend(seq_key.verifying_key().to_encoded_point(true).as_bytes());
+            multikey.extend(seq_key.verifying_key().to_sec1_point(true).as_bytes());
             let encoded = multibase::encode(multibase::Base::Base58Btc, multikey);
             let i13_method = labyrinth::protocol::receipt::expected_receipt_key_id(DS_DID);
             return ok(json!({

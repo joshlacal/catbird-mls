@@ -143,7 +143,7 @@ impl DeterministicMockTransport {
         #[cfg(not(feature = "labyrinth"))]
         let _ = &clock;
         let sk = P256SigningKey::from_bytes((&[0x33u8; 32]).into()).unwrap();
-        let sec1_compressed = sk.verifying_key().to_encoded_point(true);
+        let sec1_compressed = sk.verifying_key().to_sec1_point(true);
         // multicodec p256-pub = 0x1200 -> varint [0x80, 0x24]
         let mut codec_prefixed = vec![0x80, 0x24];
         codec_prefixed.extend_from_slice(sec1_compressed.as_bytes());

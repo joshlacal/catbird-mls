@@ -1505,13 +1505,13 @@ mod tests {
         let receipt_public = p256::ecdsa::SigningKey::from_bytes((&[0x42; 32]).into())
             .unwrap()
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let inline_public = p256::ecdsa::SigningKey::from_bytes((&[0x43; 32]).into())
             .unwrap()
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let document = serde_json::to_vec(&serde_json::json!({
@@ -1613,7 +1613,7 @@ mod tests {
         let rotated_public = p256::ecdsa::SigningKey::from_bytes((&[0x44; 32]).into())
             .unwrap()
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let rotated_document = serde_json::to_vec(&serde_json::json!({

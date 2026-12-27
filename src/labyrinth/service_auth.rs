@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use atproto_spaces::tokens::MAX_COMPACT_JWT_BYTES;
 use labyrinth::{Error, Result};
 use serde::Deserialize;
 
@@ -14,6 +13,7 @@ use crate::client::traits::{PlatformHttpRequest, PlatformTransport};
 use crate::orchestrator::canonical_transport::encode_query;
 
 const GET_SERVICE_AUTH_NSID: &str = "com.atproto.server.getServiceAuth";
+const MAX_COMPACT_JWT_BYTES: usize = 8 * 1024;
 
 /// Obtains service tokens from the signed-in account's PDS.
 ///
