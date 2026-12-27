@@ -170,14 +170,14 @@ pub fn did_document_url(did: &str) -> Result<String, String> {
 }
 
 /// The same DNS-host syntax is used for DID discovery and untrusted PDS origins.
-pub(super) fn public_dns_host(host: &str) -> bool {
+pub(crate) fn public_dns_host(host: &str) -> bool {
     !host.contains([':', '%']) && did_document_url(&format!("did:web:{host}")).is_ok()
 }
 
 /// Extract a public HTTPS base without userinfo, query or fragments. A publicly hosted PDS may
 /// use an explicit TLS port. DID-document discovery retains its separate authority rules.
 /// Address policy is also checked on the resolved socket addresses by the native public reader.
-pub(super) fn public_pds_endpoint(endpoint: &str) -> Option<String> {
+pub(crate) fn public_pds_endpoint(endpoint: &str) -> Option<String> {
     let authority = endpoint.strip_prefix("https://")?.split('/').next()?;
     if authority.is_empty()
         || authority.contains('@')
@@ -189,10 +189,74 @@ pub(super) fn public_pds_endpoint(endpoint: &str) -> Option<String> {
         return None;
     }
     let url = url::Url::parse(endpoint).ok()?;
-    if url.port_or_known_default()? == 0 || !public_dns_host(url.host_str()?) {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port_or_known_default()? == 0
+        || !public_dns_host(url.host_str()?)
+    {
         return None;
     }
     Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Validate a strictly public HTTPS endpoint (no IP literals, single-label hosts, reserved local
+/// suffixes, userinfo, queries, fragments, backslashes, whitespace, or control characters).
+/// Returns the normalized URL without a trailing slash.
+pub(crate) fn public_https_endpoint(endpoint: &str) -> Option<String> {
+    if endpoint.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    public_pds_endpoint(endpoint.trim())
+}
+
+/// Validate a plaintext loopback HTTP endpoint (`http://127.0.0.1`, `http://[::1]`, or
+/// `http://localhost`) for unit tests and `fixture-public-reads` test harnesses only.
+#[cfg(any(test, feature = "fixture-public-reads"))]
+pub(crate) fn test_loopback_http_endpoint(endpoint: &str) -> Option<String> {
+    if endpoint.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let trimmed = endpoint.trim();
+    let authority = trimmed.strip_prefix("http://")?.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || trimmed.contains(['\\', '?', '#'])
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let url = url::Url::parse(trimmed).ok()?;
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port_or_known_default()? == 0
+    {
+        return None;
+    }
+    if !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Shared public HTTPS endpoint validator used across QR rendezvous relays, witness endpoints,
+/// and PDS Spaces probes. Plaintext loopback (`http://127.0.0.1`, `http://[::1]`,
+/// `http://localhost`) is strictly gated behind `#[cfg(any(test, feature = "fixture-public-reads"))]`.
+pub(crate) fn validated_public_endpoint(endpoint: &str) -> Option<String> {
+    if let Some(public) = public_https_endpoint(endpoint) {
+        return Some(public);
+    }
+    #[cfg(any(test, feature = "fixture-public-reads"))]
+    if let Some(loopback) = test_loopback_http_endpoint(endpoint) {
+        return Some(loopback);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -211,15 +275,27 @@ mod tests {
         );
         for base in [
             "http://pds.example.org",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
             "https://localhost",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
             "https://10.0.0.1",
             "https://[::1]",
+            "https://router.local",
+            "https://db.internal",
+            "https://singlelabel",
             "https://user@pds.example.org",
             "https:///pds.example.org",
             "https://pds.example.org/?q=1",
             "https://pds.example.org/#fragment",
+            "https://pds.example.org/\r\n",
+            "https://pds.example.org/a\x00b",
         ] {
             assert!(public_pds_endpoint(base).is_none(), "{base}");
+            assert!(public_https_endpoint(base).is_none(), "{base}");
         }
     }
 

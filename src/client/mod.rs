@@ -1882,7 +1882,7 @@ pub(crate) mod native_client {
         fn pds_supports_spaces_cached(&self) -> Result<bool, MLSError> {
             let endpoint = super::spaces_gate::validated_pds_endpoint(&self.config.pds_endpoint)?;
             self.spaces_probe_cache.get_or_probe(
-                endpoint,
+                &endpoint,
                 SPACES_PROBE_POSITIVE_TTL_MS,
                 || self.hooks.now_ms(),
                 |ep| super::spaces_gate::probe_pds_supports_spaces(ep, self.transport.as_ref()),
