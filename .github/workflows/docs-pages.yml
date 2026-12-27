@@ -34,7 +34,7 @@ permissions:
 
 concurrency:
   group: docs-pages-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -93,7 +93,7 @@ jobs:
           GIT_CONFIG_KEY_0: http.version
           GIT_CONFIG_VALUE_0: HTTP/1.1
           CARGO_NET_RETRY: '5'
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps --features labyrinth,legacy-orchestrator,fork-resolution
       - name: Assemble the site
         run: |
           set -euo pipefail
