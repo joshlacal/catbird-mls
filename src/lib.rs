@@ -70,8 +70,8 @@ mod types;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub mod voice;
 
-// ATProto serde helpers (standalone, no external dependency)
-pub mod atproto_bytes;
+// ATProto `$bytes` serde helpers shared via `labyrinth-protocol`.
+pub use labyrinth_protocol::atproto_bytes;
 
 pub mod atproto;
 pub use client::{

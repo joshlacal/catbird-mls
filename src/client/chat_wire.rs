@@ -54,8 +54,7 @@ pub fn json_bytes(v: &Value) -> Result<Vec<u8>, MLSError> {
         .as_str()
         .or_else(|| v.get("$bytes").and_then(|b| b.as_str()))
         .ok_or_else(|| MLSError::invalid_input("expected base64 string or $bytes object"))?;
-    crate::atproto_bytes::BYTES_DECODER
-        .decode(raw.trim())
+    crate::atproto_bytes::decode_base64(raw.trim())
         .map_err(|e| MLSError::invalid_input(format!("invalid base64 bytes: {e}")))
 }
 
