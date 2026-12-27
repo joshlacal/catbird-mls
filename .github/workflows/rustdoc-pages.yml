@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
-          ref: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
+          ref: e27b5339e9ad280818008cd0439f28f390e6c448
           path: labyrinth
           persist-credentials: false
       - name: Install Rust toolchain
