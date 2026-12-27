@@ -8472,3 +8472,285 @@ fn update_group_metadata_rejects_non_admin_locally() {
     );
     assert!(state.lock().unwrap().seen_urls.is_empty());
 }
+
+#[test]
+fn hot_path_queries_use_target_sqlite_indexes_without_temp_btree() {
+    use crate::storage::{MlsAccountDb, OpenMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("hot_path_indexes.db");
+    let db = MlsAccountDb::open_native(&db_path, &[0x42u8; 32], OpenMode::App).unwrap();
+    let cid = "11111111-1111-4111-8111-111111111111";
+    let group_id = vec![0xABu8; 32];
+
+    // Seed conversations (including timestamp ties), messages, and pending_ops (including malformed JSON).
+    db.write_tx(|tx| {
+        for (id, ts) in [
+            ("c-old", 100),
+            ("c-tie-b", 200),
+            ("c-tie-a", 200),
+            ("c-tie-c", 200),
+            ("c-new", 300),
+        ] {
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: id.to_string(),
+                group_id: group_id.clone(),
+                generation: 0,
+                epoch: 1,
+                last_seq: 1,
+                sequencer_did: SEQUENCER_DID.to_string(),
+                space_uri: None,
+                title: None,
+                unread_count: 0,
+                updated_at_ms: ts,
+            })?;
+        }
+        tx.insert_message(&MessageRow {
+            message_id: "22222222-2222-4222-8222-222222222222".to_string(),
+            conversation_id: cid.to_string(),
+            group_id: group_id.clone(),
+            epoch: 1,
+            seq: 1,
+            sender_did: ALICE_DID.to_string(),
+            sender_device_id: DEV_A1.to_string(),
+            plaintext_json: "{\"text\":\"hello\"}".to_string(),
+            created_at_ms: 100,
+            is_own: true,
+        })?;
+        tx.put_pending_op("native_archive_receipt", "bad-json", "{not-json", 0)?;
+        tx.put_pending_op(
+            "native_archive_receipt",
+            "bad-seq",
+            &format!(r#"{{"conversation_id":"{cid}","seq":"not-an-int"}}"#),
+            0,
+        )?;
+        tx.put_pending_op(
+            "native_archive_receipt",
+            "valid-5",
+            &format!(r#"{{"conversation_id":"{cid}","seq":5}}"#),
+            0,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+        db.read_tx(|tx| {
+            let mut stmt = tx
+                .conn()
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let details: Vec<String> = stmt
+                .query_map(params, |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            Ok(details.join(" | "))
+        })
+        .unwrap()
+    };
+
+    // 1. list_conversations (unbounded and cursor-filtered)
+    let plan_list_all = explain(
+        "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, \
+                space_uri, title, unread_count, updated_at_ms \
+         FROM conversations \
+         ORDER BY updated_at_ms DESC, conversation_id ASC LIMIT ?1",
+        &[&50i64],
+    );
+    assert!(
+        plan_list_all.contains("idx_conversations_updated_at"),
+        "{plan_list_all}"
+    );
+    assert!(!plan_list_all.contains("TEMP B-TREE"), "{plan_list_all}");
+
+    let plan_list_before = explain(
+        "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, \
+                space_uri, title, unread_count, updated_at_ms \
+         FROM conversations WHERE updated_at_ms < ?1 \
+         ORDER BY updated_at_ms DESC, conversation_id ASC LIMIT ?2",
+        &[&250i64, &50i64],
+    );
+    assert!(
+        plan_list_before.contains("idx_conversations_updated_at"),
+        "{plan_list_before}"
+    );
+    assert!(
+        !plan_list_before.contains("TEMP B-TREE"),
+        "{plan_list_before}"
+    );
+
+    // 2. list_conversations_page (cursor-filtered keyset pagination)
+    let plan_page = explain(
+        "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, \
+                space_uri, title, unread_count, updated_at_ms \
+         FROM conversations \
+         WHERE updated_at_ms <= ?1 AND (updated_at_ms < ?1 OR conversation_id > ?2) \
+         ORDER BY updated_at_ms DESC, conversation_id ASC LIMIT ?3",
+        &[&200i64, &"c-tie-a", &50i64],
+    );
+    assert!(
+        plan_page.contains("idx_conversations_updated_at"),
+        "{plan_page}"
+    );
+    assert!(!plan_page.contains("TEMP B-TREE"), "{plan_page}");
+
+    // Verify exact pagination order across timestamp ties.
+    let (page1, page2, page3) = db
+        .read_tx(|tx| {
+            let p1 = tx.list_conversations_page(None, 2)?;
+            let last1 = p1.last().unwrap();
+            let p2 = tx.list_conversations_page(
+                Some((last1.updated_at_ms, last1.conversation_id.as_str())),
+                2,
+            )?;
+            let last2 = p2.last().unwrap();
+            let p3 = tx.list_conversations_page(
+                Some((last2.updated_at_ms, last2.conversation_id.as_str())),
+                2,
+            )?;
+            Ok((p1, p2, p3))
+        })
+        .unwrap();
+    let ids: Vec<String> = page1
+        .into_iter()
+        .chain(page2)
+        .chain(page3)
+        .map(|c| c.conversation_id)
+        .collect();
+    assert_eq!(ids, vec!["c-new", "c-tie-a", "c-tie-b", "c-tie-c", "c-old"]);
+
+    // 3. maybe_auto_self_update PCS epoch COUNT(*) uses covering index
+    let plan_pcs = explain(
+        "SELECT COUNT(*) FROM messages \
+         WHERE conversation_id = ?1 AND group_id = ?2 AND epoch = ?3",
+        &[&cid, &group_id, &1i64],
+    );
+    assert!(
+        plan_pcs.contains("COVERING INDEX idx_messages_convo_group_epoch"),
+        "{plan_pcs}"
+    );
+    assert!(!plan_pcs.contains("TEMP B-TREE"), "{plan_pcs}");
+
+    // 4. apply_realtime_event_json pending_ops lookup uses idx_pending_ops_kind_conversation
+    let live_push_sql = "SELECT EXISTS( \
+             SELECT 1 FROM pending_ops \
+              WHERE op_kind = ?1 \
+                AND message_conversation = ?2 \
+                AND CASE WHEN json_valid(payload_json) THEN \
+                    json_type(payload_json, '$.conversation_id') = 'text' \
+                    AND json_type(payload_json, '$.seq') = 'integer' \
+                    AND json_extract(payload_json, '$.seq') <= ?3 \
+                ELSE 0 END \
+         )";
+    let plan_push = explain(live_push_sql, &[&"native_archive_receipt", &cid, &5i64]);
+    assert!(
+        plan_push.contains("idx_pending_ops_kind_conversation"),
+        "{plan_push}"
+    );
+    assert!(!plan_push.contains("TEMP B-TREE"), "{plan_push}");
+
+    // Verify malformed pending_ops rows do not error and valid rows match accurately.
+    let (below, exact, above) = db
+        .read_tx(|tx| {
+            let mut stmt = tx.conn().prepare(live_push_sql).unwrap();
+            let b: bool = stmt
+                .query_row(
+                    rusqlite::params!["native_archive_receipt", cid, 4i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let e: bool = stmt
+                .query_row(
+                    rusqlite::params!["native_archive_receipt", cid, 5i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let a: bool = stmt
+                .query_row(
+                    rusqlite::params!["native_archive_receipt", cid, 6i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            Ok((b, e, a))
+        })
+        .unwrap();
+    assert!(!below);
+    assert!(exact);
+    assert!(above);
+}
+
+#[test]
+fn existing_v3_db_upgrade_adds_new_native_indexes_and_subsequent_opens_are_read_only() {
+    use crate::storage::{MlsAccountDb, OpenMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("upgrade_indexes.db");
+    let key = [0x77u8; 32];
+
+    // Create a v3 DB and simulate an older v3 install lacking the two new indexes.
+    {
+        let db = MlsAccountDb::open_native(&db_path, &key, OpenMode::App).unwrap();
+        db.write_tx(|tx| {
+            tx.conn()
+                .execute_batch(
+                    "DROP INDEX IF EXISTS idx_conversations_updated_at;
+                     DROP INDEX IF EXISTS idx_messages_convo_group_epoch;",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Reopening upgrades in place: both indexes are created and format version remains 3.
+    let upgraded = MlsAccountDb::open_native(&db_path, &key, OpenMode::App).unwrap();
+    upgraded
+        .read_tx(|tx| {
+            assert_eq!(
+                tx.get_account_meta(crate::storage::LOCAL_STATE_FORMAT_KEY)?,
+                Some(crate::storage::LOCAL_STATE_FORMAT_VERSION.to_string())
+            );
+            let idx_count: i64 = tx
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+                     AND name IN ( \
+                         'idx_pending_ops_kind_conversation', \
+                         'idx_conversations_updated_at', \
+                         'idx_messages_convo_group_epoch' \
+                     )",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_count, 3);
+            Ok(())
+        })
+        .unwrap();
+
+    // Hold `upgraded` open and record PRAGMA data_version; a subsequent open_native must be
+    // completely read-only (no write transaction committed, so data_version stays identical).
+    let version_before: i64 = upgraded
+        .read_tx(|tx| {
+            Ok(tx
+                .conn()
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap())
+        })
+        .unwrap();
+    let second_open = MlsAccountDb::open_native(&db_path, &key, OpenMode::App).unwrap();
+    drop(second_open);
+    let version_after: i64 = upgraded
+        .read_tx(|tx| {
+            Ok(tx
+                .conn()
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        version_before, version_after,
+        "steady-state open_native must not commit a write transaction"
+    );
+}
