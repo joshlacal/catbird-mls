@@ -191,7 +191,11 @@ fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSEr
         .query_row(
             "SELECT \
                (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
-                  AND name = 'idx_pending_ops_kind_conversation'), \
+                  AND name IN ( \
+                      'idx_pending_ops_kind_conversation', \
+                      'idx_conversations_updated_at', \
+                      'idx_messages_convo_group_epoch' \
+                  )), \
                (SELECT COUNT(*) FROM account_meta WHERE key = ?1), \
                (SELECT COUNT(*) FROM pragma_table_info('conversations') \
                   WHERE name = 'peer_home_ds_did'), \
@@ -201,7 +205,7 @@ fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSEr
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|e| map_rusqlite_err("native index / kv_codec / column check", &e))?;
-    if present == (1, 1, 1, 1) {
+    if present == (3, 1, 1, 1) {
         return Ok(());
     }
     let tx = conn
@@ -1765,7 +1769,7 @@ impl<'a> SqlReadTx<'a> {
             "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, \
                     space_uri, title, unread_count, updated_at_ms \
              FROM conversations \
-             WHERE updated_at_ms < ?1 OR (updated_at_ms = ?1 AND conversation_id > ?2) \
+             WHERE updated_at_ms <= ?1 AND (updated_at_ms < ?1 OR conversation_id > ?2) \
              ORDER BY updated_at_ms DESC, conversation_id ASC LIMIT ?3"
         } else {
             "SELECT conversation_id, group_id, generation, epoch, last_seq, sequencer_did, \
