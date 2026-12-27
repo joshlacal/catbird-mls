@@ -7,6 +7,10 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
+[package.metadata.cargo-machete]
+# Intentional OpenMLS PQ ciphersuite feature/version pin matching root Cargo.toml.
+ignored = ["openmls_basic_credential"]
+
 [workspace]
 
 [dependencies]
