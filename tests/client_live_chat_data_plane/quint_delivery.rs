@@ -355,17 +355,41 @@ fn replay_reconciled_retry_witness() {
 
 #[test]
 fn reordered_json_retries_preserve_the_original_pending_and_settled_send() {
+    use catbird_mls::{OutgoingImageAttachment, OutgoingMessagePayload};
+
     let f = send_order_fixture(false);
     let id = new_id();
-    let original = r#"{"version":1,"messageType":"text","text":"caption","embed":{"type":"image","data":{"blob_id":"photo-a","alt_text":"cat"}}}"#;
-    let reordered = r#"{"embed":{"data":{"alt_text":"cat","blob_id":"photo-a"},"type":"image"},"text":"caption","messageType":"text","version":1}"#;
-    let changed = reordered.replace("photo-a", "photo-b");
+    let image = OutgoingImageAttachment {
+        blob_id: "photo-a".to_string(),
+        key: vec![0x11; 32],
+        iv: vec![0x22; 12],
+        sha256: "a".repeat(64),
+        content_type: "image/jpeg".to_string(),
+        size: 1024,
+        width: 800,
+        height: 600,
+        alt_text: Some("cat".to_string()),
+        blurhash: None,
+    };
+    let original = OutgoingMessagePayload::Image {
+        caption: Some("caption".to_string()),
+        image: image.clone(),
+        reply_to: None,
+    };
+    let changed = OutgoingMessagePayload::Image {
+        caption: Some("caption".to_string()),
+        image: OutgoingImageAttachment {
+            blob_id: "photo-b".to_string(),
+            ..image
+        },
+        reply_to: None,
+    };
     f.ds.inner.lock().unwrap().lose_next_send_response = true;
-    assert!(f.bob.send_message(&f.cid, &id, original).is_err());
+    assert!(f.bob.send_payload(&f.cid, &id, original.clone()).is_err());
     let requests = send_requests(&f.ds);
-    assert!(f.bob.send_message(&f.cid, &id, &changed).is_err());
+    assert!(f.bob.send_payload(&f.cid, &id, changed.clone()).is_err());
     assert_eq!(send_requests(&f.ds), requests);
-    let row = f.bob.send_message(&f.cid, &id, reordered).unwrap();
+    let row = f.bob.send_payload(&f.cid, &id, original.clone()).unwrap();
     assert_eq!(
         send_requests(&f.ds),
         requests + 1,
@@ -378,8 +402,8 @@ fn reordered_json_retries_preserve_the_original_pending_and_settled_send() {
         "pending retry reused ciphertext"
     );
     let requests = send_requests(&f.ds);
-    assert_eq!(f.bob.send_message(&f.cid, &id, reordered).unwrap(), row);
-    assert!(f.bob.send_message(&f.cid, &id, &changed).is_err());
+    assert_eq!(f.bob.send_payload(&f.cid, &id, original).unwrap(), row);
+    assert!(f.bob.send_payload(&f.cid, &id, changed).is_err());
     assert_eq!(
         send_requests(&f.ds),
         requests,

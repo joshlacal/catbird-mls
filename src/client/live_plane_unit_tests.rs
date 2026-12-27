@@ -8719,6 +8719,16 @@ fn outgoing_message_payload_validation_and_wire_roundtrip() {
 }
 
 #[test]
+fn same_display_payload_matches_reordered_json_and_archive_stamps_but_rejects_changes() {
+    let original = r#"{"version":1,"messageType":"text","text":"caption","embed":{"type":"image","data":{"blob_id":"photo-a","alt_text":"cat"}},"backupPolicy":1,"noBackup":true}"#;
+    let reordered = r#"{"embed":{"data":{"alt_text":"cat","blob_id":"photo-a"},"type":"image"},"text":"caption","messageType":"text","version":1}"#;
+    let changed = reordered.replace("photo-a", "photo-b");
+
+    assert!(same_display_payload(original, reordered));
+    assert!(!same_display_payload(original, &changed));
+}
+
+#[test]
 fn hot_path_queries_use_target_sqlite_indexes_without_temp_btree() {
     use crate::storage::{MlsAccountDb, OpenMode};
 
