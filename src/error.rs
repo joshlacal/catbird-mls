@@ -546,6 +546,13 @@ mod decrypt_class_tests {
         append_lowered(&mut expected_preview, preview.receipt_verified);
         append_lowered(&mut expected_preview, preview.is_own_sibling_sender);
         append_lowered(&mut expected_preview, preview.is_displayable);
+        let mut old_preview = serde_json::to_value(&preview).unwrap();
+        old_preview
+            .as_object_mut()
+            .unwrap()
+            .remove("is_displayable");
+        let decoded: NotificationPreview = serde_json::from_value(old_preview).unwrap();
+        assert_eq!(decoded, preview);
         assert_eq!(lower_bytes(preview), expected_preview);
 
         let status = PendingGroupCreationStatus {

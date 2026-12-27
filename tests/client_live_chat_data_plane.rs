@@ -17359,28 +17359,23 @@ fn live_sync_single_and_batched_gate_unread_count_and_mark_read_excludes_control
         .expect("msg1 stored")
         .seq;
 
-    // 2. Batched live sync: send 1 displayable message + 3 control/Unknown frames before syncing.
+    // 2. Batched live sync: send 1 displayable message + 3 reactions before syncing.
     let msg2_id = new_id();
     alice
         .send_message(&cid, &msg2_id, "real message two")
         .expect("alice sends real message two");
-    alice
-        .send_message(&cid, &new_id(), r#"{"version":1,"messageType":"typing"}"#)
-        .expect("alice sends typing");
-    alice
-        .send_message(
-            &cid,
-            &new_id(),
-            r#"{"version":1,"messageType":"readReceipt"}"#,
-        )
-        .expect("alice sends readReceipt");
-    alice
-        .send_message(
-            &cid,
-            &new_id(),
-            r#"{"version":1,"messageType":"futureUnknownControl","x":1}"#,
-        )
-        .expect("alice sends unknown control");
+    // Use supported application sends. Unknown, typing, and read-receipt frames
+    // enter through the raw incoming-payload tests, never the user text API.
+    for emoji in ["👍", "👋", "❤️"] {
+        let reaction = catbird_mls::MLSMessagePayload::reaction(
+            &msg1_id,
+            emoji,
+            catbird_mls::ReactionAction::Add,
+        );
+        alice
+            .send_message(&cid, &new_id(), &serde_json::to_string(&reaction).unwrap())
+            .expect("alice sends batched reaction");
+    }
     bob.sync().expect("bob syncs batch of 4 entries");
     assert_eq!(
         unread(&bob, &cid),
@@ -17402,6 +17397,28 @@ fn live_sync_single_and_batched_gate_unread_count_and_mark_read_excludes_control
         "mark_conversation_read must exclude stored control/Unknown rows when recalculating unread_count"
     );
     assert_eq!(unread(&bob, &cid), 1);
+
+    // A migrated database or older extension has no stored classification.
+    // Replay the same read point over unclassified peer and control rows.
+    bob.db()
+        .write_tx(|tx| {
+            tx.conn()
+                .execute(
+                    "UPDATE messages SET is_displayable = NULL \
+                     WHERE conversation_id = ?1 AND seq > ?2",
+                    rusqlite::params![&cid, seq_after_msg1],
+                )
+                .unwrap();
+            tx.conn()
+                .execute(
+                    "UPDATE conversations SET unread_count = 2 WHERE conversation_id = ?1",
+                    [&cid],
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(bob.mark_conversation_read(&cid, seq_after_msg1).unwrap(), 1);
 
     // Reading through msg2 brings unread_count to 0 even though control rows exist at higher seqs.
     let seq_of_msg2 = bob

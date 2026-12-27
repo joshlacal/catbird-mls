@@ -219,6 +219,41 @@ fn open_v1_message_fixture(path: &std::path::Path, key: &[u8; 32]) -> rusqlite::
 }
 
 #[test]
+fn pre_classification_database_opens_with_unknown_visibility_and_intact_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("classification.db");
+    let key = [0x71; 32];
+    let conn = open_v1_message_fixture(&path, &key);
+    conn.execute_batch("ALTER TABLE messages DROP COLUMN is_displayable;")
+        .unwrap();
+    drop(conn);
+    for mode in [OpenMode::App, OpenMode::PushExtension] {
+        let db = MlsAccountDb::open_native(&path, &key, mode).unwrap();
+        db.read_tx(|tx| {
+            let row: (String, Option<i64>) = tx.conn().query_row(
+                "SELECT plaintext_json, is_displayable FROM messages WHERE message_id = 'message'",
+                [], |r| Ok((r.get(0)?, r.get(1)?))
+            ).unwrap();
+            assert_eq!(row, ("original".to_string(), None));
+            Ok(())
+        })
+        .unwrap();
+        if mode == OpenMode::App {
+            // The next open exercises the additive migration of a format-3
+            // store from before the visibility column existed.
+            db.write_tx(|tx| {
+                tx.conn()
+                    .execute_batch("ALTER TABLE messages DROP COLUMN is_displayable;")
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
+        db.prepare_for_background().unwrap();
+    }
+}
+
+#[test]
 fn legacy_group_alias_moves_only_when_its_conversation_is_unambiguous() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aliases.db");

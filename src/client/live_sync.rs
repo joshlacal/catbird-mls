@@ -33,7 +33,7 @@ use crate::client::traits::PlatformChangeEvent;
 use crate::client::QueuedLabyrinthArchivePayload;
 use crate::error::{ConversationSyncFailure, MLSError};
 use crate::messaging::receive::{
-    extract_plaintext_body_and_verify_aad, verify_application_aad_archive_evidence,
+    extract_classified_body_and_verify_aad, verify_application_aad_archive_evidence,
 };
 use crate::orchestrator::canonical_transport::{
     canonical_application_aad_bytes, canonical_commit_aad_bytes, derive_key_id, CanonicalOperation,
@@ -9316,7 +9316,7 @@ impl CatbirdMlsClient {
                     };
                     let plaintext = app_msg.into_bytes();
                     let (parsed, verified_commitment_opt, original_sender_attestation) =
-                        extract_plaintext_body_and_verify_aad(&plaintext, &aad_bytes)?;
+                        extract_classified_body_and_verify_aad(&plaintext, &aad_bytes)?;
                     let json_str = parsed.canonical_json;
                     let is_displayable = parsed.is_displayable;
                     let verified_commitment = verified_commitment_opt.ok_or_else(|| {
@@ -10142,7 +10142,7 @@ impl CatbirdMlsClient {
                     };
                     let plaintext = app_msg.into_bytes();
                     let (parsed, verified_commitment_opt, original_sender_attestation) =
-                        extract_plaintext_body_and_verify_aad(&plaintext, &aad_bytes)?;
+                        extract_classified_body_and_verify_aad(&plaintext, &aad_bytes)?;
                     let json_str = parsed.canonical_json;
                     let is_displayable = parsed.is_displayable;
                     let verified_commitment = verified_commitment_opt.ok_or_else(|| {

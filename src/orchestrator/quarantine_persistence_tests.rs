@@ -496,3 +496,194 @@ async fn f15_clear_needs_rejoin_retains_flag_when_durable_group_state_mismatches
         Some(ConversationState::NeedsRejoin)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sequencer_equivocation_quarantine_survives_restart_server_reset_and_peer_commit() {
+    use crate::orchestrator::types::{ConversationState, QuarantineReason, SequencerReceipt};
+    use crate::orchestrator::{MLSAPIClient, OrchestratorError};
+    use e2e_harness::TestWorld;
+
+    let mut world = TestWorld::new();
+    let alice_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+    let bob_did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    world.add_client_with_did("Alice", alice_did).await;
+    world.add_client_with_did("Bob", bob_did).await;
+    world.register_device("Alice").await.unwrap();
+    let bob_mls_did = world.register_device("Bob").await.unwrap();
+
+    let created = world
+        .client("Alice")
+        .orchestrator
+        .create_group("equivocation-quarantine-persist", None, None)
+        .await
+        .expect("create group");
+    let convo_id = created.conversation_id.clone();
+    let group_id = created.group_id.clone();
+
+    world
+        .client("Alice")
+        .orchestrator
+        .swap_members(&convo_id, &[], std::slice::from_ref(&bob_mls_did))
+        .await
+        .expect("add Bob");
+    let welcome = world
+        .client("Bob")
+        .orchestrator
+        .api_client()
+        .get_welcome(&convo_id)
+        .await
+        .expect("get welcome for Bob");
+    world
+        .client("Bob")
+        .orchestrator
+        .join_group(&welcome)
+        .await
+        .expect("Bob join_group");
+
+    // Enter SequencerEquivocation quarantine on Alice via conflicting receipts.
+    let first = SequencerReceipt {
+        convo_id: convo_id.clone(),
+        epoch: 5,
+        sequencer_term: 1,
+        commit_hash: vec![0x10; 32],
+        sequencer_did: "did:web:sequencer.test".to_string(),
+        issued_at: 1_730_000_001,
+        signature: vec![0x01; 64],
+    };
+    let conflicting = SequencerReceipt {
+        convo_id: convo_id.clone(),
+        epoch: 5,
+        sequencer_term: 1,
+        commit_hash: vec![0x20; 32],
+        sequencer_did: "did:web:sequencer.test".to_string(),
+        issued_at: 1_730_000_002,
+        signature: vec![0x02; 64],
+    };
+    let alice = world.client("Alice");
+    alice
+        .orchestrator
+        .record_and_check_sequencer_receipt(&first, "persist_test")
+        .await
+        .expect("first receipt succeeds");
+    let err = alice
+        .orchestrator
+        .record_and_check_sequencer_receipt(&conflicting, "persist_test")
+        .await
+        .expect_err("conflicting receipt must trigger SequencerEquivocation");
+    assert!(matches!(
+        err,
+        OrchestratorError::SequencerEquivocation { .. }
+    ));
+
+    // Simulate orchestrator restart over the same MLS context, storage, and credentials.
+    let restarted = MLSOrchestrator::new(
+        alice.orchestrator.mls_context().clone(),
+        Arc::new(alice.storage.clone()),
+        Arc::new(world.delivery_service().clone_as(alice_did)),
+        Arc::new(alice.credentials.clone()),
+        OrchestratorConfig::default(),
+    );
+    restarted
+        .initialize(alice_did)
+        .await
+        .expect("re-initialize");
+
+    let q_state = restarted
+        .get_conversation_quarantine_state(&convo_id)
+        .await
+        .expect("SequencerEquivocation quarantine must survive restart");
+    assert_eq!(q_state.reason, QuarantineReason::SequencerEquivocation);
+    assert!(matches!(
+        restarted
+            .send_message(&convo_id, "blocked after restart")
+            .await,
+        Err(OrchestratorError::ConversationQuarantined { ref reason, .. })
+            if reason == "sequencer_equivocation"
+    ));
+
+    // Unverified server reset hints and direct ServerReset quarantine exit must NOT clear it.
+    restarted
+        .record_group_reset(&convo_id, vec![0x55; 32], 2)
+        .await
+        .expect("record_group_reset");
+    restarted
+        .record_reset_requested(
+            &convo_id,
+            "session-1",
+            3,
+            "systemSweep",
+            "req-sweep:1",
+            Some("66".repeat(32)),
+        )
+        .await
+        .expect("record_reset_requested");
+    restarted
+        .exit_quarantine(&convo_id, QuarantineExitReason::ServerReset)
+        .await;
+    assert_eq!(
+        restarted
+            .get_conversation_quarantine_state(&convo_id)
+            .await
+            .map(|s| s.reason),
+        Some(QuarantineReason::SequencerEquivocation),
+        "unverified server reset must NOT clear SequencerEquivocation quarantine"
+    );
+    assert!(matches!(
+        alice
+            .storage
+            .get_conversation_state(&convo_id)
+            .await
+            .unwrap(),
+        Some(ConversationState::Quarantined {
+            reason: QuarantineReason::SequencerEquivocation,
+            ..
+        })
+    ));
+
+    // A healthy peer commit (both via process_incoming and direct exit_quarantine) must NOT clear it.
+    let group_bytes = hex::decode(&group_id).unwrap();
+    let bob_commit_bytes = world
+        .client("Bob")
+        .orchestrator
+        .mls_context()
+        .update_group_metadata(group_bytes, b"{}".to_vec())
+        .expect("Bob update_group_metadata");
+    restarted
+        .process_incoming(&IncomingEnvelope {
+            conversation_id: convo_id.clone(),
+            sender_did: bob_did.to_string(),
+            ciphertext: bob_commit_bytes,
+            timestamp: chrono::Utc::now(),
+            server_message_id: Some("peer-healthy-commit-1".to_string()),
+            canonical_entry_json: None,
+            server_epoch: None,
+            server_sequence: None,
+        })
+        .await
+        .expect("healthy peer commit processes");
+    restarted
+        .exit_quarantine(&convo_id, QuarantineExitReason::PeerCommitSucceeded)
+        .await;
+    assert_eq!(
+        restarted
+            .get_conversation_quarantine_state(&convo_id)
+            .await
+            .map(|s| s.reason),
+        Some(QuarantineReason::SequencerEquivocation),
+        "healthy peer commit must NOT clear SequencerEquivocation quarantine"
+    );
+    assert!(alice.storage.get_persisted_quarantine(&convo_id).is_some());
+
+    // Only explicit UserConfirmedReset exits SequencerEquivocation quarantine.
+    restarted
+        .exit_quarantine(&convo_id, QuarantineExitReason::UserConfirmedReset)
+        .await;
+    assert!(
+        restarted
+            .get_conversation_quarantine_state(&convo_id)
+            .await
+            .is_none(),
+        "UserConfirmedReset must clear SequencerEquivocation quarantine"
+    );
+    assert!(alice.storage.get_persisted_quarantine(&convo_id).is_none());
+}

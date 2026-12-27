@@ -336,7 +336,10 @@ atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features 
 labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
 # OpenMLS 0.10 release-candidate cutover (draft PQ suite 0x0010). The exact
 # revision keeps every OpenMLS crate on one coherent source snapshot.
-openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution", "draft-ietf-mls-pq-ciphersuites"] }
+# Keep `draft-ietf-mls-pq-ciphersuites` on the sibling openmls_* crates rather
+# than `openmls` itself: `openmls`'s feature forwards `openmls_sqlite_storage?`,
+# which triggers Cargo #10801 and collides with `rusqlite 0.43`'s `libsqlite3-sys`.
+openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["js", "extensions-draft", "fork-resolution"] }
 openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "=0.5.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
@@ -463,14 +466,14 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))'.dependencies]
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 audiopus = { version = "0.3.0-rc.0" }
 audiopus_sys = { version = "0.2", features = ["static"] }
 ogg = "0.9"
 
 [target.'cfg(all(target_os = "android", not(target_arch = "wasm32")))'.dependencies]
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 audiopus = { version = "0.3.0-rc.0" }
 audiopus_sys = { version = "0.2", features = ["static"] }

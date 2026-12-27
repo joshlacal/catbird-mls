@@ -3091,15 +3091,45 @@ pub(crate) mod native_client {
             if unread <= 0 {
                 return Ok(Some((0, false)));
             }
+            // Existing databases and older writers have no classification. Only inspect
+            // those rows above the read point, never the entire archive on extension open.
+            let legacy_visible = tx
+                .conn()
+                .prepare_cached(
+                    "SELECT plaintext_json FROM messages WHERE conversation_id = ?1 \
+                     AND is_own = 0 AND seq > ?2 AND is_displayable IS NULL;",
+                )
+                .and_then(|mut stmt| {
+                    let mut rows = stmt.query(rusqlite::params![&conv_id_db, read_through_seq])?;
+                    let mut visible = 0i64;
+                    while let Some(row) = rows.next()? {
+                        let body: String = row.get(0)?;
+                        if crate::messaging::receive::classify_canonical_message_body(
+                            body.as_bytes(),
+                        )
+                        .is_ok_and(|parsed| parsed.is_displayable)
+                        {
+                            visible += 1;
+                        }
+                    }
+                    Ok(visible)
+                })
+                .map_err(|e| MLSError::Internal(format!("classify legacy unread rows: {e}")))?;
             tx.conn()
                 .prepare_cached(
-                    "UPDATE conversations SET unread_count = MIN(unread_count, ( \
+                    "UPDATE conversations SET unread_count = MIN(unread_count, ?3 + ( \
                         SELECT COUNT(*) FROM messages \
                         WHERE messages.conversation_id = ?1 AND messages.is_own = 0 \
                           AND messages.is_displayable = 1 AND messages.seq > ?2 \
                      )) WHERE conversation_id = ?1;",
                 )
-                .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))
+                .and_then(|mut s| {
+                    s.execute(rusqlite::params![
+                        &conv_id_db,
+                        read_through_seq,
+                        legacy_visible
+                    ])
+                })
                 .map_err(|e| MLSError::Internal(format!("mark conversation read: {e}")))?;
             let remaining: Option<i64> = tx
                 .conn()

@@ -1948,12 +1948,16 @@ where
                 let mut tracker = self.recovery_tracker().lock().await;
                 tracker.record_healthy_peer_commit(&envelope.conversation_id);
             }
-            if self
-                .recovery_tracker()
-                .lock()
-                .await
-                .is_quarantined(&envelope.conversation_id)
-            {
+            let can_exit_quarantine = {
+                let tracker = self.recovery_tracker().lock().await;
+                tracker
+                    .quarantine_snapshot(&envelope.conversation_id)
+                    .is_some_and(|q| {
+                        q.reason
+                            != crate::orchestrator::types::QuarantineReason::SequencerEquivocation
+                    })
+            };
+            if can_exit_quarantine {
                 self.exit_quarantine(
                     &envelope.conversation_id,
                     crate::orchestrator::types::QuarantineExitReason::PeerCommitSucceeded,

@@ -113,6 +113,8 @@ struct Inner {
     malformed_conversation_states: std::collections::HashSet<String>,
     fail_next_mark_quarantined: bool,
     fail_next_clear_quarantine: bool,
+    fail_next_get_sequencer_receipts: bool,
+    fail_next_store_sequencer_receipt: bool,
     /// Stored sequencer receipts (WS-3 equivocation detection tests).
     sequencer_receipts: Vec<SequencerReceipt>,
     /// conversation_id -> persisted sequencer DID (WS-4 rung 2; ADR-010 D4
@@ -801,6 +803,18 @@ impl MockStorage {
     #[allow(dead_code)]
     pub fn fail_next_clear_quarantine(&self) {
         self.inner.lock().unwrap().fail_next_clear_quarantine = true;
+    }
+
+    /// Make the next `get_sequencer_receipts` call fail once.
+    #[allow(dead_code)]
+    pub fn fail_next_get_sequencer_receipts(&self) {
+        self.inner.lock().unwrap().fail_next_get_sequencer_receipts = true;
+    }
+
+    /// Make the next `store_sequencer_receipt` call fail once.
+    #[allow(dead_code)]
+    pub fn fail_next_store_sequencer_receipt(&self) {
+        self.inner.lock().unwrap().fail_next_store_sequencer_receipt = true;
     }
 
     /// Returns the persisted quarantine payload `(reason_tag, since_ms)` for
@@ -1912,6 +1926,12 @@ impl MLSStorageBackend for MockStorage {
 
     async fn store_sequencer_receipt(&self, receipt: &SequencerReceipt) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.fail_next_store_sequencer_receipt {
+            inner.fail_next_store_sequencer_receipt = false;
+            return Err(OrchestratorError::Storage(
+                "injected store_sequencer_receipt failure".to_string(),
+            ));
+        }
         inner.sequencer_receipts.push(receipt.clone());
         Ok(())
     }
@@ -1921,7 +1941,13 @@ impl MLSStorageBackend for MockStorage {
         convo_id: &str,
         since_epoch: Option<i32>,
     ) -> Result<Vec<SequencerReceipt>> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        if inner.fail_next_get_sequencer_receipts {
+            inner.fail_next_get_sequencer_receipts = false;
+            return Err(OrchestratorError::Storage(
+                "injected get_sequencer_receipts failure".to_string(),
+            ));
+        }
         let matched_gid = inner
             .conversations
             .values()

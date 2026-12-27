@@ -32,7 +32,9 @@ fn c33_generic_receive_preserves_the_authenticated_opening_frame_and_rejects_leg
     use catbird_mls::chat_v2::transcript::direct_request::{
         direct_request_application_aad, encode_direct_request_introduction,
     };
-    use catbird_mls::messaging::receive::extract_plaintext_body_and_verify_aad;
+    use catbird_mls::messaging::receive::{
+        extract_classified_body_and_verify_aad, extract_plaintext_body_and_verify_aad,
+    };
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../src/chat_v2/transcript/vectors/direct_request_vectors.json"
     ))
@@ -56,7 +58,13 @@ fn c33_generic_receive_preserves_the_authenticated_opening_frame_and_rejects_leg
     )
     .unwrap();
     let (parsed, commitment, attestation) =
+        extract_classified_body_and_verify_aad(&plaintext, &aad).unwrap();
+    let (text, json, legacy_commitment, legacy_attestation) =
         extract_plaintext_body_and_verify_aad(&plaintext, &aad).unwrap();
+    assert_eq!(text, "C33 exact archive frame");
+    assert_eq!(json, parsed.canonical_json);
+    assert_eq!(legacy_commitment, commitment);
+    assert!(legacy_attestation.is_none());
     assert_eq!(
         parsed.display_body.as_deref(),
         Some("C33 exact archive frame")

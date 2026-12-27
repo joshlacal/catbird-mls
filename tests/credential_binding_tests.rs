@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use catbird_mls::orchestrator::event_observer::OrchestratorEventObserver;
 use catbird_mls::orchestrator::{
     extract_key_package_binding, ConversationState, IncomingEnvelope, MLSAPIClient,
-    MLSStorageBackend, MlsCryptoContext, OrchestratorError, SequencerReceipt,
+    MLSStorageBackend, MlsCryptoContext, OrchestratorError, QuarantineReason, SequencerReceipt,
 };
 use e2e_harness::TestWorld;
 
@@ -120,6 +120,7 @@ struct EquivocationEvent {
 struct RecordingObserver {
     credential_warnings: Mutex<Vec<CredentialWarning>>,
     equivocations: Mutex<Vec<EquivocationEvent>>,
+    quarantined: Mutex<Vec<(String, QuarantineReason)>>,
 }
 
 impl RecordingObserver {
@@ -130,9 +131,24 @@ impl RecordingObserver {
     fn equivocations(&self) -> Vec<EquivocationEvent> {
         self.equivocations.lock().unwrap().clone()
     }
+
+    fn quarantined(&self) -> Vec<(String, QuarantineReason)> {
+        self.quarantined.lock().unwrap().clone()
+    }
 }
 
 impl OrchestratorEventObserver for RecordingObserver {
+    fn on_conversation_quarantined(
+        &self,
+        convo_id: &str,
+        reason: QuarantineReason,
+        _suspected_dids: Vec<String>,
+    ) {
+        self.quarantined
+            .lock()
+            .unwrap()
+            .push((convo_id.to_string(), reason));
+    }
     fn on_credential_binding_warning(
         &self,
         convo_id: &str,
@@ -1231,7 +1247,8 @@ async fn fork_readd_malformed_leaf_device_fails_before_key_package_request() {
 }
 
 // ---------------------------------------------------------------------------
-// (c) Equivocating receipts → detection fires, recovery still proceeds
+// (c) Equivocating receipts → fail-closed reject, discard pending commit,
+//     quarantine conversation, and block subsequent sends
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1256,6 +1273,12 @@ async fn equivocating_receipts_fire_detection_and_recovery_proceeds() {
         .await
         .expect("create_group failed");
     let group_id = convo.group_id.clone();
+    let group_bytes = hex::decode(&group_id).expect("hex group id");
+    let epoch_before = alice
+        .orchestrator
+        .mls_context()
+        .get_epoch(group_bytes.clone())
+        .expect("epoch before");
 
     // Sequencer starts issuing receipts on transition commits.
     world
@@ -1285,13 +1308,47 @@ async fn equivocating_receipts_fire_detection_and_recovery_proceeds() {
         .await
         .expect("pre-store conflicting receipt");
 
-    // Drive an authenticated Commit transition. Stage-1 contract: detection
-    // fires, commit still succeeds.
-    alice
+    // Drive an authenticated Commit transition. Fail-closed contract:
+    // equivocation rejects before confirm_commit, discards the pending commit,
+    // leaves the local epoch unchanged, and quarantines the conversation.
+    let err = alice
         .orchestrator
         .swap_members(&convo.conversation_id, &[], &[bob_mls_did])
         .await
-        .expect("stage-1 detection-only: swap_members must still succeed");
+        .expect_err("fail-closed: swap_members must reject on sequencer equivocation");
+    assert!(
+        matches!(
+            err,
+            OrchestratorError::SequencerEquivocation {
+                epoch,
+                ref stored_commit_hash,
+                ref sequencer_did,
+                ..
+            } if epoch == next_epoch
+                && stored_commit_hash == &hex::encode(vec![0xAA; 32])
+                && sequencer_did == "did:web:sequencer.test"
+        ),
+        "expected SequencerEquivocation error, got {err:?}"
+    );
+
+    let epoch_after = alice
+        .orchestrator
+        .mls_context()
+        .get_epoch(group_bytes.clone())
+        .expect("epoch after");
+    assert_eq!(
+        epoch_after, epoch_before,
+        "confirm_commit must be skipped so local epoch stays unchanged"
+    );
+    let merged = alice
+        .orchestrator
+        .mls_context()
+        .merge_pending_commit(group_bytes)
+        .expect("merge_pending_commit should be a no-op when discarded");
+    assert_eq!(
+        merged.new_epoch, epoch_before,
+        "pending commit must have been discarded"
+    );
 
     let events = observer.equivocations();
     assert_eq!(
@@ -1308,6 +1365,36 @@ async fn equivocating_receipts_fire_detection_and_recovery_proceeds() {
         "the two conflicting hashes must differ"
     );
     assert_eq!(ev.sequencer_did, "did:web:sequencer.test");
+
+    assert_eq!(
+        observer.quarantined(),
+        vec![(
+            convo.conversation_id.clone(),
+            QuarantineReason::SequencerEquivocation
+        )]
+    );
+    let q_state = alice
+        .orchestrator
+        .get_conversation_quarantine_state(&convo.conversation_id)
+        .await
+        .expect("conversation must be quarantined");
+    assert_eq!(q_state.reason, QuarantineReason::SequencerEquivocation);
+
+    let send_err = alice
+        .orchestrator
+        .send_message(&convo.conversation_id, "blocked after equivocation")
+        .await
+        .expect_err("send_message must be blocked while quarantined");
+    assert!(
+        matches!(
+            send_err,
+            OrchestratorError::ConversationQuarantined {
+                ref convo_id,
+                ref reason,
+            } if convo_id == &convo.conversation_id && reason == "sequencer_equivocation"
+        ),
+        "expected ConversationQuarantined error, got {send_err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,4 +2116,267 @@ async fn device_key_match_is_silent_and_cached_within_ttl() {
         "ADR-009 D6: lookups within the TTL must be served from the cache \
          (no network in hot paths beyond the first resolution)"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn respond_to_welcome_reissue_rejects_equivocating_receipt_and_quarantines() {
+    let mut world = TestWorld::new();
+    world.add_client("Admin").await;
+    world.add_client("Recipient").await;
+    world.register_device("Admin").await.unwrap();
+    world.register_device("Recipient").await.unwrap();
+
+    let recipient_did = world.client("Recipient").did.clone();
+    let admin = world.client("Admin");
+    let observer = Arc::new(RecordingObserver::default());
+    admin
+        .orchestrator
+        .set_event_observer(Some(observer.clone()))
+        .await;
+
+    let convo = admin
+        .orchestrator
+        .create_group("reissue-equivocation", None, None)
+        .await
+        .expect("create_group");
+    admin
+        .orchestrator
+        .swap_members(
+            &convo.conversation_id,
+            &[],
+            std::slice::from_ref(&recipient_did),
+        )
+        .await
+        .expect("add recipient");
+
+    let group_bytes = hex::decode(&convo.group_id).expect("hex group id");
+    let epoch_before = admin
+        .orchestrator
+        .mls_context()
+        .get_epoch(group_bytes.clone())
+        .expect("epoch before");
+
+    world
+        .delivery_service()
+        .issue_external_commit_receipts_for_test(true);
+
+    let next_epoch = (epoch_before + 1) as i32;
+    let conflicting = SequencerReceipt {
+        convo_id: convo.conversation_id.clone(),
+        epoch: next_epoch,
+        sequencer_term: 0,
+        commit_hash: vec![0xCC; 32],
+        sequencer_did: "did:web:sequencer.test".to_string(),
+        issued_at: chrono::Utc::now().timestamp(),
+        signature: vec![],
+    };
+    admin
+        .storage
+        .store_sequencer_receipt(&conflicting)
+        .await
+        .expect("pre-store conflicting receipt");
+
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let err = admin
+        .orchestrator
+        .respond_to_welcome_reissue(
+            &convo.conversation_id,
+            &format!("{recipient_did}#device-stale"),
+            &request_id,
+        )
+        .await
+        .expect_err("respond_to_welcome_reissue must reject on sequencer equivocation");
+    assert!(
+        matches!(
+            err,
+            OrchestratorError::SequencerEquivocation {
+                epoch,
+                ref stored_commit_hash,
+                ..
+            } if epoch == next_epoch && stored_commit_hash == &hex::encode(vec![0xCC; 32])
+        ),
+        "expected SequencerEquivocation, got {err:?}"
+    );
+
+    let epoch_after = admin
+        .orchestrator
+        .mls_context()
+        .get_epoch(group_bytes.clone())
+        .expect("epoch after");
+    assert_eq!(
+        epoch_after, epoch_before,
+        "respond_to_welcome_reissue must skip confirm_commit on equivocation"
+    );
+    let merged = admin
+        .orchestrator
+        .mls_context()
+        .merge_pending_commit(group_bytes)
+        .expect("merge_pending_commit should be a no-op when discarded");
+    assert_eq!(
+        merged.new_epoch, epoch_before,
+        "pending commit must be discarded on equivocation"
+    );
+
+    assert_eq!(observer.equivocations().len(), 1);
+    assert_eq!(
+        observer.quarantined(),
+        vec![(
+            convo.conversation_id.clone(),
+            QuarantineReason::SequencerEquivocation
+        )]
+    );
+
+    let send_err = admin
+        .orchestrator
+        .send_message(&convo.conversation_id, "blocked after reissue equivocation")
+        .await
+        .expect_err("send_message must be blocked while quarantined");
+    assert!(
+        matches!(
+            send_err,
+            OrchestratorError::ConversationQuarantined {
+                ref convo_id,
+                ref reason,
+            } if convo_id == &convo.conversation_id && reason == "sequencer_equivocation"
+        ),
+        "expected ConversationQuarantined, got {send_err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swap_members_fails_closed_on_receipt_storage_errors() {
+    for fail_read in [true, false] {
+        let mut world = TestWorld::new();
+        world.add_client("Alice").await;
+        world.add_client("Bob").await;
+        world.register_device("Alice").await.unwrap();
+        let bob_mls_did = world.register_device("Bob").await.unwrap();
+
+        let alice = world.client("Alice");
+        let convo = alice
+            .orchestrator
+            .create_group("swap-receipt-storage-err", None, None)
+            .await
+            .expect("create_group");
+        let group_bytes = hex::decode(&convo.group_id).expect("hex group id");
+        let epoch_before = alice
+            .orchestrator
+            .mls_context()
+            .get_epoch(group_bytes.clone())
+            .expect("epoch before");
+
+        world
+            .delivery_service()
+            .issue_external_commit_receipts_for_test(true);
+        if fail_read {
+            alice.storage.fail_next_get_sequencer_receipts();
+        } else {
+            alice.storage.fail_next_store_sequencer_receipt();
+        }
+
+        let err = alice
+            .orchestrator
+            .swap_members(&convo.conversation_id, &[], &[bob_mls_did])
+            .await
+            .expect_err("swap_members must fail closed on receipt storage error");
+        assert!(
+            matches!(err, OrchestratorError::Storage(_)),
+            "fail_read={fail_read}: expected Storage error, got {err:?}"
+        );
+        assert_eq!(
+            alice
+                .orchestrator
+                .mls_context()
+                .get_epoch(group_bytes.clone())
+                .expect("epoch after"),
+            epoch_before,
+            "fail_read={fail_read}: confirm_commit must be skipped on storage error"
+        );
+        let merged = alice
+            .orchestrator
+            .mls_context()
+            .merge_pending_commit(group_bytes)
+            .expect("merge_pending_commit should be a no-op when discarded");
+        assert_eq!(
+            merged.new_epoch, epoch_before,
+            "fail_read={fail_read}: pending commit must be discarded on storage error"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn respond_to_welcome_reissue_fails_closed_on_receipt_storage_errors() {
+    for fail_read in [true, false] {
+        let mut world = TestWorld::new();
+        world.add_client("Admin").await;
+        world.add_client("Recipient").await;
+        world.register_device("Admin").await.unwrap();
+        world.register_device("Recipient").await.unwrap();
+
+        let recipient_did = world.client("Recipient").did.clone();
+        let admin = world.client("Admin");
+        let convo = admin
+            .orchestrator
+            .create_group("reissue-receipt-storage-err", None, None)
+            .await
+            .expect("create_group");
+        admin
+            .orchestrator
+            .swap_members(
+                &convo.conversation_id,
+                &[],
+                std::slice::from_ref(&recipient_did),
+            )
+            .await
+            .expect("add recipient");
+
+        let group_bytes = hex::decode(&convo.group_id).expect("hex group id");
+        let epoch_before = admin
+            .orchestrator
+            .mls_context()
+            .get_epoch(group_bytes.clone())
+            .expect("epoch before");
+
+        world
+            .delivery_service()
+            .issue_external_commit_receipts_for_test(true);
+        if fail_read {
+            admin.storage.fail_next_get_sequencer_receipts();
+        } else {
+            admin.storage.fail_next_store_sequencer_receipt();
+        }
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let err = admin
+            .orchestrator
+            .respond_to_welcome_reissue(
+                &convo.conversation_id,
+                &format!("{recipient_did}#device-stale"),
+                &request_id,
+            )
+            .await
+            .expect_err("respond_to_welcome_reissue must fail closed on receipt storage error");
+        assert!(
+            matches!(err, OrchestratorError::Storage(_)),
+            "fail_read={fail_read}: expected Storage error, got {err:?}"
+        );
+        assert_eq!(
+            admin
+                .orchestrator
+                .mls_context()
+                .get_epoch(group_bytes.clone())
+                .expect("epoch after"),
+            epoch_before,
+            "fail_read={fail_read}: confirm_commit must be skipped on storage error"
+        );
+        let merged = admin
+            .orchestrator
+            .mls_context()
+            .merge_pending_commit(group_bytes)
+            .expect("merge_pending_commit should be a no-op when discarded");
+        assert_eq!(
+            merged.new_epoch, epoch_before,
+            "fail_read={fail_read}: pending commit must be discarded on storage error"
+        );
+    }
 }

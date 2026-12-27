@@ -163,7 +163,15 @@ pub struct NotificationPreview {
     pub darwin_notification_name: String,
     pub receipt_verified: bool,
     pub is_own_sibling_sender: bool,
+    /// A decrypted control frame is silent even when its body is empty. The default
+    /// keeps existing host-created fallback and device-added previews visible.
+    #[cfg_attr(not(target_arch = "wasm32"), uniffi(default = true))]
+    #[serde(default = "legacy_preview_is_displayable")]
     pub is_displayable: bool,
+}
+
+fn legacy_preview_is_displayable() -> bool {
+    true
 }
 
 /// Synchronous keystore interface for NSE / FCM (`sha256(normalized_did)`-keyed, zero OAuth refresh).
@@ -271,7 +279,7 @@ pub(crate) fn root_did_from_credential_bytes(
     Ok((root_did, device_id))
 }
 
-pub(crate) fn extract_plaintext_body_and_verify_aad(
+pub(crate) fn extract_classified_body_and_verify_aad(
     decrypted_bytes: &[u8],
     aad_bytes: &[u8],
 ) -> Result<
@@ -282,13 +290,13 @@ pub(crate) fn extract_plaintext_body_and_verify_aad(
     ),
     MLSError,
 > {
-    crate::messaging::receive::extract_plaintext_body_and_verify_aad(decrypted_bytes, aad_bytes)
+    crate::messaging::receive::extract_classified_body_and_verify_aad(decrypted_bytes, aad_bytes)
 }
 
-pub(crate) fn parse_canonical_message_body(
+pub(crate) fn classify_canonical_message_body(
     payload_bytes: &[u8],
 ) -> Result<crate::messaging::receive::ParsedMessageBody, MLSError> {
-    crate::messaging::receive::parse_canonical_message_body(payload_bytes)
+    crate::messaging::receive::classify_canonical_message_body(payload_bytes)
 }
 
 fn deserialize_cbor_bytes<'de, D: serde::Deserializer<'de>>(
@@ -1030,7 +1038,7 @@ fn cached_push_preview(
             )));
         }
     }
-    let parsed = parse_canonical_message_body(plaintext.as_bytes())?;
+    let parsed = classify_canonical_message_body(plaintext.as_bytes())?;
     let body = if parsed.is_displayable {
         parsed.display_body.unwrap_or_default()
     } else {
@@ -1547,7 +1555,7 @@ pub fn process_push_notification_with_hooks(
 
                     let decrypted_bytes = app_msg.into_bytes();
                     let (parsed, commitment_opt, original_sender_attestation) =
-                        extract_plaintext_body_and_verify_aad(&decrypted_bytes, &aad_bytes)?;
+                        extract_classified_body_and_verify_aad(&decrypted_bytes, &aad_bytes)?;
                     let is_displayable = parsed.is_displayable;
                     let body = if is_displayable {
                         parsed.display_body.unwrap_or_default()
