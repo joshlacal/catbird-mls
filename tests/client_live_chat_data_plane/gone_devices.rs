@@ -576,9 +576,9 @@ fn a_failing_service_never_asks_for_a_repair() {
     for _ in 0..6 {
         f.world.pass_directory_reuse();
         f.world.ds.inner.lock().unwrap().xrpc_failures.push((
-            "/xrpc/blue.catbird.chat.getEntries".into(),
+            "/xrpc/blue.catbird.chat.getEntries",
             503,
-            "ServiceUnavailable".into(),
+            "ServiceUnavailable",
             None,
         ));
         f.bob.sync().expect_err("the service is down");
@@ -665,9 +665,9 @@ fn a_passing_failure_does_not_confirm_that_a_repair_is_needed() {
     // This service lists a Welcome once; mls-ds lists it until it is acknowledged.
     let welcomes = ds.inner.lock().unwrap().pending_welcomes.clone();
     ds.inner.lock().unwrap().xrpc_failures.push((
-        "/xrpc/blue.catbird.chat.getEntries".into(),
+        "/xrpc/blue.catbird.chat.getEntries",
         503,
-        "ServiceUnavailable".into(),
+        "ServiceUnavailable",
         None,
     ));
     bob.sync().expect_err("the service is down");

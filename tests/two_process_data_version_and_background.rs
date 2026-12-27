@@ -2,7 +2,6 @@
 //! including the paged-`SELECT`-before-`BEGIN IMMEDIATE` trap) and non-blocking
 //! `prepare_for_background()` `< 50 ms` passive checkpoint + full FD closure (`I9`).
 
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
