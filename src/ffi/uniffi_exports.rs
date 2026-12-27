@@ -45,6 +45,7 @@ use crate::push::{
 use crate::storage::{
     BackgroundCheckpointReport, ConversationRow, GroupMetadataRow, MessageRow, RequestRow,
 };
+#[cfg(feature = "voice")]
 use crate::voice::VoicePrepareResult;
 
 /// Compute `sha256(normalized_did)` (64 lowercase hex chars) for `<did_hash>.db` and Keychain keys (`I8`).
@@ -100,6 +101,7 @@ pub fn ffi_process_push_notification(
 }
 
 /// Encode a recorded 16-bit LE mono PCM file to Opus-in-OGG, extract a 64-bar waveform, and seal an AES-256-GCM blob (`FC-09`).
+#[cfg(feature = "voice")]
 #[uniffi::export]
 pub fn ffi_prepare_voice_message(
     pcm_path: String,
@@ -110,6 +112,7 @@ pub fn ffi_prepare_voice_message(
 }
 
 /// Decode Opus-in-OGG bytes back to 16-bit LE mono PCM at 48 kHz (`FC-09`).
+#[cfg(feature = "voice")]
 #[uniffi::export]
 pub fn ffi_decode_opus_to_pcm(opus_data: Vec<u8>) -> Result<Vec<u8>, MLSError> {
     crate::voice::decode_opus_to_pcm(&opus_data).map_err(|e| MLSError::invalid_input(e.to_string()))
