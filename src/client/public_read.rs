@@ -7,8 +7,12 @@ use std::{
     time::Duration,
 };
 
-use super::{PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
+use super::{PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
 use crate::MLSError;
+
+/// Response headers preserved on anonymous relay/witness HTTP responses.
+/// All other response headers (such as `set-cookie` or `location`) are dropped.
+const PUBLIC_RESPONSE_HEADER_ALLOWLIST: &[&str] = &["etag", "x-rendezvous-expires-in"];
 
 fn invalid_response(reason: &str) -> MLSError {
     MLSError::Cryptography(format!("public repository GET: {reason}"))
@@ -16,6 +20,10 @@ fn invalid_response(reason: &str) -> MLSError {
 
 fn network_error(reason: impl std::fmt::Display) -> MLSError {
     MLSError::Internal(format!("public repository GET: {reason}"))
+}
+
+fn anonymous_network_error(reason: impl std::fmt::Display) -> MLSError {
+    MLSError::Internal(format!("anonymous public HTTP request: {reason}"))
 }
 
 /// This resolver supplies the socket addresses to the connector. There is no second lookup
@@ -102,15 +110,42 @@ where
     }
 }
 
+fn extract_allowlisted_headers(
+    headers: &reqwest::header::HeaderMap,
+    allowlist: &[&str],
+) -> Vec<PlatformHttpHeader> {
+    let mut out = Vec::new();
+    for &name in allowlist {
+        if let Some(value) = headers.get(name) {
+            if let Ok(value_str) = value.to_str() {
+                out.push(PlatformHttpHeader {
+                    name: name.to_owned(),
+                    value: value_str.to_owned(),
+                });
+            }
+        }
+    }
+    out
+}
+
 async fn read_public_response(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
 ) -> Result<PlatformHttpResponse, MLSError> {
+    read_public_response_with_headers(response, limit, &[]).await
+}
+
+async fn read_public_response_with_headers(
+    mut response: reqwest::Response,
+    limit: usize,
+    header_allowlist: &[&str],
+) -> Result<PlatformHttpResponse, MLSError> {
     let status = response.status().as_u16();
+    let headers = extract_allowlisted_headers(response.headers(), header_allowlist);
     if (300..400).contains(&status) {
         return Ok(PlatformHttpResponse {
             status,
-            headers: vec![],
+            headers,
             body: vec![],
         });
     }
@@ -129,7 +164,11 @@ async fn read_public_response(
         return Err(invalid_response("response exceeds byte limit"));
     }
     let mut body = Vec::new();
-    while let Some(bytes) = response.chunk().await.map_err(network_error)? {
+    while let Some(bytes) = response
+        .chunk()
+        .await
+        .map_err(|e| network_error(e.without_url()))?
+    {
         if bytes.len() > limit - body.len() {
             return Err(invalid_response("response exceeds byte limit"));
         }
@@ -137,24 +176,122 @@ async fn read_public_response(
     }
     Ok(PlatformHttpResponse {
         status,
-        headers: vec![],
+        headers,
         body,
     })
 }
 
+fn parse_public_method(method: &str) -> Result<reqwest::Method, MLSError> {
+    match method {
+        "GET" => Ok(reqwest::Method::GET),
+        "POST" => Ok(reqwest::Method::POST),
+        "PUT" => Ok(reqwest::Method::PUT),
+        "DELETE" => Ok(reqwest::Method::DELETE),
+        _ => Err(MLSError::invalid_input("unsupported anonymous HTTP method")),
+    }
+}
+
+fn is_forbidden_public_request_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
+fn validate_public_request_headers(headers: &[PlatformHttpHeader]) -> Result<(), MLSError> {
+    for header in headers {
+        if is_forbidden_public_request_header(&header.name) {
+            return Err(MLSError::invalid_input(
+                "credential headers are not permitted on anonymous HTTP requests",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn native_request(
+    method: reqwest::Method,
+    url: reqwest::Url,
+    headers: Vec<PlatformHttpHeader>,
+    body: Option<Vec<u8>>,
+    limit: usize,
+) -> Result<PlatformHttpResponse, MLSError> {
+    let client = public_client()?;
+    let mut builder = client
+        .request(method, url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header(reqwest::header::CACHE_CONTROL, "no-cache");
+    for header in headers {
+        let name = reqwest::header::HeaderName::from_bytes(header.name.as_bytes())
+            .map_err(|_| MLSError::invalid_input("invalid anonymous HTTP header name"))?;
+        let value = reqwest::header::HeaderValue::from_str(&header.value)
+            .map_err(|_| MLSError::invalid_input("invalid anonymous HTTP header value"))?;
+        builder = builder.header(name, value);
+    }
+    if let Some(body) = body {
+        builder = builder.body(body);
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| anonymous_network_error(e.without_url()))?;
+    read_public_response_with_headers(response, limit, PUBLIC_RESPONSE_HEADER_ALLOWLIST).await
+}
+
+async fn native_request_bounded(
+    method: reqwest::Method,
+    url: reqwest::Url,
+    headers: Vec<PlatformHttpHeader>,
+    body: Option<Vec<u8>>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<PlatformHttpResponse, MLSError> {
+    tokio::time::timeout(timeout, native_request(method, url, headers, body, limit))
+        .await
+        .map_err(anonymous_network_error)?
+}
+
 /// Parse `url` and refuse anything but a plain public HTTPS destination.
 fn public_destination(url: &str) -> Result<reqwest::Url, MLSError> {
+    if url.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid_response("invalid public HTTPS destination"));
+    }
     let parsed = reqwest::Url::parse(url).map_err(network_error)?;
     if parsed.scheme() != "https"
         || parsed.port_or_known_default().is_none_or(|port| port == 0)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
-        || !super::super::did_url::public_dns_host(parsed.host_str().unwrap_or_default())
+        || !crate::client::did_url::public_dns_host(parsed.host_str().unwrap_or_default())
     {
         return Err(invalid_response("invalid public HTTPS destination"));
     }
     Ok(parsed)
+}
+
+/// Validate destination for fixture transports: allows public HTTPS, plus plaintext loopback
+/// (`http://127.0.0.1`, `http://[::1]`, `http://localhost`) strictly under
+/// `#[cfg(any(test, feature = "fixture-public-reads"))]`.
+fn fixture_destination(url: &str) -> Result<(), MLSError> {
+    if public_destination(url).is_ok() {
+        return Ok(());
+    }
+    #[cfg(any(test, feature = "fixture-public-reads"))]
+    {
+        if !url.bytes().any(|b| b.is_ascii_control()) {
+            if let Ok(parsed) = reqwest::Url::parse(url) {
+                if parsed.scheme() == "http"
+                    && parsed.port_or_known_default().is_some_and(|port| port != 0)
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.fragment().is_none()
+                    && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(invalid_response("invalid public HTTPS destination"))
 }
 
 /// Most public GETs of one batch in flight at once. Every read of a batch runs on one
@@ -277,6 +414,57 @@ impl dyn PlatformTransport + '_ {
             })
             .collect()
     }
+
+    /// Execute a bounded, anonymous HTTP request (`GET`, `POST`, `PUT`, or `DELETE`) over
+    /// `PUBLIC_CLIENT` with `PublicDns` IP validation, `Policy::none()` redirects, no proxies,
+    /// request timeout, response byte limit, and an explicit response header allowlist
+    /// (`etag`, `x-rendezvous-expires-in`).
+    ///
+    /// Never calls `PlatformTransport::execute_http` in production builds; only routes through
+    /// `InMemoryPublicReads` or `TRANSPORT_ANSWERS_PUBLIC_READS` in test/fixture harnesses.
+    pub(crate) fn request_public(
+        &self,
+        request: PlatformHttpRequest,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<PlatformHttpResponse, MLSError> {
+        let method = parse_public_method(&request.method)?;
+        validate_public_request_headers(&request.headers)?;
+        if let Some(fixture) = (self as &dyn std::any::Any).downcast_ref::<InMemoryPublicReads>() {
+            fixture_destination(&request.url)?;
+            return fixture_request(fixture.0.as_ref(), request, limit);
+        }
+        if TRANSPORT_ANSWERS_PUBLIC_READS {
+            fixture_destination(&request.url)?;
+            return fixture_request(self, request, limit);
+        }
+        let parsed = public_destination(&request.url)?;
+        crate::async_runtime::block_on(native_request_bounded(
+            method,
+            parsed,
+            request.headers,
+            request.body,
+            limit,
+            timeout,
+        ))
+    }
+}
+
+fn fixture_request(
+    transport: &dyn PlatformTransport,
+    request: PlatformHttpRequest,
+    limit: usize,
+) -> Result<PlatformHttpResponse, MLSError> {
+    let mut response = transport.execute_http(request)?;
+    if response.body.len() > limit {
+        return Err(invalid_response("response exceeds byte limit"));
+    }
+    response.headers.retain(|header| {
+        PUBLIC_RESPONSE_HEADER_ALLOWLIST
+            .iter()
+            .any(|allowed| header.name.eq_ignore_ascii_case(allowed))
+    });
+    Ok(response)
 }
 
 fn fixture_get(
@@ -469,5 +657,165 @@ mod tests {
         assert!(answers[1].is_err(), "a plain-HTTP destination is refused");
         assert_eq!(answers[2].as_ref().unwrap().body, urls[2].as_bytes());
         assert!(transport.get_public_many(&[], 1024).is_empty());
+    }
+
+    #[tokio::test]
+    async fn allowlisted_response_headers_are_preserved_including_304_and_others_stripped() {
+        let reply_200: reqwest::Response = http::Response::builder()
+            .status(200)
+            .header("ETag", "\"2\"")
+            .header("X-Rendezvous-Expires-In", "120")
+            .header("Set-Cookie", "sid=secret")
+            .header("Location", "https://evil.example/redirect")
+            .body("ok")
+            .unwrap()
+            .into();
+        let resp_200 =
+            read_public_response_with_headers(reply_200, 16, PUBLIC_RESPONSE_HEADER_ALLOWLIST)
+                .await
+                .unwrap();
+        assert_eq!(resp_200.status, 200);
+        assert_eq!(resp_200.header("etag"), Some("\"2\""));
+        assert_eq!(resp_200.header("x-rendezvous-expires-in"), Some("120"));
+        assert_eq!(resp_200.header("set-cookie"), None);
+        assert_eq!(resp_200.header("location"), None);
+        assert_eq!(resp_200.body, b"ok");
+
+        let reply_304: reqwest::Response = http::Response::builder()
+            .status(304)
+            .header("ETag", "\"1\"")
+            .header("X-Rendezvous-Expires-In", "90")
+            .header("Set-Cookie", "sid=leak")
+            .body("ignored")
+            .unwrap()
+            .into();
+        let resp_304 =
+            read_public_response_with_headers(reply_304, 16, PUBLIC_RESPONSE_HEADER_ALLOWLIST)
+                .await
+                .unwrap();
+        assert_eq!(resp_304.status, 304);
+        assert_eq!(resp_304.header("etag"), Some("\"1\""));
+        assert_eq!(resp_304.header("x-rendezvous-expires-in"), Some("90"));
+        assert_eq!(resp_304.header("set-cookie"), None);
+        assert!(resp_304.body.is_empty());
+    }
+
+    #[test]
+    fn request_public_validates_methods_headers_and_filters_response_headers() {
+        struct MockRelay;
+        impl PlatformTransport for MockRelay {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![
+                        PlatformHttpHeader {
+                            name: "ETag".into(),
+                            value: "\"3\"".into(),
+                        },
+                        PlatformHttpHeader {
+                            name: "X-Rendezvous-Expires-In".into(),
+                            value: "45".into(),
+                        },
+                        PlatformHttpHeader {
+                            name: "Set-Cookie".into(),
+                            value: "session=bad".into(),
+                        },
+                    ],
+                    body: request.method.into_bytes(),
+                })
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+        let transport: &dyn PlatformTransport = &MockRelay;
+        for method in ["GET", "POST", "PUT", "DELETE"] {
+            let resp = transport
+                .request_public(
+                    PlatformHttpRequest {
+                        method: method.into(),
+                        url: "https://relay.example.com/rendezvous/abc".into(),
+                        headers: vec![],
+                        body: None,
+                    },
+                    64,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(resp.body, method.as_bytes());
+            assert_eq!(resp.header("etag"), Some("\"3\""));
+            assert_eq!(resp.header("x-rendezvous-expires-in"), Some("45"));
+            assert_eq!(resp.header("set-cookie"), None);
+        }
+        // Unsupported method rejected.
+        assert!(transport
+            .request_public(
+                PlatformHttpRequest {
+                    method: "PATCH".into(),
+                    url: "https://relay.example.com/rendezvous/abc".into(),
+                    headers: vec![],
+                    body: None,
+                },
+                64,
+                Duration::from_secs(5),
+            )
+            .is_err());
+        // Credential headers rejected.
+        for forbidden in ["Authorization", "Cookie", "Proxy-Authorization"] {
+            assert!(transport
+                .request_public(
+                    PlatformHttpRequest {
+                        method: "GET".into(),
+                        url: "https://relay.example.com/rendezvous/abc".into(),
+                        headers: vec![PlatformHttpHeader {
+                            name: forbidden.into(),
+                            value: "secret".into(),
+                        }],
+                        body: None,
+                    },
+                    64,
+                    Duration::from_secs(5),
+                )
+                .is_err());
+        }
+        // Oversized response rejected.
+        assert!(transport
+            .request_public(
+                PlatformHttpRequest {
+                    method: "DELETE".into(),
+                    url: "https://relay.example.com/rendezvous/abc".into(),
+                    headers: vec![],
+                    body: None,
+                },
+                2,
+                Duration::from_secs(5),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn public_dns_blocks_loopback_private_link_local_and_metadata_ips() {
+        for blocked in [
+            "127.0.0.1:443",
+            "[::1]:443",
+            "10.0.0.1:443",
+            "172.16.0.1:443",
+            "192.168.1.1:443",
+            "169.254.169.254:443",
+            "[fe80::1]:443",
+            "[::ffff:169.254.169.254]:443",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(
+                approved_addresses("relay.example.org", vec![addr]).is_err(),
+                "{blocked} must fail closed"
+            );
+        }
     }
 }

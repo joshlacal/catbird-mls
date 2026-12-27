@@ -3085,10 +3085,14 @@ where
                         .and_then(|r| r.get("epoch"))
                         .and_then(|e| e.as_u64())
                         .unwrap_or(plan.target_epoch);
+                    let receipt: Option<crate::orchestrator::types::SequencerReceipt> = resp_json
+                        .get("result")
+                        .and_then(|r| r.get("receipt"))
+                        .and_then(|rc| serde_json::from_value(rc.clone()).ok());
                     Ok(AddMembersServerResult {
                         success: true,
                         new_epoch: epoch,
-                        receipt: None,
+                        receipt,
                     })
                 }
                 Ok(resp) => Err(OrchestratorError::Api(format!(
@@ -3109,8 +3113,18 @@ where
                     return Err(OrchestratorError::MemberSyncFailed);
                 }
                 if let Some(ref receipt) = result.receipt {
-                    self.record_and_check_sequencer_receipt(receipt, "respond_to_welcome_reissue")
-                        .await;
+                    if let Err(err) = self
+                        .record_and_check_sequencer_receipt(receipt, "respond_to_welcome_reissue")
+                        .await
+                    {
+                        self.discard_pending_after_failed_operation(
+                            plan.handle,
+                            "respond_to_welcome_reissue",
+                            &err.to_string(),
+                        )
+                        .await?;
+                        return Err(err);
+                    }
                 }
                 // An idempotent replay returns the prior accepted epoch. Only
                 // the exact staged target may authorize this local merge.
@@ -5297,6 +5311,39 @@ where
                 return;
             }
         };
+        if !matches!(
+            via,
+            crate::orchestrator::types::QuarantineExitReason::UserConfirmedReset
+        ) {
+            let current_reason = {
+                let tracker = self.recovery_tracker().lock().await;
+                tracker.quarantine_snapshot(convo_id).map(|q| q.reason)
+            };
+            let persisted_reason = match self.storage().get_conversation_state(convo_id).await {
+                Ok(Some(ConversationState::Quarantined { reason, .. })) => Some(reason),
+                Ok(_) => None,
+                Err(e) => {
+                    self.report_recovery_storage_failure(
+                        convo_id,
+                        "exit_quarantine:quarantine_reason_read",
+                        &e,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if matches!(
+                current_reason.or(persisted_reason),
+                Some(crate::orchestrator::types::QuarantineReason::SequencerEquivocation)
+            ) {
+                tracing::warn!(
+                    convo_id,
+                    via = via.tag(),
+                    "[QUARANTINE-GUARD] refusing automatic exit from sequencer_equivocation quarantine; user-confirmed reset required"
+                );
+                return;
+            }
+        }
         let was = {
             let mut tracker = self.recovery_tracker().lock().await;
             tracker.clear_quarantine(convo_id)

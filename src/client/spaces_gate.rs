@@ -312,19 +312,12 @@ pub fn probe_and_check_spaces_eligibility(
     ))
 }
 
-/// Normalized PDS endpoint (no trailing slash) after the URL-shape check every probe runs.
+/// Normalized PDS endpoint (no trailing slash) after the shared public HTTPS URL check.
+/// Plaintext loopback is strictly gated behind `cfg(any(test, feature = "fixture-public-reads"))`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn validated_pds_endpoint(pds_endpoint: &str) -> Result<&str, MLSError> {
-    let trimmed_pds = pds_endpoint.trim_end_matches('/');
-    if !trimmed_pds.starts_with("https://")
-        && !trimmed_pds.starts_with("http://127.0.0.1")
-        && !trimmed_pds.starts_with("http://localhost")
-    {
-        return Err(MLSError::invalid_input(format!(
-            "invalid PDS endpoint URL `{pds_endpoint}`"
-        )));
-    }
-    Ok(trimmed_pds)
+pub(crate) fn validated_pds_endpoint(pds_endpoint: &str) -> Result<String, MLSError> {
+    super::did_url::validated_public_endpoint(pds_endpoint)
+        .ok_or_else(|| MLSError::invalid_input("invalid PDS endpoint URL"))
 }
 
 /// One unauthenticated `getSpace` round trip: whether the PDS implements `com.atproto.space.*`.
@@ -511,5 +504,33 @@ mod tests {
             ),
             "delete-only scope must not satisfy create requirement"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn validated_pds_endpoint_rejects_ip_literals_reserved_hosts_and_malformed_urls() {
+        assert_eq!(
+            validated_pds_endpoint("https://PDS.Example.org:443/").unwrap(),
+            "https://pds.example.org"
+        );
+        for bad in [
+            "http://pds.example.org",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://pds.local",
+            "https://pds.internal",
+            "https://singlelabel",
+            "https://user@pds.example.org",
+            "https://pds.example.org/?q=1",
+            "https://pds.example.org/#frag",
+            "https://pds.example.org/\r\n",
+        ] {
+            assert!(
+                validated_pds_endpoint(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 }

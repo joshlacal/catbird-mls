@@ -1008,6 +1008,29 @@ pub(crate) mod native_client {
         pub is_active: bool,
         pub active_dids: Vec<String>,
         pub leaves: Vec<(String, String, Vec<u8>)>,
+        /// Per-root-DID `0xFF02` `PartridgeEpochFloorExt` values extracted from active leaves
+        /// during `load_cached_group_roster_shared`, or `Err(reason)` if any active leaf for that
+        /// peer carried a malformed `0xFF02` extension (preserved fail-closed without breaking
+        /// roster lookups for unaffected peers).
+        pub partridge_epoch_floors: std::collections::BTreeMap<
+            String,
+            Result<Vec<super::partridge_leaf_ext::PartridgeEpochFloorExt>, String>,
+        >,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_ROSTER_COLD_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_test_roster_cold_loads() {
+        TEST_ROSTER_COLD_LOADS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_roster_cold_loads() -> usize {
+        TEST_ROSTER_COLD_LOADS.with(|c| c.get())
     }
 
     /// The new device's half of a live one-time-code pairing, held until it completes,
@@ -1618,33 +1641,12 @@ pub(crate) mod native_client {
             peer_did: &str,
         ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
             self.db.read_tx(|tx| {
-                let convos = tx.list_conversations(None, 10_000)?;
-                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-                let provider = self.hooks.openmls_provider(storage);
-                let mut entries = Vec::new();
-                for convo in convos {
-                    let cid = &convo.conversation_id;
-                    if tx
-                        .get_account_meta(&format!("retired_conversation:{cid}"))?
-                        .is_some()
-                        || tx
-                            .get_account_meta(&format!("conversation_closed:{cid}"))?
-                            .is_some()
-                    {
-                        continue;
-                    }
-                    let Ok(Some(group)) =
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                    else {
-                        continue;
-                    };
-                    if let Some(ext) = super::partridge_leaf_ext::extract_peer_mls_tree_epoch_floor(
-                        &group, peer_did,
-                    )? {
-                        entries.push(ext);
-                    }
-                }
-                super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(peer_did, entries)
+                Self::extract_peer_mls_tree_epoch_floor_across_groups_shared(
+                    &self.cached_group_rosters,
+                    &self.hooks,
+                    tx,
+                    peer_did,
+                )
             })
         }
 
@@ -1781,6 +1783,9 @@ pub(crate) mod native_client {
                 }
             }
 
+            #[cfg(test)]
+            TEST_ROSTER_COLD_LOADS.with(|c| c.set(c.get().saturating_add(1)));
+
             let storage =
                 crate::storage::OpenMlsKvStorage::new(crate::storage::RusqliteKvBackend(tx.conn()));
             let provider = hooks.openmls_provider(storage);
@@ -1792,10 +1797,34 @@ pub(crate) mod native_client {
             let is_active = group.is_active();
             let mut active_set = std::collections::BTreeSet::new();
             let mut leaves = Vec::new();
+            let mut partridge_epoch_floors: std::collections::BTreeMap<
+                String,
+                Result<Vec<super::partridge_leaf_ext::PartridgeEpochFloorExt>, String>,
+            > = std::collections::BTreeMap::new();
             for member in group.members() {
                 let (did, device) = crate::push::root_did_from_credential_bytes(
                     member.credential.serialized_content(),
                 )?;
+                if let Some(leaf) = group.public_group().leaf(member.index) {
+                    match super::partridge_leaf_ext::extract_leaf_partridge_epoch_floor(leaf) {
+                        Ok(Some(ext)) => {
+                            let entry = partridge_epoch_floors
+                                .entry(did.clone())
+                                .or_insert_with(|| Ok(Vec::new()));
+                            if let Ok(list) = entry {
+                                list.push(ext);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let msg = match err {
+                                MLSError::InvalidState(msg) => msg,
+                                other => other.to_string(),
+                            };
+                            partridge_epoch_floors.insert(did.clone(), Err(msg));
+                        }
+                    }
+                }
                 active_set.insert(did.clone());
                 leaves.push((did, device, member.signature_key));
             }
@@ -1804,6 +1833,7 @@ pub(crate) mod native_client {
                 is_active,
                 active_dids: active_set.into_iter().collect(),
                 leaves,
+                partridge_epoch_floors,
             };
             if group.epoch().as_u64() as i64 == epoch {
                 if let Ok(mut guard) = cached_group_rosters.lock() {
@@ -1811,6 +1841,51 @@ pub(crate) mod native_client {
                 }
             }
             Ok(Some(roster))
+        }
+
+        /// Extract `peer_did`'s highest verified `0xFF02` `PartridgeEpochFloorExt` merged across
+        /// all active (non-retired, non-closed) local MLS groups using `cached_group_rosters`
+        /// validated against `SCOPE_GROUP_STATE` inside `tx`.
+        pub(crate) fn extract_peer_mls_tree_epoch_floor_across_groups_shared(
+            cached_group_rosters: &Mutex<
+                std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>,
+            >,
+            hooks: &crate::sim_hooks::SimClientHooks,
+            tx: &crate::storage::SqlReadTx<'_>,
+            peer_did: &str,
+        ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
+            let target_root =
+                crate::orchestrator::credential_binding::credential_root_did(peer_did);
+            let convos = tx.list_conversations(None, 10_000)?;
+            let mut entries = Vec::new();
+            for convo in convos {
+                let cid = &convo.conversation_id;
+                if tx
+                    .get_account_meta(&format!("retired_conversation:{cid}"))?
+                    .is_some()
+                    || tx
+                        .get_account_meta(&format!("conversation_closed:{cid}"))?
+                        .is_some()
+                {
+                    continue;
+                }
+                let Ok(Some(roster)) = Self::load_cached_group_roster_shared(
+                    cached_group_rosters,
+                    hooks,
+                    tx,
+                    &convo.group_id,
+                    convo.epoch,
+                ) else {
+                    continue;
+                };
+                if let Some(peer_floors) = roster.partridge_epoch_floors.get(target_root) {
+                    match peer_floors {
+                        Ok(exts) => entries.extend(exts.iter().copied()),
+                        Err(msg) => return Err(MLSError::InvalidState(msg.clone())),
+                    }
+                }
+            }
+            super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(target_root, entries)
         }
 
         pub fn account_did(&self) -> &str {
@@ -1890,7 +1965,7 @@ pub(crate) mod native_client {
         fn pds_supports_spaces_cached(&self) -> Result<bool, MLSError> {
             let endpoint = super::spaces_gate::validated_pds_endpoint(&self.config.pds_endpoint)?;
             self.spaces_probe_cache.get_or_probe(
-                endpoint,
+                &endpoint,
                 SPACES_PROBE_POSITIVE_TTL_MS,
                 || self.hooks.now_ms(),
                 |ep| super::spaces_gate::probe_pds_supports_spaces(ep, self.transport.as_ref()),
@@ -2328,7 +2403,14 @@ pub(crate) mod native_client {
                 &wake,
                 &self.hooks,
             )?;
-            self.clear_cached_groups();
+            if let Ok(Some(group_id)) = self
+                .db
+                .read_tx(|tx| Ok(tx.get_conversation(&conv_id)?.map(|c| c.group_id)))
+            {
+                self.evict_cached_group(&group_id);
+            } else {
+                self.clear_cached_groups();
+            }
             self.notify(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conv_id,
             });
@@ -2508,7 +2590,7 @@ pub(crate) mod native_client {
                     )?
                     .build();
 
-                self.clear_cached_groups();
+                self.evict_cached_group(&group_id_bytes);
                 let mut group = MlsGroup::new_with_group_id(
                     &provider,
                     &signer,
@@ -4394,6 +4476,10 @@ pub(crate) mod native_client {
     include!("native_archive_space.rs");
     #[cfg(any(test, feature = "test-utils", feature = "sim"))]
     include!("offline_archive.rs");
+    #[cfg(test)]
+    mod cache_eviction_and_floor_tests {
+        include!("cache_eviction_and_floor_tests.rs");
+    }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), test))]

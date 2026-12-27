@@ -172,19 +172,11 @@ pub struct WitnessCrossCheckReport {
     pub recorded_anomalies: Vec<String>,
 }
 
-/// Validate a witness HTTP base URL (HTTPS required, with localhost/127.0.0.1 permitted for tests).
+/// Validate a witness HTTP base URL (public HTTPS required; plaintext loopback is only
+/// permitted under `cfg(any(test, feature = "fixture-public-reads"))`).
 pub fn validate_witness_endpoint(endpoint: &str) -> Result<String, MLSError> {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    if trimmed.is_empty()
-        || (!trimmed.starts_with("https://")
-            && !trimmed.starts_with("http://127.0.0.1")
-            && !trimmed.starts_with("http://localhost"))
-    {
-        return Err(MLSError::invalid_input(format!(
-            "invalid witness endpoint URL `{endpoint}`"
-        )));
-    }
-    Ok(trimmed.to_owned())
+    super::did_url::validated_public_endpoint(endpoint)
+        .ok_or_else(|| MLSError::invalid_input("invalid witness endpoint URL"))
 }
 
 /// Build the exact read-only query URL `GET <endpoint>/witness/v1/actor?did=<encoded_did>`.
@@ -240,24 +232,31 @@ pub fn cross_check_devices_against_witness(
 }
 
 /// Execute a best-effort, bounded, unauthenticated read-only `GET /witness/v1/actor?did=...`
-/// query via [`super::traits::PlatformTransport`]. Returns `None` on any network/HTTP/parse error.
+/// query over the anonymous SSRF-checked public HTTP client. Returns `None` on any
+/// network/HTTP/parse error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn query_witness_actor_best_effort(
     endpoint: &str,
     did: &str,
     transport: &dyn super::traits::PlatformTransport,
 ) -> Option<WitnessActorSnapshot> {
+    const WITNESS_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
     let url = build_witness_actor_url(endpoint, did).ok()?;
     let resp = transport
-        .execute_http(super::traits::PlatformHttpRequest {
-            method: "GET".to_string(),
-            url,
-            headers: vec![super::traits::PlatformHttpHeader {
-                name: "Accept".to_string(),
-                value: "application/json".to_string(),
-            }],
-            body: None,
-        })
+        .request_public(
+            super::traits::PlatformHttpRequest {
+                method: "GET".to_string(),
+                url,
+                headers: vec![super::traits::PlatformHttpHeader {
+                    name: "Accept".to_string(),
+                    value: "application/json".to_string(),
+                }],
+                body: None,
+            },
+            MAX_WITNESS_RESPONSE_BYTES,
+            WITNESS_HTTP_TIMEOUT,
+        )
         .ok()?;
     if resp.status != 200 || resp.body.len() > MAX_WITNESS_RESPONSE_BYTES {
         return None;
@@ -348,12 +347,79 @@ mod tests {
 
     #[test]
     fn witness_url_rejects_insecure_non_local_http() {
-        assert!(build_witness_actor_url("http://evil.example", "did:plc:alice").is_err());
+        for bad in [
+            "http://evil.example",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://witness.local",
+            "https://witness.internal",
+            "https://singlelabel",
+            "https://user@witness.catbird.blue",
+            "https://witness.catbird.blue/?q=1",
+            "https://witness.catbird.blue/#frag",
+            "https://witness.catbird.blue/\r\n",
+        ] {
+            assert!(
+                build_witness_actor_url(bad, "did:plc:alice").is_err(),
+                "{bad} must be rejected"
+            );
+        }
         let url =
             build_witness_actor_url("https://witness.catbird.blue/", "did:plc:alice").unwrap();
         assert_eq!(
             url,
             "https://witness.catbird.blue/witness/v1/actor?did=did%3Aplc%3Aalice"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn query_witness_actor_best_effort_enforces_size_limit_and_parses_snapshot() {
+        use super::super::traits::{PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
+
+        struct MockWitness {
+            body: Vec<u8>,
+        }
+        impl PlatformTransport for MockWitness {
+            fn execute_http(
+                &self,
+                _request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: self.body.clone(),
+                })
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let valid = MockWitness {
+            body: br#"{"did":"did:plc:alice","devices":[],"anomalies":[]}"#.to_vec(),
+        };
+        let snapshot = query_witness_actor_best_effort(
+            "https://witness.catbird.blue",
+            "did:plc:alice",
+            &valid,
+        )
+        .unwrap();
+        assert_eq!(snapshot.did, "did:plc:alice");
+
+        let oversized = MockWitness {
+            body: vec![b' '; MAX_WITNESS_RESPONSE_BYTES + 1],
+        };
+        assert!(query_witness_actor_best_effort(
+            "https://witness.catbird.blue",
+            "did:plc:alice",
+            &oversized,
+        )
+        .is_none());
     }
 }

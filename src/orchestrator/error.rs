@@ -93,6 +93,19 @@ pub enum OrchestratorError {
     /// peer commit.
     #[error("Conversation {convo_id} is quarantined ({reason})")]
     ConversationQuarantined { convo_id: String, reason: String },
+
+    /// Sequencer equivocation detected: two receipts for the same
+    /// `(conversation, epoch)` carry different commit hashes.
+    #[error(
+        "Sequencer equivocation detected for conversation {convo_id} at epoch {epoch} (stored={stored_commit_hash}, new={new_commit_hash}, sequencer={sequencer_did})"
+    )]
+    SequencerEquivocation {
+        convo_id: String,
+        epoch: i32,
+        stored_commit_hash: String,
+        new_commit_hash: String,
+        sequencer_did: String,
+    },
 }
 
 impl OrchestratorError {

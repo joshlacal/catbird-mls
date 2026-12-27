@@ -3322,7 +3322,8 @@ impl CatbirdMlsClient {
             .canonical_uuid_v4_device_id()
             .unwrap_or_else(|| self.config.device_id.clone());
 
-        let (signer, auth_generation, kps_json) = self.db.write_tx(|tx| {
+        // 1. Short read_tx: fetch enrolled signer, auth generation, and Partridge leaf extension.
+        let (signer, auth_generation, own_partridge_ext) = self.db.read_tx(|tx| {
             let signer_json = tx
                 .get_account_meta("enrolled_signer_json")?
                 .ok_or_else(|| {
@@ -3335,52 +3336,65 @@ impl CatbirdMlsClient {
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(1)
                 .max(1);
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let scoped_id = format!("{}#{}", self.normalized_did, device_str);
-            let cred_with_key = CredentialWithKey {
-                credential: BasicCredential::new(scoped_id.into_bytes()).into(),
-                signature_key: signer.public().into(),
-            };
             let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
-            let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(clamped as usize);
-            for _ in 0..clamped {
-                let bundle = super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
-                    KeyPackage::builder().key_package_lifetime(Lifetime::init(
-                        now_secs.saturating_sub(60),
-                        now_secs + ORDINARY_KP_LIFETIME_SECS,
-                    )),
-                    own_partridge_ext.as_ref(),
-                )?
-                .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
-                .map_err(|e| MLSError::Cryptography(format!("build replenish KP: {e:?}")))?;
-                let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-                    .tls_serialize_detached()
-                    .map_err(|e| MLSError::Internal(format!("serialize replenish KP: {e:?}")))?;
-                let kp_ref = bundle
-                    .key_package()
-                    .hash_ref(provider.crypto())
-                    .map_err(|e| MLSError::Cryptography(format!("hash_ref: {e:?}")))?
-                    .as_slice()
-                    .to_vec();
-                let sha_b64 = STANDARD.encode(Sha256::digest(&kp_bytes));
-                items.push((
-                    kp_ref.clone(),
-                    json!({
-                        "framing": "mlsMessage",
-                        "contentType": "keyPackage",
-                        "bytes": { "$bytes": STANDARD.encode(&kp_bytes) },
-                        "sha256": sha_b64,
-                        "keyPackageRef": { "$bytes": STANDARD.encode(&kp_ref) },
-                    }),
-                ));
-            }
-            items.sort_by(|a, b| a.0.cmp(&b.0));
-            Ok((
-                signer,
-                auth_gen,
-                items.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
-            ))
+            Ok((signer, auth_gen, own_partridge_ext))
+        })?;
+
+        // 2. Off-lock cryptographic work: generate and serialize up to 32 PQ KeyPackages into
+        // an in-memory staging KvBackend without holding `MlsAccountDb.state` or `BEGIN IMMEDIATE`.
+        let staging = std::rc::Rc::new(crate::storage::KvWriteOverlay::new(
+            crate::storage::EmptyKvBackend,
+        ));
+        let storage = OpenMlsKvStorage::new(std::rc::Rc::clone(&staging));
+        let provider = self.hooks.openmls_provider(storage);
+        let scoped_id = format!("{}#{}", self.normalized_did, device_str);
+        let cred_with_key = CredentialWithKey {
+            credential: BasicCredential::new(scoped_id.into_bytes()).into(),
+            signature_key: signer.public().into(),
+        };
+        let mut items: Vec<(Vec<u8>, Value)> = Vec::with_capacity(clamped as usize);
+        for _ in 0..clamped {
+            let bundle = super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
+                KeyPackage::builder().key_package_lifetime(Lifetime::init(
+                    now_secs.saturating_sub(60),
+                    now_secs + ORDINARY_KP_LIFETIME_SECS,
+                )),
+                own_partridge_ext.as_ref(),
+            )?
+            .build(CIPHERSUITE, &provider, &signer, cred_with_key.clone())
+            .map_err(|e| MLSError::Cryptography(format!("build replenish KP: {e:?}")))?;
+            let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .map_err(|e| MLSError::Internal(format!("serialize replenish KP: {e:?}")))?;
+            let kp_ref = bundle
+                .key_package()
+                .hash_ref(provider.crypto())
+                .map_err(|e| MLSError::Cryptography(format!("hash_ref: {e:?}")))?
+                .as_slice()
+                .to_vec();
+            let sha_b64 = STANDARD.encode(Sha256::digest(&kp_bytes));
+            items.push((
+                kp_ref.clone(),
+                json!({
+                    "framing": "mlsMessage",
+                    "contentType": "keyPackage",
+                    "bytes": { "$bytes": STANDARD.encode(&kp_bytes) },
+                    "sha256": sha_b64,
+                    "keyPackageRef": { "$bytes": STANDARD.encode(&kp_ref) },
+                }),
+            ));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        let kps_json: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+        drop(provider);
+        let staged_batch = std::rc::Rc::try_unwrap(staging)
+            .map(crate::storage::KvWriteOverlay::into_batch)
+            .unwrap_or_else(|rc| rc.clone_batch());
+
+        // 3. One brief write_tx: persist all staged `openmls_kv` rows atomically.
+        self.db.write_tx(|tx| {
+            let backend = RusqliteKvBackend(tx.conn());
+            staged_batch.apply(&backend).map_err(MLSError::from)
         })?;
 
         if let Some(canonical_dev_id) = self.canonical_uuid_v4_device_id() {
@@ -3993,7 +4007,7 @@ impl CatbirdMlsClient {
             crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
         ) {
             self.db.write_tx(|tx| {
-                self.clear_cached_groups();
+                self.evict_cached_group(&publication.group_id);
                 Ok(publication.kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
             })?;
         }
@@ -4147,7 +4161,7 @@ impl CatbirdMlsClient {
                 ));
             }
             kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-            self.clear_cached_groups();
+            self.evict_cached_group(group_id_bytes);
             let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
             let provider = self.hooks.openmls_provider(storage);
             let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id_bytes))
@@ -4789,7 +4803,7 @@ impl CatbirdMlsClient {
             crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
         ) {
             self.db.write_tx(|tx| {
-                self.clear_cached_groups();
+                self.evict_cached_group(&group_id_bytes);
                 Ok(kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
             })?;
         }
@@ -5491,7 +5505,7 @@ impl CatbirdMlsClient {
             }
             Ok(row)
         })?;
-        self.clear_cached_groups();
+        self.evict_cached_group(&row.group_id);
         self.cache_title_if_present(conversation_id, &row.title);
         self.notify_change(PlatformChangeEvent::ConversationsUpdated);
         Ok(row)
@@ -7540,7 +7554,7 @@ impl CatbirdMlsClient {
                 crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
             ) {
                 self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
+                    self.evict_cached_group(&convo.group_id);
                     Ok(kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
                 })?;
             }
@@ -7560,7 +7574,7 @@ impl CatbirdMlsClient {
                                 crate::planted::PlantedBug::P1KeepLoserStagedCommit,
                             ) {
                                 staged_pending_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                                self.clear_cached_groups();
+                                self.evict_cached_group(&convo.group_id);
                             }
                             Ok(())
                         })?;
@@ -7608,7 +7622,7 @@ impl CatbirdMlsClient {
                     }
                 }
                 kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                self.clear_cached_groups();
+                self.evict_cached_group(&convo.group_id);
                 if let GenericCommitOp::RemoveLeaves { target_did } = op {
                     tx.put_account_meta(
                         &format!("last_removed_member:{conversation_id}"),
@@ -8564,15 +8578,24 @@ impl CatbirdMlsClient {
                         None
                     }
                 };
-                snap_opt
-                    .map(|(tid, snap)| (dev_id, signer, auth_gen, tid, snap, overlay.into_batch()))
+                snap_opt.map(|(tid, snap)| {
+                    (
+                        convo.group_id.clone(),
+                        dev_id,
+                        signer,
+                        auth_gen,
+                        tid,
+                        snap,
+                        overlay.into_batch(),
+                    )
+                })
             } else {
                 None
             };
             Ok((row, live_bundle))
         })?;
 
-        if let Some((dev_id, signer, auth_gen, tid, snap, kv_batch)) = maybe_live {
+        if let Some((group_id, dev_id, signer, auth_gen, tid, snap, kv_batch)) = maybe_live {
             let prior_coords = self.load_or_build_conversation_coords(conversation_id)?;
             let prior_sv = prior_coords
                 .get("stateVersion")
@@ -8598,7 +8621,7 @@ impl CatbirdMlsClient {
                 crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
             ) {
                 self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
+                    self.evict_cached_group(&group_id);
                     Ok(kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
                 })?;
             }
@@ -8628,7 +8651,7 @@ impl CatbirdMlsClient {
             }
             let needs_gap_sync = self.db.write_tx(|tx| {
                 kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                self.clear_cached_groups();
+                self.evict_cached_group(&group_id);
                 tx.upsert_group_metadata(&staged_row)?;
                 let mut gap = false;
                 if let Some(mut convo) = tx.get_conversation(conversation_id)? {
@@ -9128,8 +9151,8 @@ impl CatbirdMlsClient {
     ) -> Result<(), MLSError> {
         let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
-            self.clear_cached_groups();
             if let Some(mut convo) = tx.get_conversation(cid)? {
+                self.evict_cached_group(&convo.group_id);
                 let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                 let provider = self.hooks.openmls_provider(storage);
                 if let Some(mut group) =
@@ -11022,7 +11045,7 @@ impl CatbirdMlsClient {
                 }
             }
             kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-            self.clear_cached_groups();
+            self.evict_cached_group(&convo.group_id);
             tx.put_account_meta(
                 &format!("last_removed_member:{conversation_id}"),
                 &requester_did,
