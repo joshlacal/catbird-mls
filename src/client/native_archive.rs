@@ -229,7 +229,21 @@ const SENDER_NOT_DELETED_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// `account_meta` key prefix for the highest read-state watermark this device advanced (`B4`).
 #[cfg(feature = "labyrinth")]
-const READ_WATERMARK_PREFIX: &str = "native.read_watermark:";
+pub(crate) const READ_WATERMARK_PREFIX: &str = "native.read_watermark:";
+
+/// `pending_ops.op_kind` for deferred `OwnerMailbox` read-state advances queued by
+/// `mark_conversation_read` and drained by `flush_labyrinth_queue_report`.
+#[cfg(feature = "labyrinth")]
+pub(crate) const NATIVE_READ_STATE_ADVANCE_OP: &str = "native_read_state_advance";
+
+/// Payload of a [`NATIVE_READ_STATE_ADVANCE_OP`] pending op, coalesced per conversation via
+/// `MAX(read_through_seq)`.
+#[cfg(feature = "labyrinth")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingReadStateAdvance {
+    pub conversation_id: String,
+    pub read_through_seq: u64,
+}
 
 #[cfg(feature = "labyrinth")]
 struct NativeArchiveGateway {
@@ -1551,36 +1565,12 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
                 let mls_tree_floor = if is_self {
                     None
                 } else {
-                    let convos = tx.list_conversations(None, 10_000)?;
-                    let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-                    let provider = self.hooks.openmls_provider(storage);
-                    let mut entries = Vec::new();
-                    for convo in convos {
-                        let cid = &convo.conversation_id;
-                        if tx
-                            .get_account_meta(&format!("retired_conversation:{cid}"))?
-                            .is_some()
-                            || tx
-                                .get_account_meta(&format!("conversation_closed:{cid}"))?
-                                .is_some()
-                        {
-                            continue;
-                        }
-                        let Ok(Some(group)) = MlsGroup::load(
-                            provider.storage(),
-                            &GroupId::from_slice(&convo.group_id),
-                        ) else {
-                            continue;
-                        };
-                        if let Some(ext) =
-                            super::partridge_leaf_ext::extract_peer_mls_tree_epoch_floor(
-                                &group, did,
-                            )?
-                        {
-                            entries.push(ext);
-                        }
-                    }
-                    super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(did, entries)?
+                    CatbirdMlsClient::extract_peer_mls_tree_epoch_floor_across_groups_shared(
+                        &self.cached_group_rosters,
+                        &self.hooks,
+                        tx,
+                        did,
+                    )?
                 };
                 Ok((mls_tree_floor, witness_floor, local_anchor))
             })
@@ -4075,12 +4065,15 @@ impl CatbirdMlsClient {
             .read_tx(|tx| tx.list_labyrinth_queue_conversations())?;
         // Delete-for-me tombstones whose publish failed earlier ride the next flush.
         let pending_deletes = self.pending_deletes_for_me()?;
+        // Local read-state advances queued by `mark_conversation_read` ride the next flush.
+        let pending_read_states = self.pending_read_state_advances()?;
         // Verified non-application control-entry markers (Commit, Reset, Policy, etc.)
         // ride the archive flush so Space / owner restore sees gap-free I13 seq continuity.
         let mut pending_control_markers = self.pending_control_markers()?;
         if !has_missing_kem_marker
             && conversations.is_empty()
             && pending_deletes.is_empty()
+            && pending_read_states.is_empty()
             && self
                 .db
                 .read_tx(|tx| {
@@ -4098,6 +4091,7 @@ impl CatbirdMlsClient {
         if !has_missing_kem_marker
             && conversations.is_empty()
             && pending_deletes.is_empty()
+            && pending_read_states.is_empty()
             && pending_control_markers.is_empty()
             && (self.idle_archive_refresh_is_fresh()?
                 || self.idle_archive_refresh_backoff_active()?)
@@ -4115,12 +4109,14 @@ impl CatbirdMlsClient {
                 "sim buggify: between_labyrinth_enqueue_and_flush".into(),
             ));
         }
+        let unread_changed = std::sync::atomic::AtomicBool::new(false);
         let flushed = self.native_archive_run(async {
             let (deps, gateway) = self.native_archive_deps_with_gateway()?;
             self.ensure_account_atproto_kem(&gateway, true)?;
             if has_missing_kem_marker
                 && conversations.is_empty()
                 && pending_deletes.is_empty()
+                && pending_read_states.is_empty()
                 && self
                     .db
                     .read_tx(|tx| {
@@ -4463,12 +4459,35 @@ impl CatbirdMlsClient {
                     }
                 }
             }
+            if !pending_read_states.is_empty() {
+                match self
+                    .publish_pending_read_state_advances(
+                        &mut session,
+                        pending_read_states,
+                        &unread_changed,
+                    )
+                    .await
+                {
+                    Ok(published) => {
+                        count = count.saturating_add(published);
+                    }
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
             self.save_native_archive_status(&session, false)?;
             match first_error {
                 Some(error) => Err(error),
                 None => Ok(Some(count)),
             }
         });
+        drop(_guard);
+        if unread_changed.load(std::sync::atomic::Ordering::Acquire) {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         match flushed {
             Ok(Some(flushed_count)) => {
                 self.record_idle_archive_refresh(true);
@@ -8223,6 +8242,156 @@ impl CatbirdMlsClient {
         self.cached_native_session.evict();
     }
 
+    /// Enqueue or coalesce a `NATIVE_READ_STATE_ADVANCE_OP` entry inside an existing SQLite write
+    /// transaction when Labyrinth backup is enabled and `candidate_seq` advances past both the
+    /// stored `native.read_watermark:` value and any already-queued entry for `conv_id_db`.
+    pub(crate) fn maybe_enqueue_pending_read_state_tx(
+        &self,
+        tx: &crate::storage::SqlTx<'_>,
+        conv_id_db: &str,
+        candidate_seq: u64,
+    ) -> Result<(), MLSError> {
+        if candidate_seq == 0 {
+            return Ok(());
+        }
+        let backup_enabled = tx
+            .get_labyrinth_state("status_json")?
+            .and_then(|raw| serde_json::from_slice::<LabyrinthBackupStatus>(&raw).ok())
+            .is_some_and(|st| st.backup_enabled);
+        if !backup_enabled {
+            return Ok(());
+        }
+        let watermark_key = format!("{READ_WATERMARK_PREFIX}{conv_id_db}");
+        if let Some(raw) = tx.get_account_meta(&watermark_key)? {
+            if let Ok(watermark) = serde_json::from_str::<MailboxReadStateRecord>(&raw) {
+                if watermark.conversation_id == conv_id_db
+                    && candidate_seq <= watermark.read_through_seq
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(raw) = tx.get_pending_op(NATIVE_READ_STATE_ADVANCE_OP, conv_id_db)? {
+            if let Ok(existing) = serde_json::from_str::<PendingReadStateAdvance>(&raw) {
+                if existing.conversation_id == conv_id_db
+                    && candidate_seq <= existing.read_through_seq
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let payload = serde_json::to_string(&PendingReadStateAdvance {
+            conversation_id: conv_id_db.to_string(),
+            read_through_seq: candidate_seq,
+        })
+        .map_err(|e| MLSError::Internal(e.to_string()))?;
+        tx.put_pending_op(
+            NATIVE_READ_STATE_ADVANCE_OP,
+            conv_id_db,
+            &payload,
+            self.hooks.now_ms(),
+        )
+    }
+
+    /// Delete a queued `NATIVE_READ_STATE_ADVANCE_OP` entry if its queued `read_through_seq` is
+    /// covered by `covered_seq` (or if its payload is malformed). Leaves a higher concurrently
+    /// queued sequence intact for the next flush.
+    fn delete_pending_read_state_if_covered_tx(
+        tx: &crate::storage::SqlTx<'_>,
+        conversation_id: &str,
+        covered_seq: u64,
+    ) -> Result<(), MLSError> {
+        let conv_id_db = Self::normalize_conversation_id(conversation_id);
+        let Some(raw) = tx.get_pending_op(NATIVE_READ_STATE_ADVANCE_OP, &conv_id_db)? else {
+            return Ok(());
+        };
+        let should_delete = match serde_json::from_str::<PendingReadStateAdvance>(&raw) {
+            Ok(existing) => existing.read_through_seq <= covered_seq,
+            Err(_) => true,
+        };
+        if should_delete {
+            tx.delete_pending_op_if_payload(NATIVE_READ_STATE_ADVANCE_OP, &conv_id_db, &raw)?;
+        }
+        Ok(())
+    }
+
+    /// Queued read-state advances not yet published to `OwnerMailbox`.
+    fn pending_read_state_advances(&self) -> Result<Vec<PendingReadStateAdvance>, MLSError> {
+        self.db.read_tx(|tx| {
+            let rows = tx.list_pending_ops_by_kind(NATIVE_READ_STATE_ADVANCE_OP)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(_, raw)| serde_json::from_str::<PendingReadStateAdvance>(&raw).ok())
+                .collect())
+        })
+    }
+
+    /// Publish each queued read-state advance to `OwnerMailbox`, update `native.read_watermark:`,
+    /// reconcile the resulting record into local `conversations.unread_count`, and delete the
+    /// completed `pending_ops` row if not superseded by a newer local read mark.
+    /// Stops at the first network failure; the failing and remaining items stay queued.
+    async fn publish_pending_read_state_advances(
+        &self,
+        session: &mut crate::labyrinth::LabyrinthSession,
+        items: Vec<PendingReadStateAdvance>,
+        unread_changed: &std::sync::atomic::AtomicBool,
+    ) -> Result<u32, MLSError> {
+        let mut published = 0u32;
+        for item in items {
+            if let Some(watermark) = self.read_watermark(&item.conversation_id) {
+                if item.read_through_seq <= watermark.read_through_seq {
+                    let changed = self.db.write_tx(|tx| {
+                        Self::delete_pending_read_state_if_covered_tx(
+                            tx,
+                            &item.conversation_id,
+                            watermark.read_through_seq,
+                        )?;
+                        let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
+                        let changed = Self::reconcile_local_read_state_tx(
+                            tx,
+                            &watermark.conversation_id,
+                            seq_i64,
+                        )?
+                        .is_some_and(|(_, changed)| changed);
+                        Ok(changed)
+                    })?;
+                    if changed {
+                        unread_changed.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    continue;
+                }
+            }
+            let state = session
+                .advance_read_state(&item.conversation_id, item.read_through_seq)
+                .await
+                .map_err(native_archive_error)?;
+            let advanced = MailboxReadStateRecord {
+                conversation_id: state.conversation_id,
+                read_through_seq: state.read_through_seq,
+                updated_at: state.updated_at,
+            };
+            let now = self.hooks.now_ms();
+            let changed = self.db.write_tx(|tx| {
+                Self::store_read_watermark_tx(tx, &advanced, now)?;
+                Self::delete_pending_read_state_if_covered_tx(
+                    tx,
+                    &item.conversation_id,
+                    advanced.read_through_seq,
+                )?;
+                let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
+                let changed =
+                    Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
+                        .is_some_and(|(_, changed)| changed);
+                Ok(changed)
+            })?;
+            if changed {
+                unread_changed.store(true, std::sync::atomic::Ordering::Release);
+            }
+            published += 1;
+        }
+        Ok(published)
+    }
+
     fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
         let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
         let raw = self
@@ -8235,21 +8404,23 @@ impl CatbirdMlsClient {
             .filter(|record| record.conversation_id == conversation_id)
     }
 
-    fn store_read_watermark(&self, record: &MailboxReadStateRecord) {
+    fn store_read_watermark_tx(
+        tx: &crate::storage::SqlTx<'_>,
+        record: &MailboxReadStateRecord,
+        now_ms: i64,
+    ) -> Result<(), MLSError> {
         let key = format!("{READ_WATERMARK_PREFIX}{}", record.conversation_id);
-        let Ok(raw) = serde_json::to_string(record) else {
-            return;
-        };
-        let now = self.hooks.now_ms();
-        if let Err(error) = self.db.write_tx(|tx| tx.put_account_meta(&key, &raw, now)) {
-            tracing::warn!(%error, "read-state watermark not recorded");
-        }
+        let raw = serde_json::to_string(record).map_err(|e| MLSError::Internal(e.to_string()))?;
+        tx.put_account_meta(&key, &raw, now_ms)
     }
 
     pub(crate) fn clear_read_watermarks(&self) {
         let cleared = self.db.write_tx(|tx| {
             for (key, _) in tx.list_account_meta_prefix(READ_WATERMARK_PREFIX)? {
                 tx.delete_account_meta(&key)?;
+            }
+            for (op_key, _) in tx.list_pending_ops_by_kind(NATIVE_READ_STATE_ADVANCE_OP)? {
+                tx.delete_pending_op(NATIVE_READ_STATE_ADVANCE_OP, &op_key)?;
             }
             Ok(())
         });
@@ -8258,48 +8429,11 @@ impl CatbirdMlsClient {
         }
     }
 
-    /// Makes one conversation's watermark what the mailbox just returned: the record when it
-    /// has one, nothing when it has none. A mailbox value below the watermark means the
-    /// mailbox was started afresh (on any device), so the watermark must not keep the old,
-    /// higher value that would make `advance_read_state` skip writing to the new mailbox.
-    fn sync_read_watermark(&self, conversation_id: &str, record: Option<&MailboxReadStateRecord>) {
-        match record {
-            Some(record) => self.store_read_watermark(record),
-            None => {
-                let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
-                if let Err(error) = self.db.write_tx(|tx| tx.delete_account_meta(&key)) {
-                    tracing::warn!(%error, "read-state watermark not dropped");
-                }
-            }
-        }
-    }
-
-    /// Replaces every watermark with the complete set of read states the mailbox listed, so a
-    /// watermark from a mailbox that was since started afresh never outlives a full listing.
-    fn replace_read_watermarks(&self, records: &[MailboxReadStateRecord]) {
-        let now = self.hooks.now_ms();
-        let replaced = self.db.write_tx(|tx| {
-            for (key, _) in tx.list_account_meta_prefix(READ_WATERMARK_PREFIX)? {
-                tx.delete_account_meta(&key)?;
-            }
-            for record in records {
-                let key = format!("{READ_WATERMARK_PREFIX}{}", record.conversation_id);
-                let raw =
-                    serde_json::to_string(record).map_err(|e| MLSError::Internal(e.to_string()))?;
-                tx.put_account_meta(&key, &raw, now)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = replaced {
-            tracing::warn!(%error, "read-state watermarks not replaced");
-        }
-    }
-
     pub fn get_read_state(
         &self,
         conversation_id: &str,
     ) -> Result<Option<MailboxReadStateRecord>, MLSError> {
-        let _guard = self
+        let guard = self
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
@@ -8314,7 +8448,35 @@ impl CatbirdMlsClient {
                 updated_at: s.updated_at,
             }))
         })?;
-        self.sync_read_watermark(conversation_id, record.as_ref());
+        let now = self.hooks.now_ms();
+        let changed = self.db.write_tx(|tx| {
+            match record.as_ref() {
+                Some(rec) => {
+                    Self::store_read_watermark_tx(tx, rec, now)?;
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        &rec.conversation_id,
+                        rec.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(rec.read_through_seq).unwrap_or(i64::MAX);
+                    Ok(
+                        Self::reconcile_local_read_state_tx(tx, &rec.conversation_id, seq_i64)?
+                            .is_some_and(|(_, changed)| changed),
+                    )
+                }
+                None => {
+                    // A mailbox value below the watermark means the mailbox was started afresh
+                    // (on any device), so drop the stale watermark.
+                    let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
+                    tx.delete_account_meta(&key)?;
+                    Ok(false)
+                }
+            }
+        })?;
+        drop(guard);
+        if changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         Ok(record)
     }
 
@@ -8323,7 +8485,7 @@ impl CatbirdMlsClient {
         conversation_id: &str,
         candidate_seq: u64,
     ) -> Result<MailboxReadStateRecord, MLSError> {
-        let _guard = self
+        let guard = self
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
@@ -8331,6 +8493,24 @@ impl CatbirdMlsClient {
         // to cannot move it, so skip the mailbox round trips (`B4`).
         if let Some(watermark) = self.read_watermark(conversation_id) {
             if candidate_seq <= watermark.read_through_seq {
+                let changed = self.db.write_tx(|tx| {
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        &watermark.conversation_id,
+                        watermark.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
+                    Ok(Self::reconcile_local_read_state_tx(
+                        tx,
+                        &watermark.conversation_id,
+                        seq_i64,
+                    )?
+                    .is_some_and(|(_, changed)| changed))
+                })?;
+                drop(guard);
+                if changed {
+                    self.notify(PlatformChangeEvent::ConversationsUpdated);
+                }
                 return Ok(watermark);
             }
         }
@@ -8347,12 +8527,29 @@ impl CatbirdMlsClient {
                 updated_at: s.updated_at,
             })
         })?;
-        self.store_read_watermark(&advanced);
+        let now = self.hooks.now_ms();
+        let changed = self.db.write_tx(|tx| {
+            Self::store_read_watermark_tx(tx, &advanced, now)?;
+            Self::delete_pending_read_state_if_covered_tx(
+                tx,
+                &advanced.conversation_id,
+                advanced.read_through_seq,
+            )?;
+            let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
+            Ok(
+                Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
+                    .is_some_and(|(_, changed)| changed),
+            )
+        })?;
+        drop(guard);
+        if changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         Ok(advanced)
     }
 
     pub fn list_read_states(&self) -> Result<Vec<MailboxReadStateRecord>, MLSError> {
-        let _guard = self
+        let guard = self
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
@@ -8371,7 +8568,35 @@ impl CatbirdMlsClient {
                     .collect::<Vec<_>>(),
             )
         })?;
-        self.replace_read_watermarks(&records);
+        let now = self.hooks.now_ms();
+        let any_changed = self.db.write_tx(|tx| {
+            // Replace every watermark with the complete set of read states the mailbox listed,
+            // so a watermark from a mailbox that was since started afresh never outlives a full
+            // listing.
+            for (key, _) in tx.list_account_meta_prefix(READ_WATERMARK_PREFIX)? {
+                tx.delete_account_meta(&key)?;
+            }
+            let mut any_changed = false;
+            for record in &records {
+                Self::store_read_watermark_tx(tx, record, now)?;
+                Self::delete_pending_read_state_if_covered_tx(
+                    tx,
+                    &record.conversation_id,
+                    record.read_through_seq,
+                )?;
+                let seq_i64 = i64::try_from(record.read_through_seq).unwrap_or(i64::MAX);
+                if Self::reconcile_local_read_state_tx(tx, &record.conversation_id, seq_i64)?
+                    .is_some_and(|(_, changed)| changed)
+                {
+                    any_changed = true;
+                }
+            }
+            Ok(any_changed)
+        })?;
+        drop(guard);
+        if any_changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         Ok(records)
     }
 

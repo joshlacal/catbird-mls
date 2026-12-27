@@ -1000,6 +1000,29 @@ pub(crate) mod native_client {
         pub is_active: bool,
         pub active_dids: Vec<String>,
         pub leaves: Vec<(String, String, Vec<u8>)>,
+        /// Per-root-DID `0xFF02` `PartridgeEpochFloorExt` values extracted from active leaves
+        /// during `load_cached_group_roster_shared`, or `Err(reason)` if any active leaf for that
+        /// peer carried a malformed `0xFF02` extension (preserved fail-closed without breaking
+        /// roster lookups for unaffected peers).
+        pub partridge_epoch_floors: std::collections::BTreeMap<
+            String,
+            Result<Vec<super::partridge_leaf_ext::PartridgeEpochFloorExt>, String>,
+        >,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_ROSTER_COLD_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_test_roster_cold_loads() {
+        TEST_ROSTER_COLD_LOADS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_roster_cold_loads() -> usize {
+        TEST_ROSTER_COLD_LOADS.with(|c| c.get())
     }
 
     /// The new device's half of a live one-time-code pairing, held until it completes,
@@ -1610,33 +1633,12 @@ pub(crate) mod native_client {
             peer_did: &str,
         ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
             self.db.read_tx(|tx| {
-                let convos = tx.list_conversations(None, 10_000)?;
-                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-                let provider = self.hooks.openmls_provider(storage);
-                let mut entries = Vec::new();
-                for convo in convos {
-                    let cid = &convo.conversation_id;
-                    if tx
-                        .get_account_meta(&format!("retired_conversation:{cid}"))?
-                        .is_some()
-                        || tx
-                            .get_account_meta(&format!("conversation_closed:{cid}"))?
-                            .is_some()
-                    {
-                        continue;
-                    }
-                    let Ok(Some(group)) =
-                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
-                    else {
-                        continue;
-                    };
-                    if let Some(ext) = super::partridge_leaf_ext::extract_peer_mls_tree_epoch_floor(
-                        &group, peer_did,
-                    )? {
-                        entries.push(ext);
-                    }
-                }
-                super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(peer_did, entries)
+                Self::extract_peer_mls_tree_epoch_floor_across_groups_shared(
+                    &self.cached_group_rosters,
+                    &self.hooks,
+                    tx,
+                    peer_did,
+                )
             })
         }
 
@@ -1773,6 +1775,9 @@ pub(crate) mod native_client {
                 }
             }
 
+            #[cfg(test)]
+            TEST_ROSTER_COLD_LOADS.with(|c| c.set(c.get().saturating_add(1)));
+
             let storage =
                 crate::storage::OpenMlsKvStorage::new(crate::storage::RusqliteKvBackend(tx.conn()));
             let provider = hooks.openmls_provider(storage);
@@ -1784,10 +1789,34 @@ pub(crate) mod native_client {
             let is_active = group.is_active();
             let mut active_set = std::collections::BTreeSet::new();
             let mut leaves = Vec::new();
+            let mut partridge_epoch_floors: std::collections::BTreeMap<
+                String,
+                Result<Vec<super::partridge_leaf_ext::PartridgeEpochFloorExt>, String>,
+            > = std::collections::BTreeMap::new();
             for member in group.members() {
                 let (did, device) = crate::push::root_did_from_credential_bytes(
                     member.credential.serialized_content(),
                 )?;
+                if let Some(leaf) = group.public_group().leaf(member.index) {
+                    match super::partridge_leaf_ext::extract_leaf_partridge_epoch_floor(leaf) {
+                        Ok(Some(ext)) => {
+                            let entry = partridge_epoch_floors
+                                .entry(did.clone())
+                                .or_insert_with(|| Ok(Vec::new()));
+                            if let Ok(list) = entry {
+                                list.push(ext);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let msg = match err {
+                                MLSError::InvalidState(msg) => msg,
+                                other => other.to_string(),
+                            };
+                            partridge_epoch_floors.insert(did.clone(), Err(msg));
+                        }
+                    }
+                }
                 active_set.insert(did.clone());
                 leaves.push((did, device, member.signature_key));
             }
@@ -1796,6 +1825,7 @@ pub(crate) mod native_client {
                 is_active,
                 active_dids: active_set.into_iter().collect(),
                 leaves,
+                partridge_epoch_floors,
             };
             if group.epoch().as_u64() as i64 == epoch {
                 if let Ok(mut guard) = cached_group_rosters.lock() {
@@ -1803,6 +1833,51 @@ pub(crate) mod native_client {
                 }
             }
             Ok(Some(roster))
+        }
+
+        /// Extract `peer_did`'s highest verified `0xFF02` `PartridgeEpochFloorExt` merged across
+        /// all active (non-retired, non-closed) local MLS groups using `cached_group_rosters`
+        /// validated against `SCOPE_GROUP_STATE` inside `tx`.
+        pub(crate) fn extract_peer_mls_tree_epoch_floor_across_groups_shared(
+            cached_group_rosters: &Mutex<
+                std::collections::HashMap<(Vec<u8>, i64), CachedGroupRoster>,
+            >,
+            hooks: &crate::sim_hooks::SimClientHooks,
+            tx: &crate::storage::SqlReadTx<'_>,
+            peer_did: &str,
+        ) -> Result<Option<super::partridge_leaf_ext::PartridgeEpochFloorExt>, MLSError> {
+            let target_root =
+                crate::orchestrator::credential_binding::credential_root_did(peer_did);
+            let convos = tx.list_conversations(None, 10_000)?;
+            let mut entries = Vec::new();
+            for convo in convos {
+                let cid = &convo.conversation_id;
+                if tx
+                    .get_account_meta(&format!("retired_conversation:{cid}"))?
+                    .is_some()
+                    || tx
+                        .get_account_meta(&format!("conversation_closed:{cid}"))?
+                        .is_some()
+                {
+                    continue;
+                }
+                let Ok(Some(roster)) = Self::load_cached_group_roster_shared(
+                    cached_group_rosters,
+                    hooks,
+                    tx,
+                    &convo.group_id,
+                    convo.epoch,
+                ) else {
+                    continue;
+                };
+                if let Some(peer_floors) = roster.partridge_epoch_floors.get(target_root) {
+                    match peer_floors {
+                        Ok(exts) => entries.extend(exts.iter().copied()),
+                        Err(msg) => return Err(MLSError::InvalidState(msg.clone())),
+                    }
+                }
+            }
+            super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(target_root, entries)
         }
 
         pub fn account_did(&self) -> &str {
@@ -1882,7 +1957,7 @@ pub(crate) mod native_client {
         fn pds_supports_spaces_cached(&self) -> Result<bool, MLSError> {
             let endpoint = super::spaces_gate::validated_pds_endpoint(&self.config.pds_endpoint)?;
             self.spaces_probe_cache.get_or_probe(
-                endpoint,
+                &endpoint,
                 SPACES_PROBE_POSITIVE_TTL_MS,
                 || self.hooks.now_ms(),
                 |ep| super::spaces_gate::probe_pds_supports_spaces(ep, self.transport.as_ref()),
@@ -2317,7 +2392,14 @@ pub(crate) mod native_client {
                 &wake,
                 &self.hooks,
             )?;
-            self.clear_cached_groups();
+            if let Ok(Some(group_id)) = self
+                .db
+                .read_tx(|tx| Ok(tx.get_conversation(&conv_id)?.map(|c| c.group_id)))
+            {
+                self.evict_cached_group(&group_id);
+            } else {
+                self.clear_cached_groups();
+            }
             self.notify(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conv_id,
             });
@@ -2497,7 +2579,7 @@ pub(crate) mod native_client {
                     )?
                     .build();
 
-                self.clear_cached_groups();
+                self.evict_cached_group(&group_id_bytes);
                 let mut group = MlsGroup::new_with_group_id(
                     &provider,
                     &signer,
@@ -2967,6 +3049,91 @@ pub(crate) mod native_client {
             })
         }
 
+        /// Normalize a conversation ID to hyphenated UUID form when it parses as a UUID,
+        /// preserving non-UUID identifiers as-is.
+        pub(crate) fn normalize_conversation_id(conversation_id: &str) -> String {
+            let trimmed = conversation_id.trim();
+            uuid::Uuid::parse_str(trimmed)
+                .map(|uuid| uuid.hyphenated().to_string())
+                .unwrap_or_else(|_| trimmed.to_string())
+        }
+
+        /// Reconcile local `conversations.unread_count` for `conversation_id` against
+        /// `read_through_seq` within an existing SQLite write transaction.
+        ///
+        /// Monotonically lowers `unread_count` to at most the number of stored peer messages with
+        /// `seq > read_through_seq`. Returns `Ok(None)` if no conversation row exists, or
+        /// `Ok(Some((remaining_unread, changed)))` where `changed` is `true` iff `unread_count`
+        /// strictly decreased.
+        pub(crate) fn reconcile_local_read_state_tx(
+            tx: &crate::storage::SqlTx<'_>,
+            conversation_id: &str,
+            read_through_seq: i64,
+        ) -> Result<Option<(i64, bool)>, MLSError> {
+            let conv_id_db = Self::normalize_conversation_id(conversation_id);
+            if conv_id_db.is_empty() {
+                return Ok(None);
+            }
+            let read_through_seq = read_through_seq.max(0);
+            let current_unread: Option<i64> = tx
+                .conn()
+                .prepare_cached(
+                    "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
+                )
+                .and_then(|mut s| {
+                    s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
+            let Some(unread) = current_unread else {
+                return Ok(None);
+            };
+            if unread <= 0 {
+                return Ok(Some((0, false)));
+            }
+            tx.conn()
+                .prepare_cached(
+                    "UPDATE conversations SET unread_count = MIN(unread_count, ( \
+                        SELECT COUNT(*) FROM messages \
+                        WHERE messages.conversation_id = ?1 AND messages.is_own = 0 \
+                          AND messages.is_displayable = 1 AND messages.seq > ?2 \
+                     )) WHERE conversation_id = ?1;",
+                )
+                .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))
+                .map_err(|e| MLSError::Internal(format!("mark conversation read: {e}")))?;
+            let remaining: Option<i64> = tx
+                .conn()
+                .prepare_cached(
+                    "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
+                )
+                .and_then(|mut s| {
+                    s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
+            let remaining = remaining.unwrap_or(0);
+            Ok(Some((remaining, remaining < unread)))
+        }
+
+        /// Reconcile local `conversations.unread_count` for `conversation_id` against
+        /// `read_through_seq` in a single SQLite write transaction.
+        ///
+        /// Returns `(remaining_unread, changed)` where `changed` is `true` iff `unread_count`
+        /// strictly decreased.
+        #[allow(dead_code)]
+        pub(crate) fn reconcile_local_read_state(
+            &self,
+            conversation_id: &str,
+            read_through_seq: i64,
+        ) -> Result<(i64, bool), MLSError> {
+            self.db.write_tx(|tx| {
+                Ok(
+                    Self::reconcile_local_read_state_tx(tx, conversation_id, read_through_seq)?
+                        .unwrap_or((0, false)),
+                )
+            })
+        }
+
         /// Record that the user has read `conversation_id` through `read_through_seq` and
         /// return the conversation's remaining unread count.
         ///
@@ -2977,7 +3144,9 @@ pub(crate) mod native_client {
         /// cannot bring already-read messages back.
         /// This is purely local state; it needs no network, signer or archive session, so a
         /// failed server acknowledgement or a disabled archive never leaves a read
-        /// conversation marked unread. The recount runs in one write transaction, so it never
+        /// conversation marked unread. When Labyrinth backup is enabled, advancing past the
+        /// stored `native.read_watermark:` queues a coalesced `pending_ops` entry drained on
+        /// `flush_labyrinth_queue_report`. The recount runs in one write transaction, so it never
         /// races the read-modify-write increments, which also hold a write transaction.
         pub fn mark_conversation_read(
             &self,
@@ -2990,50 +3159,22 @@ pub(crate) mod native_client {
                     "mark_conversation_read requires a conversation_id",
                 ));
             }
-            let conv_id_db = uuid::Uuid::parse_str(trimmed)
-                .map(|uuid| uuid.hyphenated().to_string())
-                .unwrap_or_else(|_| trimmed.to_string());
+            let conv_id_db = Self::normalize_conversation_id(trimmed);
             let read_through_seq = read_through_seq.max(0);
-            let current_unread: Option<i64> = self.db.read_tx(|tx| {
-                tx.conn()
-                    .prepare_cached(
-                        "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
-                    )
-                    .and_then(|mut s| {
-                        s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
-                            .optional()
-                    })
-                    .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))
+            let (remaining, changed) = self.db.write_tx(|tx| {
+                let Some((remaining, changed)) =
+                    Self::reconcile_local_read_state_tx(tx, &conv_id_db, read_through_seq)?
+                else {
+                    return Ok((0, false));
+                };
+                #[cfg(feature = "labyrinth")]
+                self.maybe_enqueue_pending_read_state_tx(tx, &conv_id_db, read_through_seq as u64)?;
+                Ok((remaining, changed))
             })?;
-            let Some(unread) = current_unread else {
-                return Ok(0);
-            };
-            if unread <= 0 {
-                return Ok(0);
+            if changed {
+                self.notify(PlatformChangeEvent::ConversationsUpdated);
             }
-            self.db.write_tx(|tx| {
-                tx.conn()
-                    .prepare_cached(
-                        "UPDATE conversations SET unread_count = MIN(unread_count, ( \
-                            SELECT COUNT(*) FROM messages \
-                            WHERE messages.conversation_id = ?1 AND messages.is_own = 0 \
-                              AND messages.is_displayable = 1 AND messages.seq > ?2 \
-                         )) WHERE conversation_id = ?1;",
-                    )
-                    .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))
-                    .map_err(|e| MLSError::Internal(format!("mark conversation read: {e}")))?;
-                let remaining: Option<i64> = tx
-                    .conn()
-                    .prepare_cached(
-                        "SELECT unread_count FROM conversations WHERE conversation_id = ?1;",
-                    )
-                    .and_then(|mut s| {
-                        s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
-                            .optional()
-                    })
-                    .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
-                Ok(remaining.unwrap_or(0))
-            })
+            Ok(remaining)
         }
 
         /// Lowest `seq >= 1` of this conversation's `native_archive_receipt` pending ops (NSE/push
@@ -4325,6 +4466,10 @@ pub(crate) mod native_client {
     include!("native_archive_space.rs");
     #[cfg(any(test, feature = "test-utils", feature = "sim"))]
     include!("offline_archive.rs");
+    #[cfg(test)]
+    mod cache_eviction_and_floor_tests {
+        include!("cache_eviction_and_floor_tests.rs");
+    }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), test))]

@@ -3961,7 +3961,7 @@ impl CatbirdMlsClient {
             crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
         ) {
             self.db.write_tx(|tx| {
-                self.clear_cached_groups();
+                self.evict_cached_group(&publication.group_id);
                 Ok(publication.kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
             })?;
         }
@@ -4115,7 +4115,7 @@ impl CatbirdMlsClient {
                 ));
             }
             kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-            self.clear_cached_groups();
+            self.evict_cached_group(group_id_bytes);
             let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
             let provider = self.hooks.openmls_provider(storage);
             let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id_bytes))
@@ -4749,7 +4749,7 @@ impl CatbirdMlsClient {
             crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
         ) {
             self.db.write_tx(|tx| {
-                self.clear_cached_groups();
+                self.evict_cached_group(&group_id_bytes);
                 Ok(kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
             })?;
         }
@@ -5451,7 +5451,7 @@ impl CatbirdMlsClient {
             }
             Ok(row)
         })?;
-        self.clear_cached_groups();
+        self.evict_cached_group(&row.group_id);
         self.cache_title_if_present(conversation_id, &row.title);
         self.notify_change(PlatformChangeEvent::ConversationsUpdated);
         Ok(row)
@@ -7500,7 +7500,7 @@ impl CatbirdMlsClient {
                 crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
             ) {
                 self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
+                    self.evict_cached_group(&convo.group_id);
                     Ok(kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
                 })?;
             }
@@ -7520,7 +7520,7 @@ impl CatbirdMlsClient {
                                 crate::planted::PlantedBug::P1KeepLoserStagedCommit,
                             ) {
                                 staged_pending_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                                self.clear_cached_groups();
+                                self.evict_cached_group(&convo.group_id);
                             }
                             Ok(())
                         })?;
@@ -7568,7 +7568,7 @@ impl CatbirdMlsClient {
                     }
                 }
                 kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                self.clear_cached_groups();
+                self.evict_cached_group(&convo.group_id);
                 if let GenericCommitOp::RemoveLeaves { target_did } = op {
                     tx.put_account_meta(
                         &format!("last_removed_member:{conversation_id}"),
@@ -8524,15 +8524,24 @@ impl CatbirdMlsClient {
                         None
                     }
                 };
-                snap_opt
-                    .map(|(tid, snap)| (dev_id, signer, auth_gen, tid, snap, overlay.into_batch()))
+                snap_opt.map(|(tid, snap)| {
+                    (
+                        convo.group_id.clone(),
+                        dev_id,
+                        signer,
+                        auth_gen,
+                        tid,
+                        snap,
+                        overlay.into_batch(),
+                    )
+                })
             } else {
                 None
             };
             Ok((row, live_bundle))
         })?;
 
-        if let Some((dev_id, signer, auth_gen, tid, snap, kv_batch)) = maybe_live {
+        if let Some((group_id, dev_id, signer, auth_gen, tid, snap, kv_batch)) = maybe_live {
             let prior_coords = self.load_or_build_conversation_coords(conversation_id)?;
             let prior_sv = prior_coords
                 .get("stateVersion")
@@ -8558,7 +8567,7 @@ impl CatbirdMlsClient {
                 crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
             ) {
                 self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
+                    self.evict_cached_group(&group_id);
                     Ok(kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
                 })?;
             }
@@ -8588,7 +8597,7 @@ impl CatbirdMlsClient {
             }
             let needs_gap_sync = self.db.write_tx(|tx| {
                 kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                self.clear_cached_groups();
+                self.evict_cached_group(&group_id);
                 tx.upsert_group_metadata(&staged_row)?;
                 let mut gap = false;
                 if let Some(mut convo) = tx.get_conversation(conversation_id)? {
@@ -9088,8 +9097,8 @@ impl CatbirdMlsClient {
     ) -> Result<(), MLSError> {
         let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
-            self.clear_cached_groups();
             if let Some(mut convo) = tx.get_conversation(cid)? {
+                self.evict_cached_group(&convo.group_id);
                 let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                 let provider = self.hooks.openmls_provider(storage);
                 if let Some(mut group) =
@@ -10982,7 +10991,7 @@ impl CatbirdMlsClient {
                 }
             }
             kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-            self.clear_cached_groups();
+            self.evict_cached_group(&convo.group_id);
             tx.put_account_meta(
                 &format!("last_removed_member:{conversation_id}"),
                 &requester_did,
