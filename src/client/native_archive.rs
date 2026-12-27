@@ -1565,36 +1565,12 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
                 let mls_tree_floor = if is_self {
                     None
                 } else {
-                    let convos = tx.list_conversations(None, 10_000)?;
-                    let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-                    let provider = self.hooks.openmls_provider(storage);
-                    let mut entries = Vec::new();
-                    for convo in convos {
-                        let cid = &convo.conversation_id;
-                        if tx
-                            .get_account_meta(&format!("retired_conversation:{cid}"))?
-                            .is_some()
-                            || tx
-                                .get_account_meta(&format!("conversation_closed:{cid}"))?
-                                .is_some()
-                        {
-                            continue;
-                        }
-                        let Ok(Some(group)) = MlsGroup::load(
-                            provider.storage(),
-                            &GroupId::from_slice(&convo.group_id),
-                        ) else {
-                            continue;
-                        };
-                        if let Some(ext) =
-                            super::partridge_leaf_ext::extract_peer_mls_tree_epoch_floor(
-                                &group, did,
-                            )?
-                        {
-                            entries.push(ext);
-                        }
-                    }
-                    super::partridge_leaf_ext::merge_peer_partridge_epoch_floors(did, entries)?
+                    CatbirdMlsClient::extract_peer_mls_tree_epoch_floor_across_groups_shared(
+                        &self.cached_group_rosters,
+                        &self.hooks,
+                        tx,
+                        did,
+                    )?
                 };
                 Ok((mls_tree_floor, witness_floor, local_anchor))
             })

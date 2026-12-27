@@ -1597,8 +1597,11 @@ impl CatbirdMlsClient {
         let successor_str = serde_json::to_string(successor)?;
         let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
-            self.clear_cached_groups();
             let existing_convo = tx.get_conversation(cid)?;
+            if let Some(existing) = existing_convo.as_ref() {
+                self.evict_cached_group(&existing.group_id);
+            }
+            self.evict_cached_group(&successor_group);
             let had_existing_convo = existing_convo.is_some();
             let (mut convo, old_generation) = match existing_convo {
                 Some(convo) => {
@@ -3799,7 +3802,7 @@ impl CatbirdMlsClient {
             let mut group = staged
                 .into_group(&provider)
                 .map_err(|e| MLSError::Cryptography(format!("into_group C33 Welcome: {e:?}")))?;
-            self.clear_cached_groups();
+            self.evict_cached_group(group.group_id().as_slice());
             let mut unexpected_own_leaves: Vec<String> = Vec::new();
             for m in group.members() {
                 if verify_joined_leaf(&m, &all_auth_keys, &retired_keys)? {
@@ -4655,6 +4658,7 @@ impl CatbirdMlsClient {
             // `write_tx` before OpenMLS stages the rejoin Welcome (`GroupAlreadyExists`), so
             // failure still rolls back SQLite cleanly and no stale pre-kick state leaks across.
             if let Some(old_row) = retired.as_ref() {
+                self.evict_cached_group(&old_row.group_id);
                 if let Some(mut old_group) =
                     MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
                         .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
@@ -4689,7 +4693,7 @@ impl CatbirdMlsClient {
             let mut group = staged
                 .into_group(&provider)
                 .map_err(|e| MLSError::Cryptography(format!("into_group: {e:?}")))?;
-            self.clear_cached_groups();
+            self.evict_cached_group(group.group_id().as_slice());
             // UI hint only: the sibling whose verified fulfillment admitted this device. It
             // is not `recognized_own_device:{id}`, which would also widen admission.
             if fulfiller_did == self.normalized_did && fulfiller_device != canonical_dev_id {
@@ -5983,7 +5987,7 @@ impl CatbirdMlsClient {
                 crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
             ) {
                 self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
+                    self.evict_cached_group(&group_id);
                     Ok(kv_batch.apply(&RusqliteKvBackend(tx.conn()))?)
                 })?;
             }
@@ -6002,7 +6006,7 @@ impl CatbirdMlsClient {
                             crate::planted::PlantedBug::P1KeepLoserStagedCommit,
                         ) {
                             staged_pending_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                            self.clear_cached_groups();
+                            self.evict_cached_group(&group_id);
                         }
                         Ok(())
                     })?;
@@ -6064,7 +6068,7 @@ impl CatbirdMlsClient {
                     }
                 }
                 kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
-                self.clear_cached_groups();
+                self.evict_cached_group(&group_id);
                 if let Some(mut c) = current {
                     if (next_epoch as i64) > c.epoch {
                         let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
@@ -7410,7 +7414,7 @@ impl CatbirdMlsClient {
                         return Ok(());
                     };
                     if let Some(snap) = snap_opt {
-                        self.clear_cached_groups();
+                        self.evict_cached_group(&c.group_id);
                         let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
                         let provider = self.hooks.openmls_provider(storage);
                         if let Some(mut group) =
@@ -8200,10 +8204,10 @@ impl CatbirdMlsClient {
                         None
                     };
                 let (self_removed, leaf_events) = self.db.write_tx(|tx| {
-                    self.clear_cached_groups();
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok((false, Vec::new()));
                     };
+                    self.evict_cached_group(&c.group_id);
                     if let Some((key, consent)) = &recovered_leave {
                         if tx.get_account_meta(key)?.is_none() {
                             tx.put_account_meta(key, &consent.to_string(), now_ms)?;
@@ -9613,7 +9617,7 @@ impl CatbirdMlsClient {
                 Some(&[]),
                 Some(&[CredentialType::Basic]),
             );
-            self.clear_cached_groups();
+            self.evict_cached_group(&convo.group_id);
             let (mut group, bundle) = MlsGroup::external_commit_builder()
                 .with_config(build_join_config())
                 .with_aad(commit_aad_bytes)
