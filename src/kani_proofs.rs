@@ -1042,7 +1042,6 @@ mod proofs {
         core::mem::forget(parsed);
     }
 
-    #[cfg(feature = "labyrinth")]
     unsafe fn kani_write_volatile<T>(dst: *mut T, src: T) {
         // SAFETY: Identical memory-store precondition as `core::ptr::write_volatile`,
         // avoiding CBMC symbolic volatile-barrier blowup inside `zeroize`.
@@ -1983,6 +1982,7 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
+    #[kani::stub(core::ptr::write_volatile, kani_write_volatile)]
     fn kani_openmls_kv_overlay_scope_isolation() {
         // Real `KvWriteOverlay::{kv_get, kv_put, kv_delete, kv_count_all}` + `KvWriteBatch::apply`
         // isolation, tombstoning, and scope/version non-collision across `SCOPE_TREE` ("Tree")
