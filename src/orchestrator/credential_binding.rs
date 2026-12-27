@@ -50,8 +50,13 @@ use web_time::Instant;
 use super::types::KeyPackageRef;
 #[cfg(feature = "legacy-orchestrator")]
 use super::{
-    api_client::MLSAPIClient, constants, credentials::CredentialStore,
-    mls_provider::MlsCryptoContext, orchestrator::MLSOrchestrator, storage::MLSStorageBackend,
+    api_client::MLSAPIClient,
+    constants,
+    credentials::CredentialStore,
+    error::{OrchestratorError, Result as OrchestratorResult},
+    mls_provider::MlsCryptoContext,
+    orchestrator::MLSOrchestrator,
+    storage::MLSStorageBackend,
     types::SequencerReceipt,
 };
 
@@ -1037,74 +1042,43 @@ where
     }
 
     /// ADR-009 D8 / backlog E3: store a sequencer receipt, first comparing it
-    /// against previously stored receipts for the same conversation to detect
-    /// sequencer equivocation (two receipts for the same `(conversation,
-    /// epoch)` with different commit hashes).
+    /// Record a sequencer receipt and check it against previously stored
+    /// receipts for the same conversation to detect sequencer equivocation
+    /// (two receipts for the same `(conversation, epoch)` with different
+    /// commit hashes).
     ///
-    /// Stage 1 is detection, not refusal: on equivocation this logs loudly
-    /// (both receipts' identifying fields), escalates via
-    /// `OrchestratorEventObserver::on_sequencer_equivocation`, and the
-    /// calling operation continues. Backends whose
-    /// `get_sequencer_receipts` is the default no-op (returns empty) simply
-    /// never detect — receipt persistence is the existing
-    /// `store_sequencer_receipt` seam, no new storage was added.
+    /// Fail-closed enforcement:
+    /// - On detected equivocation, persists the conflicting receipt if
+    ///   possible, notifies `OrchestratorEventObserver::on_sequencer_equivocation`,
+    ///   places the conversation into durable Layer 3 quarantine
+    ///   (`QuarantineReason::SequencerEquivocation`), and returns
+    ///   `Err(OrchestratorError::SequencerEquivocation { .. })`.
+    /// - On receipt storage read/write failure, escalates via
+    ///   `report_recovery_storage_failure` and returns
+    ///   `Err(OrchestratorError::Storage(..))` so the caller discards the
+    ///   staged commit instead of confirming unchecked.
     pub(crate) async fn record_and_check_sequencer_receipt(
         &self,
         receipt: &SequencerReceipt,
         operation: &str,
-    ) {
-        match self
+    ) -> OrchestratorResult<()> {
+        let quarantine_convo_id = match self
+            .resolve_legacy_group_identifier(&receipt.convo_id)
+            .await
+        {
+            Ok(resolved) => resolved.conversation_id,
+            Err(_) => receipt.convo_id.clone(),
+        };
+
+        let prior_receipts = match self
             .storage()
             .get_sequencer_receipts(&receipt.convo_id, Some(receipt.epoch))
             .await
         {
-            Ok(prior_receipts) => {
-                for prior in prior_receipts
-                    .iter()
-                    .filter(|prior| prior.detect_equivocation(receipt))
-                {
-                    let stored_hash = hex::encode(&prior.commit_hash);
-                    let new_hash = hex::encode(&receipt.commit_hash);
-                    crate::error_log!(
-                        "[SEQUENCER-EQUIVOCATION] mode=warn_only operation={} convo_id={} epoch={} stored_commit_hash={} stored_sequencer_did={} stored_issued_at={} new_commit_hash={} new_sequencer_did={} new_issued_at={} — two receipts for the same (conversation, epoch) with different commit hashes prove sequencer equivocation (ADR-009 D8); stage-1 continues the operation",
-                        operation,
-                        receipt.convo_id,
-                        receipt.epoch,
-                        stored_hash,
-                        prior.sequencer_did,
-                        prior.issued_at,
-                        new_hash,
-                        receipt.sequencer_did,
-                        receipt.issued_at
-                    );
-                    tracing::error!(
-                        operation,
-                        convo_id = %receipt.convo_id,
-                        epoch = receipt.epoch,
-                        stored_commit_hash = %stored_hash,
-                        stored_sequencer_did = %prior.sequencer_did,
-                        new_commit_hash = %new_hash,
-                        new_sequencer_did = %receipt.sequencer_did,
-                        "sequencer equivocation detected (warn-and-allow — continuing)"
-                    );
-                    if let Some(observer) = self.current_event_observer().await {
-                        observer.on_sequencer_equivocation(
-                            &receipt.convo_id,
-                            receipt.epoch,
-                            &stored_hash,
-                            &new_hash,
-                            &receipt.sequencer_did,
-                        );
-                    }
-                }
-            }
+            Ok(receipts) => receipts,
             Err(e) => {
-                // Platform-visible (warn_log! routes through MLSLogger, unlike
-                // bare tracing): a failed load means equivocation detection is
-                // silently degraded for this receipt — infra failure, not a
-                // security signal, but platforms must be able to see it.
                 crate::warn_log!(
-                    "[SEQUENCER-EQUIVOCATION] receipt-load-failed operation={} convo_id={} epoch={} error={} — equivocation detection skipped for this receipt",
+                    "[SEQUENCER-EQUIVOCATION] receipt-load-failed mode=fail_closed operation={} convo_id={} epoch={} error={} — aborting commit verification",
                     operation,
                     receipt.convo_id,
                     receipt.epoch,
@@ -1114,19 +1088,112 @@ where
                     error = %e,
                     operation,
                     convo_id = %receipt.convo_id,
-                    "Failed to load stored sequencer receipts for equivocation check"
+                    "Failed to load stored sequencer receipts for equivocation check (failing closed)"
+                );
+                self.report_recovery_storage_failure(
+                    &quarantine_convo_id,
+                    "get_sequencer_receipts",
+                    &e,
+                )
+                .await;
+                return Err(match e {
+                    OrchestratorError::Storage(msg) => OrchestratorError::Storage(msg),
+                    other => OrchestratorError::Storage(other.to_string()),
+                });
+            }
+        };
+
+        if let Some(prior) = prior_receipts
+            .iter()
+            .find(|prior| prior.detect_equivocation(receipt))
+        {
+            let stored_hash = hex::encode(&prior.commit_hash);
+            let new_hash = hex::encode(&receipt.commit_hash);
+            crate::error_log!(
+                "[SEQUENCER-EQUIVOCATION] mode=fail_closed operation={} convo_id={} epoch={} stored_commit_hash={} stored_sequencer_did={} stored_issued_at={} new_commit_hash={} new_sequencer_did={} new_issued_at={} — two receipts for the same (conversation, epoch) with different commit hashes prove sequencer equivocation (ADR-009 D8); rejecting commit and quarantining conversation",
+                operation,
+                receipt.convo_id,
+                receipt.epoch,
+                stored_hash,
+                prior.sequencer_did,
+                prior.issued_at,
+                new_hash,
+                receipt.sequencer_did,
+                receipt.issued_at
+            );
+            tracing::error!(
+                operation,
+                convo_id = %receipt.convo_id,
+                epoch = receipt.epoch,
+                stored_commit_hash = %stored_hash,
+                stored_sequencer_did = %prior.sequencer_did,
+                new_commit_hash = %new_hash,
+                new_sequencer_did = %receipt.sequencer_did,
+                "sequencer equivocation detected (fail-closed — rejecting commit and quarantining conversation)"
+            );
+            if let Err(e) = self.storage().store_sequencer_receipt(receipt).await {
+                tracing::warn!(
+                    error = %e,
+                    convo_id = %receipt.convo_id,
+                    "Failed to persist conflicting sequencer receipt"
+                );
+                self.report_recovery_storage_failure(
+                    &quarantine_convo_id,
+                    "store_sequencer_receipt",
+                    &e,
+                )
+                .await;
+            }
+            if let Some(observer) = self.current_event_observer().await {
+                observer.on_sequencer_equivocation(
+                    &receipt.convo_id,
+                    receipt.epoch,
+                    &stored_hash,
+                    &new_hash,
+                    &receipt.sequencer_did,
                 );
             }
+            self.enter_quarantine(
+                &quarantine_convo_id,
+                crate::orchestrator::types::QuarantineReason::SequencerEquivocation,
+            )
+            .await;
+            return Err(OrchestratorError::SequencerEquivocation {
+                convo_id: receipt.convo_id.clone(),
+                epoch: receipt.epoch,
+                stored_commit_hash: stored_hash,
+                new_commit_hash: new_hash,
+                sequencer_did: receipt.sequencer_did.clone(),
+            });
         }
 
-        // Best-effort storage (pre-existing behavior, now behind the check).
         if let Err(e) = self.storage().store_sequencer_receipt(receipt).await {
+            crate::warn_log!(
+                "[SEQUENCER-EQUIVOCATION] receipt-store-failed mode=fail_closed operation={} convo_id={} epoch={} error={} — aborting commit confirmation",
+                operation,
+                receipt.convo_id,
+                receipt.epoch,
+                e
+            );
             tracing::warn!(
                 error = %e,
+                operation,
                 convo_id = %receipt.convo_id,
-                "Failed to store sequencer receipt"
+                "Failed to store sequencer receipt (failing closed)"
             );
+            self.report_recovery_storage_failure(
+                &quarantine_convo_id,
+                "store_sequencer_receipt",
+                &e,
+            )
+            .await;
+            return Err(match e {
+                OrchestratorError::Storage(msg) => OrchestratorError::Storage(msg),
+                other => OrchestratorError::Storage(other.to_string()),
+            });
         }
+
+        Ok(())
     }
 }
 
@@ -1705,6 +1772,278 @@ mod tests {
                     .accept_incoming_proposal(group_bytes, prop_res.proposal_ref)
                     .is_err(),
                 "rejected inbound Add proposal must be discarded from pending_incoming_proposals"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn record_and_check_sequencer_receipt_rejects_equivocation_and_quarantines() {
+            use std::sync::{Arc, Mutex};
+
+            use crate::orchestrator::event_observer::OrchestratorEventObserver;
+            use crate::orchestrator::types::{
+                ConversationState, QuarantineReason, SequencerReceipt,
+            };
+            use crate::orchestrator::{MLSStorageBackend, OrchestratorError};
+            use crate::recovery_e2e_harness::TestWorld;
+
+            #[derive(Default)]
+            struct EquivocationObserver {
+                equivocations: Mutex<Vec<(String, i32, String, String, String)>>,
+                quarantined: Mutex<Vec<(String, QuarantineReason)>>,
+                storage_failures: Mutex<Vec<(String, String, String)>>,
+            }
+
+            impl OrchestratorEventObserver for EquivocationObserver {
+                fn on_sequencer_equivocation(
+                    &self,
+                    convo_id: &str,
+                    epoch: i32,
+                    stored_commit_hash_hex: &str,
+                    new_commit_hash_hex: &str,
+                    sequencer_did: &str,
+                ) {
+                    self.equivocations.lock().unwrap().push((
+                        convo_id.to_string(),
+                        epoch,
+                        stored_commit_hash_hex.to_string(),
+                        new_commit_hash_hex.to_string(),
+                        sequencer_did.to_string(),
+                    ));
+                }
+
+                fn on_conversation_quarantined(
+                    &self,
+                    convo_id: &str,
+                    reason: QuarantineReason,
+                    _suspected_dids: Vec<String>,
+                ) {
+                    self.quarantined
+                        .lock()
+                        .unwrap()
+                        .push((convo_id.to_string(), reason));
+                }
+
+                fn on_recovery_storage_write_failed(
+                    &self,
+                    convo_id: &str,
+                    operation: &str,
+                    error: &str,
+                ) {
+                    self.storage_failures.lock().unwrap().push((
+                        convo_id.to_string(),
+                        operation.to_string(),
+                        error.to_string(),
+                    ));
+                }
+            }
+
+            let mut world = TestWorld::new();
+            world
+                .add_client_with_did("Alice", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")
+                .await;
+            world.register_device("Alice").await.unwrap();
+            let alice = world.client("Alice");
+            let observer = Arc::new(EquivocationObserver::default());
+            alice
+                .orchestrator
+                .set_event_observer(Some(observer.clone()))
+                .await;
+
+            let convo = alice
+                .orchestrator
+                .create_group("unit-equivocation", None, None)
+                .await
+                .expect("create_group");
+            let convo_id = convo.conversation_id.clone();
+
+            let first = SequencerReceipt {
+                convo_id: convo_id.clone(),
+                epoch: 3,
+                sequencer_term: 1,
+                commit_hash: vec![0x11; 32],
+                sequencer_did: "did:web:sequencer.test".to_string(),
+                issued_at: 1_730_000_001,
+                signature: vec![0x01; 64],
+            };
+            alice
+                .orchestrator
+                .record_and_check_sequencer_receipt(&first, "unit_test")
+                .await
+                .expect("first receipt at epoch 3 must succeed");
+
+            let conflicting = SequencerReceipt {
+                convo_id: convo_id.clone(),
+                epoch: 3,
+                sequencer_term: 1,
+                commit_hash: vec![0x22; 32],
+                sequencer_did: "did:web:sequencer.test".to_string(),
+                issued_at: 1_730_000_002,
+                signature: vec![0x02; 64],
+            };
+            let err = alice
+                .orchestrator
+                .record_and_check_sequencer_receipt(&conflicting, "unit_test")
+                .await
+                .expect_err("conflicting receipt must fail closed");
+
+            match err {
+                OrchestratorError::SequencerEquivocation {
+                    convo_id: err_convo,
+                    epoch,
+                    stored_commit_hash,
+                    new_commit_hash,
+                    sequencer_did,
+                } => {
+                    assert_eq!(err_convo, convo_id);
+                    assert_eq!(epoch, 3);
+                    assert_eq!(stored_commit_hash, hex::encode(vec![0x11; 32]));
+                    assert_eq!(new_commit_hash, hex::encode(vec![0x22; 32]));
+                    assert_eq!(sequencer_did, "did:web:sequencer.test");
+                }
+                other => panic!("expected OrchestratorError::SequencerEquivocation, got {other:?}"),
+            }
+
+            let equivocations = observer.equivocations.lock().unwrap().clone();
+            assert_eq!(equivocations.len(), 1);
+            assert_eq!(equivocations[0].0, convo_id);
+            assert_eq!(equivocations[0].1, 3);
+            assert_eq!(equivocations[0].2, hex::encode(vec![0x11; 32]));
+            assert_eq!(equivocations[0].3, hex::encode(vec![0x22; 32]));
+            assert_eq!(equivocations[0].4, "did:web:sequencer.test");
+
+            let quarantined = observer.quarantined.lock().unwrap().clone();
+            assert_eq!(
+                quarantined,
+                vec![(convo_id.clone(), QuarantineReason::SequencerEquivocation)]
+            );
+
+            let q_state = alice
+                .orchestrator
+                .get_conversation_quarantine_state(&convo_id)
+                .await
+                .expect("conversation must be quarantined");
+            assert_eq!(q_state.reason, QuarantineReason::SequencerEquivocation);
+            assert!(matches!(
+                alice
+                    .storage
+                    .get_conversation_state(&convo_id)
+                    .await
+                    .unwrap(),
+                Some(ConversationState::Quarantined {
+                    reason: QuarantineReason::SequencerEquivocation,
+                    ..
+                })
+            ));
+            let persisted_q = alice
+                .storage
+                .get_persisted_quarantine(&convo_id)
+                .expect("quarantine row must be persisted");
+            assert_eq!(persisted_q.0, "sequencer_equivocation");
+
+            let stored_receipts = alice
+                .storage
+                .get_sequencer_receipts(&convo_id, Some(3))
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_receipts.len(),
+                2,
+                "both original and conflicting receipts should be persisted as evidence"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn record_and_check_sequencer_receipt_fails_closed_on_storage_errors() {
+            use std::sync::{Arc, Mutex};
+
+            use crate::orchestrator::event_observer::OrchestratorEventObserver;
+            use crate::orchestrator::types::SequencerReceipt;
+            use crate::orchestrator::OrchestratorError;
+            use crate::recovery_e2e_harness::TestWorld;
+
+            #[derive(Default)]
+            struct StorageFailureObserver {
+                storage_failures: Mutex<Vec<(String, String, String)>>,
+            }
+
+            impl OrchestratorEventObserver for StorageFailureObserver {
+                fn on_recovery_storage_write_failed(
+                    &self,
+                    convo_id: &str,
+                    operation: &str,
+                    error: &str,
+                ) {
+                    self.storage_failures.lock().unwrap().push((
+                        convo_id.to_string(),
+                        operation.to_string(),
+                        error.to_string(),
+                    ));
+                }
+            }
+
+            let mut world = TestWorld::new();
+            world
+                .add_client_with_did("Alice", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")
+                .await;
+            world.register_device("Alice").await.unwrap();
+            let alice = world.client("Alice");
+            let observer = Arc::new(StorageFailureObserver::default());
+            alice
+                .orchestrator
+                .set_event_observer(Some(observer.clone()))
+                .await;
+
+            let convo = alice
+                .orchestrator
+                .create_group("unit-receipt-storage-err", None, None)
+                .await
+                .expect("create_group");
+            let receipt = SequencerReceipt {
+                convo_id: convo.conversation_id.clone(),
+                epoch: 1,
+                sequencer_term: 1,
+                commit_hash: vec![0x33; 32],
+                sequencer_did: "did:web:sequencer.test".to_string(),
+                issued_at: 1_730_000_003,
+                signature: vec![0x03; 64],
+            };
+
+            alice.storage.fail_next_get_sequencer_receipts();
+            let read_err = alice
+                .orchestrator
+                .record_and_check_sequencer_receipt(&receipt, "unit_test")
+                .await
+                .expect_err("get_sequencer_receipts failure must fail closed");
+            assert!(
+                matches!(read_err, OrchestratorError::Storage(_)),
+                "expected Storage error, got {read_err:?}"
+            );
+
+            alice.storage.fail_next_store_sequencer_receipt();
+            let write_err = alice
+                .orchestrator
+                .record_and_check_sequencer_receipt(&receipt, "unit_test")
+                .await
+                .expect_err("store_sequencer_receipt failure must fail closed");
+            assert!(
+                matches!(write_err, OrchestratorError::Storage(_)),
+                "expected Storage error, got {write_err:?}"
+            );
+
+            let failures = observer.storage_failures.lock().unwrap().clone();
+            assert!(
+                failures
+                    .iter()
+                    .any(|(cid, op, _)| cid == &convo.conversation_id
+                        && op == "get_sequencer_receipts"),
+                "expected get_sequencer_receipts failure escalation, got {failures:?}"
+            );
+            assert!(
+                failures
+                    .iter()
+                    .any(|(cid, op, _)| cid == &convo.conversation_id
+                        && op == "store_sequencer_receipt"),
+                "expected store_sequencer_receipt failure escalation, got {failures:?}"
             );
         }
     }

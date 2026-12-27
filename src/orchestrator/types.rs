@@ -524,6 +524,9 @@ pub enum QuarantineReason {
     MultiPeerBadCommits,
     /// 3 or more distinct message IDs failed framing within 120s (Signal D).
     RepeatedFramingFailures,
+    /// Two sequencer receipts for the same `(conversation, epoch)` carried
+    /// different commit hashes (cryptographic proof of sequencer equivocation).
+    SequencerEquivocation,
 }
 
 impl QuarantineReason {
@@ -532,6 +535,7 @@ impl QuarantineReason {
             QuarantineReason::PeerBadCommit => "peer_bad_commit",
             QuarantineReason::MultiPeerBadCommits => "multi_peer_bad_commits",
             QuarantineReason::RepeatedFramingFailures => "repeated_framing_failures",
+            QuarantineReason::SequencerEquivocation => "sequencer_equivocation",
         }
     }
 }

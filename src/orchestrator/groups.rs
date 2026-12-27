@@ -6252,8 +6252,18 @@ where
                 }
 
                 if let Some(ref receipt) = result.receipt {
-                    self.record_and_check_sequencer_receipt(receipt, "swap_members")
-                        .await;
+                    if let Err(err) = self
+                        .record_and_check_sequencer_receipt(receipt, "swap_members")
+                        .await
+                    {
+                        self.discard_pending_after_failed_operation(
+                            plan.handle,
+                            "swap_members",
+                            &err.to_string(),
+                        )
+                        .await?;
+                        return Err(err);
+                    }
                 }
 
                 if result.new_epoch != plan.target_epoch {
