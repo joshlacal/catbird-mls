@@ -167,27 +167,23 @@ impl MemoryPushKeystore {
 }
 
 impl PushKeystore for MemoryPushKeystore {
-    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         self.db_keys
             .lock()
             .unwrap()
             .get(&account_did_hash)
             .map(|k| k.to_vec())
-            .ok_or_else(|| {
-                catbird_mls::PlatformCallbackError::keystore(format!(
-                    "missing db key for {account_did_hash}"
-                ))
-            })
+            .ok_or_else(|| MLSError::Internal(format!("missing db key for {account_did_hash}")))
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.sig_keys.lock().unwrap().get(&key_id).cloned())
     }
 
     fn load_cached_chat_dpop_token(
         &self,
         account_did_hash: String,
-    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Option<String>, MLSError> {
         Ok(self
             .dpop_tokens
             .lock()
@@ -578,19 +574,15 @@ fn inline_wake_decrypts_offline_with_zero_tokio_and_enforces_2200b_cutoff() {
             _query: String,
             _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _chat_dpop_token: String,
-        ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
-            Err(catbird_mls::PlatformCallbackError::transport(
-                None,
-                true,
-                "bounded transport timeout",
-            ))
+        ) -> Result<PushFetchBundle, MLSError> {
+            Err(MLSError::Internal("bounded transport timeout".into()))
         }
 
         fn get_authorized_device_keys(
             &self,
             _did: String,
             _chat_dpop_token: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
             Ok(Vec::new())
         }
     }
@@ -970,7 +962,7 @@ fn fetch_required_defers_peer_commits_and_their_tail_to_foreground_sync() {
             query: String,
             _headers: Vec<catbird_mls::PlatformHttpHeader>,
             chat_dpop_token: String,
-        ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PushFetchBundle, MLSError> {
             assert!(query.split('&').any(|pair| pair == "afterSeq=1"));
             assert_eq!(chat_dpop_token, "cached-chat-dpop-jwt");
             assert!(
@@ -1012,7 +1004,7 @@ fn fetch_required_defers_peer_commits_and_their_tail_to_foreground_sync() {
             &self,
             did: String,
             _chat_dpop_token: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
             if did == self.bob_key.did {
                 Ok(vec![self.bob_key.clone()])
             } else {
@@ -1198,7 +1190,7 @@ fn push_defers_own_pending_commit_without_merging_or_moving_the_cursor() {
             query: String,
             _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _chat_dpop_token: String,
-        ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PushFetchBundle, MLSError> {
             assert!(query.split('&').any(|pair| pair == "afterSeq=1"));
             Ok(self.0.clone())
         }
@@ -1207,7 +1199,7 @@ fn push_defers_own_pending_commit_without_merging_or_moving_the_cursor() {
             &self,
             _did: String,
             _chat_dpop_token: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
             Ok(Vec::new())
         }
     }
@@ -1386,24 +1378,24 @@ fn catbird_mls_client_enforces_i8_i9_i15_d3_d4_and_pq_otc() {
         keys: Mutex<HashMap<String, Vec<u8>>>,
     }
     impl PlatformKeyStore for TestSdkKeystore {
-        fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+        fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
             let mut g = self.keys.lock().unwrap();
             Ok(g.entry(format!("db:{account_did_hash}"))
                 .or_insert_with(|| vec![0x99u8; 32])
                 .clone())
         }
-        fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+        fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
             Ok(self.keys.lock().unwrap().get(&key_id).cloned())
         }
         fn store_signature_keypair(
             &self,
             key_id: String,
             keypair_bytes: Vec<u8>,
-        ) -> Result<(), catbird_mls::PlatformCallbackError> {
+        ) -> Result<(), MLSError> {
             self.keys.lock().unwrap().insert(key_id, keypair_bytes);
             Ok(())
         }
-        fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
             self.keys
                 .lock()
                 .unwrap()
@@ -1413,7 +1405,7 @@ fn catbird_mls_client_enforces_i8_i9_i15_d3_d4_and_pq_otc() {
         fn load_cached_chat_dpop_token(
             &self,
             account_did_hash: String,
-        ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Option<String>, MLSError> {
             Ok(self
                 .keys
                 .lock()
@@ -1426,7 +1418,7 @@ fn catbird_mls_client_enforces_i8_i9_i15_d3_d4_and_pq_otc() {
             account_did_hash: String,
             token: String,
             _expires_at_ms: i64,
-        ) -> Result<(), catbird_mls::PlatformCallbackError> {
+        ) -> Result<(), MLSError> {
             self.keys
                 .lock()
                 .unwrap()
@@ -1442,7 +1434,7 @@ fn catbird_mls_client_enforces_i8_i9_i15_d3_d4_and_pq_otc() {
         fn execute_http(
             &self,
             request: PlatformHttpRequest,
-        ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PlatformHttpResponse, MLSError> {
             if request.url.ends_with("/xrpc/com.atproto.space.getSpace") {
                 if self.spaces_supported.load(Ordering::SeqCst) {
                     return Ok(PlatformHttpResponse {
@@ -1469,10 +1461,10 @@ fn catbird_mls_client_enforces_i8_i9_i15_d3_d4_and_pq_otc() {
             &self,
             _home_ds_endpoint: String,
             _cursor_seq: Option<i64>,
-        ) -> Result<(), catbird_mls::PlatformCallbackError> {
+        ) -> Result<(), MLSError> {
             Ok(())
         }
-        fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
             Ok(())
         }
     }
@@ -1614,7 +1606,7 @@ fn push_catchup_stops_at_entries_the_nse_cannot_verify() {
             query: String,
             _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _chat_dpop_token: String,
-        ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PushFetchBundle, MLSError> {
             assert!(query.split('&').any(|pair| pair == "afterSeq=1"));
             Ok(self.bundle.clone())
         }
@@ -1622,7 +1614,7 @@ fn push_catchup_stops_at_entries_the_nse_cannot_verify() {
             &self,
             _did: String,
             _chat_dpop_token: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
             Ok(Vec::new())
         }
     }
@@ -1772,24 +1764,24 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
         keys: Mutex<HashMap<String, Vec<u8>>>,
     }
     impl PlatformKeyStore for CapturingKeystore {
-        fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+        fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
             let mut g = self.keys.lock().unwrap();
             Ok(g.entry(format!("db:{account_did_hash}"))
                 .or_insert_with(|| vec![0x61u8; 32])
                 .clone())
         }
-        fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+        fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
             Ok(self.keys.lock().unwrap().get(&key_id).cloned())
         }
         fn store_signature_keypair(
             &self,
             key_id: String,
             keypair_bytes: Vec<u8>,
-        ) -> Result<(), catbird_mls::PlatformCallbackError> {
+        ) -> Result<(), MLSError> {
             self.keys.lock().unwrap().insert(key_id, keypair_bytes);
             Ok(())
         }
-        fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
             self.keys
                 .lock()
                 .unwrap()
@@ -1799,7 +1791,7 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
         fn load_cached_chat_dpop_token(
             &self,
             _account_did_hash: String,
-        ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Option<String>, MLSError> {
             Ok(None)
         }
         fn store_cached_chat_dpop_token(
@@ -1807,7 +1799,7 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
             _account_did_hash: String,
             _token: String,
             _expires_at_ms: i64,
-        ) -> Result<(), catbird_mls::PlatformCallbackError> {
+        ) -> Result<(), MLSError> {
             Ok(())
         }
     }
@@ -1822,7 +1814,7 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
         fn execute_http(
             &self,
             request: PlatformHttpRequest,
-        ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PlatformHttpResponse, MLSError> {
             if request.url.ends_with("/xrpc/com.atproto.space.getSpace") {
                 return Ok(PlatformHttpResponse {
                     status: 400,
@@ -2087,10 +2079,10 @@ fn client_signs_push_gateway_registration_and_acknowledge_entries_transcripts() 
             &self,
             _home_ds_endpoint: String,
             _cursor_seq: Option<i64>,
-        ) -> Result<(), catbird_mls::PlatformCallbackError> {
+        ) -> Result<(), MLSError> {
             Ok(())
         }
-        fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
             Ok(())
         }
     }
@@ -2250,14 +2242,14 @@ fn push_defers_a_commit_with_cross_conversation_prior_atomically() {
             _query: String,
             _headers: Vec<catbird_mls::PlatformHttpHeader>,
             _: String,
-        ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PushFetchBundle, MLSError> {
             Ok(self.0.clone())
         }
         fn get_authorized_device_keys(
             &self,
             _: String,
             _: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
             Ok(self.0.authorized_device_keys.clone())
         }
     }
@@ -2358,7 +2350,7 @@ impl PushFetchTransport for ReceiptBoundTransport {
         query: String,
         _headers: Vec<catbird_mls::PlatformHttpHeader>,
         chat_dpop_token: String,
-    ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+    ) -> Result<PushFetchBundle, MLSError> {
         assert!(query
             .split('&')
             .any(|pair| pair == format!("conversationId={}", self.conversation_id)));
@@ -2371,7 +2363,7 @@ impl PushFetchTransport for ReceiptBoundTransport {
         &self,
         _did: String,
         _chat_dpop_token: Option<String>,
-    ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
         Ok(Vec::new())
     }
 }
@@ -2479,7 +2471,7 @@ fn push_defers_a_verified_application_after_the_sender_directory_changes() {
             query: String,
             headers: Vec<catbird_mls::PlatformHttpHeader>,
             token: String,
-        ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PushFetchBundle, MLSError> {
             let db = MlsAccountDb::open_native(&self.db_path, &self.db_key, OpenMode::App)?;
             db.write_tx(|tx| {
                 tx.delete_account_meta(&format!("authorized_device_keys:{}", self.did))
@@ -2491,7 +2483,7 @@ fn push_defers_a_verified_application_after_the_sender_directory_changes() {
             &self,
             did: String,
             token: Option<String>,
-        ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
             self.transport.get_authorized_device_keys(did, token)
         }
     }

@@ -90,7 +90,7 @@ impl MemKeyStore {
 }
 
 impl PlatformKeyStore for MemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         let mut g = self.map.lock().unwrap();
         Ok(g.entry(format!("db:{account_did_hash}"))
             .or_insert_with(|| {
@@ -101,16 +101,16 @@ impl PlatformKeyStore for MemKeyStore {
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.map.lock().unwrap().get(&key_id).cloned())
     }
 
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.map.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         let mut g = self.map.lock().unwrap();
         g.remove(&format!("db:{account_did_hash}"));
         g.remove(&format!("mls-signer:{account_did_hash}"));
@@ -120,7 +120,7 @@ impl PlatformKeyStore for MemKeyStore {
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
 
@@ -129,7 +129,7 @@ impl PlatformKeyStore for MemKeyStore {
         _account_did_hash: String,
         _token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -137,24 +137,24 @@ impl PlatformKeyStore for MemKeyStore {
 struct NsePushKeystore(Arc<MemKeyStore>);
 
 impl PushKeystore for NsePushKeystore {
-    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         self.0
             .map
             .lock()
             .unwrap()
             .get(&format!("db:{account_did_hash}"))
             .cloned()
-            .ok_or_else(|| catbird_mls::PlatformCallbackError::keystore("push test DB key missing"))
+            .ok_or_else(|| MLSError::Internal("push test DB key missing".into()))
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.0.map.lock().unwrap().get(&key_id).cloned())
     }
 
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Option<String>, MLSError> {
         Ok(Some("cached-push-test-token".into()))
     }
 }
@@ -3521,20 +3521,19 @@ struct AccountTransport {
 }
 
 impl PlatformTransport for AccountTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         self.ds
             .archive_auth
             .execute_for(&self.account_did, &request, |raw| {
                 self.ds.execute(&self.account_did, raw.clone())
             })
-            .map_err(Into::into)
     }
 
-    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -7907,7 +7906,7 @@ struct R4Fix3CancelDuringCreate {
 }
 
 impl PlatformTransport for R4Fix3CancelDuringCreate {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         if request
             .url
             .ends_with("/xrpc/blue.catbird.chat.createConversation")
@@ -7939,11 +7938,11 @@ impl PlatformTransport for R4Fix3CancelDuringCreate {
         self.inner.execute_http(request)
     }
 
-    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -14753,7 +14752,7 @@ impl PushFetchTransport for NseReceiptTransport {
         query: String,
         headers: Vec<catbird_mls::PlatformHttpHeader>,
         _chat_dpop_token: String,
-    ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+    ) -> Result<PushFetchBundle, MLSError> {
         let nsid = "blue.catbird.chat.getEntries";
         let response = self.ds.execute(
             BOB_DID,
@@ -14776,7 +14775,7 @@ impl PushFetchTransport for NseReceiptTransport {
         &self,
         did: String,
         _chat_dpop_token: Option<String>,
-    ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
         self.device_key_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .bundle
@@ -16691,7 +16690,7 @@ struct ContendedDirectRequestTransport {
 }
 
 impl PlatformTransport for ContendedDirectRequestTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         let response = self.inner.execute_http(request.clone())?;
         if request
             .url
@@ -16730,11 +16729,11 @@ impl PlatformTransport for ContendedDirectRequestTransport {
         Ok(response)
     }
 
-    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }

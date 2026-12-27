@@ -166,26 +166,21 @@ pub struct NotificationPreview {
 }
 
 /// Synchronous keystore interface for NSE / FCM (`sha256(normalized_did)`-keyed, zero OAuth refresh).
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PushKeystore: Send + Sync {
     /// Load the 32-byte raw SQLCipher DB key for `<account_did_hash>.db`.
-    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError>;
+    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError>;
 
     /// Load a serialized OpenMLS signature keypair from platform Keychain/Keystore if stored externally.
-    fn load_signature_keypair(
-        &self,
-        key_id: String,
-    ) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError>;
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError>;
 
     /// Return a non-expired cached `chat-dpop` / service-auth JWT, or `None` if missing/expired (`I10`).
     fn load_cached_chat_dpop_token(
         &self,
         account_did_hash: String,
-    ) -> Result<Option<String>, crate::error::PlatformCallbackError>;
+    ) -> Result<Option<String>, MLSError>;
 }
 
 /// Synchronous blocking HTTP transport for NSE / FCM catch-up (`G1` — zero Tokio runtime).
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PushFetchTransport: Send + Sync {
     /// Fetch getEntries at the configured service with this exact query, signed headers, and cached authorization.
     fn fetch_missing_entries(
@@ -193,14 +188,14 @@ pub trait PushFetchTransport: Send + Sync {
         canonical_query: String,
         read_headers: Vec<PlatformHttpHeader>,
         chat_dpop_token: String,
-    ) -> Result<PushFetchBundle, crate::error::PlatformCallbackError>;
+    ) -> Result<PushFetchBundle, MLSError>;
 
     /// Legacy callback retained for host compatibility. The foreground SDK verifies repository proofs.
     fn get_authorized_device_keys(
         &self,
         did: String,
         chat_dpop_token: Option<String>,
-    ) -> Result<Vec<AuthorizedPeerDeviceKey>, crate::error::PlatformCallbackError>;
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError>;
 }
 
 struct PushKeychainAdapter {
@@ -210,9 +205,7 @@ struct PushKeychainAdapter {
 #[async_trait::async_trait]
 impl KeychainAccess for PushKeychainAdapter {
     async fn read(&self, key: String) -> Result<Option<Vec<u8>>, MLSError> {
-        self.keystore
-            .load_signature_keypair(key)
-            .map_err(MLSError::from)
+        self.keystore.load_signature_keypair(key)
     }
 
     async fn write(&self, _key: String, _value: Vec<u8>) -> Result<(), MLSError> {
@@ -1323,10 +1316,9 @@ pub fn process_push_notification_with_hooks(
             )?;
             Ok((query, headers))
         });
-        match signed_read.and_then(|(query, headers)| {
-            net.fetch_missing_entries(query, headers, token.clone())
-                .map_err(MLSError::from)
-        }) {
+        match signed_read
+            .and_then(|(query, headers)| net.fetch_missing_entries(query, headers, token.clone()))
+        {
             Ok(bundle) => bundle,
             Err(error) => {
                 let Some((message_id, inline_ciphertext)) = inline_preview else {

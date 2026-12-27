@@ -265,8 +265,11 @@ fn otc_pairing_live_two_device_handshake_attempt_cap_ttl_and_zero_sqlcipher_plai
             .ffi_respond_otc_pairing(dummy_init.session_id_hex.clone(), Some(wrong_code.clone()))
             .expect_err("wrong OTC code must fail");
         assert!(
-            matches!(err, catbird_mls::MlsFfiError::AuthRequired { .. }),
-            "attempt {attempt} expected AuthRequired, got {err:?}"
+            matches!(
+                err,
+                catbird_mls::MlsFfiError::InsufficientPermissions { .. }
+            ),
+            "attempt {attempt} expected InsufficientPermissions, got {err:?}"
         );
     }
     let fourth_err = alice_d1
@@ -276,8 +279,11 @@ fn otc_pairing_live_two_device_handshake_attempt_cap_ttl_and_zero_sqlcipher_plai
         )
         .expect_err("4th attempt after 3 wrong guesses must fail closed");
     assert!(
-        matches!(fourth_err, catbird_mls::MlsFfiError::AuthRequired { .. }),
-        "expected lockout error, got {fourth_err:?}"
+        matches!(
+            fourth_err,
+            catbird_mls::MlsFfiError::InsufficientPermissions { .. }
+        ),
+        "expected lockout InsufficientPermissions error, got {fourth_err:?}"
     );
     raw_db
         .read_tx(|tx| {
@@ -409,7 +415,10 @@ fn passkey_prf_registration_and_second_device_restore_roundtrip() {
     let wrong_prf_err = alice_d2
         .ffi_restore_with_passkey_prf(cred_id.clone(), vec![0x99_u8; 32])
         .expect_err("wrong passkey PRF secret must fail");
-    assert!(!matches!(wrong_prf_err, catbird_mls::MlsFfiError::ContextClosed));
+    assert!(!matches!(
+        wrong_prf_err,
+        catbird_mls::MlsFfiError::ContextClosed
+    ));
 
     // Correct 32-byte PRF output restores the account mailbox and historical epoch roots.
     let restored = alice_d2

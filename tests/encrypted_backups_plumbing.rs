@@ -79,7 +79,7 @@ impl SharedMemKeyStore {
 }
 
 impl PlatformKeyStore for SharedMemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         Ok(self
             .map
             .lock()
@@ -89,16 +89,16 @@ impl PlatformKeyStore for SharedMemKeyStore {
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.map.lock().unwrap().get(&key_id).cloned())
     }
 
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.map.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         self.map
             .lock()
             .unwrap()
@@ -106,11 +106,11 @@ impl PlatformKeyStore for SharedMemKeyStore {
         Ok(())
     }
 
-    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
 
-    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -723,8 +723,8 @@ impl PlumbingTransport {
     }
 }
 
-impl PlumbingTransport {
-    fn execute_http_inner(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+impl PlatformTransport for PlumbingTransport {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         {
             let mut st = self.state.lock().unwrap();
             st.log.push(format!("{} {}", request.method, request.url));
@@ -867,18 +867,12 @@ impl PlumbingTransport {
             _ => reply(501, json!({ "error": "Unmocked", "message": request.url })),
         }
     }
-}
 
-impl PlatformTransport for PlumbingTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
-        self.execute_http_inner(request).map_err(Into::into)
-    }
-
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -1266,8 +1260,11 @@ fn poll_otc_pairing_preserves_initiator_across_pending_wrong_code_and_transient_
         .ffi_poll_otc_pairing(wrong_code)
         .expect_err("wrong 6-digit code fails");
     assert!(
-        matches!(wrong_err, catbird_mls::MlsFfiError::AuthRequired { .. }),
-        "expected AuthRequired, got {wrong_err:?}"
+        matches!(
+            wrong_err,
+            catbird_mls::MlsFfiError::InsufficientPermissions { .. }
+        ),
+        "expected InsufficientPermissions, got {wrong_err:?}"
     );
 
     // 4. d1 responds directly WITHOUT calling initiate_otc_pairing() and WITHOUT pre-established archive.
@@ -1807,8 +1804,15 @@ fn list_devices_propagates_401_auth_error_and_keeps_503_pds_fallback() {
         .list_devices()
         .expect_err("raw HTTP 401 must propagate");
     assert!(
-        matches!(err, MLSError::Internal(ref msg) if msg.contains("HTTP 401")),
-        "expected HTTP 401 error, got {err:?}"
+        matches!(
+            err,
+            MLSError::Transport {
+                status: Some(401),
+                retryable: false,
+                ..
+            }
+        ),
+        "expected HTTP 401 transport error, got {err:?}"
     );
 
     // 4. 503 Unavailable still falls back to verified PDS inventory with ds_unavailable.

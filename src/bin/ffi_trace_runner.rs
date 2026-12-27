@@ -41,7 +41,7 @@ use catbird_mls::storage::{
     RusqliteKvBackend,
 };
 use catbird_mls::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, PlatformHttpHeader, PlatformHttpRequest,
+    CatbirdMlsClient, CatbirdMlsClientConfig, MLSError, PlatformHttpHeader, PlatformHttpRequest,
     PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
 };
 use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
@@ -907,7 +907,7 @@ fn generate_traces(count: usize, seed: u64, out_path: &Path) {
 struct MemKeyStore(Mutex<HashMap<String, Vec<u8>>>);
 
 impl PlatformKeyStore for MemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         Ok(self
             .0
             .lock()
@@ -916,24 +916,24 @@ impl PlatformKeyStore for MemKeyStore {
             .or_insert_with(|| vec![0x5Au8; 32])
             .clone())
     }
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.0.lock().unwrap().get(&key_id).cloned())
     }
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.0.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         self.0
             .lock()
             .unwrap()
             .retain(|k, _| !k.contains(&account_did_hash));
         Ok(())
     }
-    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
-    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -945,19 +945,19 @@ struct TracePushKeystore {
 }
 
 impl PushKeystore for TracePushKeystore {
-    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         if account_did_hash == self.expected_hash {
             Ok(self.db_key.clone())
         } else {
-            Err(catbird_mls::PlatformCallbackError::invalid_input(
-                "unexpected account_did_hash",
-            ))
+            Err(MLSError::InvalidInput {
+                message: "unexpected account_did_hash".to_owned(),
+            })
         }
     }
-    fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(None)
     }
-    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
         Ok(self.token.clone())
     }
 }
@@ -973,7 +973,7 @@ impl PushFetchTransport for TracePushTransport {
         _canonical_query: String,
         _read_headers: Vec<PlatformHttpHeader>,
         _chat_dpop_token: String,
-    ) -> Result<PushFetchBundle, catbird_mls::PlatformCallbackError> {
+    ) -> Result<PushFetchBundle, MLSError> {
         Ok(PushFetchBundle {
             entries: self.entries.clone(),
             metadata_snapshot: None,
@@ -985,7 +985,7 @@ impl PushFetchTransport for TracePushTransport {
         &self,
         did: String,
         _chat_dpop_token: Option<String>,
-    ) -> Result<Vec<AuthorizedPeerDeviceKey>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
         if did == self.sender_key.did {
             Ok(vec![self.sender_key.clone()])
         } else {
@@ -997,7 +997,7 @@ impl PushFetchTransport for TracePushTransport {
 struct LifecycleDummyTransport;
 
 impl PlatformTransport for LifecycleDummyTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         let body = if request.url.contains("getConversations")
             || request.url.contains("listConversations")
         {
@@ -1011,10 +1011,10 @@ impl PlatformTransport for LifecycleDummyTransport {
             body,
         })
     }
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }

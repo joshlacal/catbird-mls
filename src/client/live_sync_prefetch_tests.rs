@@ -16,6 +16,7 @@ use crate::client::traits::{
     PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
     PlatformTransport,
 };
+use crate::error::MLSError;
 use crate::storage::ConversationRow;
 
 const DID: &str = "did:plc:prefetchunitaaaaaaaaaaaa";
@@ -77,7 +78,7 @@ struct SlowEntriesTransport {
 }
 
 impl PlatformTransport for SlowEntriesTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         let json_response = |status: u16, body: serde_json::Value| PlatformHttpResponse {
             status,
             headers: vec![PlatformHttpHeader {
@@ -106,11 +107,11 @@ impl PlatformTransport for SlowEntriesTransport {
         ))
     }
 
-    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -118,7 +119,7 @@ impl PlatformTransport for SlowEntriesTransport {
 struct MemKeyStore(Mutex<HashMap<String, Vec<u8>>>);
 
 impl PlatformKeyStore for MemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         Ok(self
             .0
             .lock()
@@ -127,20 +128,20 @@ impl PlatformKeyStore for MemKeyStore {
             .or_insert_with(|| vec![0x42; 32])
             .clone())
     }
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.0.lock().unwrap().get(&key_id).cloned())
     }
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.0.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
-    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), crate::error::PlatformCallbackError> {
+    fn delete_account_keys(&self, _account_did_hash: String) -> Result<(), MLSError> {
         Ok(())
     }
-    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, crate::error::PlatformCallbackError> {
+    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
-    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), crate::error::PlatformCallbackError> {
+    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
         Ok(())
     }
 }

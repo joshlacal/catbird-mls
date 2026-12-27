@@ -616,23 +616,23 @@ impl MemoryKeyStore {
 }
 
 impl PlatformKeyStore for MemoryKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         let mut g = self.keys.lock().unwrap();
         Ok(g.entry(format!("db:{account_did_hash}"))
             .or_insert_with(|| vec![0x33u8; 32])
             .clone())
     }
 
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.keys.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.keys.lock().unwrap().get(&key_id).cloned())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         self.keys
             .lock()
             .unwrap()
@@ -643,7 +643,7 @@ impl PlatformKeyStore for MemoryKeyStore {
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
 
@@ -652,7 +652,7 @@ impl PlatformKeyStore for MemoryKeyStore {
         _account_did_hash: String,
         _token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -693,7 +693,7 @@ impl ShuttleClientTransport {
 }
 
 impl PlatformTransport for ShuttleClientTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         self.http_calls.fetch_add(1, Ordering::SeqCst);
         // Thread-scoped `O1`/`I6` check: the HTTP-calling thread itself must NEVER hold an open
         // SQLite transaction during network I/O, even while sibling threads run transactions.
@@ -776,11 +776,11 @@ impl PlatformTransport for ShuttleClientTransport {
         &self,
         _home_ds_endpoint: String,
         _cursor_seq: Option<i64>,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }

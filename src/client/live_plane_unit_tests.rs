@@ -50,23 +50,23 @@ impl PlaneMemKeyStore {
 }
 
 impl PlatformKeyStore for PlaneMemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         let mut g = self.map.lock().unwrap();
         Ok(g.entry(format!("db:{account_did_hash}"))
             .or_insert_with(|| vec![0x53; 32])
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.map.lock().unwrap().get(&key_id).cloned())
     }
 
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.map.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), crate::error::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         let mut g = self.map.lock().unwrap();
         g.remove(&format!("db:{account_did_hash}"));
         g.remove(&format!("mls-signer:{account_did_hash}"));
@@ -76,7 +76,7 @@ impl PlatformKeyStore for PlaneMemKeyStore {
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, crate::error::PlatformCallbackError> {
+    ) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
 
@@ -85,7 +85,7 @@ impl PlatformKeyStore for PlaneMemKeyStore {
         _account_did_hash: String,
         _token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), crate::error::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -204,26 +204,26 @@ fn plc_did_doc(did: &str) -> Value {
 }
 
 impl PlatformTransport for PlaneMockTransport {
-    fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+    fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         let mut st = self.state.lock().unwrap();
         st.seen_urls.push(req.url.clone());
 
         if req.method == "GET" {
             if let Some(q) = st.exact_get.get_mut(&req.url) {
                 if let Some(resp) = q.pop_front() {
-                    return resp.map_err(Into::into);
+                    return resp;
                 }
             }
         }
 
         for (needle, handler) in &mut st.route_handlers {
             if req.url.contains(needle.as_str()) {
-                return handler(&req).map_err(Into::into);
+                return handler(&req);
             }
         }
 
         if let Some(plc_did) = req.url.strip_prefix("https://plc.directory/") {
-            return http_json(200, &plc_did_doc(plc_did)).map_err(Into::into);
+            return http_json(200, &plc_did_doc(plc_did));
         }
 
         if req.url.ends_with("/.well-known/did.json") {
@@ -239,9 +239,9 @@ impl PlatformTransport for PlaneMockTransport {
                 st.authority_mls_keys.get(&did),
                 st.authority_dr_keys.get(&did),
             ) {
-                return http_json(200, &authority_did_doc(&did, mls_k, dr_k)).map_err(Into::into);
+                return http_json(200, &authority_did_doc(&did, mls_k, dr_k));
             }
-            return http_json(404, &json!({ "error": "NotFound" })).map_err(Into::into);
+            return http_json(404, &json!({ "error": "NotFound" }));
         }
 
         if req.url.contains("/xrpc/com.atproto.identity.resolveDid") {
@@ -259,14 +259,12 @@ impl PlatformTransport for PlaneMockTransport {
                 return http_json(
                     200,
                     &json!({ "didDoc": authority_did_doc(&decoded, mls_k, dr_k) }),
-                )
-                .map_err(Into::into);
+                );
             }
             if decoded.starts_with("did:plc:") {
-                return http_json(200, &json!({ "didDoc": plc_did_doc(&decoded) }))
-                    .map_err(Into::into);
+                return http_json(200, &json!({ "didDoc": plc_did_doc(&decoded) }));
             }
-            return http_json(404, &json!({ "error": "DidNotFound" })).map_err(Into::into);
+            return http_json(404, &json!({ "error": "DidNotFound" }));
         }
 
         if req.url.contains("/xrpc/com.atproto.repo.listRecords")
@@ -274,7 +272,7 @@ impl PlatformTransport for PlaneMockTransport {
                 .url
                 .contains("collection=blue.catbird.chat.deviceRevocation")
         {
-            return http_json(200, &json!({ "records": st.revocations })).map_err(Into::into);
+            return http_json(200, &json!({ "records": st.revocations }));
         }
 
         if req.url.contains("/xrpc/com.atproto.repo.listRecords")
@@ -288,21 +286,20 @@ impl PlatformTransport for PlaneMockTransport {
                 .unwrap_or_default();
             let did = repo_param.replace("%3A", ":").replace("%3a", ":");
             let records = st.pds_raw_records.get(&did).cloned().unwrap_or_default();
-            return http_json(200, &json!({ "records": records })).map_err(Into::into);
+            return http_json(200, &json!({ "records": records }));
         }
 
         http_json(
             404,
             &json!({ "error": "UnhandledMockRoute", "url": req.url }),
         )
-        .map_err(Into::into)
     }
 
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -5710,13 +5707,12 @@ fn p1_4a_send_message_live_serializes_same_conversation_across_http_and_allows_p
     }
 
     impl PlatformTransport for ConcurrentSendTransport {
-        fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+        fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
             if req.url.ends_with("/.well-known/did.json") {
                 return http_json(
                     200,
                     &authority_did_doc(SEQUENCER_DID, &self.mls_key, &self.dr_key),
-                )
-                .map_err(Into::into);
+                );
             }
             if req.url.contains("/xrpc/blue.catbird.chat.sendMessage") {
                 let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
@@ -5790,24 +5786,23 @@ fn p1_4a_send_message_live_serializes_same_conversation_across_http_and_allows_p
                             "signature": { "$bytes": STANDARD.encode(signed.signature) },
                         }
                     }),
-                )
-                .map_err(Into::into);
+                );
             }
             if req.url.contains("/xrpc/blue.catbird.chat.getEntries") {
-                return http_json(200, &json!({ "entries": [] })).map_err(Into::into);
+                return http_json(200, &json!({ "entries": [] }));
             }
-            http_json(404, &json!({ "error": "NotFound" })).map_err(Into::into)
+            http_json(404, &json!({ "error": "NotFound" }))
         }
 
         fn connect_realtime_stream(
             &self,
             _url: String,
             _cursor_seq: Option<i64>,
-        ) -> Result<(), crate::error::PlatformCallbackError> {
+        ) -> Result<(), MLSError> {
             Ok(())
         }
 
-        fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
             Ok(())
         }
     }

@@ -20,7 +20,7 @@ struct TestKeystore {
 }
 
 impl PlatformKeyStore for TestKeystore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         Ok(self
             .keys
             .lock()
@@ -30,7 +30,7 @@ impl PlatformKeyStore for TestKeystore {
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.keys.lock().unwrap().get(&key_id).cloned())
     }
 
@@ -38,12 +38,12 @@ impl PlatformKeyStore for TestKeystore {
         &self,
         key_id: String,
         keypair_bytes: Vec<u8>,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         self.keys.lock().unwrap().insert(key_id, keypair_bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         self.keys
             .lock()
             .unwrap()
@@ -54,7 +54,7 @@ impl PlatformKeyStore for TestKeystore {
     fn load_cached_chat_dpop_token(
         &self,
         account_did_hash: String,
-    ) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    ) -> Result<Option<String>, MLSError> {
         Ok(self
             .keys
             .lock()
@@ -68,7 +68,7 @@ impl PlatformKeyStore for TestKeystore {
         account_did_hash: String,
         token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         self.keys
             .lock()
             .unwrap()
@@ -94,7 +94,7 @@ impl RecordingSpaceTransport {
 }
 
 impl PlatformTransport for RecordingSpaceTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         if request.url.ends_with("/xrpc/com.atproto.space.getSpace") {
             return Ok(PlatformHttpResponse {
                 status: 400,
@@ -131,11 +131,11 @@ impl PlatformTransport for RecordingSpaceTransport {
         &self,
         _home_ds_endpoint: String,
         _cursor_seq: Option<i64>,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -185,7 +185,7 @@ fn production_constructors_reject_non_uuid_v4_devices() {
 struct NoNetworkTransport;
 
 impl PlatformTransport for NoNetworkTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         panic!("native client unexpectedly called {}", request.url);
     }
 
@@ -193,11 +193,11 @@ impl PlatformTransport for NoNetworkTransport {
         &self,
         _home_ds_endpoint: String,
         _cursor_seq: Option<i64>,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         panic!("native client unexpectedly connected a stream");
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         panic!("native client unexpectedly disconnected a stream");
     }
 }
@@ -663,7 +663,7 @@ impl MemorySpacePlatformTransport {
 }
 
 impl PlatformTransport for MemorySpacePlatformTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         use labyrinth::store::space::SpaceRpc as _;
 
         let (path_part, query_opt) = match request.url.split_once('?') {
@@ -731,11 +731,11 @@ impl PlatformTransport for MemorySpacePlatformTransport {
         &self,
         _home_ds_endpoint: String,
         _cursor_seq: Option<i64>,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -1506,10 +1506,11 @@ fn uniffi_exports_serialize_concurrent_flushes_and_emit_restore_events() {
             rustix::fs::FlockOperation::NonBlockingLockExclusive,
         )
         .unwrap();
-        assert!(
-            matches!(space_client1.ffi_setup_recovery_code_with_receipt(),
-            Err(catbird_mls::MlsFfiError::Internal { message: reason }) if reason == "RecoveryOperationInProgress")
-        );
+        assert!(matches!(
+            space_client1.ffi_setup_recovery_code_with_receipt(),
+            Err(catbird_mls::MlsFfiError::Internal { message: reason })
+                if reason.contains("RecoveryOperationInProgress")
+        ));
         assert_eq!(
             space_client1
                 .ffi_labyrinth_status()
@@ -1526,7 +1527,8 @@ fn uniffi_exports_serialize_concurrent_flushes_and_emit_restore_events() {
     assert_ne!(current.recovery_generation, previous.recovery_generation);
     assert!(matches!(
         space_client1.ffi_acknowledge_recovery_generation(previous.recovery_generation),
-        Err(catbird_mls::MlsFfiError::Internal { message: reason }) if reason == "StaleRecoveryReceipt"
+        Err(catbird_mls::MlsFfiError::Internal { message: reason })
+            if reason.contains("StaleRecoveryReceipt")
     ));
     assert!(
         space_client1
@@ -1629,7 +1631,7 @@ fn flush_labyrinth_queue_partial_batch_retry_preserves_deterministic_rkeys_witho
         fn execute_http(
             &self,
             request: PlatformHttpRequest,
-        ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PlatformHttpResponse, MLSError> {
             let mut is_second_batch = false;
             let mut is_second_owner_batch = false;
             if request.url.ends_with("/xrpc/com.atproto.space.applyWrites") {
@@ -1680,10 +1682,10 @@ fn flush_labyrinth_queue_partial_batch_retry_preserves_deterministic_rkeys_witho
             Ok(real_resp)
         }
 
-        fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
             Ok(())
         }
-        fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
             Ok(())
         }
     }
@@ -1842,7 +1844,7 @@ fn flush_labyrinth_queue_isolates_per_conversation_503_across_120_rows() {
         fn execute_http(
             &self,
             request: PlatformHttpRequest,
-        ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PlatformHttpResponse, MLSError> {
             if self.stall_enabled.load(Ordering::SeqCst)
                 && request.url.ends_with("/xrpc/com.atproto.space.applyWrites")
             {
@@ -1865,10 +1867,10 @@ fn flush_labyrinth_queue_isolates_per_conversation_503_across_120_rows() {
             self.inner.execute_http(request)
         }
 
-        fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
             Ok(())
         }
-        fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
             Ok(())
         }
     }
@@ -1985,7 +1987,7 @@ fn flush_labyrinth_queue_aborts_in_flight_loop_immediately_when_handle_closes() 
         fn execute_http(
             &self,
             request: PlatformHttpRequest,
-        ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+        ) -> Result<PlatformHttpResponse, MLSError> {
             let mut is_batch = false;
             if request.url.ends_with("/xrpc/com.atproto.space.applyWrites") {
                 if let Some(ref body) = request.body {
@@ -2012,10 +2014,10 @@ fn flush_labyrinth_queue_aborts_in_flight_loop_immediately_when_handle_closes() 
             self.inner.execute_http(request)
         }
 
-        fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
             Ok(())
         }
-        fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
             Ok(())
         }
     }

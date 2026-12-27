@@ -80,7 +80,7 @@ impl PlatformTransport for FakeServices {
     fn execute_http(
         &self,
         _: PlatformHttpRequest,
-    ) -> std::result::Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    ) -> std::result::Result<PlatformHttpResponse, catbird_mls::MLSError> {
         let mut minted = self.minted.lock().unwrap();
         *minted += 1;
         Ok(PlatformHttpResponse {
@@ -94,11 +94,11 @@ impl PlatformTransport for FakeServices {
         &self,
         _: String,
         _: Option<i64>,
-    ) -> std::result::Result<(), catbird_mls::PlatformCallbackError> {
+    ) -> std::result::Result<(), catbird_mls::MLSError> {
         unreachable!("no realtime stream in these tests")
     }
 
-    fn disconnect_realtime_stream(&self) -> std::result::Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> std::result::Result<(), catbird_mls::MLSError> {
         unreachable!("no realtime stream in these tests")
     }
 }

@@ -473,6 +473,7 @@ impl From<MLSError> for MLSCommitError {
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
 pub enum SyncFailureCode {
     AuthRequired,
+    InsufficientPermissions,
     DeviceRevoked,
     DeviceNotRegistered,
     DeviceKeyMismatch,
@@ -504,9 +505,8 @@ pub struct ConversationSyncFailureItem {
 impl From<&MLSError> for SyncFailureCode {
     fn from(err: &MLSError) -> Self {
         match err {
-            MLSError::AuthRequired { .. }
-            | MLSError::NotAuthorized { .. }
-            | MLSError::InsufficientPermissions { .. } => Self::AuthRequired,
+            MLSError::AuthRequired { .. } | MLSError::NotAuthorized { .. } => Self::AuthRequired,
+            MLSError::InsufficientPermissions { .. } => Self::InsufficientPermissions,
             MLSError::DeviceRevoked { .. } => Self::DeviceRevoked,
             MLSError::DeviceNotRegistered { .. } => Self::DeviceNotRegistered,
             MLSError::DeviceKeyMismatch { .. } | MLSError::InvalidSignature { .. } => {
@@ -588,14 +588,20 @@ impl From<ConversationSyncFailure> for ConversationSyncFailureItem {
 /// clients can route auth recovery, device revocation, sync catch-up, group creation lifecycle,
 /// archive restore, and transport retries without string parsing.
 ///
-/// All text fields carry protocol codes or short diagnostic text safe to log — never plaintext
-/// messages, keys, or raw payload bytes.
+/// Structured variants intentionally omit decrypted message plaintext, key material, and raw
+/// payload bytes. Free-form `message` / `reason` fields on `Transport`, `Internal`,
+/// `Cryptography`, and `InvalidInput` may carry upstream HTTP status excerpts, host callback
+/// diagnostics, or request URLs, so callers must scrub or omit free-form diagnostic strings
+/// before exporting external telemetry.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Error))]
 pub enum MlsFfiError {
     // --- Auth and device refusals ---
     #[error("Authentication required: {reason}")]
     AuthRequired { reason: String },
+
+    #[error("Insufficient permissions: {operation}")]
+    InsufficientPermissions { operation: String },
 
     #[error("Device revoked: {reason}")]
     DeviceRevoked { reason: String },
@@ -692,9 +698,9 @@ impl From<MLSError> for MlsFfiError {
             MLSError::AuthRequired { reason } | MLSError::NotAuthorized { reason } => {
                 Self::AuthRequired { reason }
             }
-            MLSError::InsufficientPermissions { operation } => Self::AuthRequired {
-                reason: operation,
-            },
+            MLSError::InsufficientPermissions { operation } => {
+                Self::InsufficientPermissions { operation }
+            }
             MLSError::DeviceRevoked { reason } => Self::DeviceRevoked { reason },
             MLSError::DeviceNotRegistered { reason } => Self::DeviceNotRegistered { reason },
             MLSError::DeviceKeyMismatch { reason } | MLSError::InvalidSignature { reason } => {
@@ -1219,7 +1225,9 @@ mod decrypt_class_tests {
 
     #[test]
     fn mls_error_to_ffi_error_preserves_every_structured_variant() {
-        use super::{ConversationSyncFailureItem, MlsFfiError, PlatformCallbackError, SyncFailureCode};
+        use super::{
+            ConversationSyncFailureItem, MlsFfiError, PlatformCallbackError, SyncFailureCode,
+        };
 
         assert_eq!(
             MlsFfiError::from(MLSError::EpochMismatch {
@@ -1379,6 +1387,21 @@ mod decrypt_class_tests {
             MlsFfiError::AuthRequired {
                 reason: "NotAuthorized".into(),
             }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::InsufficientPermissions {
+                operation: "remove_member".into(),
+            }),
+            MlsFfiError::InsufficientPermissions {
+                operation: "remove_member".into(),
+            }
+        );
+        assert_eq!(
+            SyncFailureCode::from(&MLSError::InsufficientPermissions {
+                operation: "remove_member".into(),
+            }),
+            SyncFailureCode::InsufficientPermissions
         );
 
         assert_eq!(

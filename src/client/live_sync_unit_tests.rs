@@ -58,23 +58,23 @@ impl UnitMemKeyStore {
 }
 
 impl PlatformKeyStore for UnitMemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         let mut g = self.map.lock().unwrap();
         Ok(g.entry(format!("db:{account_did_hash}"))
             .or_insert_with(|| vec![0x42; 32])
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.map.lock().unwrap().get(&key_id).cloned())
     }
 
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.map.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), crate::error::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         let mut g = self.map.lock().unwrap();
         g.remove(&format!("db:{account_did_hash}"));
         g.remove(&format!("mls-signer:{account_did_hash}"));
@@ -84,7 +84,7 @@ impl PlatformKeyStore for UnitMemKeyStore {
     fn load_cached_chat_dpop_token(
         &self,
         _account_did_hash: String,
-    ) -> Result<Option<String>, crate::error::PlatformCallbackError> {
+    ) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
 
@@ -93,7 +93,7 @@ impl PlatformKeyStore for UnitMemKeyStore {
         _account_did_hash: String,
         _token: String,
         _expires_at_ms: i64,
-    ) -> Result<(), crate::error::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -266,10 +266,7 @@ impl SyncMockTransport {
     }
 }
 
-fn json_http(
-    status: u16,
-    val: &Value,
-) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+fn json_http(status: u16, val: &Value) -> Result<PlatformHttpResponse, MLSError> {
     Ok(PlatformHttpResponse {
         status,
         headers: vec![PlatformHttpHeader {
@@ -338,13 +335,13 @@ fn plc_did_doc(did: &str) -> Value {
 }
 
 impl PlatformTransport for SyncMockTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         let q = query_params(&request.url);
         let mut st = self.state.lock().unwrap();
         if let Some(plc_did) = request.url.strip_prefix("https://plc.directory/") {
             if st.fail_next_did_resolve_for.as_deref() == Some(plc_did) {
                 st.fail_next_did_resolve_for = None;
-                return Err(crate::error::PlatformCallbackError::transport(None, true, "injected DID resolver outage"));
+                return Err(MLSError::Internal("injected DID resolver outage".into()));
             }
             return json_http(200, &plc_did_doc(plc_did));
         }
@@ -577,11 +574,11 @@ impl PlatformTransport for SyncMockTransport {
         json_http(200, &json!({}))
     }
 
-    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), MLSError> {
         Ok(())
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         Ok(())
     }
 }

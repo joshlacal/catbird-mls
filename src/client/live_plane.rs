@@ -846,10 +846,9 @@ impl CatbirdMlsClient {
         };
         if crate::planted::is_planted_bug_active(crate::planted::PlantedBug::P3NetworkInsideWriteTx)
         {
-            self.db
-                .write_tx(|_tx| self.transport.execute_http(req).map_err(MLSError::from))
+            self.db.write_tx(|_tx| self.transport.execute_http(req))
         } else {
-            self.transport.execute_http(req).map_err(MLSError::from)
+            self.transport.execute_http(req)
         }
     }
 
@@ -11356,19 +11355,19 @@ mod verification_boundary_tests {
         //    and ignores any forged response from own PDS `resolveDid`.
         struct MockKeyStore;
         impl PlatformKeyStore for MockKeyStore {
-            fn load_or_create_db_key(&self, _: String) -> Result<Vec<u8>, crate::error::PlatformCallbackError> {
+            fn load_or_create_db_key(&self, _: String) -> Result<Vec<u8>, MLSError> {
                 Ok(vec![0x33u8; 32])
             }
-            fn store_signature_keypair(&self, _: String, _: Vec<u8>) -> Result<(), crate::error::PlatformCallbackError> {
+            fn store_signature_keypair(&self, _: String, _: Vec<u8>) -> Result<(), MLSError> {
                 Ok(())
             }
-            fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, crate::error::PlatformCallbackError> {
+            fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, MLSError> {
                 Ok(None)
             }
-            fn delete_account_keys(&self, _: String) -> Result<(), crate::error::PlatformCallbackError> {
+            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
                 Ok(())
             }
-            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, crate::error::PlatformCallbackError> {
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
                 Ok(None)
             }
             fn store_cached_chat_dpop_token(
@@ -11376,7 +11375,7 @@ mod verification_boundary_tests {
                 _: String,
                 _: String,
                 _: i64,
-            ) -> Result<(), crate::error::PlatformCallbackError> {
+            ) -> Result<(), MLSError> {
                 Ok(())
             }
         }
@@ -11388,7 +11387,7 @@ mod verification_boundary_tests {
             fn execute_http(
                 &self,
                 request: PlatformHttpRequest,
-            ) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+            ) -> Result<PlatformHttpResponse, MLSError> {
                 self.urls.lock().unwrap().push(request.url.clone());
                 if request
                     .url
@@ -11437,10 +11436,10 @@ mod verification_boundary_tests {
                     body: b"{}".to_vec(),
                 })
             }
-            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), crate::error::PlatformCallbackError> {
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
                 Ok(())
             }
-            fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
                 Ok(())
             }
         }

@@ -492,20 +492,17 @@ pub fn in_memory_public_reads(transport: Arc<dyn PlatformTransport>) -> Arc<dyn 
 }
 struct InMemoryPublicReads(Arc<dyn PlatformTransport>);
 impl PlatformTransport for InMemoryPublicReads {
-    fn execute_http(
-        &self,
-        request: PlatformHttpRequest,
-    ) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         self.0.execute_http(request)
     }
     fn connect_realtime_stream(
         &self,
         home_ds_endpoint: String,
         cursor_seq: Option<i64>,
-    ) -> Result<(), crate::error::PlatformCallbackError> {
+    ) -> Result<(), MLSError> {
         self.0.connect_realtime_stream(home_ds_endpoint, cursor_seq)
     }
-    fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         self.0.disconnect_realtime_stream()
     }
 }
@@ -627,21 +624,17 @@ mod tests {
             fn execute_http(
                 &self,
                 request: PlatformHttpRequest,
-            ) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+            ) -> Result<PlatformHttpResponse, MLSError> {
                 Ok(PlatformHttpResponse {
                     status: 200,
                     headers: vec![],
                     body: request.url.into_bytes(),
                 })
             }
-            fn connect_realtime_stream(
-                &self,
-                _: String,
-                _: Option<i64>,
-            ) -> Result<(), crate::error::PlatformCallbackError> {
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
                 Ok(())
             }
-            fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
                 Ok(())
             }
         }

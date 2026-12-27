@@ -225,7 +225,7 @@ impl LiveWorld {
 struct MemKeyStore(Mutex<HashMap<String, Vec<u8>>>);
 
 impl PlatformKeyStore for MemKeyStore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
         Ok(self
             .0
             .lock()
@@ -234,24 +234,24 @@ impl PlatformKeyStore for MemKeyStore {
             .or_insert_with(|| vec![0x5a; 32])
             .clone())
     }
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
         Ok(self.0.lock().unwrap().get(&key_id).cloned())
     }
-    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
         self.0.lock().unwrap().insert(key_id, bytes);
         Ok(())
     }
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
         self.0
             .lock()
             .unwrap()
             .retain(|k, _| !k.contains(&account_did_hash));
         Ok(())
     }
-    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, catbird_mls::PlatformCallbackError> {
+    fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
         Ok(None)
     }
-    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
         Ok(())
     }
 }
@@ -681,31 +681,7 @@ impl LiveTransport {
 }
 
 impl PlatformTransport for LiveTransport {
-    fn execute_http(
-        &self,
-        request: PlatformHttpRequest,
-    ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
-        self.execute_http_inner(request).map_err(Into::into)
-    }
-
-    fn connect_realtime_stream(
-        &self,
-        _home_ds_endpoint: String,
-        _cursor_seq: Option<i64>,
-    ) -> Result<(), catbird_mls::PlatformCallbackError> {
-        Ok(())
-    }
-
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
-        Ok(())
-    }
-}
-
-impl LiveTransport {
-    fn execute_http_inner(
-        &self,
-        request: PlatformHttpRequest,
-    ) -> Result<PlatformHttpResponse, MLSError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         {
             let mut st = self.state.lock().unwrap();
             st.log.push(format!("{} {}", request.method, request.url));
@@ -805,5 +781,13 @@ impl LiveTransport {
             DS_URL => self.ds(nsid, &q, &body),
             _ => reply(501, json!({ "error": "Unmocked", "message": request.url })),
         }
+    }
+
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+        Ok(())
+    }
+
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        Ok(())
     }
 }

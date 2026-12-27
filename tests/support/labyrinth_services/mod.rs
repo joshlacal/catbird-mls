@@ -11,6 +11,7 @@ use catbird_mls::labyrinth::decoupled::{
     fetch_space_host_info, ReqwestHttpTransport, SpaceHostInfo,
 };
 use catbird_mls::labyrinth::service_auth::PdsServiceAuth;
+use catbird_mls::MLSError;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -213,7 +214,7 @@ impl SignedInTransport {
 }
 
 impl PlatformTransport for SignedInTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
         assert_eq!(request.method, "GET");
         assert!(request.headers.is_empty(), "the host adds the session");
         self.requests.lock().unwrap().push(request.url.clone());
@@ -234,11 +235,11 @@ impl PlatformTransport for SignedInTransport {
         })
     }
 
-    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
         unreachable!("no realtime stream in these tests")
     }
 
-    fn disconnect_realtime_stream(&self) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
         unreachable!("no realtime stream in these tests")
     }
 }

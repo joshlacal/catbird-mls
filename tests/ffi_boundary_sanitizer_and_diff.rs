@@ -18,6 +18,7 @@ use base64::Engine as _;
 use catbird_mls::client::{
     SpacesEligibilityInput, SpacesUnavailableReason, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
+use catbird_mls::ffi::callbacks::{PlatformKeyStore, PlatformTransport, PushKeystore};
 use catbird_mls::ffi::circle_roster_ffi::CircleRosterConfirmRequest;
 use catbird_mls::ffi::circles_ffi::{
     CircleKeyWrapRequest, CirclePostOpenRequest, CirclePostSealRequest,
@@ -30,9 +31,7 @@ use catbird_mls::ffi::uniffi_exports::{
 use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessagePlaintextEnvelope,
 };
-use catbird_mls::push::{
-    AuthorizedPeerDeviceKey, PushKeystore, PushWakePayload, INLINE_CIPHERTEXT_MAX_BYTES,
-};
+use catbird_mls::push::{AuthorizedPeerDeviceKey, PushWakePayload, INLINE_CIPHERTEXT_MAX_BYTES};
 use catbird_mls::storage::{
     ConversationRow, GroupMetadataRow, MessageRow, MlsAccountDb, OpenMlsKvProvider,
     OpenMlsKvStorage, OpenMode, RusqliteKvBackend,
@@ -40,7 +39,6 @@ use catbird_mls::storage::{
 use catbird_mls::{
     get_ffi_build_id, get_ffi_build_info, CatbirdMlsClient, CatbirdMlsClientConfig,
     PlatformChangeEvent, PlatformChangeObserver, PlatformHttpRequest, PlatformHttpResponse,
-    PlatformKeyStore, PlatformTransport,
 };
 use labyrinth::client::{CircleOwnerState, RosterConfirmed, RosterEntry, RosterState};
 use openmls::prelude::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
@@ -61,7 +59,10 @@ struct InMemKeystore {
 }
 
 impl PlatformKeyStore for InMemKeystore {
-    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_or_create_db_key(
+        &self,
+        account_did_hash: String,
+    ) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
         Ok(self
             .entries
             .lock()
@@ -71,7 +72,10 @@ impl PlatformKeyStore for InMemKeystore {
             .clone())
     }
 
-    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(
+        &self,
+        key_id: String,
+    ) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
         Ok(self.entries.lock().unwrap().get(&key_id).cloned())
     }
 
@@ -84,7 +88,10 @@ impl PlatformKeyStore for InMemKeystore {
         Ok(())
     }
 
-    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), catbird_mls::PlatformCallbackError> {
+    fn delete_account_keys(
+        &self,
+        account_did_hash: String,
+    ) -> Result<(), catbird_mls::PlatformCallbackError> {
         self.entries
             .lock()
             .unwrap()
@@ -124,7 +131,10 @@ struct InMemPushKeystore {
 }
 
 impl PushKeystore for InMemPushKeystore {
-    fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
+    fn load_db_key(
+        &self,
+        account_did_hash: String,
+    ) -> Result<Vec<u8>, catbird_mls::PlatformCallbackError> {
         if account_did_hash == self.expected_hash {
             Ok(self.db_key.to_vec())
         } else {
@@ -134,7 +144,10 @@ impl PushKeystore for InMemPushKeystore {
         }
     }
 
-    fn load_signature_keypair(&self, _key_id: String) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
+    fn load_signature_keypair(
+        &self,
+        _key_id: String,
+    ) -> Result<Option<Vec<u8>>, catbird_mls::PlatformCallbackError> {
         Ok(None)
     }
 
@@ -149,7 +162,10 @@ impl PushKeystore for InMemPushKeystore {
 struct DummyTransport;
 
 impl PlatformTransport for DummyTransport {
-    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
+    fn execute_http(
+        &self,
+        request: PlatformHttpRequest,
+    ) -> Result<PlatformHttpResponse, catbird_mls::PlatformCallbackError> {
         let body = if request.url.contains("getConversations")
             || request.url.contains("listConversations")
         {

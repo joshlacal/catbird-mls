@@ -3113,7 +3113,7 @@ mod native_archive_space_auth {
             fn execute_http(
                 &self,
                 request: PlatformHttpRequest,
-            ) -> Result<PlatformHttpResponse, crate::error::PlatformCallbackError> {
+            ) -> Result<PlatformHttpResponse, crate::MLSError> {
                 self.requests.lock().unwrap().push(request.clone());
                 let fault = *self.fault.lock().unwrap();
                 if let Some(did) =
@@ -3642,10 +3642,10 @@ mod native_archive_space_auth {
                 &self,
                 _: String,
                 _: Option<i64>,
-            ) -> Result<(), crate::error::PlatformCallbackError> {
+            ) -> Result<(), crate::MLSError> {
                 Ok(())
             }
-            fn disconnect_realtime_stream(&self) -> Result<(), crate::error::PlatformCallbackError> {
+            fn disconnect_realtime_stream(&self) -> Result<(), crate::MLSError> {
                 Ok(())
             }
         }

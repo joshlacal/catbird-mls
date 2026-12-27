@@ -21,6 +21,10 @@ pub static CATBIRD_MLS_XCTEST_FIXTURE_ONLY: u8 = 1;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::callbacks::{
+    adapt_platform_keystore, adapt_platform_transport, adapt_push_fetch_transport,
+    adapt_push_keystore, PlatformKeyStore, PlatformTransport, PushFetchTransport, PushKeystore,
+};
 use crate::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, parse_invite_link_url,
     wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig,
@@ -30,8 +34,8 @@ use crate::client::{
     LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
     OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
     OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto, PeerRepinProposalInfo,
-    PendingGroupCreationStatus, PendingOtcSessionInfo, PlatformChangeObserver, PlatformKeyStore,
-    PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RedeemInviteLinkResult,
+    PendingGroupCreationStatus, PendingOtcSessionInfo, PlatformChangeObserver,
+    PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RedeemInviteLinkResult,
     RegisteredDeviceInfo, ResolveJoinRequestResult, SignedPushGatewayRegistration,
     SpacesEligibilityInput, SpacesEligibilityStatus, UploadedConversationAttachment,
 };
@@ -39,8 +43,7 @@ use crate::error::{MLSError, MlsFfiError};
 use crate::groups::lifecycle::MemberRole;
 use crate::groups::metadata_v1::SpaceAvatarPointer;
 use crate::push::{
-    process_push_notification, should_inline_push_ciphertext, NotificationPreview,
-    PushFetchTransport, PushKeystore, PushWakePayload,
+    process_push_notification, should_inline_push_ciphertext, NotificationPreview, PushWakePayload,
 };
 use crate::storage::{
     BackgroundCheckpointReport, ConversationRow, GroupMetadataRow, MessageRow, RequestRow,
@@ -90,13 +93,16 @@ pub fn ffi_process_push_notification(
     transport: Option<Arc<dyn PushFetchTransport>>,
     wake: PushWakePayload,
 ) -> Result<NotificationPreview, MlsFfiError> {
+    let keystore = adapt_push_keystore(keystore);
+    let transport = transport.map(adapt_push_fetch_transport);
     process_push_notification(
         Path::new(&storage_root),
         &account_did_hash,
         keystore,
         transport,
         &wake,
-    ).map_err(MlsFfiError::from)
+    )
+    .map_err(MlsFfiError::from)
 }
 
 /// Encode a recorded 16-bit LE mono PCM file to Opus-in-OGG, extract a 64-bar waveform, and seal an AES-256-GCM blob (`FC-09`).
@@ -105,14 +111,19 @@ pub fn ffi_prepare_voice_message(
     pcm_path: String,
     sample_rate: u32,
 ) -> Result<VoicePrepareResult, MlsFfiError> {
-    crate::voice::prepare_voice_message(&pcm_path, sample_rate)
-        .map_err(|e| MlsFfiError::InvalidInput { message: e.to_string() })
+    crate::voice::prepare_voice_message(&pcm_path, sample_rate).map_err(|e| {
+        MlsFfiError::InvalidInput {
+            message: e.to_string(),
+        }
+    })
 }
 
 /// Decode Opus-in-OGG bytes back to 16-bit LE mono PCM at 48 kHz (`FC-09`).
 #[uniffi::export]
 pub fn ffi_decode_opus_to_pcm(opus_data: Vec<u8>) -> Result<Vec<u8>, MlsFfiError> {
-    crate::voice::decode_opus_to_pcm(&opus_data).map_err(|e| MlsFfiError::InvalidInput { message: e.to_string() })
+    crate::voice::decode_opus_to_pcm(&opus_data).map_err(|e| MlsFfiError::InvalidInput {
+        message: e.to_string(),
+    })
 }
 
 #[uniffi::export]
@@ -124,6 +135,8 @@ impl CatbirdMlsClient {
         transport: Arc<dyn PlatformTransport>,
         observer: Option<Arc<dyn PlatformChangeObserver>>,
     ) -> Result<Arc<Self>, MlsFfiError> {
+        let keystore = adapt_platform_keystore(keystore);
+        let transport = adapt_platform_transport(transport);
         #[cfg(catbird_mls_xctest_fixture)]
         let transport = crate::client::traits::in_memory_public_reads(transport);
         Self::open(config, keystore, transport, observer).map_err(MlsFfiError::from)
@@ -149,7 +162,8 @@ impl CatbirdMlsClient {
         &self,
         granted_oauth_scopes: Vec<String>,
     ) -> Result<SpacesEligibilityStatus, MlsFfiError> {
-        self.check_spaces_eligibility(&granted_oauth_scopes).map_err(MlsFfiError::from)
+        self.check_spaces_eligibility(&granted_oauth_scopes)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "enroll_device")]
@@ -157,7 +171,8 @@ impl CatbirdMlsClient {
         &self,
         granted_oauth_scopes: Vec<String>,
     ) -> Result<EnrollmentReceipt, MlsFfiError> {
-        self.enroll_device(&granted_oauth_scopes).map_err(MlsFfiError::from)
+        self.enroll_device(&granted_oauth_scopes)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "prepare_for_background")]
@@ -191,7 +206,8 @@ impl CatbirdMlsClient {
         before_updated_ms: Option<i64>,
         limit: u32,
     ) -> Result<Vec<ConversationRow>, MlsFfiError> {
-        self.list_conversations(before_updated_ms, limit).map_err(MlsFfiError::from)
+        self.list_conversations(before_updated_ms, limit)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_messages")]
@@ -201,7 +217,8 @@ impl CatbirdMlsClient {
         before_seq: Option<i64>,
         limit: u32,
     ) -> Result<Vec<MessageRow>, MlsFfiError> {
-        self.list_messages(&conversation_id, before_seq, limit).map_err(MlsFfiError::from)
+        self.list_messages(&conversation_id, before_seq, limit)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_requests")]
@@ -209,7 +226,8 @@ impl CatbirdMlsClient {
         &self,
         consent_filter: Option<String>,
     ) -> Result<Vec<RequestRow>, MlsFfiError> {
-        self.list_requests(consent_filter.as_deref()).map_err(MlsFfiError::from)
+        self.list_requests(consent_filter.as_deref())
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "get_group_metadata")]
@@ -217,12 +235,14 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<Option<GroupMetadataRow>, MlsFfiError> {
-        self.get_group_metadata(&conversation_id).map_err(MlsFfiError::from)
+        self.get_group_metadata(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_members")]
     pub fn ffi_list_members(&self, conversation_id: String) -> Result<Vec<String>, MlsFfiError> {
-        self.list_members(&conversation_id).map_err(MlsFfiError::from)
+        self.list_members(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "create_group")]
@@ -240,7 +260,8 @@ impl CatbirdMlsClient {
             member_dids,
             title,
             description,
-        ).map_err(MlsFfiError::from)
+        )
+        .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "pending_group_creation_status")]
@@ -248,11 +269,14 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<Option<PendingGroupCreationStatus>, MlsFfiError> {
-        self.pending_group_creation_status(&conversation_id).map_err(MlsFfiError::from)
+        self.pending_group_creation_status(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "pending_group_creations")]
-    pub fn ffi_pending_group_creations(&self) -> Result<Vec<PendingGroupCreationStatus>, MlsFfiError> {
+    pub fn ffi_pending_group_creations(
+        &self,
+    ) -> Result<Vec<PendingGroupCreationStatus>, MlsFfiError> {
         self.pending_group_creations().map_err(MlsFfiError::from)
     }
 
@@ -261,7 +285,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<Option<ConversationRow>, MlsFfiError> {
-        self.retry_pending_group_creation(&conversation_id).map_err(MlsFfiError::from)
+        self.retry_pending_group_creation(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "cancel_pending_group_creation")]
@@ -269,7 +294,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<bool, MlsFfiError> {
-        self.cancel_pending_group_creation(&conversation_id).map_err(MlsFfiError::from)
+        self.cancel_pending_group_creation(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "add_group_members")]
@@ -278,12 +304,14 @@ impl CatbirdMlsClient {
         conversation_id: String,
         member_dids: Vec<String>,
     ) -> Result<ConversationRow, MlsFfiError> {
-        self.add_group_members(&conversation_id, member_dids).map_err(MlsFfiError::from)
+        self.add_group_members(&conversation_id, member_dids)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "replenish_key_packages")]
     pub fn ffi_replenish_key_packages(&self, count: u32) -> Result<u32, MlsFfiError> {
-        self.replenish_key_packages(count).map_err(MlsFfiError::from)
+        self.replenish_key_packages(count)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "sync")]
@@ -293,17 +321,20 @@ impl CatbirdMlsClient {
 
     #[uniffi::method(name = "sync_conversation")]
     pub fn ffi_sync_conversation(&self, conversation_id: String) -> Result<u32, MlsFfiError> {
-        self.sync_conversation(&conversation_id).map_err(MlsFfiError::from)
+        self.sync_conversation(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "prepare_subscription_ticket")]
     pub fn ffi_prepare_subscription_ticket(&self) -> Result<String, MlsFfiError> {
-        self.prepare_subscription_ticket().map_err(MlsFfiError::from)
+        self.prepare_subscription_ticket()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "apply_realtime_event_frame")]
     pub fn ffi_apply_realtime_event_frame(&self, frame_bytes: Vec<u8>) -> Result<u32, MlsFfiError> {
-        self.apply_realtime_event_frame(&frame_bytes).map_err(MlsFfiError::from)
+        self.apply_realtime_event_frame(&frame_bytes)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "send_message")]
@@ -313,12 +344,14 @@ impl CatbirdMlsClient {
         message_id: String,
         text: String,
     ) -> Result<MessageRow, MlsFfiError> {
-        self.send_message(&conversation_id, &message_id, &text).map_err(MlsFfiError::from)
+        self.send_message(&conversation_id, &message_id, &text)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "history_backup_enabled")]
     pub fn ffi_history_backup_enabled(&self, conversation_id: String) -> Result<bool, MlsFfiError> {
-        self.history_backup_enabled(&conversation_id).map_err(MlsFfiError::from)
+        self.history_backup_enabled(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "set_history_backup_enabled")]
@@ -327,7 +360,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         enabled: bool,
     ) -> Result<MessageRow, MlsFfiError> {
-        self.set_history_backup_enabled(&conversation_id, enabled).map_err(MlsFfiError::from)
+        self.set_history_backup_enabled(&conversation_id, enabled)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "remove_group_member")]
@@ -337,7 +371,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         target_did: String,
     ) -> Result<(), MlsFfiError> {
-        self.remove_group_member(actor_role, &conversation_id, &target_did).map_err(MlsFfiError::from)
+        self.remove_group_member(actor_role, &conversation_id, &target_did)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "update_group_metadata")]
@@ -348,22 +383,26 @@ impl CatbirdMlsClient {
         description: String,
         space_avatar: Option<SpaceAvatarPointer>,
     ) -> Result<GroupMetadataRow, MlsFfiError> {
-        self.update_group_metadata(&conversation_id, title, description, space_avatar).map_err(MlsFfiError::from)
+        self.update_group_metadata(&conversation_id, title, description, space_avatar)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "accept_direct_request")]
     pub fn ffi_accept_direct_request(&self, request_id: String) -> Result<(), MlsFfiError> {
-        self.accept_direct_request(&request_id).map_err(MlsFfiError::from)
+        self.accept_direct_request(&request_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "decline_direct_request")]
     pub fn ffi_decline_direct_request(&self, request_id: String) -> Result<(), MlsFfiError> {
-        self.decline_direct_request(&request_id).map_err(MlsFfiError::from)
+        self.decline_direct_request(&request_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "close_conversation")]
     pub fn ffi_close_conversation(&self, conversation_id: String) -> Result<(), MlsFfiError> {
-        self.close_conversation(&conversation_id).map_err(MlsFfiError::from)
+        self.close_conversation(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     /// Resets a conversation this account administers to a successor generation, in a new MLS
@@ -376,7 +415,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<ConversationRow, MlsFfiError> {
-        self.reset_conversation(&conversation_id).map_err(MlsFfiError::from)
+        self.reset_conversation(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "mark_conversation_read")]
@@ -385,7 +425,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         read_through_seq: i64,
     ) -> Result<i64, MlsFfiError> {
-        self.mark_conversation_read(&conversation_id, read_through_seq).map_err(MlsFfiError::from)
+        self.mark_conversation_read(&conversation_id, read_through_seq)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "acknowledge_entries_up_to")]
@@ -394,7 +435,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         up_to_seq: i64,
     ) -> Result<(), MlsFfiError> {
-        self.acknowledge_entries_up_to(&conversation_id, up_to_seq).map_err(MlsFfiError::from)
+        self.acknowledge_entries_up_to(&conversation_id, up_to_seq)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "build_signed_push_gateway_registration")]
@@ -405,7 +447,8 @@ impl CatbirdMlsClient {
         push_key: String,
         enabled: bool,
     ) -> Result<SignedPushGatewayRegistration, MlsFfiError> {
-        self.build_signed_push_gateway_registration(&gateway_url, &app_id, &push_key, enabled).map_err(MlsFfiError::from)
+        self.build_signed_push_gateway_registration(&gateway_url, &app_id, &push_key, enabled)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "labyrinth_status")]
@@ -414,12 +457,17 @@ impl CatbirdMlsClient {
     }
 
     #[uniffi::method(name = "labyrinth_recovery_presence")]
-    pub fn ffi_labyrinth_recovery_presence(&self) -> Result<LabyrinthRecoveryPresence, MlsFfiError> {
-        self.labyrinth_recovery_presence().map_err(MlsFfiError::from)
+    pub fn ffi_labyrinth_recovery_presence(
+        &self,
+    ) -> Result<LabyrinthRecoveryPresence, MlsFfiError> {
+        self.labyrinth_recovery_presence()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_recovery_methods")]
-    pub fn ffi_list_recovery_methods(&self) -> Result<Vec<LabyrinthRecoveryMethodInfo>, MlsFfiError> {
+    pub fn ffi_list_recovery_methods(
+        &self,
+    ) -> Result<Vec<LabyrinthRecoveryMethodInfo>, MlsFfiError> {
         self.list_recovery_methods().map_err(MlsFfiError::from)
     }
 
@@ -428,12 +476,14 @@ impl CatbirdMlsClient {
         &self,
         vdevice_id: Vec<u8>,
     ) -> Result<LabyrinthRevocationOutcome, MlsFfiError> {
-        self.remove_recovery_method(vdevice_id).map_err(MlsFfiError::from)
+        self.remove_recovery_method(vdevice_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "acknowledge_recovery_attention")]
     pub fn ffi_acknowledge_recovery_attention(&self) -> Result<LabyrinthBackupStatus, MlsFfiError> {
-        self.acknowledge_recovery_attention().map_err(MlsFfiError::from)
+        self.acknowledge_recovery_attention()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "acknowledge_recovery_generation")]
@@ -441,12 +491,16 @@ impl CatbirdMlsClient {
         &self,
         expected_generation: u64,
     ) -> Result<LabyrinthBackupStatus, MlsFfiError> {
-        self.acknowledge_recovery_generation(expected_generation).map_err(MlsFfiError::from)
+        self.acknowledge_recovery_generation(expected_generation)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "setup_recovery_code_with_receipt")]
-    pub fn ffi_setup_recovery_code_with_receipt(&self) -> Result<GeneratedRecoveryCode, MlsFfiError> {
-        self.setup_recovery_code_with_receipt().map_err(MlsFfiError::from)
+    pub fn ffi_setup_recovery_code_with_receipt(
+        &self,
+    ) -> Result<GeneratedRecoveryCode, MlsFfiError> {
+        self.setup_recovery_code_with_receipt()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "setup_recovery_code")]
@@ -459,7 +513,8 @@ impl CatbirdMlsClient {
         &self,
         recovery_code_input: String,
     ) -> Result<LabyrinthBackupStatus, MlsFfiError> {
-        self.restore_with_recovery_code(&recovery_code_input).map_err(MlsFfiError::from)
+        self.restore_with_recovery_code(&recovery_code_input)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "register_passkey_prf")]
@@ -468,7 +523,8 @@ impl CatbirdMlsClient {
         credential_id: Vec<u8>,
         prf_output_32: Vec<u8>,
     ) -> Result<LabyrinthBackupStatus, MlsFfiError> {
-        self.register_passkey_prf(credential_id, prf_output_32).map_err(MlsFfiError::from)
+        self.register_passkey_prf(credential_id, prf_output_32)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "register_passkey_prf_with_rp_id")]
@@ -478,7 +534,8 @@ impl CatbirdMlsClient {
         prf_output_32: Vec<u8>,
         rp_id: Option<String>,
     ) -> Result<LabyrinthBackupStatus, MlsFfiError> {
-        self.register_passkey_prf_with_rp_id(credential_id, prf_output_32, rp_id).map_err(MlsFfiError::from)
+        self.register_passkey_prf_with_rp_id(credential_id, prf_output_32, rp_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_passkey_bundles_for_rp_id")]
@@ -486,7 +543,8 @@ impl CatbirdMlsClient {
         &self,
         rp_id: String,
     ) -> Result<Vec<crate::client::PasskeyBundleView>, MlsFfiError> {
-        self.list_passkey_bundles_for_rp_id(rp_id).map_err(MlsFfiError::from)
+        self.list_passkey_bundles_for_rp_id(rp_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "initiate_otc_pairing")]
@@ -499,7 +557,8 @@ impl CatbirdMlsClient {
         &self,
         six_digit_code: String,
     ) -> Result<OtcPairingCompletion, MlsFfiError> {
-        self.complete_otc_pairing(&six_digit_code).map_err(MlsFfiError::from)
+        self.complete_otc_pairing(&six_digit_code)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "revoke_labyrinth_device")]
@@ -507,7 +566,8 @@ impl CatbirdMlsClient {
         &self,
         target_device_id: String,
     ) -> Result<LabyrinthRevocationOutcome, MlsFfiError> {
-        self.revoke_labyrinth_device(&target_device_id).map_err(MlsFfiError::from)
+        self.revoke_labyrinth_device(&target_device_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "import_conversation_history")]
@@ -516,7 +576,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         messages: Vec<MessageRow>,
     ) -> Result<u32, MlsFfiError> {
-        self.import_conversation_history(&conversation_id, messages).map_err(MlsFfiError::from)
+        self.import_conversation_history(&conversation_id, messages)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_pending_labyrinth_queue")]
@@ -525,7 +586,8 @@ impl CatbirdMlsClient {
         conversation_id: Option<String>,
         limit: u32,
     ) -> Result<Vec<QueuedLabyrinthArchivePayload>, MlsFfiError> {
-        self.list_pending_labyrinth_queue(conversation_id.as_deref(), limit).map_err(MlsFfiError::from)
+        self.list_pending_labyrinth_queue(conversation_id.as_deref(), limit)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "flush_labyrinth_queue")]
@@ -535,22 +597,27 @@ impl CatbirdMlsClient {
 
     #[uniffi::method(name = "flush_labyrinth_queue_report")]
     pub fn ffi_flush_labyrinth_queue_report(&self) -> Result<LabyrinthFlushReport, MlsFfiError> {
-        self.flush_labyrinth_queue_report().map_err(MlsFfiError::from)
+        self.flush_labyrinth_queue_report()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "prepare_labyrinth_archive")]
-    pub fn ffi_prepare_labyrinth_archive(&self) -> Result<Option<LabyrinthBackupStatus>, MlsFfiError> {
+    pub fn ffi_prepare_labyrinth_archive(
+        &self,
+    ) -> Result<Option<LabyrinthBackupStatus>, MlsFfiError> {
         self.prepare_labyrinth_archive().map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "labyrinth_backup_unavailable_reason")]
     pub fn ffi_labyrinth_backup_unavailable_reason(&self) -> Result<Option<String>, MlsFfiError> {
-        self.labyrinth_backup_unavailable_reason().map_err(MlsFfiError::from)
+        self.labyrinth_backup_unavailable_reason()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "start_fresh_labyrinth_backup")]
     pub fn ffi_start_fresh_labyrinth_backup(&self) -> Result<LabyrinthBackupStatus, MlsFfiError> {
-        self.start_fresh_labyrinth_backup().map_err(MlsFfiError::from)
+        self.start_fresh_labyrinth_backup()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_archived_threads")]
@@ -564,7 +631,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         message_id: String,
     ) -> Result<u32, MlsFfiError> {
-        self.unsend_message(&conversation_id, &message_id).map_err(MlsFfiError::from)
+        self.unsend_message(&conversation_id, &message_id)
+            .map_err(MlsFfiError::from)
     }
 
     /// Delete for me: erase the message's local content on this device and queue an owner
@@ -575,7 +643,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         message_id: String,
     ) -> Result<(), MlsFfiError> {
-        self.delete_message_for_me(&conversation_id, &message_id).map_err(MlsFfiError::from)
+        self.delete_message_for_me(&conversation_id, &message_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "rescue_conversation_on_kick")]
@@ -583,7 +652,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<u32, MlsFfiError> {
-        self.rescue_conversation_on_kick(&conversation_id).map_err(MlsFfiError::from)
+        self.rescue_conversation_on_kick(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "restore_conversation_from_owner_mailbox")]
@@ -591,7 +661,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<u32, MlsFfiError> {
-        self.restore_conversation_from_owner_mailbox(&conversation_id).map_err(MlsFfiError::from)
+        self.restore_conversation_from_owner_mailbox(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "process_push_wake")]
@@ -609,7 +680,8 @@ impl CatbirdMlsClient {
 
     #[uniffi::method(name = "approve_device")]
     pub fn ffi_approve_device(&self, target_device_id: String) -> Result<(), MlsFfiError> {
-        self.approve_device(&target_device_id).map_err(MlsFfiError::from)
+        self.approve_device(&target_device_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "approve_device_with_key")]
@@ -623,7 +695,8 @@ impl CatbirdMlsClient {
             &target_device_id,
             &target_signature_public_key,
             target_auth_generation,
-        ).map_err(MlsFfiError::from)
+        )
+        .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "sign_sibling_leaf_approval")]
@@ -637,7 +710,8 @@ impl CatbirdMlsClient {
             &target_device_id,
             &target_signature_public_key,
             target_auth_generation,
-        ).map_err(MlsFfiError::from)
+        )
+        .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "issued_sibling_leaf_approval")]
@@ -645,12 +719,14 @@ impl CatbirdMlsClient {
         &self,
         target_device_id: String,
     ) -> Result<Option<String>, MlsFfiError> {
-        self.issued_sibling_leaf_approval(&target_device_id).map_err(MlsFfiError::from)
+        self.issued_sibling_leaf_approval(&target_device_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "store_own_admission_proof")]
     pub fn ffi_store_own_admission_proof(&self, proof_json: String) -> Result<(), MlsFfiError> {
-        self.store_own_admission_proof(&proof_json).map_err(MlsFfiError::from)
+        self.store_own_admission_proof(&proof_json)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_devices")]
@@ -661,7 +737,8 @@ impl CatbirdMlsClient {
     /// This device's unused key-package count, read with a signed own-device inventory request.
     #[uniffi::method(name = "available_key_package_count")]
     pub fn ffi_available_key_package_count(&self) -> Result<u64, MlsFfiError> {
-        self.available_key_package_count().map_err(MlsFfiError::from)
+        self.available_key_package_count()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "revoke_device")]
@@ -669,7 +746,8 @@ impl CatbirdMlsClient {
         &self,
         target_device_id: String,
     ) -> Result<DeviceRevocationReport, MlsFfiError> {
-        self.revoke_device(&target_device_id).map_err(MlsFfiError::from)
+        self.revoke_device(&target_device_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "retire_current_device")]
@@ -679,7 +757,8 @@ impl CatbirdMlsClient {
 
     #[uniffi::method(name = "delete_account_data_for_hosted_account")]
     pub fn ffi_delete_account_data_for_hosted_account(&self) -> Result<(), MlsFfiError> {
-        self.delete_account_data_for_hosted_account().map_err(MlsFfiError::from)
+        self.delete_account_data_for_hosted_account()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "delete_account_data")]
@@ -692,7 +771,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<String, MlsFfiError> {
-        self.export_conversation_integrity_evidence_json(&conversation_id).map_err(MlsFfiError::from)
+        self.export_conversation_integrity_evidence_json(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "start_otc_pairing")]
@@ -700,7 +780,8 @@ impl CatbirdMlsClient {
         &self,
         six_digit_code: String,
     ) -> Result<OtcInitiatedSession, MlsFfiError> {
-        self.start_otc_pairing(&six_digit_code).map_err(MlsFfiError::from)
+        self.start_otc_pairing(&six_digit_code)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "respond_otc_pairing")]
@@ -709,7 +790,8 @@ impl CatbirdMlsClient {
         session_id_hex: String,
         six_digit_code: Option<String>,
     ) -> Result<(), MlsFfiError> {
-        self.respond_otc_pairing(&session_id_hex, six_digit_code.as_deref()).map_err(MlsFfiError::from)
+        self.respond_otc_pairing(&session_id_hex, six_digit_code.as_deref())
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_pending_otc_sessions")]
@@ -721,7 +803,8 @@ impl CatbirdMlsClient {
     pub fn ffi_start_otc_pairing_with_generated_code(
         &self,
     ) -> Result<OtcInitiatedPairing, MlsFfiError> {
-        self.start_otc_pairing_with_generated_code().map_err(MlsFfiError::from)
+        self.start_otc_pairing_with_generated_code()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "poll_otc_pairing")]
@@ -729,7 +812,8 @@ impl CatbirdMlsClient {
         &self,
         six_digit_code: String,
     ) -> Result<OtcPairingPollOutcome, MlsFfiError> {
-        self.poll_otc_pairing(&six_digit_code).map_err(MlsFfiError::from)
+        self.poll_otc_pairing(&six_digit_code)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "cancel_otc_pairing")]
@@ -743,12 +827,17 @@ impl CatbirdMlsClient {
         credential_id: Vec<u8>,
         prf_output_32: Vec<u8>,
     ) -> Result<LabyrinthBackupStatus, MlsFfiError> {
-        self.restore_with_passkey_prf(credential_id, prf_output_32).map_err(MlsFfiError::from)
+        self.restore_with_passkey_prf(credential_id, prf_output_32)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "verify_and_reindex_history")]
-    pub fn ffi_verify_and_reindex_history(&self, conversation_id: String) -> Result<u32, MlsFfiError> {
-        self.verify_and_reindex_history(&conversation_id).map_err(MlsFfiError::from)
+    pub fn ffi_verify_and_reindex_history(
+        &self,
+        conversation_id: String,
+    ) -> Result<u32, MlsFfiError> {
+        self.verify_and_reindex_history(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "propose_peer_repin")]
@@ -756,7 +845,8 @@ impl CatbirdMlsClient {
         &self,
         peer_did: String,
     ) -> Result<PeerRepinProposalInfo, MlsFfiError> {
-        self.propose_peer_repin(&peer_did).map_err(MlsFfiError::from)
+        self.propose_peer_repin(&peer_did)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "repin_peer")]
@@ -765,12 +855,14 @@ impl CatbirdMlsClient {
         peer_did: String,
         confirmed_head: Vec<u8>,
     ) -> Result<(), MlsFfiError> {
-        self.repin_peer(&peer_did, confirmed_head).map_err(MlsFfiError::from)
+        self.repin_peer(&peer_did, confirmed_head)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "set_witness_endpoint")]
     pub fn ffi_set_witness_endpoint(&self, endpoint: Option<String>) -> Result<(), MlsFfiError> {
-        self.set_witness_endpoint(endpoint).map_err(MlsFfiError::from)
+        self.set_witness_endpoint(endpoint)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "leave_conversation")]
@@ -778,12 +870,14 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<LeaveConversationOutcome, MlsFfiError> {
-        self.leave_conversation(&conversation_id).map_err(MlsFfiError::from)
+        self.leave_conversation(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "fulfill_pending_group_leaves")]
     pub fn ffi_fulfill_pending_group_leaves(&self) -> Result<u32, MlsFfiError> {
-        self.fulfill_pending_group_leaves().map_err(MlsFfiError::from)
+        self.fulfill_pending_group_leaves()
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "upload_conversation_attachment")]
@@ -793,7 +887,8 @@ impl CatbirdMlsClient {
         plaintext: Vec<u8>,
         mime_type: String,
     ) -> Result<UploadedConversationAttachment, MlsFfiError> {
-        self.upload_conversation_attachment(&conversation_id, plaintext, mime_type).map_err(MlsFfiError::from)
+        self.upload_conversation_attachment(&conversation_id, plaintext, mime_type)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "get_read_state")]
@@ -801,7 +896,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<Option<MailboxReadStateRecord>, MlsFfiError> {
-        self.get_read_state(&conversation_id).map_err(MlsFfiError::from)
+        self.get_read_state(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "advance_read_state")]
@@ -810,7 +906,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         candidate_seq: u64,
     ) -> Result<MailboxReadStateRecord, MlsFfiError> {
-        self.advance_read_state(&conversation_id, candidate_seq).map_err(MlsFfiError::from)
+        self.advance_read_state(&conversation_id, candidate_seq)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_read_states")]
@@ -832,7 +929,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         invite_link_id: String,
     ) -> Result<(), MlsFfiError> {
-        self.revoke_invite_link(&conversation_id, &invite_link_id).map_err(MlsFfiError::from)
+        self.revoke_invite_link(&conversation_id, &invite_link_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "preview_invite_link")]
@@ -840,7 +938,8 @@ impl CatbirdMlsClient {
         &self,
         raw_url_or_fragment: String,
     ) -> Result<InviteLinkPreviewInfo, MlsFfiError> {
-        self.preview_invite_link(&raw_url_or_fragment).map_err(MlsFfiError::from)
+        self.preview_invite_link(&raw_url_or_fragment)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_invite_links")]
@@ -849,7 +948,8 @@ impl CatbirdMlsClient {
         conversation_id: String,
         include_revoked: bool,
     ) -> Result<Vec<InviteLinkInfo>, MlsFfiError> {
-        self.list_invite_links(&conversation_id, include_revoked).map_err(MlsFfiError::from)
+        self.list_invite_links(&conversation_id, include_revoked)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "redeem_invite_link")]
@@ -857,7 +957,8 @@ impl CatbirdMlsClient {
         &self,
         raw_url_or_fragment: String,
     ) -> Result<RedeemInviteLinkResult, MlsFfiError> {
-        self.redeem_invite_link(&raw_url_or_fragment).map_err(MlsFfiError::from)
+        self.redeem_invite_link(&raw_url_or_fragment)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "resolve_join_request")]
@@ -867,7 +968,8 @@ impl CatbirdMlsClient {
         join_request_id: String,
         approve: bool,
     ) -> Result<ResolveJoinRequestResult, MlsFfiError> {
-        self.resolve_join_request(&conversation_id, &join_request_id, approve).map_err(MlsFfiError::from)
+        self.resolve_join_request(&conversation_id, &join_request_id, approve)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "withdraw_join_request")]
@@ -877,7 +979,8 @@ impl CatbirdMlsClient {
         sequencer_did: String,
         join_request_id: String,
     ) -> Result<OwnJoinRequestInfo, MlsFfiError> {
-        self.withdraw_join_request(&conversation_id, &sequencer_did, &join_request_id).map_err(MlsFfiError::from)
+        self.withdraw_join_request(&conversation_id, &sequencer_did, &join_request_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_join_requests")]
@@ -885,7 +988,8 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: String,
     ) -> Result<Vec<JoinRequestInfo>, MlsFfiError> {
-        self.list_join_requests(&conversation_id).map_err(MlsFfiError::from)
+        self.list_join_requests(&conversation_id)
+            .map_err(MlsFfiError::from)
     }
 
     #[uniffi::method(name = "list_own_join_requests")]
@@ -893,7 +997,8 @@ impl CatbirdMlsClient {
         &self,
         include_resolved: bool,
     ) -> Result<Vec<OwnJoinRequestInfo>, MlsFfiError> {
-        self.list_own_join_requests(include_resolved).map_err(MlsFfiError::from)
+        self.list_own_join_requests(include_resolved)
+            .map_err(MlsFfiError::from)
     }
 }
 
@@ -1016,7 +1121,9 @@ impl QrRendezvousInitiatorHandle {
         let init = guard.as_ref().ok_or_else(|| {
             MLSError::InvalidState("QR rendezvous initiator already consumed".into())
         })?;
-        init.qr_payload(&channel_url)?.to_qr_json().map_err(MlsFfiError::from)
+        init.qr_payload(&channel_url)?
+            .to_qr_json()
+            .map_err(MlsFfiError::from)
     }
 
     pub fn accept_kem_reply(&self, kem_accept_bytes: Vec<u8>) -> Result<String, MlsFfiError> {
@@ -1027,7 +1134,8 @@ impl QrRendezvousInitiatorHandle {
         let init = guard.as_mut().ok_or_else(|| {
             MLSError::InvalidState("QR rendezvous initiator already consumed".into())
         })?;
-        init.accept_kem_reply(&kem_accept_bytes).map_err(MlsFfiError::from)
+        init.accept_kem_reply(&kem_accept_bytes)
+            .map_err(MlsFfiError::from)
     }
 
     pub fn finish_handoff(
@@ -1041,7 +1149,8 @@ impl QrRendezvousInitiatorHandle {
         let init = guard.take().ok_or_else(|| {
             MLSError::InvalidState("QR rendezvous initiator already consumed".into())
         })?;
-        init.finish_handoff(&handoff_frame_bytes).map_err(MlsFfiError::from)
+        init.finish_handoff(&handoff_frame_bytes)
+            .map_err(MlsFfiError::from)
     }
 }
 
@@ -1119,7 +1228,8 @@ impl QrRendezvousResponderHandle {
         let resp = guard.take().ok_or_else(|| {
             MLSError::InvalidState("QR rendezvous responder already consumed".into())
         })?;
-        resp.seal_confirmed_handoff(&entered_check_code, &bundle).map_err(MlsFfiError::from)
+        resp.seal_confirmed_handoff(&entered_check_code, &bundle)
+            .map_err(MlsFfiError::from)
     }
 }
 
@@ -1127,5 +1237,6 @@ impl QrRendezvousResponderHandle {
 pub fn parse_qr_rendezvous_payload(
     qr_json: String,
 ) -> Result<crate::client::qr_rendezvous::QrRendezvousQrPayload, MlsFfiError> {
-    crate::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json).map_err(MlsFfiError::from)
+    crate::client::qr_rendezvous::QrRendezvousQrPayload::from_qr_json(&qr_json)
+        .map_err(MlsFfiError::from)
 }
