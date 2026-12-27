@@ -8472,3 +8472,248 @@ fn update_group_metadata_rejects_non_admin_locally() {
     );
     assert!(state.lock().unwrap().seen_urls.is_empty());
 }
+
+#[test]
+fn canonical_labyrinth_frame_for_text_never_parses_or_strips_literal_json() {
+    let inputs = [
+        "plain hello",
+        r#"{"text":"hello","extra":1}"#,
+        r#"{"version":1,"messageType":"system","text":"spoof","noBackup":true}"#,
+        r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m1","emoji":"👍","action":"add"}}"#,
+        "",
+    ];
+
+    for input in inputs {
+        let (display_json, frame_json) = canonical_labyrinth_frame_for_text(input);
+        assert_eq!(
+            display_json, frame_json,
+            "local display_json and wire frame_json must be identical for input: {input}"
+        );
+        let decoded = crate::orchestrator::MLSMessagePayload::decode(frame_json.as_bytes())
+            .expect("canonical frame must decode as MLSMessagePayload");
+        assert_eq!(
+            decoded.message_type,
+            crate::orchestrator::MLSMessageType::Text
+        );
+        assert_eq!(
+            decoded.text.as_deref(),
+            Some(input),
+            "literal input must survive verbatim without JSON coercion"
+        );
+        assert!(decoded.embed.is_none());
+        assert!(decoded.reply_to.is_none());
+        assert!(decoded.reaction.is_none());
+    }
+}
+
+#[test]
+fn outgoing_message_payload_validation_and_wire_roundtrip() {
+    use crate::client::{
+        OutgoingImageAttachment, OutgoingMessagePayload, OutgoingReactionAction,
+        OutgoingReplyReference, OutgoingVoiceAttachment,
+    };
+    use crate::orchestrator::{MLSMessagePayload, MLSMessageType, ReactionAction};
+
+    let valid_sha = "a".repeat(64);
+    let valid_image = OutgoingImageAttachment {
+        blob_id: "blob-img-1".into(),
+        key: vec![0x11; 32],
+        iv: vec![0x22; 12],
+        sha256: valid_sha.clone(),
+        content_type: "image/jpeg".into(),
+        size: 12_345,
+        width: 1080,
+        height: 720,
+        alt_text: Some("A mountain sunrise".into()),
+        blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
+    };
+    let valid_voice = OutgoingVoiceAttachment {
+        blob_id: "blob-voice-1".into(),
+        key: vec![0x33; 32],
+        iv: vec![0x44; 12],
+        sha256: valid_sha.clone(),
+        content_type: "audio/ogg; codecs=opus".into(),
+        size: 8_192,
+        duration_ms: 4_200,
+        waveform: vec![0.0, 0.25, 0.75, 1.0],
+        transcript: Some("Checking in".into()),
+    };
+    let valid_reply = OutgoingReplyReference {
+        message_id: "11111111-1111-4111-8111-111111111111".into(),
+        sender_did: Some("did:plc:alice".into()),
+        preview_text: Some("Original message".into()),
+    };
+
+    // Valid image with caption + reply
+    let img_payload = OutgoingMessagePayload::Image {
+        caption: Some("Look at this".into()),
+        image: valid_image.clone(),
+        reply_to: Some(valid_reply.clone()),
+    }
+    .to_mls_payload()
+    .expect("valid image payload");
+    let img_decoded = MLSMessagePayload::decode(&img_payload.encode().unwrap()).unwrap();
+    assert_eq!(img_decoded.text.as_deref(), Some("Look at this"));
+    assert_eq!(img_decoded.image_embed().unwrap().blob_id, "blob-img-1");
+    assert_eq!(
+        img_decoded.reply_to.as_ref().unwrap().message_id,
+        valid_reply.message_id
+    );
+
+    // Valid voice without caption
+    let voice_payload = OutgoingMessagePayload::Voice {
+        caption: None,
+        voice: valid_voice.clone(),
+        reply_to: None,
+    }
+    .to_mls_payload()
+    .expect("valid voice payload");
+    let voice_decoded = MLSMessagePayload::decode(&voice_payload.encode().unwrap()).unwrap();
+    assert_eq!(voice_decoded.audio_embed().unwrap().duration_ms, 4_200);
+    assert_eq!(voice_decoded.display_text(), "🎤 Voice message");
+
+    // Valid text reply
+    let reply_payload = OutgoingMessagePayload::Reply {
+        text: "Agreed!".into(),
+        reply_to: valid_reply.clone(),
+    }
+    .to_mls_payload()
+    .expect("valid reply payload");
+    let reply_decoded = MLSMessagePayload::decode(&reply_payload.encode().unwrap()).unwrap();
+    assert_eq!(reply_decoded.text.as_deref(), Some("Agreed!"));
+    assert_eq!(
+        reply_decoded
+            .reply_to
+            .as_ref()
+            .unwrap()
+            .sender_did
+            .as_deref(),
+        Some("did:plc:alice")
+    );
+
+    // Valid reaction
+    let reaction_payload = OutgoingMessagePayload::Reaction {
+        target_message_id: "11111111-1111-4111-8111-111111111111".into(),
+        emoji: "🔥".into(),
+        action: OutgoingReactionAction::Add,
+    }
+    .to_mls_payload()
+    .expect("valid reaction payload");
+    let reaction_bytes = reaction_payload.encode().unwrap();
+    let reaction_decoded = MLSMessagePayload::decode(&reaction_bytes).unwrap();
+    assert_eq!(reaction_decoded.message_type, MLSMessageType::Reaction);
+    let r = reaction_decoded.reaction.unwrap();
+    assert_eq!(r.emoji, "🔥");
+    assert_eq!(r.action, ReactionAction::Add);
+
+    // parse_canonical_message_body must preserve reaction JSON without wrapping it in {"text": ...}
+    let (body, canonical) =
+        crate::messaging::receive::parse_canonical_message_body(&reaction_bytes).unwrap();
+    assert!(body.is_empty());
+    assert_eq!(canonical.as_bytes(), reaction_bytes.as_slice());
+
+    // Invalid cases must all return InvalidInput
+    let invalid_cases: Vec<OutgoingMessagePayload> = vec![
+        OutgoingMessagePayload::Reaction {
+            target_message_id: "   ".into(),
+            emoji: "👍".into(),
+            action: OutgoingReactionAction::Add,
+        },
+        OutgoingMessagePayload::Reaction {
+            target_message_id: "msg-1".into(),
+            emoji: "".into(),
+            action: OutgoingReactionAction::Remove,
+        },
+        OutgoingMessagePayload::Reaction {
+            target_message_id: "msg-1".into(),
+            emoji: "a".repeat(65),
+            action: OutgoingReactionAction::Add,
+        },
+        OutgoingMessagePayload::Reply {
+            text: "   ".into(),
+            reply_to: valid_reply.clone(),
+        },
+        OutgoingMessagePayload::Reply {
+            text: "hello".into(),
+            reply_to: OutgoingReplyReference {
+                message_id: "".into(),
+                sender_did: None,
+                preview_text: None,
+            },
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                blob_id: "".into(),
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                key: vec![0; 16],
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                iv: vec![0; 8],
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                sha256: "not-hex".into(),
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                width: 0,
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Voice {
+            caption: None,
+            voice: OutgoingVoiceAttachment {
+                duration_ms: 0,
+                ..valid_voice.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Voice {
+            caption: None,
+            voice: OutgoingVoiceAttachment {
+                waveform: vec![0.5, f32::NAN],
+                ..valid_voice.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Voice {
+            caption: None,
+            voice: OutgoingVoiceAttachment {
+                waveform: vec![1.5],
+                ..valid_voice
+            },
+            reply_to: None,
+        },
+    ];
+
+    for (idx, bad) in invalid_cases.into_iter().enumerate() {
+        let err = bad
+            .to_mls_payload()
+            .expect_err(&format!("invalid case #{idx} must fail"));
+        assert!(
+            matches!(err, MLSError::InvalidInput { .. }),
+            "invalid case #{idx} expected InvalidInput, got {err:?}"
+        );
+    }
+}

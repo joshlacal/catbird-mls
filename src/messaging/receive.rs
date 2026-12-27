@@ -350,6 +350,9 @@ pub fn verify_archive_commitment(
 pub fn parse_canonical_message_body(payload_bytes: &[u8]) -> Result<(String, String), MLSError> {
     let raw_str = std::str::from_utf8(payload_bytes)
         .map_err(|e| MLSError::invalid_input(format!("message payload is not UTF-8: {e}")))?;
+    if let Ok(payload) = serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(raw_str) {
+        return Ok((payload.display_text(), raw_str.to_string()));
+    }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_str) {
         if let Some(text) = val
             .get("text")

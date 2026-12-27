@@ -156,14 +156,29 @@ enum ApplicationSendReservation {
     CatchUpControls,
 }
 
-// Hosts can reserialize the same structured message on retry (for example, with reordered keys).
-// Only the comparison uses parsed JSON. The signed bytes in the pending journal are immutable.
+// Hosts can reserialize the same structured message on retry (for example, with reordered keys),
+// and `archive_policy::stamp_outgoing` stamps `"backupPolicy": 1` (plus `"noBackup": true` when
+// opted out) onto the stored frame. Only the comparison uses parsed JSON. The signed bytes in the
+// pending journal are immutable.
 fn same_display_payload(original: &str, retry: &str) -> bool {
-    original == retry
-        || matches!(
-            (serde_json::from_str::<Value>(original), serde_json::from_str::<Value>(retry)),
-            (Ok(left), Ok(right)) if left == right
-        )
+    if original == retry {
+        return true;
+    }
+    let (Ok(mut left), Ok(mut right)) = (
+        serde_json::from_str::<Value>(original),
+        serde_json::from_str::<Value>(retry),
+    ) else {
+        return false;
+    };
+    if let (Some(l_obj), Some(r_obj)) = (left.as_object_mut(), right.as_object_mut()) {
+        if l_obj.get("backupPolicy") == Some(&json!(1)) && !r_obj.contains_key("backupPolicy") {
+            l_obj.remove("backupPolicy");
+        }
+        if l_obj.get("noBackup") == Some(&json!(true)) && !r_obj.contains_key("noBackup") {
+            l_obj.remove("noBackup");
+        }
+    }
+    left == right
 }
 
 /// The AEAD/exporter construction of an authenticated metadata snapshot.
@@ -662,23 +677,12 @@ pub(super) fn enqueue_labyrinth_archive(
     super::archive_policy::enqueue(tx, payload).map(drop)
 }
 
+/// Wrap arbitrary user plain text into one canonical `MLSMessagePayload` JSON envelope.
+/// Never inspects or parses `input` as JSON, and always returns identical local and wire frames.
 pub(super) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
-    if serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(input).is_ok() {
-        return (input.to_string(), input.to_string());
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(input) {
-        if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
-            if let Ok(frame) =
-                serde_json::to_string(&crate::orchestrator::MLSMessagePayload::text(txt))
-            {
-                return (input.to_string(), frame);
-            }
-        }
-    }
-    let display_json = json!({ "text": input }).to_string();
-    let frame_json = serde_json::to_string(&crate::orchestrator::MLSMessagePayload::text(input))
-        .unwrap_or_else(|_| display_json.clone());
-    (display_json, frame_json)
+    let canonical = serde_json::to_string(&crate::orchestrator::MLSMessagePayload::text(input))
+        .expect("MLSMessagePayload::text serialization is infallible");
+    (canonical.clone(), canonical)
 }
 
 /// Parses a client-generated ID that must be a UUIDv4 (`InvalidInput` otherwise).
@@ -6266,7 +6270,18 @@ impl CatbirdMlsClient {
         message_id: &str,
         text: &str,
     ) -> Result<MessageRow, MLSError> {
-        let (display_json, frame_json) = canonical_labyrinth_frame_for_text(text);
+        let (canonical_json, _) = canonical_labyrinth_frame_for_text(text);
+        self.send_canonical_frame_live(conversation_id, message_id, &canonical_json)
+    }
+
+    pub(crate) fn send_canonical_frame_live(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        canonical_frame_json: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let display_json = canonical_frame_json;
+        let frame_json = canonical_frame_json;
         // Validate before any MLS, DB or archive effect: a non-UUIDv4 send has no live path.
         let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
         let msg_uuid = uuid_v4(message_id, "message_id")?;
@@ -6306,8 +6321,8 @@ impl CatbirdMlsClient {
                 convo_uuid,
                 active_msg_uuid,
                 &canonical_dev_id,
-                &display_json,
-                &frame_json,
+                display_json,
+                frame_json,
                 check_deferred_control,
             )
         };
@@ -6452,7 +6467,7 @@ impl CatbirdMlsClient {
                                     &canonical_convo_id,
                                     &active_msg_id,
                                     &canonical_dev_id,
-                                    &display_json,
+                                    display_json,
                                 )?
                                 .ok_or_else(|| {
                                     MLSError::InvalidState(
@@ -6561,7 +6576,7 @@ impl CatbirdMlsClient {
                     &canonical_convo_id,
                     &active_msg_id,
                     &self.normalized_did,
-                    &display_json,
+                    display_json,
                 )
             })?
         {
@@ -6907,7 +6922,7 @@ impl CatbirdMlsClient {
                     sender_device_id: canonical_dev_id.to_owned(),
                     sequencer_did: pinned_sequencer_did,
                     space_uri: convo.space_uri,
-                    plaintext_json: display_json.to_owned(),
+                    plaintext_json: frame_json.clone(),
                     labyrinth_frame_json: frame_json,
                     mls_ciphertext_b64: STANDARD.encode(&ciphertext.0),
                     frame_nonce_b64: Some(STANDARD.encode(frame_nonce)),

@@ -29,11 +29,13 @@ use crate::client::{
     LabyrinthFlushReport, LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence,
     LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
     OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto, PeerRepinProposalInfo,
-    PendingGroupCreationStatus, PendingOtcSessionInfo, PlatformChangeObserver, PlatformKeyStore,
-    PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RedeemInviteLinkResult,
-    RegisteredDeviceInfo, ResolveJoinRequestResult, SignedPushGatewayRegistration,
-    SpacesEligibilityInput, SpacesEligibilityStatus, UploadedConversationAttachment,
+    OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload, OutgoingReactionAction,
+    OutgoingReplyReference, OutgoingVoiceAttachment, OwnJoinRequestInfo, ParsedInviteLinkDto,
+    PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
+    PlatformChangeObserver, PlatformKeyStore, PlatformTransport, PreCutoverWipeReport,
+    QueuedLabyrinthArchivePayload, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    ResolveJoinRequestResult, SignedPushGatewayRegistration, SpacesEligibilityInput,
+    SpacesEligibilityStatus, UploadedConversationAttachment,
 };
 use crate::error::MLSError;
 use crate::groups::lifecycle::MemberRole;
@@ -314,6 +316,69 @@ impl CatbirdMlsClient {
         text: String,
     ) -> Result<MessageRow, MLSError> {
         self.send_message(&conversation_id, &message_id, &text)
+    }
+
+    #[uniffi::method(name = "send_payload")]
+    pub fn ffi_send_payload(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        payload: OutgoingMessagePayload,
+    ) -> Result<MessageRow, MLSError> {
+        self.send_payload(&conversation_id, &message_id, payload)
+    }
+
+    #[uniffi::method(name = "send_image_message")]
+    pub fn ffi_send_image_message(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        caption: Option<String>,
+        image: OutgoingImageAttachment,
+        reply_to: Option<OutgoingReplyReference>,
+    ) -> Result<MessageRow, MLSError> {
+        self.send_image_message(&conversation_id, &message_id, caption, image, reply_to)
+    }
+
+    #[uniffi::method(name = "send_voice_message")]
+    pub fn ffi_send_voice_message(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        caption: Option<String>,
+        voice: OutgoingVoiceAttachment,
+        reply_to: Option<OutgoingReplyReference>,
+    ) -> Result<MessageRow, MLSError> {
+        self.send_voice_message(&conversation_id, &message_id, caption, voice, reply_to)
+    }
+
+    #[uniffi::method(name = "send_reply_message")]
+    pub fn ffi_send_reply_message(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        text: String,
+        reply_to: OutgoingReplyReference,
+    ) -> Result<MessageRow, MLSError> {
+        self.send_reply_message(&conversation_id, &message_id, text, reply_to)
+    }
+
+    #[uniffi::method(name = "send_reaction")]
+    pub fn ffi_send_reaction(
+        &self,
+        conversation_id: String,
+        message_id: String,
+        target_message_id: String,
+        emoji: String,
+        action: OutgoingReactionAction,
+    ) -> Result<MessageRow, MLSError> {
+        self.send_reaction(
+            &conversation_id,
+            &message_id,
+            target_message_id,
+            emoji,
+            action,
+        )
     }
 
     #[uniffi::method(name = "history_backup_enabled")]

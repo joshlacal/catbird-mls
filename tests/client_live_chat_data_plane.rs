@@ -44,6 +44,8 @@ mod quint_delivery;
 mod request_key_refill;
 #[path = "client_live_chat_data_plane/reset_activation.rs"]
 mod reset_activation;
+#[path = "client_live_chat_data_plane/typed_send_payloads.rs"]
+mod typed_send_payloads;
 #[path = "client_live_chat_data_plane/verified_roster.rs"]
 mod verified_roster;
 #[path = "client_live_chat_data_plane/wave2_unified.rs"]
