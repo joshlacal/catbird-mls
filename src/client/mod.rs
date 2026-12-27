@@ -25,6 +25,7 @@ mod live_plane;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_sync;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(crate) mod message_erase;
 #[cfg(all(not(target_arch = "wasm32"), feature = "labyrinth"))]
 mod missed_history;
@@ -876,7 +877,9 @@ pub(crate) mod native_client {
     use sha2::{Digest as _, Sha256};
     use zeroize::Zeroizing;
 
-    use super::{chat_wire, PasskeyBundleView};
+    #[cfg(feature = "labyrinth")]
+    use super::chat_wire;
+    use super::PasskeyBundleView;
     use crate::error::MLSError;
     use crate::groups::lifecycle::MemberRole;
     use crate::groups::metadata_v1::SpaceAvatarPointer;
@@ -898,16 +901,19 @@ pub(crate) mod native_client {
         wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClientConfig,
         DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode, LabyrinthBackupStatus,
         LabyrinthFlushReport, LabyrinthFlushState, LabyrinthRecoveryMethodInfo,
-        LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LabyrinthRotationExclusion,
-        MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
-        OtcPairingOffer, OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo,
-        PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
-        PlatformHttpResponse, PlatformKeyStore, PlatformTransport, PreCutoverWipeReport,
-        QueuedLabyrinthArchivePayload, RegisteredDeviceInfo, SignedPushGatewayRegistration,
-        SpacesEligibilityStatus, UploadedConversationAttachment,
+        LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, MailboxReadStateRecord,
+        OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+        OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
+        PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest, PlatformKeyStore,
+        PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
+        RegisteredDeviceInfo, SignedPushGatewayRegistration, SpacesEligibilityStatus,
+        UploadedConversationAttachment,
     };
     #[cfg(feature = "labyrinth")]
-    use super::{ArchivedThreadSummary, PartridgeHardShredReport};
+    use super::{
+        ArchivedThreadSummary, LabyrinthRotationExclusion, PartridgeHardShredReport,
+        PlatformHttpResponse,
+    };
 
     const CIPHERSUITE: Ciphersuite = crate::CLEAN_CHAT_CIPHERSUITE;
     /// How long a PDS that answered the `getSpace` probe as Spaces-capable stays cached.
@@ -943,22 +949,6 @@ pub(crate) mod native_client {
         key_id: &'a str,
         push_key: &'a str,
         signed_at: &'a str,
-    }
-
-    fn canonical_labyrinth_frame_json(plaintext_json: &str) -> String {
-        if serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(plaintext_json).is_ok() {
-            return plaintext_json.to_string();
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(plaintext_json) {
-            if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
-                if let Ok(encoded) =
-                    serde_json::to_string(&crate::orchestrator::MLSMessagePayload::text(text))
-                {
-                    return encoded;
-                }
-            }
-        }
-        plaintext_json.to_string()
     }
 
     struct ClientKeychainBridge {
@@ -1113,12 +1103,14 @@ pub(crate) mod native_client {
         // Monotonic counter incremented on every successful `replenish_key_packages` upload so
         // reactive `KeyPackageUnavailable` recovery detects concurrent uploads without clock races.
         pub(super) kp_replenish_epoch: AtomicU64,
+        #[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
         outbox_flush_lock: Mutex<()>,
         /// Per-conversation send mutexes serializing `send_message_live` across encrypt + HTTP
         /// submit + finish so concurrent sends/retries never invert per-sender ratchet generations
         /// relative to server `seq` (`P1-4a`).
         pub(super) conversation_send_locks:
             Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
+        #[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
         pub(super) pending_otc_offer_digits: Mutex<Option<zeroize::Zeroizing<String>>>,
         #[cfg(feature = "labyrinth")]
         pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
@@ -3595,39 +3587,49 @@ pub(crate) mod native_client {
                     "passkey PRF requires non-empty credential_id and 32-byte PRF output",
                 ));
             }
-            let prf_output_32 = Zeroizing::new(prf_output_32);
-            #[cfg(feature = "labyrinth")]
-            self.persist_native_passkey_recovery(&credential_id, &prf_output_32, rp_id.as_deref())?;
             #[cfg(not(feature = "labyrinth"))]
-            return Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".into(),
-            ));
-            let now_ms = self.hooks.now_ms();
-            let status = self.db.write_tx(|tx| {
-                let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
-                    MLSError::InvalidState("Labyrinth status not initialized".to_string())
-                })?;
-                let mut st: LabyrinthBackupStatus =
-                    serde_json::from_slice(&raw).map_err(|e| MLSError::Internal(e.to_string()))?;
-                st.has_passkey_prf = true;
-                st.recovery_method_stale = false;
-                st.rotation_exclusions
-                    .retain(|exclusion| exclusion.recovery_method.as_deref() != Some("passkey"));
-                tx.put_labyrinth_state("passkey_credential_id", &credential_id, now_ms)?;
-                if let Some(ref rp) = rp_id {
-                    tx.put_labyrinth_state("passkey_rp_id", rp.as_bytes(), now_ms)?;
-                }
-                tx.put_labyrinth_state(
-                    "status_json",
-                    &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
-                    now_ms,
+            {
+                let _ = (prf_output_32, rp_id);
+                Err(MLSError::InvalidState(
+                    "Labyrinth feature is disabled".into(),
+                ))
+            }
+            #[cfg(feature = "labyrinth")]
+            {
+                let prf_output_32 = Zeroizing::new(prf_output_32);
+                self.persist_native_passkey_recovery(
+                    &credential_id,
+                    &prf_output_32,
+                    rp_id.as_deref(),
                 )?;
-                Ok(st)
-            })?;
-            self.notify(PlatformChangeEvent::LabyrinthStatusChanged {
-                epoch_seq: status.epoch_seq,
-            });
-            Ok(status)
+                let now_ms = self.hooks.now_ms();
+                let status = self.db.write_tx(|tx| {
+                    let raw = tx.get_labyrinth_state("status_json")?.ok_or_else(|| {
+                        MLSError::InvalidState("Labyrinth status not initialized".to_string())
+                    })?;
+                    let mut st: LabyrinthBackupStatus = serde_json::from_slice(&raw)
+                        .map_err(|e| MLSError::Internal(e.to_string()))?;
+                    st.has_passkey_prf = true;
+                    st.recovery_method_stale = false;
+                    st.rotation_exclusions.retain(|exclusion| {
+                        exclusion.recovery_method.as_deref() != Some("passkey")
+                    });
+                    tx.put_labyrinth_state("passkey_credential_id", &credential_id, now_ms)?;
+                    if let Some(ref rp) = rp_id {
+                        tx.put_labyrinth_state("passkey_rp_id", rp.as_bytes(), now_ms)?;
+                    }
+                    tx.put_labyrinth_state(
+                        "status_json",
+                        &serde_json::to_vec(&st).map_err(|e| MLSError::Internal(e.to_string()))?,
+                        now_ms,
+                    )?;
+                    Ok(st)
+                })?;
+                self.notify(PlatformChangeEvent::LabyrinthStatusChanged {
+                    epoch_seq: status.epoch_seq,
+                });
+                Ok(status)
+            }
         }
 
         /// List verified passkey virtual-device bundles filtered by WebAuthn `rpId` (`U3`).
@@ -3655,9 +3657,9 @@ pub(crate) mod native_client {
             }
             #[cfg(not(feature = "labyrinth"))]
             {
-                return Err(MLSError::InvalidState(
+                Err(MLSError::InvalidState(
                     "Labyrinth feature is disabled".into(),
-                ));
+                ))
             }
             #[cfg(feature = "labyrinth")]
             {
@@ -3764,9 +3766,9 @@ pub(crate) mod native_client {
             #[cfg(not(feature = "labyrinth"))]
             {
                 let _ = six_digit_code;
-                return Err(MLSError::InvalidState(
+                Err(MLSError::InvalidState(
                     "Labyrinth feature is disabled".into(),
-                ));
+                ))
             }
             #[cfg(feature = "labyrinth")]
             let parsed = labyrinth::otc::OneTimeCode::parse(six_digit_code)
@@ -3916,6 +3918,7 @@ pub(crate) mod native_client {
                 let prior_needs_attention = self.begin_recovery_generation()?.0;
                 (guard, prior_needs_attention)
             };
+            #[cfg_attr(not(feature = "labyrinth"), allow(unused_mut))]
             let mut fallback_status = self.labyrinth_status()?;
             #[cfg(feature = "labyrinth")]
             let rotated_remote = self.rotate_native_archive(Some(target_device_id))?;
@@ -4397,16 +4400,6 @@ pub(crate) mod native_client {
         }
 
         #[cfg(not(feature = "labyrinth"))]
-        pub(crate) fn get_owner_mailbox_invite_link_secret(
-            &self,
-            _invite_link_id: &str,
-        ) -> Result<Option<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
-            Err(MLSError::InvalidState(
-                "Labyrinth feature is disabled".to_string(),
-            ))
-        }
-
-        #[cfg(not(feature = "labyrinth"))]
         pub(crate) fn list_owner_mailbox_invite_link_secrets(
             &self,
         ) -> Result<Vec<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
@@ -4458,8 +4451,61 @@ pub(crate) mod native_client {
                 "Labyrinth feature is disabled".to_string(),
             ))
         }
+
+        pub(crate) fn fetch_pds_record_car(
+            &self,
+            pds_endpoint: &str,
+            did: &str,
+            collection: &str,
+            rkey: &str,
+        ) -> Result<Vec<u8>, MLSError> {
+            let base = pds_endpoint.trim_end_matches('/');
+            let url = format!(
+                "{base}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
+                super::chat_wire::urlencode_form_component(did),
+                super::chat_wire::urlencode_form_component(collection),
+                super::chat_wire::urlencode_form_component(rkey),
+            );
+            let resp = self
+                .transport
+                .get_public(&url, super::deletion_authority::MAX_REVOCATION_PROOF_BYTES)?;
+            if resp.status >= 400 {
+                return Err(MLSError::Cryptography(format!(
+                    "CARv1 sync.getRecord(at://{did}/{collection}/{rkey}) failed with HTTP {}",
+                    resp.status
+                )));
+            }
+            if resp.body.is_empty()
+                || resp.body.len() > super::deletion_authority::MAX_REVOCATION_PROOF_BYTES
+            {
+                return Err(MLSError::Cryptography(format!(
+                    "CARv1 sync.getRecord(at://{did}/{collection}/{rkey}) size {} out of bounds",
+                    resp.body.len()
+                )));
+            }
+            Ok(resp.body)
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub(super) fn enqueue_control_marker_in_tx(
+            &self,
+            _tx: &crate::storage::SqlTx<'_>,
+            _conversation_id: &str,
+            _verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
+            _now_ms: i64,
+        ) {
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub(super) fn enqueue_control_marker_standalone(
+            &self,
+            _conversation_id: &str,
+            _verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
+        ) {
+        }
     }
 
+    #[cfg(feature = "labyrinth")]
     include!("native_archive.rs");
     #[cfg(feature = "labyrinth")]
     include!("native_archive_space.rs");

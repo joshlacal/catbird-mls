@@ -545,6 +545,7 @@ pub(super) fn is_device_key_rejection(error: &MLSError) -> bool {
 /// Whether a signed `mls-ds` read failed for any authentication or authorization reason
 /// (device key, account session, scope or gateway). Callers surface it instead of falling
 /// back to unsigned data; it is not evidence that the device key is wrong.
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
     match error {
         MLSError::InsufficientPermissions { .. } => true,
@@ -10326,6 +10327,7 @@ impl CatbirdMlsClient {
 
     /// Remove a specific sibling device leaf (`{own_did}#{target_device_id}`) from every active
     /// local MLS group without removing the account participant (`revoke_device` unified flow).
+    #[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
     pub(super) fn remove_specific_device_from_active_groups(
         &self,
         target_device_id: &str,

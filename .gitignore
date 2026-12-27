@@ -27,5 +27,6 @@ build/
 # Cargo
 **/*.rs.bk
 /_trash/
+/artifacts/
 
 _site/

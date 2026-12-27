@@ -522,6 +522,7 @@ pub(crate) fn verify_control_entry_receipt_with_key_stored(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn verify_control_entry_receipt_with_key(
     sequencer_did: &str,
     cid: &str,

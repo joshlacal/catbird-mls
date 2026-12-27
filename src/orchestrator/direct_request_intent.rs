@@ -279,12 +279,6 @@ pub enum AuthorityDocumentRefusal {
 /// Check support before reservation without selecting a server key ourselves.
 /// The response later chooses a method that must resolve within this retained
 /// authenticated document or a freshly authenticated rotation document.
-pub fn validate_authority_document(
-    document: &[u8],
-) -> std::result::Result<(), AuthorityDocumentRefusal> {
-    validate_authority_document_for_expected_authority(document, CANONICAL_DIRECT_REQUEST_AUTHORITY)
-}
-
 pub fn validate_authority_document_for_expected_authority(
     document: &[u8],
     expected_authority: &str,
@@ -494,10 +488,4 @@ pub(super) fn merge_trusted_documents_for_expected_authority(
         }
     }
     serde_json::to_vec(&previous).map_err(|_| invalid())
-}
-
-pub(super) fn merge_trusted_documents(previous: &[u8], current: &[u8]) -> Result<Vec<u8>> {
-    let prev_val: serde_json::Value = serde_json::from_slice(previous).map_err(|_| invalid())?;
-    let auth = prev_val["id"].as_str().ok_or_else(invalid)?;
-    merge_trusted_documents_for_expected_authority(previous, current, auth)
 }

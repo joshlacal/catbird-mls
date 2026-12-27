@@ -449,13 +449,6 @@ fn get_device_name() -> String {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "Unknown".to_string())
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CredentialTupleState {
     AllAbsent,

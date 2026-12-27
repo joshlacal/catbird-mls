@@ -80,10 +80,6 @@ use sha2::{Digest, Sha256};
 // no extension or proposal capabilities. New groups likewise carry an empty
 // RequiredCapabilities extension so these leaves can join successfully.
 
-fn metadata_required_capabilities_extension() -> RequiredCapabilitiesExtension {
-    RequiredCapabilitiesExtension::new(&[], &[], &[])
-}
-
 pub(crate) fn metadata_leaf_capabilities() -> Capabilities {
     #[cfg(feature = "test-utils")]
     let (extensions, proposals): (
@@ -326,6 +322,7 @@ impl ManifestStorage {
         )?))
     }
 
+    #[cfg(test)]
     fn new(db_path: PathBuf, encryption_key: &str) -> Result<Self, MLSError> {
         Ok(Self::from_account_db(Self::open_db(
             db_path,
