@@ -66,8 +66,8 @@ pub mod sync;
 #[doc(hidden)]
 pub mod sync_primitives;
 mod types;
-// Voice depends on audiopus which has no wasm32 sysroot.
-#[cfg(not(target_arch = "wasm32"))]
+// Voice depends on audiopus which has no wasm32 sysroot and is gated behind `voice`.
+#[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub mod voice;
 
 // ATProto serde helpers (standalone, no external dependency)
@@ -100,7 +100,7 @@ pub use client::{CatbirdMlsClient, GeneratedRecoveryCode};
 #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub use engine::*;
 pub use error::*;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub use ffi::{ffi_decode_opus_to_pcm, ffi_prepare_voice_message};
 #[cfg(not(target_arch = "wasm32"))]
 pub use keychain::*;
@@ -134,7 +134,7 @@ pub use push::{process_push_notification, process_push_notification_with_hooks};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::SqlDriver;
 pub use types::*;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub use voice::{decode_opus_to_pcm, prepare_voice_message, VoicePrepareResult};
 
 #[cfg(not(target_arch = "wasm32"))]

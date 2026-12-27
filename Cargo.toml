@@ -408,10 +408,14 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros"] }
 
 [features]
-default = ["labyrinth"]
+default = ["labyrinth", "voice"]
 # Android-specific feature flag
 android = []
 browser = ["labyrinth"]
+# Voice message Opus encoding/decoding (pulls in static libopus via audiopus_sys).
+# Enabled by default for iOS and Android callers; pass --no-default-features --features labyrinth
+# to omit libopus when voice messages are not needed.
+voice = ["dep:audiopus", "dep:audiopus_sys", "dep:ogg"]
 # Echo bot testing binary — adds reqwest + clap + tracing-subscriber
 echo-bot = ["reqwest/json", "clap", "tracing-subscriber", "legacy-orchestrator"]
 # Legacy MLSOrchestrator / MlsEngine runtime (all production clients use CatbirdMlsClient).
@@ -468,16 +472,16 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))'.dependencies]
 rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
-audiopus = { version = "0.3.0-rc.0" }
-audiopus_sys = { version = "0.2", features = ["static"] }
-ogg = "0.9"
+audiopus = { version = "0.3.0-rc.0", optional = true }
+audiopus_sys = { version = "0.2", features = ["static"], optional = true }
+ogg = { version = "0.9", optional = true }
 
 [target.'cfg(all(target_os = "android", not(target_arch = "wasm32")))'.dependencies]
 rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
-audiopus = { version = "0.3.0-rc.0" }
-audiopus_sys = { version = "0.2", features = ["static"] }
-ogg = "0.9"
+audiopus = { version = "0.3.0-rc.0", optional = true }
+audiopus_sys = { version = "0.2", features = ["static"], optional = true }
+ogg = { version = "0.9", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1", features = ["sync", "rt"] }
@@ -490,6 +494,20 @@ getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [profile.release]
 debug = true  # Generate debug symbols for dSYM creation
+
+# Size-optimized release profile for Android native `.so` artifacts.
+# Leaves `[profile.release]` untouched so iOS keeps `debug = true` for dSYMs.
+# Note: `panic = "abort"` eliminates `.gcc_except_table` and shrinks `.eh_frame`;
+# UniFFI FFI calls still compile cleanly but Rust panics abort the process instead
+# of unwinding into `RustCallStatus`.
+[profile.release-android]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
 
 # cargo-mutants builds the crate once per mutant (`.cargo/mutants.toml` selects
 # this profile). Leaving out debug info shortens every rebuild and link; debug

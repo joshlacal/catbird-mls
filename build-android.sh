@@ -123,13 +123,14 @@ export ANDROID_NDK_HOME="$ANDROID_NDK_DIR"
 export ANDROID_NDK_ROOT="$ANDROID_NDK_DIR"
 export PATH="$TOOLCHAIN_DIR/bin:$PATH"
 
-# Cargo features of the shipped library. Labyrinth history backup is on: it
-# does nothing until the account enables it on a device. Set
-# CATBIRD_MLS_FEATURES="" to build without it.
-CATBIRD_MLS_FEATURES="${CATBIRD_MLS_FEATURES-labyrinth}"
-FEATURE_ARGS=()
+# Cargo features of the shipped library. Labyrinth history backup and voice
+# (Opus) are on by default. Set CATBIRD_MLS_FEATURES="labyrinth" to omit
+# libopus, or CATBIRD_MLS_FEATURES="" to build minimal.
+CATBIRD_MLS_FEATURES="${CATBIRD_MLS_FEATURES-labyrinth,voice}"
+CATBIRD_MLS_ANDROID_PROFILE="${CATBIRD_MLS_ANDROID_PROFILE:-release-android}"
+FEATURE_ARGS=(--no-default-features)
 if [ -n "$CATBIRD_MLS_FEATURES" ]; then
-    FEATURE_ARGS=(--features "$CATBIRD_MLS_FEATURES")
+    FEATURE_ARGS+=(--features "$CATBIRD_MLS_FEATURES")
 fi
 
 log_info "Building catbird-mls for Android"
@@ -173,6 +174,7 @@ done
 STAGING_DIR="$OUTPUT_ROOT/mlsffi"
 KOTLIN_DIR="$STAGING_DIR/src/main/kotlin"
 JNI_DIR="$STAGING_DIR/src/main/jniLibs"
+VERSION_SCRIPT="$OUTPUT_ROOT/uniffi-exports.map"
 
 # N41: in a fresh worktree/checkout build/android doesn't exist yet, and
 # `find` on a missing directory aborts the script under `set -e`.
@@ -187,6 +189,18 @@ mkdir -p "$KOTLIN_DIR" \
   "$JNI_DIR/armeabi-v7a" \
   "$JNI_DIR/x86" \
   "$JNI_DIR/x86_64"
+
+cat > "$VERSION_SCRIPT" <<'EOF'
+{
+  global:
+    uniffi_*;
+    ffi_catbird_mls_*;
+    UNIFFI_META_*;
+    JNI_OnLoad;
+  local:
+    *;
+};
+EOF
 
 cat > "$STAGING_DIR/src/main/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
@@ -205,7 +219,7 @@ build_for_target() {
   local cxx="$TOOLCHAIN_DIR/bin/${clang_triple}-clang++"
   local ar="$TOOLCHAIN_DIR/bin/llvm-ar"
   local ranlib="$TOOLCHAIN_DIR/bin/llvm-ranlib"
-  local source_path="target/$target/release/libcatbird_mls.so"
+  local source_path="target/$target/$CATBIRD_MLS_ANDROID_PROFILE/libcatbird_mls.so"
   local dest_path="$JNI_DIR/$abi/libcatbird_mls.so"
 
   if [[ ! -x "$linker" ]]; then
@@ -232,8 +246,12 @@ build_for_target() {
     "RANLIB_${target}=$ranlib" \
     "RANLIB_${normalized_target}=$ranlib" \
     "CARGO_TARGET_${upper_target}_LINKER=$linker" \
-    cargo rustc --lib --crate-type cdylib --release --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
-      -- -C "link-arg=$compiler_runtime" -C link-arg=-Wl,-z,defs
+    cargo rustc --lib --crate-type cdylib --profile "$CATBIRD_MLS_ANDROID_PROFILE" --target "$target" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
+      -- -C "link-arg=$compiler_runtime" \
+      -C link-arg=-Wl,-z,defs \
+      -C link-arg=-Wl,--gc-sections \
+      -C link-arg=-Wl,--exclude-libs,ALL \
+      -C "link-arg=-Wl,--version-script=$VERSION_SCRIPT"
 
   if [[ ! -f "$source_path" ]]; then
     log_error "Expected library not found: $source_path"
@@ -241,7 +259,8 @@ build_for_target() {
   fi
 
   cp "$source_path" "$dest_path"
-  log_info "✓ Copied $(basename "$source_path") to $abi"
+  "$TOOLCHAIN_DIR/bin/llvm-strip" --strip-unneeded "$dest_path"
+  log_info "✓ Copied and stripped $(basename "$source_path") to $abi"
 }
 
 build_for_target "aarch64-linux-android" "arm64-v8a" "aarch64-linux-android21"
@@ -251,7 +270,7 @@ build_for_target "x86_64-linux-android" "x86_64" "x86_64-linux-android21"
 
 log_warn "Generating Kotlin bindings..."
 cargo run --bin uniffi-bindgen -- generate \
-  --library target/aarch64-linux-android/release/libcatbird_mls.so \
+  --library "target/aarch64-linux-android/$CATBIRD_MLS_ANDROID_PROFILE/libcatbird_mls.so" \
   --language kotlin \
   --config uniffi.toml \
   --out-dir "$KOTLIN_DIR"
