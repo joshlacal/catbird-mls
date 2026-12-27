@@ -346,7 +346,9 @@ impl CatbirdMlsClient {
         &self,
     ) -> Result<(String, openmls_basic_credential::SignatureKeyPair, i64), MLSError> {
         if self.is_device_pending_approval()? {
-            return Err(MLSError::InvalidState("DevicePendingApproval".into()));
+            return Err(MLSError::PendingDeviceAccess {
+                reason: "DevicePendingApproval".into(),
+            });
         }
         let canonical_dev_id = self.live_device_id()?;
         let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
