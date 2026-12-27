@@ -1041,10 +1041,12 @@ impl QrRendezvousInitiatorHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_initiator"))?;
-        let init = guard.take().ok_or_else(|| {
+        let init = guard.as_mut().ok_or_else(|| {
             MLSError::InvalidState("QR rendezvous initiator already consumed".into())
         })?;
-        init.finish_handoff(&handoff_frame_bytes)
+        let bundle = init.finish_handoff(&handoff_frame_bytes)?;
+        *guard = None;
+        Ok(bundle)
     }
 }
 
@@ -1119,10 +1121,14 @@ impl QrRendezvousResponderHandle {
             .inner
             .lock()
             .map_err(|_| MLSError::lock_poisoned("qr_rendezvous_responder"))?;
-        let resp = guard.take().ok_or_else(|| {
+        let resp = guard.as_mut().ok_or_else(|| {
             MLSError::InvalidState("QR rendezvous responder already consumed".into())
         })?;
-        resp.seal_confirmed_handoff(&entered_check_code, &bundle)
+        let result = resp.seal_confirmed_handoff(&entered_check_code, &bundle);
+        if result.is_ok() || resp.is_consumed() {
+            *guard = None;
+        }
+        result
     }
 }
 
