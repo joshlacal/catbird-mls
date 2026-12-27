@@ -9,7 +9,7 @@
 mod imp {
     pub use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     pub use std::sync::{
-        Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock, TryLockError,
+        Condvar, Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock, TryLockError,
     };
     pub use std::thread::ThreadId;
 
@@ -25,7 +25,9 @@ mod imp {
 #[cfg(all(feature = "shuttle", not(target_arch = "wasm32")))]
 mod imp {
     pub use shuttle::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    pub use shuttle::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock};
+    pub use shuttle::sync::{
+        Condvar, Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock,
+    };
     pub use shuttle::thread::ThreadId;
     pub use std::sync::TryLockError;
 

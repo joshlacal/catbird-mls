@@ -7,6 +7,7 @@
 use openmls_libcrux_crypto::CryptoProvider as LibcruxCrypto;
 use openmls_traits::storage::{traits, Entity, StorageProvider, CURRENT_VERSION};
 use openmls_traits::OpenMlsProvider;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
@@ -437,12 +438,40 @@ impl<T: KvBackend + ?Sized> KvBackend for std::sync::Arc<T> {
 /// after acceptance, including recovery from an own sequenced Commit after restart.
 /// Application sends instead reserve their sender generation before dispatch:
 /// a timeout cannot prove the ciphertext was not published.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct KvWriteBatch {
     /// Sorted unique `((version, scope, key), Option<value>)` sequence — preserves deterministic
     /// serialization order identical to `BTreeMap` while avoiding per-lookup `String`/`Vec`
     /// allocations on `KvWriteOverlay::kv_get`.
     entries: Vec<((u16, String, Vec<u8>), Option<Vec<u8>>)>,
+}
+
+impl Zeroize for KvWriteBatch {
+    fn zeroize(&mut self) {
+        for ((_, _, key), value) in &mut self.entries {
+            key.zeroize();
+            if let Some(val) = value.as_mut() {
+                val.zeroize();
+            }
+        }
+        self.entries.clear();
+    }
+}
+
+impl Drop for KvWriteBatch {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for KvWriteBatch {}
+
+impl std::fmt::Debug for KvWriteBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KvWriteBatch")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
 }
 
 // JSON object keys cannot represent the composite KV key; encode ordered entries as a sequence.
@@ -504,7 +533,12 @@ impl KvWriteBatch {
             .entries
             .binary_search_by(|(existing, _)| existing.cmp(&key))
         {
-            Ok(idx) => self.entries[idx].1 = value,
+            Ok(idx) => {
+                if let Some(old) = self.entries[idx].1.as_mut() {
+                    old.zeroize();
+                }
+                self.entries[idx].1 = value;
+            }
             Err(idx) => self.entries.insert(idx, (key, value)),
         }
     }
@@ -517,6 +551,62 @@ impl KvWriteBatch {
             }
         }
         Ok(())
+    }
+}
+
+/// Read-only empty [`KvBackend`] base for in-memory staging with [`KvWriteOverlay`].
+///
+/// All reads report an empty store; writes are expected to be intercepted by a wrapping
+/// [`KvWriteOverlay`] and later applied atomically to a persistent backend via [`KvWriteBatch::apply`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmptyKvBackend;
+
+impl KvBackend for EmptyKvBackend {
+    fn kv_get(
+        &self,
+        _version: u16,
+        _scope: &str,
+        _key: &[u8],
+    ) -> Result<Option<Vec<u8>>, OpenMlsKvError> {
+        Ok(None)
+    }
+
+    fn kv_put(
+        &self,
+        _version: u16,
+        _scope: &str,
+        _key: &[u8],
+        _value: &[u8],
+    ) -> Result<(), OpenMlsKvError> {
+        Err(OpenMlsKvError::Sql(
+            "EmptyKvBackend does not accept direct writes; wrap in KvWriteOverlay".to_string(),
+        ))
+    }
+
+    fn kv_delete(&self, _version: u16, _scope: &str, _key: &[u8]) -> Result<(), OpenMlsKvError> {
+        Err(OpenMlsKvError::Sql(
+            "EmptyKvBackend does not accept direct deletes; wrap in KvWriteOverlay".to_string(),
+        ))
+    }
+
+    fn kv_list_keys_in_scope(
+        &self,
+        _version: u16,
+        _scope: &str,
+    ) -> Result<Vec<Vec<u8>>, OpenMlsKvError> {
+        Ok(Vec::new())
+    }
+
+    fn kv_list_entries_in_scope(
+        &self,
+        _version: u16,
+        _scope: &str,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OpenMlsKvError> {
+        Ok(Vec::new())
+    }
+
+    fn kv_count_all(&self) -> Result<usize, OpenMlsKvError> {
+        Ok(0)
     }
 }
 
@@ -1803,5 +1893,28 @@ mod kv_codec_tests {
             .read_tx(|tx| tx.get_account_meta(crate::storage::KV_CODEC_KEY))
             .unwrap();
         assert_eq!(codec.as_deref(), Some(crate::storage::KV_CODEC_VERSION));
+    }
+
+    #[test]
+    fn kv_write_batch_zeroizes_and_redacts_debug() {
+        let mut batch = KvWriteBatch::new();
+        let secret_val = b"pq-key-package-private-material-sentinel".to_vec();
+        batch.upsert(
+            (
+                CURRENT_VERSION,
+                SCOPE_KEY_PACKAGE.to_string(),
+                b"kp-ref".to_vec(),
+            ),
+            Some(secret_val),
+        );
+        let debug_str = format!("{batch:?}");
+        assert!(
+            !debug_str.contains("pq-key-package-private-material-sentinel"),
+            "KvWriteBatch Debug must redact staged secret material"
+        );
+        assert!(debug_str.contains("entries: 1"));
+
+        batch.zeroize();
+        assert!(batch.is_empty());
     }
 }
