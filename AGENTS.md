@@ -1,6 +1,6 @@
 # AGENTS.md (`catbird-mls`)
 
-Engineering and coding-agent guidelines for `catbird-mls`. Deep architectural details, retry journals, and sync state machines live in [CLAUDE.md](CLAUDE.md).
+Engineering and coding-agent guidelines for `catbird-mls`. `CLAUDE.md` imports this file (`@AGENTS.md`). Deep architectural details, retry journals, and sync state machines live in [docs/ARCHITECTURE_REFERENCE.md](docs/ARCHITECTURE_REFERENCE.md).
 
 ## Core Stack & Sibling Layout
 
@@ -24,6 +24,24 @@ Engineering and coding-agent guidelines for `catbird-mls`. Deep architectural de
 - **Workstream D Hardening (`#86`):** Enforces private MLS leaf extension `0xFF02` (`PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE` / `PartridgeEpochFloorExt` in `src/client/partridge_leaf_ext.rs`) as an MLS-tree-authenticated Partridge epoch rollback floor, v6 MLS-bound `AES-256-DNDK-GCM` archive AAD (`verify_loaded_message_mls_binding`), and explicit Hard Shred (`PartridgeHardShredReport`).
 - **Circle Key Recipients:** Only accounts in the owner's confirmed member list (`src/labyrinth/session/circle_roster.rs`, rules in `labyrinth`) receive a Circle key or a story. No exported function may accept a recipient list; a server's list is always `server_member_dids`, which narrows and never widens. Every wrap, story and change starts from a fresh verified read, and a failed read is an error, never an empty list.
 - **Database & Concurrency Rules:** Never perform network I/O inside a SQLCipher write transaction (`I6`). Reconcile `PRAGMA data_version` inside `BEGIN IMMEDIATE` for NSE/host coordination (`I7`), checkpoint/close before suspension (`I9`), and catch panics at every UniFFI entry point (`std::panic::catch_unwind`).
+
+## Source Map & Core Journals
+
+Full per-file breakdown and protocol rules: [docs/ARCHITECTURE_REFERENCE.md](docs/ARCHITECTURE_REFERENCE.md).
+
+| Module | Role |
+|--------|------|
+| `src/client/` | `CatbirdMlsClient` (UniFFI object): `live_plane.rs` (sends, mutations, C33 direct requests, close), `live_sync.rs` (ordered `getEntries`, `I4`/`I13` receipt checks, migration, C33 import), `native_archive.rs` & `native_archive_space.rs` (Partridge v6 MLS-bound AAD, PoP/KEM/MAC/CID Space reads, Hard Shred), `partridge_leaf_ext.rs` (`0xFF02` rollback floor), `sequencer_migration.rs` (P2-5a), `qr_rendezvous.rs` (post-OAuth QR handoff) |
+| `src/labyrinth/` | 5-plane decoupled `LabyrinthSession`, `CompositeDirectory` (PDS + `#labyrinth_witness`), `#labyrinth_recovery` share custody (`RecoveryCustodianBinding`), `#atproto_spaces` shard transports (`CB-44`–`CB-48`), and `session/circle_roster.rs` |
+| `src/circles/` | Encrypted Circles (`blue.catbird.circle.*`) cryptography, records, and `CircleOwnerState` integration |
+| `src/push/processor.rs` | Shared-DB iOS NSE / Android FCM background push decryptor (`OpenMode::PushExtension`) |
+| `src/ffi/` | `uniffi_exports.rs`, `circles_ffi.rs` (`std::panic::catch_unwind` at every UniFFI boundary) |
+| `src/mls_context.rs` | `MLSContext` SQLCipher connection + OpenMLS `MlsGroup` cache, `epoch_storage.rs`, `metadata.rs` (component `0x8001`) |
+| `src/orchestrator/` | Platform-agnostic `MLSOrchestrator<S,A,C,M>` traits, `constants.rs` (spec §10 SSOT), sync/recovery/ordering |
+| `src/blob_crypto.rs`, `voice.rs` | AES-256-GCM attachment crypto and Opus/OGG voice DSP (`audiopus_sys`) |
+
+- **Pre-HTTP Send, Creation & Transition Journals:** Every application send reserves `sendCounter`, advances the OpenMLS sender ratchet, and writes an immutable `pending_ops` journal in one storage transaction before HTTP (`StaleSend` re-encrypts at most once at a fresh counter; refused bytes are never resubmitted). Group creation and Commit-bearing transitions journal staged MLS batches and signed bytes before HTTP so timeouts/restarts replay or reconcile idempotently against `mls-ds`.
+- **Cursor Rule:** `sync()` advances `last_seq` or acknowledges an entry only after verifying its `I13` receipt under the exact `kid` it names, original-sender attestation, and active-roster membership (own echoes recover plaintext from the `pending_ops` journal after exact ciphertext + receipt match).
 
 ## Build, Lint & Verification Commands
 
