@@ -36,8 +36,20 @@ struct WriteBody {
     signed_at: String,
 }
 
-/// The endpoint a deletion's `actorWrite` must be signed for.
+/// Account deletion's first endpoint name, and the one this client calls.
 pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.partridge.deleteAccountData";
+/// Account deletion's `blue.catbird.chat` name, which replaces the first one.
+pub const CHAT_DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.chat.deleteAccountData";
+
+/// Whether `nsid` is one of the two endpoints a deletion's `actorWrite` may be signed for. The
+/// two take the same signed request and mean the same thing.
+#[must_use]
+pub fn is_delete_account_data_nsid(nsid: &str) -> bool {
+    matches!(
+        nsid,
+        DELETE_ACCOUNT_DATA_NSID | CHAT_DELETE_ACCOUNT_DATA_NSID
+    )
+}
 /// The collection whose record `keyProof` proves.
 pub const DEVICE_RECORD_COLLECTION: &str = "blue.catbird.chat.device";
 /// The collection whose record `revocationProof` proves.
@@ -190,7 +202,7 @@ pub fn parse_actor_write(entry: &Value) -> Result<DeletionActorWrite, Unverified
             .operation_id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if body.endpoint_nsid != DELETE_ACCOUNT_DATA_NSID
+    if !is_delete_account_data_nsid(&body.endpoint_nsid)
         || !operation_ok
         || body.actor_device_id.is_empty()
         || body.actor_device_id.len() > 128
@@ -891,29 +903,31 @@ mod tests {
 
     #[test]
     fn a_device_signed_deletion_parses_and_verifies_only_under_its_key() {
-        let (key, entry) = signed(DELETE_ACCOUNT_DATA_NSID, "2026-11-16T11:59:00.000Z");
-        let write = parse_actor_write(&entry).unwrap();
-        assert_eq!(
-            write.signed_at_ms,
-            sequenced_at_ms(&entry).unwrap() - 60_000
-        );
-        assert!(actor_write_signature_valid(
-            &write,
-            key.verifying_key().as_bytes()
-        ));
-        let other = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
-        assert!(!actor_write_signature_valid(
-            &write,
-            other.verifying_key().as_bytes()
-        ));
-        assert!(signed_before_sequenced(
-            &write,
-            sequenced_at_ms(&entry).unwrap()
-        ));
-        assert_eq!(
-            purge_bound_ms(&write),
-            write.signed_at_ms + DELETION_CLOCK_SKEW_MS
-        );
+        for nsid in [DELETE_ACCOUNT_DATA_NSID, CHAT_DELETE_ACCOUNT_DATA_NSID] {
+            let (key, entry) = signed(nsid, "2026-11-16T11:59:00.000Z");
+            let write = parse_actor_write(&entry).unwrap();
+            assert_eq!(
+                write.signed_at_ms,
+                sequenced_at_ms(&entry).unwrap() - 60_000
+            );
+            assert!(actor_write_signature_valid(
+                &write,
+                key.verifying_key().as_bytes()
+            ));
+            let other = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+            assert!(!actor_write_signature_valid(
+                &write,
+                other.verifying_key().as_bytes()
+            ));
+            assert!(signed_before_sequenced(
+                &write,
+                sequenced_at_ms(&entry).unwrap()
+            ));
+            assert_eq!(
+                purge_bound_ms(&write),
+                write.signed_at_ms + DELETION_CLOCK_SKEW_MS
+            );
+        }
     }
 
     #[test]
@@ -922,14 +936,17 @@ mod tests {
             parse_actor_write(&json!({})),
             Err(UnverifiedDeletionReason::NoActorWrite)
         );
-        let (_, entry) = signed(
+        for other_endpoint in [
             "blue.catbird.partridge.putArchive",
-            "2026-11-16T11:59:00.000Z",
-        );
-        assert_eq!(
-            parse_actor_write(&entry),
-            Err(UnverifiedDeletionReason::MalformedActorWrite)
-        );
+            "blue.catbird.chat.revokeDevice",
+            "blue.catbird.chat.deleteaccountdata",
+        ] {
+            let (_, entry) = signed(other_endpoint, "2026-11-16T11:59:00.000Z");
+            assert_eq!(
+                parse_actor_write(&entry),
+                Err(UnverifiedDeletionReason::MalformedActorWrite)
+            );
+        }
         let (_, mut missing_payload) = signed(DELETE_ACCOUNT_DATA_NSID, "2026-11-16T11:59:00.000Z");
         missing_payload["actorWrite"]
             .as_object_mut()
