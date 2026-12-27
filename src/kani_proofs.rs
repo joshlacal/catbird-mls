@@ -2092,6 +2092,10 @@ mod proofs {
             !same_slot && base_scope != op_scope && base_present && op_is_put && overlay_count == 2,
             "real KvWriteOverlay isolates SCOPE_TREE and SCOPE_PSK"
         );
+
+        // Zeroizing the batch on drop is outside this proof, and symbolic contents make its
+        // wipe loops exceed the memory of the verification runner.
+        core::mem::forget(batch);
     }
 
     #[kani::proof]
