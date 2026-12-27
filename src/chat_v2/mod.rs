@@ -271,14 +271,7 @@ mod isolation {
         modules.sort();
         assert_eq!(
             modules,
-            [
-                "engine",
-                "error",
-                "keychain",
-                "mls_engine_context",
-                "platform_lifecycle",
-                "types"
-            ],
+            ["error", "keychain", "platform_lifecycle", "types"],
             "lib.rs's glob re-export surface changed; re-review the derivation's \
              depth-one limit against the changed module set before re-pinning \
              this list"
@@ -436,32 +429,53 @@ mod isolation {
         );
     }
 
-    /// F-4, the escape that was LIVE in the tree: `engine` re-exports a v1
-    /// orchestrator type by name, and lib.rs globs `engine`, so the name is
-    /// reachable as `crate::<Name>` at depth two. The derivation now reads a
-    /// glob source's `pub use` lines, so the name must be in the forbidden
-    /// set. If this fails, the derivation has stopped reading them.
+    /// F-4: a globbed module's own `pub use` lines hoist foreign names that
+    /// `lib.rs`'s glob then hoists again to `crate::<Name>` at depth two.
+    /// `engine.rs` (the historical live instance) has since been retired, so
+    /// this control pins the derivation against a synthetic source tree using
+    /// the same `crate_root_glob_exports_in` entry point. If this fails, the
+    /// derivation has stopped reading depth-two named `pub use` lines.
     #[test]
     fn the_named_depth_two_re_export_is_derived() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("chat-v2-gate-controls")
+            .join("depth-two-named-re-export");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("a stale control directory must be replaceable");
+        }
+        std::fs::create_dir_all(&dir).expect("the control directory must be creatable");
+
+        let v1 = ["orch", "estrator"].concat();
         let name = ["Message", "Processing", "Result"].concat();
-        let needle = format!("crate::{name}");
-        let derived = forbidden_crate_root_names();
+        std::fs::write(dir.join("lib.rs"), "pub use globbed::*;\n").unwrap();
+        std::fs::write(dir.join("globbed.rs"), format!("pub use {v1}::{name};\n")).unwrap();
+
+        let derived = super::gate_support::crate_root_glob_exports_in(&dir);
         let found = derived
             .iter()
-            .find(|(candidate, _)| *candidate == needle)
-            .unwrap_or_else(|| panic!("{needle} must be derived through the `engine` glob"));
-        assert_eq!(found.1, "engine", "{needle} is hoisted through `engine`");
+            .find(|export| export.name == name)
+            .unwrap_or_else(|| panic!("crate::{name} must be derived through the `globbed` glob"));
+        assert_eq!(
+            found.module, "globbed",
+            "crate::{name} is hoisted through `globbed`"
+        );
     }
 
     #[test]
     fn the_derivation_covers_the_spellings_that_defeated_every_gate() {
-        // The two the review found, named explicitly — not as the rule, but as
-        // proof that the rule reaches them. If the derivation ever stops
-        // covering these, it has stopped reading the re-export surface.
+        // Proof that the live derivation still reads both `lib.rs`'s glob
+        // re-exports and its named re-exports of v1 types. If the derivation
+        // ever stops covering these, it has stopped reading the re-export
+        // surface.
         let derived = forbidden_crate_root_names();
         for (name, module) in [
-            (["MLS", "Context"].concat(), "mls_engine_context"),
-            (["Mls", "Engine"].concat(), "engine"),
+            (["MLS", "Error"].concat(), "error"),
+            (["Platform", "Lifecycle"].concat(), "platform_lifecycle"),
+            (
+                ["MLS", "Message", "Payload"].concat(),
+                "orchestrator::types",
+            ),
         ] {
             let needle = format!("crate::{name}");
             let found = derived
@@ -489,26 +503,20 @@ mod isolation {
                 "crate", "{", "}"
             ),
             format!("let doc = \"https://x\"; use crate::{V1_MODULE}::X;"),
-            format!("use crate::{};", ["MLS", "Context"].concat()),
-            format!("use crate::{};", ["Mls", "Engine"].concat()),
-            format!("use crate::{}{}{};", "{", ["MLS", "Context"].concat(), "}"),
-            // The depth-two name the spot-check reached past every gate.
-            format!(
-                "use crate::{};",
-                ["Message", "Processing", "Result"].concat()
-            ),
+            format!("use crate::{};", ["MLS", "Error"].concat()),
+            format!("use crate::{};", ["Platform", "Lifecycle"].concat()),
+            format!("use crate::{}{}{};", "{", ["MLS", "Error"].concat(), "}"),
+            // A named re-export from the v1 orchestrator hoisted to crate root.
+            format!("use crate::{};", ["MLS", "Message", "Payload"].concat()),
             // F-5: from chat_v2/mod.rs a SINGLE super is the crate root, so
             // the module path and the derived names both have a super spelling
             // naming neither `crate` nor a double super. Deeper files' longer
             // super chains are covered by substring containment, pinned by the
             // double-super pair.
             format!("use super::{V1_MODULE}::types::ConversationState;"),
-            format!(
-                "use super::{};",
-                ["Message", "Processing", "Result"].concat()
-            ),
+            format!("use super::{};", ["MLS", "Message", "Payload"].concat()),
             format!("use super::super::{V1_MODULE}::types::ConversationState;"),
-            format!("use super::super::{};", ["MLS", "Context"].concat()),
+            format!("use super::super::{};", ["MLS", "Error"].concat()),
         ] {
             assert!(
                 needles

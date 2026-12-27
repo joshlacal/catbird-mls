@@ -254,6 +254,13 @@ pub struct CrateRootName {
 /// glob-module set so a NEW root glob is a deliberate re-pin.
 pub fn crate_root_glob_exports() -> Vec<CrateRootName> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    crate_root_glob_exports_in(&src)
+}
+
+/// Same derivation as [`crate_root_glob_exports`], parameterized by source root
+/// so tests can verify depth-two named re-export handling against synthetic
+/// module trees.
+pub fn crate_root_glob_exports_in(src: &Path) -> Vec<CrateRootName> {
     let lib = std::fs::read_to_string(src.join("lib.rs")).expect("lib.rs must be readable");
 
     let mut found = Vec::new();
@@ -277,7 +284,7 @@ pub fn crate_root_glob_exports() -> Vec<CrateRootName> {
                         // reach the crate root; a top-level one hoists its
                         // source module's whole surface.
                         PubUseTarget::Glob if !decl.indented => {
-                            for name in module_pub_items(&src, &decl.module) {
+                            for name in module_pub_items(src, &decl.module) {
                                 found.push(CrateRootName {
                                     name,
                                     module: decl.module.clone(),
