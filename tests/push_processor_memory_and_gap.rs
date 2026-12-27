@@ -2862,3 +2862,186 @@ fn device_added_security_wake_returns_alert_preview_without_conversation_lookup(
         assert_eq!(preview.conversation_id, wake.conversation_id);
     }
 }
+
+#[test]
+fn epoch_behind_deferred_commit_returns_generic_fallback_without_cryptography_error() {
+    let fixture = setup_alice_and_bob_group(true);
+
+    // Bob advances the group to epoch 2 via a self-update commit that Alice has not applied yet
+    // (simulating Alice's NSE being behind a deferred commit at epoch 1).
+    fixture
+        .bob_db
+        .write_tx(|tx| {
+            let provider =
+                OpenMlsKvProvider::new(OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn())))?;
+            let mut bob_group =
+                MlsGroup::load(provider.storage(), &GroupId::from_slice(&fixture.group_id))
+                    .map_err(|e| MLSError::Internal(format!("load Bob group: {e:?}")))?
+                    .expect("Bob group");
+            bob_group
+                .self_update(
+                    &provider,
+                    &fixture.bob_signer,
+                    openmls::prelude::LeafNodeParameters::default(),
+                )
+                .map_err(|e| MLSError::Internal(format!("Bob self_update: {e:?}")))?;
+            bob_group
+                .merge_pending_commit(&provider)
+                .map_err(|e| MLSError::Internal(format!("Bob merge_pending_commit: {e:?}")))?;
+            assert_eq!(bob_group.epoch().as_u64(), 2);
+            Ok(())
+        })
+        .unwrap();
+
+    let epoch2_mid = "b0b00000-0000-4000-8000-0000000000e2";
+    let epoch2_ct =
+        bob_encrypt_app_message(&fixture, "Message from epoch 2", epoch2_mid, |_, _| {});
+    let keystore = Arc::new(MemoryPushKeystore::new(
+        &fixture.alice_hash,
+        fixture.alice_db_key,
+        Some("cached-chat-dpop-jwt".into()),
+    ));
+
+    // 1. Offline inline epoch-2 wake when Alice is still at epoch 1.
+    let inline = PushWakePayload {
+        kind: "applicationMessage".to_string(),
+        conversation_id: fixture.conversation_id.clone(),
+        generation: 0,
+        entry_seq: 3,
+        message_id: epoch2_mid.to_string(),
+        recipient_account_hash: fixture.alice_hash.clone(),
+        fetch_required: false,
+        sender_did: Some(fixture.bob_did.clone()),
+        inline_ciphertext: Some(epoch2_ct.clone()),
+    };
+    let inline_preview = process_push_notification(
+        fixture.temp_dir.path(),
+        &fixture.alice_hash,
+        keystore.clone(),
+        None,
+        &inline,
+    )
+    .expect("epoch-mismatched inline wake must fall back instead of returning Cryptography error");
+    assert!(inline_preview.fallback_generic);
+    assert!(!inline_preview.receipt_verified);
+    assert_eq!(inline_preview.body, "New encrypted message");
+    assert_eq!(inline_preview.group_title.as_deref(), Some("Initial Nest"));
+
+    // 2. Online fetched epoch-2 entry when Alice is still at epoch 1.
+    let fetched_transport =
+        receipt_bound_transport(&fixture, epoch2_mid, "Message from epoch 2", epoch2_ct);
+    let fetched_wake = PushWakePayload {
+        kind: "applicationMessage".to_string(),
+        conversation_id: fixture.conversation_id.clone(),
+        generation: 0,
+        entry_seq: 2,
+        message_id: epoch2_mid.to_string(),
+        recipient_account_hash: fixture.alice_hash.clone(),
+        fetch_required: true,
+        sender_did: Some(fixture.bob_did.clone()),
+        inline_ciphertext: None,
+    };
+    let fetched_preview = process_push_notification(
+        fixture.temp_dir.path(),
+        &fixture.alice_hash,
+        keystore,
+        Some(fetched_transport),
+        &fetched_wake,
+    )
+    .expect(
+        "epoch-mismatched fetched entry must fall back instead of returning Cryptography error",
+    );
+    assert!(fetched_preview.fallback_generic);
+    assert!(!fetched_preview.receipt_verified);
+    assert_eq!(fetched_preview.body, "New encrypted message");
+    assert_eq!(fetched_preview.group_title.as_deref(), Some("Initial Nest"));
+
+    // Alice's local conversation cursor and epoch remain intact for foreground sync.
+    let db =
+        MlsAccountDb::open_native(&fixture.alice_db_path, &fixture.alice_db_key, OpenMode::App)
+            .unwrap();
+    db.read_tx(|tx| {
+        let row = tx.get_conversation(&fixture.conversation_id)?.unwrap();
+        assert_eq!((row.epoch, row.last_seq), (1, 1));
+        assert!(tx
+            .list_messages(&fixture.conversation_id, None, 20)?
+            .is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn fetch_error_without_inline_ciphertext_returns_fallback_and_checkpoints_wal() {
+    struct FailingFetchTransport;
+    impl PushFetchTransport for FailingFetchTransport {
+        fn fetch_missing_entries(
+            &self,
+            _query: String,
+            _headers: Vec<catbird_mls::client::PlatformHttpHeader>,
+            _token: String,
+        ) -> Result<PushFetchBundle, MLSError> {
+            Err(MLSError::Internal("simulated fetch timeout".into()))
+        }
+
+        fn get_authorized_device_keys(
+            &self,
+            _did: String,
+            _token: Option<String>,
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+            Err(MLSError::Internal("offline".into()))
+        }
+    }
+
+    let fixture = setup_alice_and_bob_group(true);
+    let keystore = Arc::new(MemoryPushKeystore::new(
+        &fixture.alice_hash,
+        fixture.alice_db_key,
+        Some("cached-chat-dpop-jwt".into()),
+    ));
+    let wake = PushWakePayload {
+        kind: "applicationMessage".to_string(),
+        conversation_id: fixture.conversation_id.clone(),
+        generation: 0,
+        entry_seq: 2,
+        message_id: "msg-over-2200-bytes".to_string(),
+        recipient_account_hash: fixture.alice_hash.clone(),
+        fetch_required: true,
+        sender_did: Some(fixture.bob_did.clone()),
+        inline_ciphertext: None,
+    };
+
+    let preview = process_push_notification(
+        fixture.temp_dir.path(),
+        &fixture.alice_hash,
+        keystore,
+        Some(Arc::new(FailingFetchTransport)),
+        &wake,
+    )
+    .expect("fetch failure without inline ciphertext must return fallback preview");
+    assert!(preview.fallback_generic);
+    assert!(!preview.receipt_verified);
+    assert_eq!(preview.body, "New encrypted message");
+    assert_eq!(preview.group_title.as_deref(), Some("Initial Nest"));
+
+    // Verify SQLite handle was checkpointed and closed cleanly (`I11`).
+    let wal_path = fixture.alice_db_path.with_extension("db-wal");
+    let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_len, 0,
+        "WAL file should be checkpointed/truncated after fetch-failure fallback"
+    );
+    let db =
+        MlsAccountDb::open_native(&fixture.alice_db_path, &fixture.alice_db_key, OpenMode::App)
+            .unwrap();
+    db.read_tx(|tx| {
+        assert_eq!(
+            tx.get_conversation(&fixture.conversation_id)?
+                .unwrap()
+                .last_seq,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+}
