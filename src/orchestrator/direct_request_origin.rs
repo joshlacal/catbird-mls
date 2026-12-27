@@ -64,67 +64,6 @@ pub(super) fn legacy_origin(state: &Value, owner: &str, recipient: &str) -> Resu
         json!({"$type":"blue.catbird.chat.defs#legacyPendingDirectOrigin", "exactPrior":signing_prior(&state["coordinates"])?, "originalInvitationProvenance":peer["invitationProvenance"]}),
     ))
 }
-#[cfg(feature = "legacy-orchestrator")]
-impl<S, A, C, M> MLSOrchestrator<S, A, C, M>
-where
-    S: MLSStorageBackend + 'static,
-    A: MLSAPIClient + 'static,
-    C: CredentialStore + 'static,
-    M: MlsCryptoContext + 'static,
-{
-    pub(super) async fn discover_direct_request_origin(
-        &self,
-        owner: &str,
-        recipient: &str,
-    ) -> Result<Option<Value>> {
-        let mut cursor = None;
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..64 {
-            let page = self
-                .api_client()
-                .get_conversations(100, cursor.as_deref())
-                .await?;
-            for conversation in page.conversations {
-                let Some(state) = conversation.canonical_state else {
-                    continue;
-                };
-                let state: Value = serde_json::from_slice(
-                    &canonical_transport::encode_conversation_state(&state)
-                        .map_err(|_| invalid())?,
-                )
-                .map_err(|_| invalid())?;
-                if legacy_origin(&state, owner, recipient)?.is_none() {
-                    continue;
-                }
-                let cid = state["coordinates"]["conversationId"]
-                    .as_str()
-                    .ok_or_else(invalid)?;
-                let response = self.fetch_conversation_lifecycle(cid).await?;
-                let fresh = response["state"].clone();
-                let typed = canonical_transport::decode_conversation_state(
-                    &serde_json::to_vec(&fresh).map_err(|_| invalid())?,
-                )
-                .map_err(|_| invalid())?;
-                if typed.coordinates.conversation_id.as_str() != cid {
-                    return Err(invalid());
-                }
-                if legacy_origin(&fresh, owner, recipient)?.is_some() {
-                    return Ok(Some(fresh));
-                }
-                // A raced acceptance is left to the server's ExistingDirect result.
-                return Ok(None);
-            }
-            let Some(next) = page.cursor else {
-                return Ok(None);
-            };
-            if !seen.insert(next.clone()) {
-                return Err(invalid());
-            }
-            cursor = Some(next);
-        }
-        Err(invalid())
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

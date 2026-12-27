@@ -103,20 +103,6 @@ pub(crate) fn require_recovery_persistence_capabilities<S: MLSStorageBackend + ?
 pub trait MLSStorageBackend: MLSStorageBackendBounds {
     // -- Conversations --
 
-    /// Atomically update a canonical projection and retire only exact matching
-    /// aliases after rechecking account, identity and lifecycle fences. This
-    /// must preserve message history and reject unsupported fence dimensions.
-    /// An adapter without that transaction cannot claim a successful no-op.
-    #[cfg(feature = "legacy-orchestrator")]
-    async fn commit_conversation_projection(
-        &self,
-        _request: &ConversationProjectionCommitRequest,
-    ) -> Result<ConversationProjectionCommitOutcome> {
-        Err(super::error::OrchestratorError::Storage(
-            "atomic conversation projection is unsupported by this storage adapter".into(),
-        ))
-    }
-
     /// Ensure a conversation record exists, creating it if needed.
     async fn ensure_conversation_exists(
         &self,

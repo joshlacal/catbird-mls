@@ -171,12 +171,6 @@ impl OrchestratorError {
         }
     }
 
-    /// Backward-compat alias. New code should call `is_bootstrap_already_bootstrapped`.
-    #[deprecated(note = "use is_bootstrap_already_bootstrapped — same semantics, broader name")]
-    pub fn is_create_convo_race_loss(&self) -> bool {
-        self.is_bootstrap_already_bootstrapped()
-    }
-
     /// Whether this error represents an active direct conversation existing between
     /// the caller and recipient pair where the caller/acting device is not an active member.
     pub fn is_direct_conversation_not_member(&self) -> bool {
@@ -292,23 +286,6 @@ mod tests {
         assert!(
             !err.is_bootstrap_already_bootstrapped(),
             "non-ServerError variants must not classify"
-        );
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn is_create_convo_race_loss_alias_still_works() {
-        // The deprecated alias must remain semantically identical so any
-        // out-of-tree code that still calls it continues to work during the
-        // migration.
-        let err = OrchestratorError::ServerError {
-            status: 409,
-            body: r#"{"error":"AlreadyBootstrapped"}"#.to_string(),
-        };
-        assert!(err.is_create_convo_race_loss());
-        assert_eq!(
-            err.is_create_convo_race_loss(),
-            err.is_bootstrap_already_bootstrapped()
         );
     }
 

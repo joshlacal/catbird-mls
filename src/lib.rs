@@ -20,10 +20,6 @@ pub mod chat_v2;
 #[cfg(feature = "labyrinth")]
 pub mod circles;
 pub mod client;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-pub mod engine;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-mod epoch_storage;
 mod error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
@@ -42,13 +38,6 @@ pub mod logging;
 mod message_limits;
 pub mod messaging;
 pub mod metadata;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-mod mls_context;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-mod mls_engine_context;
-#[cfg(feature = "legacy-orchestrator")]
-pub mod orchestrator;
-#[cfg(not(feature = "legacy-orchestrator"))]
 pub(crate) mod orchestrator;
 pub mod planted;
 #[cfg(not(target_arch = "wasm32"))]
@@ -97,19 +86,11 @@ pub use client::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{CatbirdMlsClient, GeneratedRecoveryCode};
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-pub use engine::*;
 pub use error::*;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub use ffi::{ffi_decode_opus_to_pcm, ffi_prepare_voice_message};
 #[cfg(not(target_arch = "wasm32"))]
 pub use keychain::*;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-pub use mls_context::canonical_signer_keychain_key;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-pub use mls_context::validate_serialized_signer_keypair_coherence;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-pub use mls_engine_context::*;
 pub use orchestrator::direct_request_types::{
     DirectRequestInput, DirectRequestOutcome, DirectRequestView, GroupInvitationReference,
     RequestCapabilities, RequestConsent, RequestCrypto, RequestIntroductionMetadata,
@@ -118,11 +99,10 @@ pub use orchestrator::direct_request_types::{
 pub use orchestrator::types::{
     MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, MLSMessageType, ReactionAction,
 };
-#[cfg(all(feature = "legacy-orchestrator", target_arch = "wasm32"))]
-pub use orchestrator::MessageProcessingResult;
 pub use orchestrator::{
-    canonical_transport, constants, direct_request_bootstrap, direct_request_keys,
-    direct_request_shared_crypto, direct_request_types, types as payload_types,
+    canonical_transport, constants, direct_request_bootstrap, direct_request_journal,
+    direct_request_keys, direct_request_shared_crypto, direct_request_types, direct_requests,
+    types as payload_types,
 };
 #[cfg(all(feature = "sim", not(target_arch = "wasm32")))]
 pub use planted::SimGroupState;
@@ -136,13 +116,6 @@ pub use storage::SqlDriver;
 pub use types::*;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub use voice::{decode_opus_to_pcm, prepare_voice_message, VoicePrepareResult};
-
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-#[doc(hidden)]
-pub use mls_context::set_simulate_extension_process_for_test;
-#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
-#[doc(hidden)]
-pub use mls_engine_context::set_post_build_key_package_hook;
 
 /// Returns the build identifier for this FFI version.
 ///
@@ -220,10 +193,6 @@ pub(crate) mod async_runtime {
 uniffi::setup_scaffolding!();
 #[cfg(test)]
 extern crate self as catbird_mls;
-
-#[cfg(all(test, feature = "legacy-orchestrator"))]
-#[path = "../tests/e2e_harness.rs"]
-mod recovery_e2e_harness;
 
 #[cfg(test)]
 mod runtime_tests {

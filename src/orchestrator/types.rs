@@ -3,15 +3,6 @@ use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[cfg(feature = "legacy-orchestrator")]
-use super::event_observer::EngineEvent;
-#[cfg(feature = "legacy-orchestrator")]
-pub use super::projection_commit::{
-    AliasRetirementAuthority, ConversationProjectionCommitMode,
-    ConversationProjectionCommitOutcome, ConversationProjectionCommitRequest,
-    ProjectionLifecycleFence,
-};
-
 mod base64_bytes {
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -404,13 +395,6 @@ pub struct DebugWipeLocalGroupResult {
     pub conversation_id: ConversationId,
     pub group_id: Option<GroupId>,
     pub deleted_local_group: bool,
-}
-
-#[cfg(feature = "legacy-orchestrator")]
-#[derive(Debug, Clone)]
-pub struct MessageProcessingResult {
-    pub message: Option<Message>,
-    pub events: Vec<EngineEvent>,
 }
 
 /// Result of recording a server reset event into local deferred-recovery state.
