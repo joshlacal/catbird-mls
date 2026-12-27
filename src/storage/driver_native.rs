@@ -189,6 +189,8 @@ fn open_configured_reader_connection(
     conn.set_prepared_statement_cache_capacity(32);
     conn.busy_timeout(APP_BUSY_TIMEOUT)
         .map_err(|e| map_rusqlite_err("reader busy_timeout", &e))?;
+    configure_apple_fullfsync(&conn)
+        .map_err(|e| map_rusqlite_err("Apple reader fullfsync pragmas", &e))?;
 
     // Verify key and readability without issuing any writes.
     let _: i64 = conn
