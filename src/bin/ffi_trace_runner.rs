@@ -50,7 +50,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{signatures::Signer as _, OpenMlsProvider};
 use p256::ecdsa::SigningKey as P256SigningKey;
 use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

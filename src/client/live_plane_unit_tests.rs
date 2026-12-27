@@ -1336,7 +1336,8 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
-        let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
+        let sig: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&dr_key, &signing_bytes);
         let sig = sig.normalize_s().unwrap_or(sig);
         json!({
             "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
@@ -3304,7 +3305,8 @@ fn live_plane_direct_request_consent_close_and_reset_boundaries() {
         &serde_json::to_vec(&commit_body).unwrap(),
     )
     .unwrap();
-    let commit_sig: p256::ecdsa::Signature = dr_key.sign(&commit_signing);
+    let commit_sig: p256::ecdsa::Signature =
+        p256::ecdsa::signature::Signer::sign(&dr_key, &commit_signing);
     let commit_sig = commit_sig.normalize_s().unwrap_or(commit_sig);
     let signed_commit_rcpt = json!({
         "body": commit_body,
@@ -5902,7 +5904,8 @@ fn p1_4c_existing_direct_tie_preserves_and_delivers_intro_text() {
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
-        let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
+        let sig: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&dr_key, &signing_bytes);
         let sig = sig.normalize_s().unwrap_or(sig);
         json!({
             "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",

@@ -8,5 +8,58 @@ ignore = [
     { id = "RUSTSEC-2026-0150", reason = "audiopus_sys 0.2.2 is marked unmaintained upstream; no drop-in replacement without rewriting voice codec bindings." },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13 / p256 0.13; no fixed 0.5.x release exists (0.7.x is already used on the 0.14 curve line)." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream; no fixed release exists." },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pulled transitively by ed25519-dalek 2.2 / x25519-dalek 2.0 / openmls_rust_crypto (5.x copy upgraded to 5.1.1); no fixed 4.x release exists and the opt-in AVX-512 IFMA backend is not enabled." },
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "allow"
+highlight = "all"
+# Remaining duplicate major versions are forced by upstream dependencies
+# (petrel-*, openmls/hpke-rs/libcrux, uniffi, and the intentional p256 0.13/0.14 split).
+# First-party crypto and utility crates are aligned on the unified pins.
+skip = [
+    # p256 0.13 (receipts) vs 0.14 (Spaces / openmls_rust_crypto / hpke-rs-rust-crypto)
+    { crate = "base16ct@0.2", reason = "pulled transitively by elliptic-curve 0.13 (p256 0.13)" },
+    { crate = "const-oid@0.9", reason = "pulled transitively by der 0.7 / p256 0.13" },
+    { crate = "crypto-bigint@0.5", reason = "pulled transitively by elliptic-curve 0.13 (p256 0.13)" },
+    { crate = "der@0.7", reason = "pulled transitively by ecdsa 0.16 / pkcs8 0.10 (p256 0.13)" },
+    { crate = "ecdsa@0.16", reason = "pulled transitively by p256 0.13" },
+    { crate = "elliptic-curve@0.13", reason = "pulled transitively by p256 0.13" },
+    { crate = "ff@0.13", reason = "pulled transitively by elliptic-curve 0.13" },
+    { crate = "group@0.13", reason = "pulled transitively by elliptic-curve 0.13" },
+    { crate = "p256@0.13", reason = "p256 0.13 vs 0.14 split out of scope (receipts vs Spaces/openmls)" },
+    { crate = "pem-rfc7468@0.7", reason = "pulled transitively by pkcs8 0.10 (p256 0.13)" },
+    { crate = "pkcs8@0.10", reason = "pulled transitively by p256 0.13" },
+    { crate = "primeorder@0.13", reason = "pulled transitively by p256 0.13" },
+    { crate = "rfc6979@0.4", reason = "pulled transitively by ecdsa 0.16 (p256 0.13)" },
+    { crate = "sec1@0.7", reason = "pulled transitively by elliptic-curve 0.13" },
+    { crate = "signature@2.2", reason = "pulled transitively by ecdsa 0.16 (p256 0.13)" },
+    { crate = "spki@0.7", reason = "pulled transitively by ecdsa 0.16 / pkcs8 0.10" },
+    # RustCrypto digest 0.10 stack (p256 0.13, petrel-*)
+    { crate = "block-buffer@0.10", reason = "pulled transitively by digest 0.10 (p256 0.13, petrel-*)" },
+    { crate = "cpufeatures@0.2", reason = "pulled transitively by sha2 0.10 (p256 0.13, petrel-*)" },
+    { crate = "crypto-common@0.1", reason = "pulled transitively by digest 0.10 (p256 0.13, petrel-*)" },
+    { crate = "digest@0.10", reason = "pulled transitively by sha2 0.10 / hmac 0.12 (p256 0.13, petrel-*)" },
+    { crate = "hmac@0.12", reason = "pulled transitively by petrel-* / p256 0.13 stack" },
+    { crate = "sha2@0.10", reason = "pulled transitively by petrel-* / p256 0.13 stack" },
+    # base64 0.22 (reqwest 0.13, petrel-*) vs 0.23
+    { crate = "base64@0.22", reason = "pulled transitively by reqwest 0.13 and petrel-*" },
+    # rand_core 0.6 & getrandom 0.2/0.3 (p256 0.13, petrel-*)
+    { crate = "getrandom@0.2", reason = "pulled transitively by rand_core 0.6 (p256 0.13)" },
+    { crate = "getrandom@0.3", reason = "pulled transitively by petrel-* / wasm32 feature unification" },
+    { crate = "rand_core@0.6", reason = "pulled transitively by p256 0.13" },
+    # thiserror 1 (uniffi 0.28 / transitive deps) vs 2
+    { crate = "thiserror@1.0", reason = "pulled transitively by uniffi 0.28 / upstream transitive deps" },
+    { crate = "thiserror-impl@1.0", reason = "pulled transitively by thiserror 1.0" },
+    # openmls / libcrux / proc-macro / build transitive splits
+    { crate = "hax-lib@0.3", reason = "pulled transitively by libcrux crates in openmls" },
+    { crate = "hax-lib-macros@0.3", reason = "pulled transitively by hax-lib 0.3" },
+    { crate = "hax-lib-macros-types@0.3", reason = "pulled transitively by hax-lib 0.3" },
+    { crate = "sha3@0.11", reason = "pulled transitively by ml-kem 0.3 vs sha3 0.12 in x-wing 0.1" },
+    { crate = "shlex@1.3", reason = "pulled transitively by cc 1.2 vs shlex 2.0" },
+    { crate = "syn@2.0", reason = "proc-macro ecosystem transition between syn 2 and syn 3" },
+    # Platform / OS-specific transitive splits
+    { crate = "r-efi@5.3", reason = "pulled transitively by getrandom 0.3 on UEFI targets" },
+    { crate = "windows-link@0.2", reason = "pulled transitively by windows-sys on Windows targets" },
+    { crate = "windows-link@0.100", reason = "pulled transitively by windows-* crates on Windows targets" },
 ]

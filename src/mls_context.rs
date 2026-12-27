@@ -2667,9 +2667,8 @@ impl MLSContext {
             None => {
                 use openmls_traits::random::OpenMlsRand;
                 self.provider.rand().random_vec(32).unwrap_or_else(|_| {
-                    use rand::RngCore;
                     let mut b = [0u8; 32];
-                    rand::thread_rng().fill_bytes(&mut b);
+                    getrandom::fill(&mut b).expect("OS CSPRNG");
                     b.to_vec()
                 })
             }
