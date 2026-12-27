@@ -481,8 +481,7 @@ fn build_deps(
         signer_device_id: device_id.to_owned(),
         signature: Vec::new(),
     };
-    binding
-        .sign(&signer.signing)
+    super::recovery_shares::sign_custodian_binding(&mut binding, &signer.signing)
         .expect("sign custodian binding");
     super::recovery_shares::verify_and_pin_custodian_binding(
         placements.as_ref(),

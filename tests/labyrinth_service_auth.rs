@@ -11,7 +11,9 @@ use catbird_mls::labyrinth::decoupled::{
     HttpRecoveryShareStore, HttpRequest, HttpResponse, HttpTransport, ReqwestHttpTransport,
     WitnessDirectoryClient,
 };
-use catbird_mls::labyrinth::recovery_shares::verify_and_pin_custodian_binding;
+use catbird_mls::labyrinth::recovery_shares::{
+    sign_custodian_binding, verify_and_pin_custodian_binding,
+};
 use catbird_mls::labyrinth::service_auth::PdsServiceAuth;
 use catbird_mls::labyrinth::state::StateVault;
 use catbird_mls::MLSError;
@@ -226,7 +228,7 @@ impl Services {
             signer_device_id: "alice-dev-1".to_owned(),
             signature: Vec::new(),
         };
-        binding.sign(&device).unwrap();
+        sign_custodian_binding(&mut binding, &device).unwrap();
         let placements = Arc::new(MemoryVault::default());
         verify_and_pin_custodian_binding(
             placements.as_ref(),
