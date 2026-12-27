@@ -2990,6 +2990,7 @@ impl MLSAPIClient for MockDeliveryService {
                         },
                         "authGeneration": 1,
                         "status": "active",
+                        "verificationTier": "verified",
                         "availablePackageCount": 50,
                         "reservedPackageCount": 0,
                         "createdAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
