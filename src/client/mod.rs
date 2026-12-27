@@ -17,6 +17,7 @@ pub mod deletion_authority;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod did_resolution;
 pub mod did_url;
+pub mod history_gaps;
 pub mod invite_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_invite_links;
@@ -53,6 +54,7 @@ pub use config::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClientConfig,
     PreCutoverWipeReport,
 };
+pub use history_gaps::{HistoryGapKind, HistoryGapRecord, HistoryGapStatus};
 pub use partridge_leaf_ext::{
     apply_partridge_leaf_ext_to_group_config_builder, apply_partridge_leaf_ext_to_kp_builder,
     clean_chat_capabilities, decode_partridge_genesis_id, decode_partridge_leaf_ext_snapshot,

@@ -18,6 +18,7 @@ use super::chat_wire;
 use super::deletion_authority::{AppliedAccountDeletion, StoredAccountDeletion};
 use super::live_sync::live_integrity::list_state_prefix;
 use super::native_client::CatbirdMlsClient;
+use super::PlatformChangeEvent;
 
 /// `account_meta` key of the chats still missing entries, as a JSON object from conversation ID
 /// to [`MissedEntries`].
@@ -109,21 +110,30 @@ fn store(
 }
 
 /// `cid` resumes at `before_seq` without having read anything after `after_seq`. Entries it
-/// missed at an earlier replacement stay wanted.
+/// missed at an earlier replacement stay wanted. Returns `true` if the conversation's active
+/// history-gap ledger changed.
 pub(super) fn record(
     tx: &SqlTx<'_>,
     cid: &str,
     after_seq: i64,
     before_seq: i64,
     now_ms: i64,
-) -> Result<(), MLSError> {
+) -> Result<bool, MLSError> {
     if after_seq.saturating_add(1) >= before_seq {
-        return Ok(());
+        return Ok(false);
     }
     let mut missed = missed_entries(tx)?;
     let wanted = MissedEntries::wanted(missed.get(cid), after_seq, before_seq, now_ms);
+    let gaps_changed = super::history_gaps::record_missed_leaf_replacement(
+        tx,
+        cid,
+        wanted.after_seq,
+        wanted.before_seq,
+        now_ms,
+    )?;
     missed.insert(cid.to_owned(), wanted);
-    store(tx, &missed, now_ms)
+    store(tx, &missed, now_ms)?;
+    Ok(gaps_changed)
 }
 
 /// The sequence numbers that an archive holding `messages` and `control_seqs` accounts for. A
@@ -205,18 +215,40 @@ impl CatbirdMlsClient {
             tracing::warn!(conversation_id = cid, %error, "missed entries not loaded");
         }
         let now_ms = self.hooks.now_ms();
-        self.db.write_tx(|tx| {
+        let gaps_changed = self.db.write_tx(|tx| {
             let mut missed = missed_entries(tx)?;
             // A sync that ran meanwhile can have replaced the leaf again.
             if missed.get(&cid) != Some(&wanted) {
-                return Ok(());
+                return Ok(false);
             }
             missed.remove(&cid);
-            if let Some(wanted) = wanted.after_look(over, now_ms) {
-                missed.insert(cid, wanted);
+            let resolved = matches!(over, Ok(true));
+            let exhausted =
+                matches!(over, Ok(false)) && wanted.looks.saturating_add(1) >= MAX_LOOKS;
+            let after_seq = wanted.after_seq;
+            let before_seq = wanted.before_seq;
+            if let Some(next_wanted) = wanted.after_look(over, now_ms) {
+                missed.insert(cid.clone(), next_wanted);
+                store(tx, &missed, now_ms)?;
+                return Ok(false);
             }
-            store(tx, &missed, now_ms)
-        })
+            store(tx, &missed, now_ms)?;
+            if resolved {
+                super::history_gaps::resolve_missed_leaf_replacement(tx, &cid, now_ms)
+            } else if exhausted {
+                super::history_gaps::mark_missed_leaf_replacement_permanent(
+                    tx, &cid, after_seq, before_seq, now_ms,
+                )
+            } else {
+                Ok(false)
+            }
+        })?;
+        if gaps_changed {
+            self.notify_change(PlatformChangeEvent::HistoryGapsUpdated {
+                conversation_id: cid,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -304,5 +336,180 @@ mod tests {
         let second = MissedEntries::wanted(Some(&first), 10, 12, 500);
         assert_eq!((second.after_seq, second.before_seq), (4, 12));
         assert_eq!((second.looked_ms, second.looks), (500, 0));
+    }
+
+    #[test]
+    fn exhausting_max_looks_transitions_missed_range_to_permanent_and_emits_event() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use crate::client::history_gaps::{
+            missed_leaf_replacement_gap_id, HistoryGapKind, HistoryGapStatus,
+        };
+        use crate::client::{
+            CatbirdMlsClientConfig, PlatformChangeObserver, PlatformHttpRequest,
+            PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+        };
+        use crate::sim_hooks::{OsSimEntropy, SimClientHooks, SimClock};
+        use crate::storage::ConversationRow;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        struct TestClock(AtomicI64);
+        impl SimClock for TestClock {
+            fn now_ms(&self) -> i64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        #[derive(Default)]
+        struct MemKeyStore(Mutex<HashMap<String, Vec<u8>>>);
+        impl PlatformKeyStore for MemKeyStore {
+            fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .entry(format!("db:{account_did_hash}"))
+                    .or_insert_with(|| vec![0x5Au8; 32])
+                    .clone())
+            }
+            fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+                Ok(self.0.lock().unwrap().get(&key_id).cloned())
+            }
+            fn store_signature_keypair(
+                &self,
+                key_id: String,
+                keypair_bytes: Vec<u8>,
+            ) -> Result<(), MLSError> {
+                self.0.lock().unwrap().insert(key_id, keypair_bytes);
+                Ok(())
+            }
+            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+                Ok(None)
+            }
+            fn store_cached_chat_dpop_token(
+                &self,
+                _: String,
+                _: String,
+                _: i64,
+            ) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        struct NoopTransport;
+        impl PlatformTransport for NoopTransport {
+            fn execute_http(
+                &self,
+                _: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                Err(MLSError::Internal("unused".into()))
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+        impl PlatformChangeObserver for RecordingObserver {
+            fn on_change(&self, event: PlatformChangeEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        const CID: &str = "chat-exhaust";
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(TestClock(AtomicI64::new(1_000)));
+        let hooks = SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy));
+        let observer = Arc::new(RecordingObserver::default());
+        let client = CatbirdMlsClient::open_with_hooks(
+            CatbirdMlsClientConfig {
+                account_did: "did:plc:missedexhaust".to_owned(),
+                device_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+                storage_root: tmp.path().to_string_lossy().into_owned(),
+                home_ds_did: "did:web:ds.example.test".to_owned(),
+                home_ds_endpoint: "https://ds.example.test".to_owned(),
+                pds_endpoint: "https://pds.example.test".to_owned(),
+            },
+            Arc::new(MemKeyStore::default()),
+            Arc::new(NoopTransport),
+            Some(observer.clone()),
+            hooks,
+        )
+        .unwrap();
+
+        // Seed an active conversation and record a missed leaf-replacement range (4..8 => 5..=7).
+        client
+            .db
+            .write_tx(|tx| {
+                tx.upsert_conversation(&ConversationRow {
+                    conversation_id: CID.to_owned(),
+                    group_id: vec![1, 2, 3, 4],
+                    generation: 0,
+                    epoch: 1,
+                    last_seq: 8,
+                    sequencer_did: "did:web:ds.example.test".to_owned(),
+                    space_uri: None,
+                    title: None,
+                    unread_count: 0,
+                    updated_at_ms: 1_000,
+                })?;
+                let changed = record(tx, CID, 4, 8, 1_000)?;
+                assert!(changed);
+                Ok(())
+            })
+            .unwrap();
+
+        let gaps = client.list_history_gaps(CID).unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].id, missed_leaf_replacement_gap_id(CID));
+        assert_eq!(gaps[0].kind, HistoryGapKind::MissedLeafReplacementRange);
+        assert_eq!(gaps[0].status, HistoryGapStatus::PendingRecovery);
+        assert_eq!(gaps[0].range_start_seq, Some(5));
+        assert_eq!(gaps[0].range_end_seq, Some(7));
+
+        // Looks 1..35 must not transition to Permanent or emit HistoryGapsUpdated.
+        for _ in 0..(MAX_LOOKS - 1) {
+            clock.0.fetch_add(MAX_WAIT_MS, Ordering::SeqCst);
+            client
+                .load_missed_entries(|_| Ok(BTreeSet::from([5])))
+                .unwrap();
+        }
+        assert!(
+            observer.0.lock().unwrap().is_empty(),
+            "intermediate looks must not emit HistoryGapsUpdated"
+        );
+        let mid_gaps = client.list_history_gaps(CID).unwrap();
+        assert_eq!(mid_gaps.len(), 1);
+        assert_eq!(mid_gaps[0].status, HistoryGapStatus::PendingRecovery);
+
+        // Look 36 (MAX_LOOKS) transitions the record to Permanent and emits HistoryGapsUpdated.
+        clock.0.fetch_add(MAX_WAIT_MS, Ordering::SeqCst);
+        client
+            .load_missed_entries(|_| Ok(BTreeSet::from([5])))
+            .unwrap();
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![PlatformChangeEvent::HistoryGapsUpdated {
+                conversation_id: CID.to_owned(),
+            }]
+        );
+        let final_gaps = client.list_history_gaps(CID).unwrap();
+        assert_eq!(final_gaps.len(), 1);
+        assert_eq!(
+            final_gaps[0].kind,
+            HistoryGapKind::MissedLeafReplacementRange
+        );
+        assert_eq!(final_gaps[0].status, HistoryGapStatus::Permanent);
+        assert_eq!(final_gaps[0].range_start_seq, Some(5));
+        assert_eq!(final_gaps[0].range_end_seq, Some(7));
+        assert!(client.db.read_tx(missed_entries).unwrap().is_empty());
     }
 }

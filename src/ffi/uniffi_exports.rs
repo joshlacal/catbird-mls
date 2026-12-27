@@ -25,15 +25,16 @@ use crate::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, parse_invite_link_url,
     wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig,
     CreateInviteLinkInput, DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode,
-    InviteLinkInfo, InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus,
-    LabyrinthFlushReport, LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence,
-    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
-    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto, PeerRepinProposalInfo,
-    PendingGroupCreationStatus, PendingOtcSessionInfo, PlatformChangeObserver, PlatformKeyStore,
-    PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RedeemInviteLinkResult,
-    RegisteredDeviceInfo, ResolveJoinRequestResult, SignedPushGatewayRegistration,
-    SpacesEligibilityInput, SpacesEligibilityStatus, UploadedConversationAttachment,
+    HistoryGapRecord, InviteLinkInfo, InviteLinkPreviewInfo, JoinRequestInfo,
+    LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthRecoveryMethodInfo,
+    LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingOffer, OtcPairingPollOutcome, OwnJoinRequestInfo, ParsedInviteLinkDto,
+    PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
+    PlatformChangeObserver, PlatformKeyStore, PlatformTransport, PreCutoverWipeReport,
+    QueuedLabyrinthArchivePayload, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    ResolveJoinRequestResult, SignedPushGatewayRegistration, SpacesEligibilityInput,
+    SpacesEligibilityStatus, UploadedConversationAttachment,
 };
 use crate::error::MLSError;
 use crate::groups::lifecycle::MemberRole;
@@ -752,6 +753,28 @@ impl CatbirdMlsClient {
     #[uniffi::method(name = "verify_and_reindex_history")]
     pub fn ffi_verify_and_reindex_history(&self, conversation_id: String) -> Result<u32, MLSError> {
         self.verify_and_reindex_history(&conversation_id)
+    }
+
+    #[uniffi::method(name = "list_history_gaps")]
+    pub fn ffi_list_history_gaps(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<HistoryGapRecord>, MLSError> {
+        self.list_history_gaps(&conversation_id)
+    }
+
+    #[uniffi::method(name = "has_unresolved_history_gaps")]
+    pub fn ffi_has_unresolved_history_gaps(&self) -> Result<bool, MLSError> {
+        self.has_unresolved_history_gaps()
+    }
+
+    #[uniffi::method(name = "dismiss_history_gap")]
+    pub fn ffi_dismiss_history_gap(
+        &self,
+        conversation_id: String,
+        gap_id: String,
+    ) -> Result<bool, MLSError> {
+        self.dismiss_history_gap(&conversation_id, &gap_id)
     }
 
     #[uniffi::method(name = "propose_peer_repin")]

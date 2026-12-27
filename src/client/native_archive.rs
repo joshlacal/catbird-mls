@@ -6194,6 +6194,7 @@ impl CatbirdMlsClient {
                             page.redacted,
                             page.deleted_for_me,
                             page.control_seqs,
+                            page.missing_receipt_seqs,
                         )
                     })
                     .map_err(native_archive_error);
@@ -6210,6 +6211,7 @@ impl CatbirdMlsClient {
                         page.redacted,
                         page.deleted_for_me,
                         page.control_seqs,
+                        page.missing_receipt_seqs,
                     ));
                 }
                 let owner = page.messages;
@@ -6252,9 +6254,17 @@ impl CatbirdMlsClient {
                 history.redacted,
                 history.deleted_for_me,
                 history.control_seqs,
+                history.missing_receipt_seqs,
             ))
         })?;
-        let (mut history, rejected, redacted, deleted_for_me, control_seqs) = restored;
+        let (
+            mut history,
+            rejected,
+            redacted,
+            deleted_for_me,
+            control_seqs,
+            missing_receipt_seqs,
+        ) = restored;
         self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         if rejected > 0 {
@@ -6292,7 +6302,7 @@ impl CatbirdMlsClient {
             );
         }
         let copies = native_restore_copies(conversation_id, &self.normalized_did, history)?;
-        let (count, skipped) = self.db.write_tx(|tx| {
+        let (count, skipped, gaps_changed) = self.db.write_tx(|tx| {
             // Erased on this device: a restore never brings back a copy its marker covers.
             let copies = retain_unerased_copies(tx, conversation_id, &copies)?;
             let mut chosen = Vec::new();
@@ -6347,8 +6357,11 @@ impl CatbirdMlsClient {
                     .then_with(|| a.message_id.cmp(&b.message_id))
             });
             let mut count: u32 = 0;
+            let mut resolved_message_ids = std::collections::BTreeSet::new();
             for ((row, evidence, _), write, gap_key, replaced_placeholder_id) in &chosen {
+                resolved_message_ids.insert(row.message_id.clone());
                 if let Some(placeholder_id) = replaced_placeholder_id {
+                    resolved_message_ids.insert(placeholder_id.clone());
                     tx.conn()
                         .execute(
                             "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
@@ -6400,7 +6413,15 @@ impl CatbirdMlsClient {
                     })?;
                 }
             }
-            Ok((count, skipped))
+            let gaps_changed = super::history_gaps::reconcile_archive_restore(
+                tx,
+                conversation_id,
+                &missing_receipt_seqs,
+                &accounted_seqs,
+                &resolved_message_ids,
+                self.hooks.now_ms(),
+            )?;
+            Ok((count, skipped, gaps_changed))
         })?;
         if skipped > 0 {
             tracing::warn!(
@@ -6412,6 +6433,11 @@ impl CatbirdMlsClient {
         if count > 0 {
             self.notify(PlatformChangeEvent::ConversationsUpdated);
             self.notify(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: conversation_id.into(),
+            });
+        }
+        if gaps_changed {
+            self.notify(PlatformChangeEvent::HistoryGapsUpdated {
                 conversation_id: conversation_id.into(),
             });
         }
@@ -7779,16 +7805,38 @@ impl CatbirdMlsClient {
                     "labyrinth reindex: missing I13 receipt sequence gaps detected"
                 );
             }
-            Ok::<_, MLSError>((page.messages, page.redacted, page.deleted_for_me))
+            Ok::<_, MLSError>((
+                page.messages,
+                page.redacted,
+                page.deleted_for_me,
+                page.control_seqs,
+                page.missing_receipt_seqs,
+            ))
         })?;
-        let (mut history, redacted, deleted_for_me) = history;
+        let (mut history, redacted, deleted_for_me, control_seqs, missing_receipt_seqs) = history;
         self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         let tombstoned_dids =
             self.apply_listed_account_deletions(conversation_id, &history, prefetched_state)?;
+        let accounted_seqs = self.db.read_tx(|tx| {
+            super::missed_history::accounted_seqs(
+                tx,
+                conversation_id,
+                history.iter().filter_map(|message| {
+                    let receipt = &message.archived_receipt.as_ref()?.signed.payload;
+                    Some(super::missed_history::ArchivedAs {
+                        sender: message.sender.as_deref(),
+                        seq: receipt.seq,
+                        issued_at_ms: receipt.issued_at_ms,
+                    })
+                }),
+                control_seqs,
+                &tombstoned_dids,
+            )
+        })?;
         Self::hide_deleted_accounts(&self.db, conversation_id, &tombstoned_dids, &mut history)?;
         let copies = native_restore_copies(conversation_id, &self.normalized_did, history)?;
-        let verified = self.db.write_tx(|tx| {
+        let (verified, gaps_changed) = self.db.write_tx(|tx| {
             let copies = retain_unerased_copies(tx, conversation_id, &copies)?;
             let mut chosen_by_id = std::collections::BTreeMap::new();
             for group in copies.values() {
@@ -7912,10 +7960,13 @@ impl CatbirdMlsClient {
                 }
             }
             let mut count = 0u32;
+            let mut resolved_message_ids = std::collections::BTreeSet::new();
             for ((row, evidence, evidence_receipt), gap_key, replaced_placeholder_id) in
                 chosen_by_id.into_values()
             {
+                resolved_message_ids.insert(row.message_id.clone());
                 if let Some(placeholder_id) = replaced_placeholder_id {
+                    resolved_message_ids.insert(placeholder_id.clone());
                     tx.conn()
                         .execute(
                             "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
@@ -7950,11 +8001,24 @@ impl CatbirdMlsClient {
                 )?;
                 count = count.saturating_add(1);
             }
-            Ok(count)
+            let gaps_changed = super::history_gaps::reconcile_archive_restore(
+                tx,
+                conversation_id,
+                &missing_receipt_seqs,
+                &accounted_seqs,
+                &resolved_message_ids,
+                self.hooks.now_ms(),
+            )?;
+            Ok((count, gaps_changed))
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
             conversation_id: conversation_id.to_owned(),
         });
+        if gaps_changed {
+            self.notify(PlatformChangeEvent::HistoryGapsUpdated {
+                conversation_id: conversation_id.to_owned(),
+            });
+        }
         Ok(verified)
     }
 

@@ -1609,6 +1609,141 @@ fn record_undecryptable_entry_tracks_sibling_counter_without_touching_own_device
 }
 
 #[test]
+fn record_undecryptable_entry_persists_history_gap_and_emits_event() {
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+    impl crate::client::PlatformChangeObserver for RecordingObserver {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (transport, state) = SyncMockTransport::new();
+    let observer = Arc::new(RecordingObserver::default());
+    let ks = Arc::new(UnitMemKeyStore::new());
+    let client = CatbirdMlsClient::open_with_hooks(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("undec_gap").to_string_lossy().into_owned(),
+            account_did: ALICE_DID.to_string(),
+            device_id: DEV_A1.to_string(),
+            home_ds_did: SEQUENCER_DID.to_string(),
+            home_ds_endpoint: DS_URL.to_string(),
+            pds_endpoint: PDS_URL.to_string(),
+        },
+        ks,
+        transport.clone(),
+        Some(observer.clone()),
+        crate::sim_hooks::SimClientHooks::system_default(),
+    )
+    .expect("open client");
+    let (own_signer, group_id, _) = seed_active_group(&client, CONVO_ID, SEQUENCER_DID, 0, 0, &[]);
+    let sk = state
+        .lock()
+        .unwrap()
+        .authority_keys
+        .get(SEQUENCER_DID)
+        .unwrap()
+        .clone();
+    let receipt_sec1 = sk
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec();
+    let keys = vec![AuthorizedPeerDeviceKey {
+        did: ALICE_DID.to_string(),
+        device_id: DEV_A1.to_string(),
+        signature_public_key: own_signer.public().to_vec(),
+    }];
+    let convo_uuid = uuid::Uuid::parse_str(CONVO_ID).unwrap();
+    let msg_id = "55555555-5555-4555-8555-555555555551";
+    let msg_uuid = uuid::Uuid::parse_str(msg_id).unwrap();
+    let commitment = [0x6Bu8; 32];
+    let sender_pk: [u8; 32] = own_signer.public().try_into().unwrap();
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        ALICE_DID,
+        DEV_A1,
+        &sender_pk,
+        CONVO_ID,
+        msg_id,
+        &commitment,
+    );
+    let attestation = OriginalSenderArchiveAttestationEnvelope {
+        sender_did: ALICE_DID.to_string(),
+        sender_device_id: DEV_A1.to_string(),
+        sender_transport_public_key: own_signer.public().to_vec(),
+        signature: own_signer.sign(&transcript).unwrap(),
+    };
+    let aad_prior = chat_wire::build_aad_prior_coordinate(
+        &convo_uuid,
+        &group_id,
+        0,
+        1,
+        1,
+        &[8u8; 32],
+        &[9u8; 32],
+    );
+    let signed_aad = json!({
+        "protocolVersion": "1",
+        "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
+        "generation": 0,
+        "messageId": STANDARD.encode(msg_uuid.as_bytes()),
+        "prior": aad_prior,
+        "archiveCommitment": { "$bytes": STANDARD.encode(commitment) },
+        "originalSenderAttestation": attestation.to_aad_json(),
+    });
+    let receipt = sign_app_receipt(
+        &sk,
+        SEQUENCER_DID,
+        CONVO_ID,
+        0,
+        &group_id,
+        1,
+        ALICE_DID,
+        DEV_A1,
+        msg_id,
+        7,
+        commitment,
+    );
+    let evidence = chat_wire::UndecryptableEntryEvidence {
+        version: 1,
+        conversation_id: CONVO_ID.to_string(),
+        message_id: msg_id.to_string(),
+        entry_id: msg_id.to_string(),
+        seq: 7,
+        epoch: 1,
+        sender_did: ALICE_DID.to_string(),
+        sender_device_id: DEV_A1.to_string(),
+        send_counter: Some(1),
+        reason: "SecretReuseError".to_string(),
+        recorded_at_ms: 2_500,
+    };
+
+    client
+        .record_undecryptable_entry(&evidence, &signed_aad, &receipt, &receipt_sec1, &keys)
+        .unwrap();
+
+    let gaps = client.list_history_gaps(CONVO_ID).unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(
+        gaps[0].kind,
+        crate::client::HistoryGapKind::UndecryptableEntry
+    );
+    assert_eq!(gaps[0].status, crate::client::HistoryGapStatus::Permanent);
+    assert_eq!(gaps[0].seq_numbers, vec![7]);
+    assert_eq!(gaps[0].message_id.as_deref(), Some(msg_id));
+    assert_eq!(gaps[0].sender_did.as_deref(), Some(ALICE_DID));
+    assert_eq!(gaps[0].sender_device_id.as_deref(), Some(DEV_A1));
+    assert_eq!(gaps[0].reason.as_deref(), Some("SecretReuseError"));
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        vec![PlatformChangeEvent::HistoryGapsUpdated {
+            conversation_id: CONVO_ID.to_string(),
+        }]
+    );
+}
+
+#[test]
 fn fulfill_leaf_recovery_and_join_pending_welcome_boundary_guards() {
     let tmp = tempfile::tempdir().unwrap();
     let (transport, state) = SyncMockTransport::new();
