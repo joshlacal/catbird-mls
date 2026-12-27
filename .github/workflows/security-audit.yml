@@ -25,6 +25,10 @@ jobs:
   audit:
     name: cargo-deny & OSV-Scanner
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OSV_SCANNER_VERSION: "v2.8.1"
+      OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -49,14 +53,15 @@ jobs:
       - name: Run cargo-deny advisories check
         run: cargo-deny check advisories
 
-      - name: Install osv-scanner
+      - name: Install verified osv-scanner
         run: |
           set -euo pipefail
-          OSV_URL="$(curl -fsSL https://api.github.com/repos/google/osv-scanner/releases/latest \
-            | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name']=='osv-scanner_linux_amd64'))")"
-          curl -fsSL -o "${RUNNER_TEMP}/osv-scanner" "${OSV_URL}"
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
           chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" --version
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
       - name: Run OSV-Scanner on Cargo.lock
-        run: osv-scanner --lockfile=Cargo.lock --config=osv-scanner.toml
+        run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
