@@ -18,7 +18,8 @@ use catbird_mls::labyrinth::decoupled::{
     WitnessDirectoryClient,
 };
 use catbird_mls::labyrinth::recovery_shares::{
-    load_pinned_custodian_binding, verify_and_pin_custodian_binding, CustodianRecoveryShareStore,
+    load_pinned_custodian_binding, sign_custodian_binding, verify_and_pin_custodian_binding,
+    CustodianRecoveryShareStore,
 };
 use catbird_mls::labyrinth::state::StateVault;
 use catbird_mls::CatbirdMlsClientConfig;
@@ -979,7 +980,7 @@ fn make_custodian_binding(
         signer_device_id: device_id.to_owned(),
         signature: Vec::new(),
     };
-    b.sign(signing_key).unwrap();
+    sign_custodian_binding(&mut b, signing_key).unwrap();
     b
 }
 

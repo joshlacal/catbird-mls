@@ -11,7 +11,9 @@ use catbird_mls::labyrinth::decoupled::{
     HttpRecoveryShareStore, HttpRequest, HttpResponse, HttpTransport, ReqwestHttpTransport,
     WitnessDirectoryClient,
 };
-use catbird_mls::labyrinth::recovery_shares::verify_and_pin_custodian_binding;
+use catbird_mls::labyrinth::recovery_shares::{
+    sign_custodian_binding, verify_and_pin_custodian_binding,
+};
 use catbird_mls::labyrinth::service_auth::PdsServiceAuth;
 use catbird_mls::labyrinth::state::StateVault;
 use catbird_mls::MLSError;
@@ -226,7 +228,7 @@ impl Services {
             signer_device_id: "alice-dev-1".to_owned(),
             signature: Vec::new(),
         };
-        binding.sign(&device).unwrap();
+        sign_custodian_binding(&mut binding, &device).unwrap();
         let placements = Arc::new(MemoryVault::default());
         verify_and_pin_custodian_binding(
             placements.as_ref(),
@@ -400,7 +402,7 @@ async fn no_account_call_is_sent_when_the_pds_gives_no_token() {
 async fn witness_client_rejects_mismatched_key_forged_signatures_and_invalid_endpoints() {
     use catbird_mls::client::witness::validate_witness_endpoint;
     use catbird_mls::labyrinth::recovery_shares::{
-        verify_witnessed_custodian_binding, WitnessedCustodianBinding,
+        sign_custodian_binding, verify_witnessed_custodian_binding, WitnessedCustodianBinding,
     };
     use labyrinth::store::MailboxDirectory as _;
 
@@ -419,7 +421,7 @@ async fn witness_client_rejects_mismatched_key_forged_signatures_and_invalid_end
         signer_device_id: "alice-dev-1".to_owned(),
         signature: Vec::new(),
     };
-    binding.sign(&device).unwrap();
+    sign_custodian_binding(&mut binding, &device).unwrap();
 
     // Publish valid epoch and custodian binding using the real witness verifying key.
     let http: Arc<dyn HttpTransport> = wire.clone();
