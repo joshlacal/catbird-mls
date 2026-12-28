@@ -1,9 +1,8 @@
 use crate::types::MLSLogger;
-use once_cell::sync::Lazy;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 /// Global logger instance that can be set from Swift
-static LOGGER: Lazy<RwLock<Option<Arc<dyn MLSLogger>>>> = Lazy::new(|| RwLock::new(None));
+static LOGGER: LazyLock<RwLock<Option<Arc<dyn MLSLogger>>>> = LazyLock::new(|| RwLock::new(None));
 
 /// Set the global logger (called from Swift)
 pub fn set_logger(logger: Box<dyn MLSLogger>) {
@@ -50,7 +49,8 @@ pub trait SyncLogSink: Send + Sync {
     fn log_sync(&self, level: &str, message: &str);
 }
 
-static SYNC_SINK: Lazy<RwLock<Option<Arc<dyn SyncLogSink>>>> = Lazy::new(|| RwLock::new(None));
+static SYNC_SINK: LazyLock<RwLock<Option<Arc<dyn SyncLogSink>>>> =
+    LazyLock::new(|| RwLock::new(None));
 
 /// Register a zero-Tokio synchronous log sink (used by iOS NSE and Android FCM).
 pub fn set_sync_log_sink(sink: Arc<dyn SyncLogSink>) {

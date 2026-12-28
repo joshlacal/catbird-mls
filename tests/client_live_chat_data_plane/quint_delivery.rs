@@ -388,6 +388,64 @@ fn reordered_json_retries_preserve_the_original_pending_and_settled_send() {
 }
 
 #[test]
+fn typed_image_retries_preserve_the_original_pending_and_settled_send() {
+    use catbird_mls::{OutgoingImageAttachment, OutgoingMessagePayload};
+
+    let f = send_order_fixture(false);
+    let id = new_id();
+    let image = OutgoingImageAttachment {
+        blob_id: "photo-a".to_string(),
+        key: vec![0x11; 32],
+        iv: vec![0x22; 12],
+        sha256: "a".repeat(64),
+        content_type: "image/jpeg".to_string(),
+        size: 1024,
+        width: 800,
+        height: 600,
+        alt_text: Some("cat".to_string()),
+        blurhash: None,
+    };
+    let original = OutgoingMessagePayload::Image {
+        caption: Some("caption".to_string()),
+        image: image.clone(),
+        reply_to: None,
+    };
+    let changed = OutgoingMessagePayload::Image {
+        caption: Some("caption".to_string()),
+        image: OutgoingImageAttachment {
+            blob_id: "photo-b".to_string(),
+            ..image
+        },
+        reply_to: None,
+    };
+    f.ds.inner.lock().unwrap().lose_next_send_response = true;
+    assert!(f.bob.send_payload(&f.cid, &id, original.clone()).is_err());
+    let requests = send_requests(&f.ds);
+    assert!(f.bob.send_payload(&f.cid, &id, changed.clone()).is_err());
+    assert_eq!(send_requests(&f.ds), requests);
+    let row = f.bob.send_payload(&f.cid, &id, original.clone()).unwrap();
+    assert_eq!(
+        send_requests(&f.ds),
+        requests + 1,
+        "pending retry reaches sequencer"
+    );
+    let attempts = f.ds.send_attempts(&id);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0].2, attempts[1].2,
+        "pending retry reused ciphertext"
+    );
+    let requests = send_requests(&f.ds);
+    assert_eq!(f.bob.send_payload(&f.cid, &id, original).unwrap(), row);
+    assert!(f.bob.send_payload(&f.cid, &id, changed).is_err());
+    assert_eq!(
+        send_requests(&f.ds),
+        requests,
+        "settled requests stay local"
+    );
+}
+
+#[test]
 fn retry_repairs_an_acknowledged_send_ahead_of_the_local_cursor() {
     let f = send_order_fixture(false);
     let peer = f
