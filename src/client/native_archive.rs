@@ -2053,13 +2053,9 @@ impl CatbirdMlsClient {
                                 }
                             }
                         }
-                        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
-                            if let Some(ep) = svc["serviceEndpoint"].as_str() {
-                                witness_endpoint = Some(ep.trim_end_matches('/').to_owned());
-                            }
-                        }
                     }
                 }
+                witness_endpoint = extract_validated_witness_endpoint(&doc_val);
             }
         }
 
@@ -10306,4 +10302,71 @@ mod native_restore_tests {
         );
         assert_eq!(visible(&db, &mut bob, CONVERSATION, true).unwrap(), ["b1"]);
     }
+
+    #[test]
+    fn invalid_labyrinth_witness_endpoints_are_ignored() {
+        for bad in [
+            "http://witness.example.com",
+            "https://127.0.0.1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://db.internal",
+            "https://service.local",
+            "https://singlelabel",
+            "https://user@witness.example.com",
+            "https://witness.example.com/?q=1",
+            "https://witness.example.com/#frag",
+        ] {
+            let doc = serde_json::json!({
+                "service": [{
+                    "id": "#labyrinth_witness",
+                    "type": "LabyrinthWitness",
+                    "serviceEndpoint": bad,
+                }]
+            });
+            assert_eq!(
+                super::extract_validated_witness_endpoint(&doc),
+                None,
+                "invalid #labyrinth_witness endpoint {bad} must be ignored"
+            );
+        }
+
+        let valid_doc = serde_json::json!({
+            "service": [{
+                "id": "#labyrinth_witness",
+                "type": "LabyrinthWitness",
+                "serviceEndpoint": "https://witness.catbird.blue/",
+            }]
+        });
+        assert_eq!(
+            super::extract_validated_witness_endpoint(&valid_doc).as_deref(),
+            Some("https://witness.catbird.blue")
+        );
+    }
+}
+
+/// Extract and validate the `#labyrinth_witness` (`LabyrinthWitness`) `serviceEndpoint`
+/// from a DID document, ignoring any malformed or non-public URL before instantiating
+/// [`crate::labyrinth::decoupled::WitnessDirectoryClient`].
+pub(crate) fn extract_validated_witness_endpoint(doc_val: &serde_json::Value) -> Option<String> {
+    let services = doc_val["service"].as_array()?;
+    let mut witness_endpoint = None;
+    for svc in services {
+        let id = svc["id"].as_str().unwrap_or_default();
+        let stype = svc["type"].as_str().unwrap_or_default();
+        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
+            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                if let Some(valid_ep) = crate::client::did_url::validated_public_endpoint(ep) {
+                    witness_endpoint = Some(valid_ep);
+                } else {
+                    tracing::warn!(
+                        target: "catbird_mls::native_archive",
+                        "ignoring invalid #labyrinth_witness serviceEndpoint in DID document"
+                    );
+                }
+            }
+        }
+    }
+    witness_endpoint
 }

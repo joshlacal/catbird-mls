@@ -320,6 +320,14 @@ pub(crate) fn validated_pds_endpoint(pds_endpoint: &str) -> Result<String, MLSEr
         .ok_or_else(|| MLSError::invalid_input("invalid PDS endpoint URL"))
 }
 
+/// Maximum response bytes accepted from an unauthenticated Spaces capability probe.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SPACES_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Request timeout for an unauthenticated Spaces capability probe.
+#[cfg(not(target_arch = "wasm32"))]
+const SPACES_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// One unauthenticated `getSpace` round trip: whether the PDS implements `com.atproto.space.*`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn probe_pds_supports_spaces(
@@ -328,12 +336,16 @@ pub(crate) fn probe_pds_supports_spaces(
 ) -> Result<bool, MLSError> {
     let trimmed_pds = validated_pds_endpoint(pds_endpoint)?;
     let probe_url = format!("{trimmed_pds}/xrpc/com.atproto.space.getSpace");
-    let response = transport.execute_http(super::traits::PlatformHttpRequest {
-        method: "GET".to_string(),
-        url: probe_url,
-        headers: Vec::new(),
-        body: None,
-    })?;
+    let response = transport.request_public(
+        super::traits::PlatformHttpRequest {
+            method: "GET".to_string(),
+            url: probe_url,
+            headers: Vec::new(),
+            body: None,
+        },
+        MAX_SPACES_PROBE_RESPONSE_BYTES,
+        SPACES_PROBE_TIMEOUT,
+    )?;
 
     // On an ATProto PDS implementing `com.atproto.space.*`, calling `getSpace` without params
     // returns 400 InvalidRequest / 401 AuthMissing (or 200), whereas a PDS without Spaces

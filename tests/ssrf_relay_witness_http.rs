@@ -144,6 +144,13 @@ fn production_relay_and_witness_http_never_invoke_platform_transport() {
         &PanicTransport,
     )
     .is_none());
+    assert!(probe_and_check_spaces_eligibility(
+        "did:plc:alice",
+        "https://pds.invalid",
+        &[],
+        &PanicTransport,
+    )
+    .is_err());
 }
 
 #[test]
@@ -162,6 +169,13 @@ fn in_memory_public_reads_still_serves_relay_and_witness_fixtures() {
                     status: 200,
                     headers: vec![],
                     body: br#"{"did":"did:plc:alice","devices":[],"anomalies":[]}"#.to_vec(),
+                });
+            }
+            if request.url.ends_with("/xrpc/com.atproto.space.getSpace") {
+                return Ok(PlatformHttpResponse {
+                    status: 400,
+                    headers: vec![],
+                    body: br#"{"error":"InvalidRequest","message":"missing space"}"#.to_vec(),
                 });
             }
             match request.method.as_str() {
@@ -233,5 +247,149 @@ fn in_memory_public_reads_still_serves_relay_and_witness_fixtures() {
     )
     .unwrap();
     assert_eq!(snapshot.did, "did:plc:alice");
-    assert_eq!(inner.calls.load(Ordering::SeqCst), 3);
+
+    let spaces_status = probe_and_check_spaces_eligibility(
+        "did:plc:alice",
+        "https://pds.catbird.blue",
+        &[],
+        transport.as_ref(),
+    )
+    .unwrap();
+    assert!(!spaces_status.eligible);
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 4);
+}
+
+#[cfg(feature = "labyrinth")]
+#[tokio::test]
+async fn decoupled_reqwest_transport_default_rejects_ssrf_and_plaintext() {
+    use catbird_mls::labyrinth::decoupled::{HttpRequest, HttpTransport, ReqwestHttpTransport};
+
+    let transport = ReqwestHttpTransport::default();
+    let blocked = [
+        "http://witness.example.com/xrpc/blue.catbird.partridge.getCustodianBinding",
+        "https://127.0.0.1/xrpc/com.atproto.space.getSpace",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/xrpc/com.atproto.space.getSpace",
+        "https://[::1]/xrpc/com.atproto.space.getSpace",
+        "https://service.local/xrpc/com.atproto.space.getSpace",
+        "https://service.internal/xrpc/com.atproto.space.getSpace",
+        "https://singlelabel/xrpc/com.atproto.space.getSpace",
+        "https://user:pass@witness.example.com/xrpc/foo",
+        "https://witness.example.com/xrpc/foo#frag",
+        "https://witness.example.com/xrpc/foo\r\n",
+        "https://witness.invalid/xrpc/blue.catbird.partridge.getCustodianBinding?did=did%3Aplc%3Aalice",
+    ];
+    for url in blocked {
+        let err = transport
+            .send(HttpRequest {
+                method: "GET".into(),
+                url: url.into(),
+                headers: vec![],
+                body: None,
+            })
+            .await
+            .expect_err(&format!("ReqwestHttpTransport::default must reject {url}"));
+        assert!(!err.is_empty());
+    }
+
+    #[cfg(not(feature = "fixture-public-reads"))]
+    for url in [
+        "http://127.0.0.1:8080/xrpc/foo",
+        "http://[::1]:8080/xrpc/foo",
+        "http://localhost:8080/xrpc/foo",
+    ] {
+        assert!(
+            transport
+                .send(HttpRequest {
+                    method: "GET".into(),
+                    url: url.into(),
+                    headers: vec![],
+                    body: None,
+                })
+                .await
+                .is_err(),
+            "production ReqwestHttpTransport::default must reject {url}"
+        );
+    }
+}
+
+#[cfg(feature = "labyrinth")]
+#[tokio::test]
+async fn decoupled_reqwest_transport_enforces_byte_cap_and_preserves_auth_header() {
+    use catbird_mls::labyrinth::decoupled::{HttpRequest, HttpTransport, ReqwestHttpTransport};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Request 1: echo whether Authorization header was received in a small body.
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let body = if req_text.contains("authorization: bearer test-secret-jwt") {
+                "auth-ok"
+            } else {
+                "auth-missing"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        // Request 2: chunked response exceeding the 16-byte cap without Content-Length.
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n",
+                "a\r\n0123456789\r\n",
+                "a\r\n0123456789\r\n",
+                "0\r\n\r\n",
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let transport = ReqwestHttpTransport::with_client(client).with_max_response_bytes(16);
+
+    let ok = transport
+        .send(HttpRequest {
+            method: "GET".into(),
+            url: format!("http://{addr}/xrpc/test.auth"),
+            headers: vec![("Authorization".into(), "Bearer test-secret-jwt".into())],
+            body: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body, b"auth-ok");
+
+    let err = transport
+        .send(HttpRequest {
+            method: "GET".into(),
+            url: format!("http://{addr}/xrpc/test.oversized"),
+            headers: vec![],
+            body: None,
+        })
+        .await
+        .expect_err("chunked response exceeding byte cap must fail");
+    assert!(
+        err.contains("byte limit"),
+        "expected byte limit error, got: {err}"
+    );
+
+    server.await.unwrap();
 }

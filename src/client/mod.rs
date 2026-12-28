@@ -17,6 +17,8 @@ pub mod deletion_authority;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod did_resolution;
 pub mod did_url;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod hardened_http;
 pub mod invite_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_invite_links;
