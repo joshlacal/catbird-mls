@@ -100,12 +100,6 @@ pub enum PlatformChangeEvent {
     OwnDeviceAddedWithRecoveryCode {
         device_id: String,
     },
-    /// A conversation's persisted history-gap ledger changed (missing archive receipts, missed
-    /// leaf-replacement range created/exhausted/resolved, undecryptable entry recorded/replaced,
-    /// or permanent gap dismissed).
-    HistoryGapsUpdated {
-        conversation_id: String,
-    },
 }
 
 /// Platform key custody trait (`Spec §6.3`, `Gate 9`, `I8`).

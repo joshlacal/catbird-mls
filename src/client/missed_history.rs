@@ -246,7 +246,7 @@ impl CatbirdMlsClient {
             }
         })?;
         if gaps_changed {
-            self.notify_change(PlatformChangeEvent::HistoryGapsUpdated {
+            self.notify_change(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: cid,
             });
         }
@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(gaps[0].range_start_seq, Some(5));
         assert_eq!(gaps[0].range_end_seq, Some(7));
 
-        // Looks 1..35 must not transition to Permanent or emit HistoryGapsUpdated.
+        // Looks 1..35 must not transition to Permanent or emit MessagesUpdated.
         for _ in 0..(MAX_LOOKS - 1) {
             clock.0.fetch_add(MAX_WAIT_MS, Ordering::SeqCst);
             client
@@ -486,20 +486,20 @@ mod tests {
         }
         assert!(
             observer.0.lock().unwrap().is_empty(),
-            "intermediate looks must not emit HistoryGapsUpdated"
+            "intermediate looks must not emit MessagesUpdated"
         );
         let mid_gaps = client.list_history_gaps(CID).unwrap();
         assert_eq!(mid_gaps.len(), 1);
         assert_eq!(mid_gaps[0].status, HistoryGapStatus::PendingRecovery);
 
-        // Look 36 (MAX_LOOKS) transitions the record to Permanent and emits HistoryGapsUpdated.
+        // Look 36 (MAX_LOOKS) transitions the record to Permanent and emits MessagesUpdated.
         clock.0.fetch_add(MAX_WAIT_MS, Ordering::SeqCst);
         client
             .load_missed_entries(|_| Ok(BTreeSet::from([5])))
             .unwrap();
         assert_eq!(
             *observer.0.lock().unwrap(),
-            vec![PlatformChangeEvent::HistoryGapsUpdated {
+            vec![PlatformChangeEvent::MessagesUpdated {
                 conversation_id: CID.to_owned(),
             }]
         );
@@ -539,7 +539,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             *observer.0.lock().unwrap(),
-            vec![PlatformChangeEvent::HistoryGapsUpdated {
+            vec![PlatformChangeEvent::MessagesUpdated {
                 conversation_id: CID.to_owned(),
             }]
         );

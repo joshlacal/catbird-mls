@@ -584,7 +584,7 @@ impl CatbirdMlsClient {
     /// Dismiss an acknowledged permanent history gap for `conversation_id`.
     ///
     /// Returns `true` if an active permanent gap was dismissed (and emits
-    /// [`PlatformChangeEvent::HistoryGapsUpdated`]), `false` if no matching active gap existed, or
+    /// [`PlatformChangeEvent::MessagesUpdated`]), `false` if no matching active gap existed, or
     /// an error if the gap is still [`HistoryGapStatus::PendingRecovery`].
     pub fn dismiss_history_gap(
         &self,
@@ -599,7 +599,7 @@ impl CatbirdMlsClient {
             .db
             .write_tx(|tx| dismiss_permanent_gap(tx, conversation_id, gap_id, now_ms))?;
         if changed {
-            self.notify_change(PlatformChangeEvent::HistoryGapsUpdated {
+            self.notify_change(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conversation_id.to_owned(),
             });
         }
@@ -982,14 +982,14 @@ mod tests {
             .is_err());
         assert!(observer2.0.lock().unwrap().is_empty());
 
-        // Dismissing a Permanent gap succeeds and emits HistoryGapsUpdated once.
+        // Dismissing a Permanent gap succeeds and emits MessagesUpdated once.
         let dismissed = reopened
             .ffi_dismiss_history_gap(CID.to_owned(), undecryptable_entry_gap_id(CID, "msg-u1"))
             .unwrap();
         assert!(dismissed);
         assert_eq!(
             *observer2.0.lock().unwrap(),
-            vec![PlatformChangeEvent::HistoryGapsUpdated {
+            vec![PlatformChangeEvent::MessagesUpdated {
                 conversation_id: CID.to_owned(),
             }]
         );
@@ -1000,6 +1000,47 @@ mod tests {
             .unwrap();
         assert!(!dismissed_again);
         assert_eq!(observer2.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .ffi_list_history_gaps(CID.to_owned())
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Dismissing a gap in another conversation emits MessagesUpdated for that conversation only.
+        const OTHER_CID: &str = "conv-gap-other";
+        reopened
+            .db
+            .write_tx(|tx| {
+                reconcile_archive_restore(
+                    tx,
+                    OTHER_CID,
+                    &[99],
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    12_000,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        observer2.0.lock().unwrap().clear();
+        assert!(reopened
+            .ffi_dismiss_history_gap(
+                OTHER_CID.to_owned(),
+                missing_archive_receipts_gap_id(OTHER_CID),
+            )
+            .unwrap());
+        assert_eq!(
+            *observer2.0.lock().unwrap(),
+            vec![PlatformChangeEvent::MessagesUpdated {
+                conversation_id: OTHER_CID.to_owned(),
+            }]
+        );
+        assert!(reopened
+            .ffi_list_history_gaps(OTHER_CID.to_owned())
+            .unwrap()
+            .is_empty());
         assert_eq!(
             reopened
                 .ffi_list_history_gaps(CID.to_owned())

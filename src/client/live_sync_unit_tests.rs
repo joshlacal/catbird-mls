@@ -1719,9 +1719,10 @@ fn record_undecryptable_entry_persists_history_gap_and_emits_event() {
         recorded_at_ms: 2_500,
     };
 
-    client
+    let notified = client
         .record_undecryptable_entry(&evidence, &signed_aad, &receipt, &receipt_sec1, &keys)
         .unwrap();
+    assert!(notified);
 
     let gaps = client.list_history_gaps(CONVO_ID).unwrap();
     assert_eq!(gaps.len(), 1);
@@ -1737,10 +1738,17 @@ fn record_undecryptable_entry_persists_history_gap_and_emits_event() {
     assert_eq!(gaps[0].reason.as_deref(), Some("SecretReuseError"));
     assert_eq!(
         *observer.0.lock().unwrap(),
-        vec![PlatformChangeEvent::HistoryGapsUpdated {
+        vec![PlatformChangeEvent::MessagesUpdated {
             conversation_id: CONVO_ID.to_string(),
         }]
     );
+
+    // Recording the same undecryptable entry again is a no-op and does not emit another refresh.
+    let notified_again = client
+        .record_undecryptable_entry(&evidence, &signed_aad, &receipt, &receipt_sec1, &keys)
+        .unwrap();
+    assert!(!notified_again);
+    assert_eq!(observer.0.lock().unwrap().len(), 1);
 }
 
 #[test]

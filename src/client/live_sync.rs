@@ -2297,7 +2297,7 @@ impl CatbirdMlsClient {
         receipt: &Value,
         receipt_key: &[u8],
         keys: &[AuthorizedPeerDeviceKey],
-    ) -> Result<(), MLSError> {
+    ) -> Result<bool, MLSError> {
         let cid = evidence.conversation_id.as_str();
         let aad = canonical_application_aad_bytes(signed_aad).map_err(|error| {
             MLSError::Cryptography(format!("invalid signed application AAD: {error}"))
@@ -2408,11 +2408,11 @@ impl CatbirdMlsClient {
             Ok(gaps_changed)
         })?;
         if gaps_changed {
-            self.notify_change(PlatformChangeEvent::HistoryGapsUpdated {
+            self.notify_change(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: cid.to_owned(),
             });
         }
-        Ok(())
+        Ok(gaps_changed)
     }
 
     /// Reconcile conversations, `C33` direct requests, pending `Welcome`s, ordered `getEntries`
@@ -4855,7 +4855,7 @@ impl CatbirdMlsClient {
             });
         }
         if history_gaps_changed {
-            self.notify_change(PlatformChangeEvent::HistoryGapsUpdated {
+            self.notify_change(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: cid.to_owned(),
             });
         }
@@ -9520,7 +9520,7 @@ impl CatbirdMlsClient {
                         %error,
                         "recording permanently undecryptable application entry"
                     );
-                    self.record_undecryptable_entry(
+                    let notified = self.record_undecryptable_entry(
                         &chat_wire::UndecryptableEntryEvidence {
                             version: 1,
                             conversation_id: cid.to_owned(),
@@ -9544,9 +9544,11 @@ impl CatbirdMlsClient {
                         &rcpt_sec1,
                         &flat_auth_keys,
                     )?;
-                    self.notify_change(PlatformChangeEvent::MessagesUpdated {
-                        conversation_id: cid.to_string(),
-                    });
+                    if !notified {
+                        self.notify_change(PlatformChangeEvent::MessagesUpdated {
+                            conversation_id: cid.to_string(),
+                        });
+                    }
                     pass.max_seq = pass.max_seq.max(entry_seq);
                     pass.applied = pass.applied.saturating_add(1);
                     continue;

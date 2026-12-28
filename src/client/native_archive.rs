@@ -6430,21 +6430,27 @@ impl CatbirdMlsClient {
                 "labyrinth restore: skipped message ids whose archive copies disagree"
             );
         }
-        if count > 0 {
-            self.notify(PlatformChangeEvent::ConversationsUpdated);
-            self.notify(PlatformChangeEvent::MessagesUpdated {
-                conversation_id: conversation_id.into(),
-            });
-        }
-        if gaps_changed {
-            self.notify(PlatformChangeEvent::HistoryGapsUpdated {
-                conversation_id: conversation_id.into(),
-            });
-        }
+        self.notify_archive_restore_changes(conversation_id, count, gaps_changed);
         Ok(RestoredHistory {
             count,
             accounted_seqs,
         })
+    }
+
+    fn notify_archive_restore_changes(
+        &self,
+        conversation_id: &str,
+        restored_count: u32,
+        gaps_changed: bool,
+    ) {
+        if restored_count > 0 {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
+        if restored_count > 0 || gaps_changed {
+            self.notify(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: conversation_id.into(),
+            });
+        }
     }
 
     fn verify_restored_v6_bindings_against_local_conversation(
@@ -7836,7 +7842,7 @@ impl CatbirdMlsClient {
         })?;
         Self::hide_deleted_accounts(&self.db, conversation_id, &tombstoned_dids, &mut history)?;
         let copies = native_restore_copies(conversation_id, &self.normalized_did, history)?;
-        let (verified, gaps_changed) = self.db.write_tx(|tx| {
+        let verified = self.db.write_tx(|tx| {
             let copies = retain_unerased_copies(tx, conversation_id, &copies)?;
             let mut chosen_by_id = std::collections::BTreeMap::new();
             for group in copies.values() {
@@ -8001,7 +8007,7 @@ impl CatbirdMlsClient {
                 )?;
                 count = count.saturating_add(1);
             }
-            let gaps_changed = super::history_gaps::reconcile_archive_restore(
+            let _ = super::history_gaps::reconcile_archive_restore(
                 tx,
                 conversation_id,
                 &missing_receipt_seqs,
@@ -8009,16 +8015,11 @@ impl CatbirdMlsClient {
                 &resolved_message_ids,
                 self.hooks.now_ms(),
             )?;
-            Ok((count, gaps_changed))
+            Ok(count)
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
             conversation_id: conversation_id.to_owned(),
         });
-        if gaps_changed {
-            self.notify(PlatformChangeEvent::HistoryGapsUpdated {
-                conversation_id: conversation_id.to_owned(),
-            });
-        }
         Ok(verified)
     }
 
@@ -10444,5 +10445,157 @@ mod native_restore_tests {
             "the legacy seq-only marker must quarantine a later frame with an unresolved actor"
         );
         assert_eq!(visible(&db, &mut bob, CONVERSATION, true).unwrap(), ["b1"]);
+    }
+
+    #[test]
+    fn archive_restore_gap_mutation_emits_messages_updated_for_conversation() {
+        use crate::client::traits::{
+            PlatformChangeEvent, PlatformChangeObserver, PlatformHttpRequest, PlatformHttpResponse,
+            PlatformKeyStore, PlatformTransport,
+        };
+        use crate::client::{CatbirdMlsClient, CatbirdMlsClientConfig};
+        use crate::error::MLSError;
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct TestKeyStore(Mutex<Option<Vec<u8>>>);
+        impl PlatformKeyStore for TestKeyStore {
+            fn load_or_create_db_key(&self, _: String) -> Result<Vec<u8>, MLSError> {
+                let mut key = self.0.lock().unwrap();
+                Ok(key.get_or_insert_with(|| vec![0x42; 32]).clone())
+            }
+            fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, MLSError> {
+                Ok(None)
+            }
+            fn store_signature_keypair(&self, _: String, _: Vec<u8>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+                Ok(None)
+            }
+            fn store_cached_chat_dpop_token(
+                &self,
+                _: String,
+                _: String,
+                _: i64,
+            ) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        struct NoopTransport;
+        impl PlatformTransport for NoopTransport {
+            fn execute_http(&self, _: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+                Err(MLSError::Internal("unused in test".into()))
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+        impl PlatformChangeObserver for RecordingObserver {
+            fn on_change(&self, event: PlatformChangeEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        const CID_A: &str = "conv-archive-gap-a";
+        const CID_B: &str = "conv-archive-gap-b";
+
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let client = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                storage_root: dir.path().display().to_string(),
+                account_did: "did:plc:archivegaptestaaaaaaaaaa".to_owned(),
+                device_id: "00000000-0000-4000-8000-0000000000aa".to_owned(),
+                home_ds_did: "did:web:ds.example.test".to_owned(),
+                home_ds_endpoint: "https://ds.example.test".to_owned(),
+                pds_endpoint: "https://pds.example.test".to_owned(),
+            },
+            Arc::new(TestKeyStore::default()),
+            Arc::new(NoopTransport),
+            Some(observer.clone()),
+        )
+        .unwrap();
+
+        // Recording a gap with 0 restored messages must still trigger MessagesUpdated for CID_A.
+        let changed = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[4, 5],
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    1_000,
+                )
+            })
+            .unwrap();
+        assert!(changed);
+        client.notify_archive_restore_changes(CID_A, 0, changed);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![PlatformChangeEvent::MessagesUpdated {
+                conversation_id: CID_A.to_owned(),
+            }]
+        );
+
+        // No-op restore (0 messages, no gap change) must not emit any refresh.
+        observer.0.lock().unwrap().clear();
+        let changed_again = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[4, 5],
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    2_000,
+                )
+            })
+            .unwrap();
+        assert!(!changed_again);
+        client.notify_archive_restore_changes(CID_A, 0, changed_again);
+        assert!(observer.0.lock().unwrap().is_empty());
+
+        // Resolving the gap while restoring messages emits ConversationsUpdated + one MessagesUpdated.
+        let cleared = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[],
+                    &BTreeSet::from([4, 5]),
+                    &BTreeSet::new(),
+                    3_000,
+                )
+            })
+            .unwrap();
+        assert!(cleared);
+        client.notify_archive_restore_changes(CID_A, 2, cleared);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![
+                PlatformChangeEvent::ConversationsUpdated,
+                PlatformChangeEvent::MessagesUpdated {
+                    conversation_id: CID_A.to_owned(),
+                },
+            ]
+        );
+        assert!(client.list_history_gaps(CID_A).unwrap().is_empty());
+        assert!(client.list_history_gaps(CID_B).unwrap().is_empty());
     }
 }
