@@ -57,10 +57,18 @@ const COMPRESSOR_RELEASE_MS: f32 = 50.0; // Moderate release
 const COMPRESSOR_MAKEUP_GAIN_DB: f32 = 6.0; // Boost after compression
 const TARGET_LUFS: f32 = -16.0; // Loudness target (similar to Discord/podcasts)
 
+/// Result of legacy voice message preparation (`prepare_voice_message` / `ffi_prepare_voice_message`).
+///
+/// **Legacy note:** [`Self::encrypted_blob`] is already AES-256-GCM encrypted. Do **not** pass
+/// `encrypted_blob` to `CatbirdMlsClient::upload_conversation_attachment`, which unconditionally
+/// encrypts its input and would double-encrypt the voice payload. Prefer
+/// `CatbirdMlsClient::upload_voice_message` for new callers.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
 pub struct VoicePrepareResult {
     pub opus_data: Vec<u8>,
+    /// Legacy pre-encrypted AES-256-GCM ciphertext of `opus_data`.
+    /// Must **not** be passed to `CatbirdMlsClient::upload_conversation_attachment`.
     pub encrypted_blob: Vec<u8>,
     pub key: Vec<u8>,
     pub iv: Vec<u8>,
@@ -68,6 +76,12 @@ pub struct VoicePrepareResult {
     pub duration_ms: u64,
     pub waveform: Vec<f32>,
     pub size: u64,
+}
+
+pub(crate) struct EncodedVoiceMessage {
+    pub opus_data: Vec<u8>,
+    pub duration_ms: u64,
+    pub waveform: Vec<f32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -437,10 +451,15 @@ fn encode_opus_ogg(pcm_48k: &[i16]) -> Result<Vec<u8>, VoiceError> {
 ///
 /// The platform records audio natively, decodes to 16-bit LE mono PCM,
 /// writes to a temp file, and passes the path here.
-pub fn prepare_voice_message(
+/// Encode a recorded 16-bit LE mono PCM file to plaintext Opus-in-OGG and extract duration + 64-bar waveform.
+///
+/// Unlike [`prepare_voice_message`], this helper does **not** encrypt the Opus payload so callers
+/// such as `CatbirdMlsClient::upload_voice_message` can hand the plaintext directly to
+/// `upload_conversation_attachment` and encrypt exactly once.
+pub(crate) fn encode_voice_message(
     pcm_path: &str,
     sample_rate: u32,
-) -> Result<VoicePrepareResult, VoiceError> {
+) -> Result<EncodedVoiceMessage, VoiceError> {
     if !matches!(sample_rate, 8000 | 12000 | 16000 | 24000 | 44100 | 48000) {
         return Err(VoiceError::UnsupportedSampleRate(sample_rate));
     }
@@ -509,18 +528,36 @@ pub fn prepare_voice_message(
     // Encode to Opus-in-OGG
     let opus_data = encode_opus_ogg(&pcm_48k)?;
 
+    Ok(EncodedVoiceMessage {
+        opus_data,
+        duration_ms,
+        waveform,
+    })
+}
+
+/// Legacy voice message preparation: encodes PCM to Opus-in-OGG, extracts waveform, and seals an AES-256-GCM blob.
+///
+/// **Legacy note:** `VoicePrepareResult.encrypted_blob` is already encrypted and must **not** be
+/// passed to `CatbirdMlsClient::upload_conversation_attachment`. Prefer
+/// `CatbirdMlsClient::upload_voice_message` for Space-backed voice attachments.
+pub fn prepare_voice_message(
+    pcm_path: &str,
+    sample_rate: u32,
+) -> Result<VoicePrepareResult, VoiceError> {
+    let encoded = encode_voice_message(pcm_path, sample_rate)?;
+
     // Encrypt blob (same AES-256-GCM as images)
-    let encrypted = encrypt_blob(&opus_data)?;
+    let encrypted = encrypt_blob(&encoded.opus_data)?;
 
     Ok(VoicePrepareResult {
-        size: opus_data.len() as u64,
-        opus_data,
+        size: encoded.opus_data.len() as u64,
+        opus_data: encoded.opus_data,
         encrypted_blob: encrypted.ciphertext,
         key: encrypted.key,
         iv: encrypted.iv,
         sha256: encrypted.sha256,
-        duration_ms,
-        waveform,
+        duration_ms: encoded.duration_ms,
+        waveform: encoded.waveform,
     })
 }
 
