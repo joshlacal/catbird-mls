@@ -49,6 +49,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: kani
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Kani 0.68.0
         run: |
           set -euo pipefail
@@ -100,6 +101,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: miri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Miri across pure-Rust catbird-mls slices
         working-directory: ${{ env.CI_REPO }}
         env:
@@ -159,6 +161,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: mutants
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
         uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
@@ -237,6 +240,7 @@ jobs:
         with:
           workspaces: catbird-mls/fuzz
           shared-key: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run 4 Arbitrary fuzz targets (60s each)
         working-directory: ${{ env.CI_REPO }}
         run: |
@@ -295,6 +299,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: proptest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run stateful & migration proptests (PROPTEST_CASES=2000)
         working-directory: ${{ env.CI_REPO }}
         env:
@@ -338,6 +343,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: macos-san-dudect
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Pass 1 - ASan + C UBSan
         working-directory: ${{ env.CI_REPO }}
         run: |
