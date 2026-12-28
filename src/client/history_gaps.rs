@@ -45,8 +45,15 @@ pub fn missing_archive_receipts_gap_id(conversation_id: &str) -> String {
 }
 
 /// Stable deterministic ID for a conversation's missed leaf-replacement range gap record.
-pub fn missed_leaf_replacement_gap_id(conversation_id: &str) -> String {
-    format!("missed_leaf_replacement:{conversation_id}")
+///
+/// Keyed by the inclusive sequence range (`range_start_seq..=range_end_seq`) so multiple disjoint
+/// leaf-replacement gaps in the same conversation are preserved independently.
+pub fn missed_leaf_replacement_gap_id(
+    conversation_id: &str,
+    range_start_seq: i64,
+    range_end_seq: i64,
+) -> String {
+    format!("missed_leaf_replacement:{conversation_id}:{range_start_seq}:{range_end_seq}")
 }
 
 /// Stable deterministic ID for an undecryptable live entry gap record.
@@ -150,11 +157,28 @@ impl PersistedHistoryGapLedger {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_ledger(key: &str, raw: &[u8]) -> Result<PersistedHistoryGapLedger, MLSError> {
+    let ledger: PersistedHistoryGapLedger = serde_json::from_slice(raw).map_err(|e| {
+        MLSError::Internal(format!(
+            "corrupt persisted history gap ledger for '{key}': {e}"
+        ))
+    })?;
+    if ledger.version != LEDGER_VERSION {
+        return Err(MLSError::Internal(format!(
+            "unsupported persisted history gap ledger version {} for '{key}'",
+            ledger.version
+        )));
+    }
+    Ok(ledger)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_ledger(tx: &SqlReadTx<'_>, cid: &str) -> Result<PersistedHistoryGapLedger, MLSError> {
-    let Some(raw) = tx.get_labyrinth_state(&history_gaps_key(cid))? else {
+    let key = history_gaps_key(cid);
+    let Some(raw) = tx.get_labyrinth_state(&key)? else {
         return Ok(PersistedHistoryGapLedger::default());
     };
-    Ok(serde_json::from_slice(&raw).unwrap_or_default())
+    parse_ledger(&key, &raw)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -207,14 +231,14 @@ pub(crate) fn list_active_gaps(
 /// Returns `true` if any conversation has at least one active (non-dismissed) history gap.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn has_unresolved_gaps(tx: &SqlReadTx<'_>) -> Result<bool, MLSError> {
-    for (_, raw) in list_state_prefix(tx, HISTORY_GAPS_PREFIX)? {
-        if let Ok(ledger) = serde_json::from_slice::<PersistedHistoryGapLedger>(&raw) {
-            if ledger.has_active() {
-                return Ok(true);
-            }
+    let mut any_active = false;
+    for (key, raw) in list_state_prefix(tx, HISTORY_GAPS_PREFIX)? {
+        let ledger = parse_ledger(&key, &raw)?;
+        if ledger.has_active() {
+            any_active = true;
         }
     }
-    Ok(false)
+    Ok(any_active)
 }
 
 /// Dismiss an acknowledged permanent gap for `cid`.
@@ -247,6 +271,10 @@ pub(crate) fn dismiss_permanent_gap(
 
 /// Record or update a `PendingRecovery` leaf-replacement range strictly between `after_seq` and
 /// `before_seq` (i.e. inclusive bounds `after_seq + 1 ..= before_seq - 1`).
+///
+/// Independent disjoint ranges (including earlier `Permanent` gaps) are preserved under their own
+/// range-qualified IDs. When an active `PendingRecovery` range is widened to an overlapping
+/// range, the superseded pending entry is replaced while preserving its earliest `discovered_at_ms`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn record_missed_leaf_replacement(
     tx: &SqlTx<'_>,
@@ -260,7 +288,7 @@ pub(crate) fn record_missed_leaf_replacement(
     if start_seq > end_seq {
         return Ok(false);
     }
-    let gap_id = missed_leaf_replacement_gap_id(cid);
+    let gap_id = missed_leaf_replacement_gap_id(cid, start_seq, end_seq);
     mutate_ledger(tx, cid, now_ms, |ledger| {
         if let Some(existing) = ledger
             .entries
@@ -272,6 +300,22 @@ pub(crate) fn record_missed_leaf_replacement(
             existing.record.range_end_seq = Some(end_seq);
             existing.dismissed = false;
         } else {
+            let mut discovered_at_ms = now_ms;
+            ledger.entries.retain(|entry| {
+                let is_overlapping_pending = entry.record.kind
+                    == HistoryGapKind::MissedLeafReplacementRange
+                    && entry.record.status == HistoryGapStatus::PendingRecovery
+                    && matches!(
+                        (entry.record.range_start_seq, entry.record.range_end_seq),
+                        (Some(es), Some(ee)) if es <= end_seq && start_seq <= ee
+                    );
+                if is_overlapping_pending {
+                    discovered_at_ms = discovered_at_ms.min(entry.record.discovered_at_ms);
+                    false
+                } else {
+                    true
+                }
+            });
             ledger.entries.push(PersistedHistoryGapEntry {
                 record: HistoryGapRecord {
                     id: gap_id,
@@ -285,7 +329,7 @@ pub(crate) fn record_missed_leaf_replacement(
                     sender_did: None,
                     sender_device_id: None,
                     reason: None,
-                    discovered_at_ms: now_ms,
+                    discovered_at_ms,
                 },
                 dismissed: false,
             });
@@ -294,23 +338,31 @@ pub(crate) fn record_missed_leaf_replacement(
     })
 }
 
-/// Remove the `MissedLeafReplacementRange` record for `cid` after recovery completes or the
-/// conversation is closed/left.
+/// Remove the `MissedLeafReplacementRange` record for the specific range strictly between
+/// `after_seq` and `before_seq` after recovery completes or the conversation is closed/left,
+/// preserving any other independent ranges in the ledger.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_missed_leaf_replacement(
     tx: &SqlTx<'_>,
     cid: &str,
+    after_seq: i64,
+    before_seq: i64,
     now_ms: i64,
 ) -> Result<bool, MLSError> {
-    let gap_id = missed_leaf_replacement_gap_id(cid);
+    let start_seq = after_seq.saturating_add(1);
+    let end_seq = before_seq.saturating_sub(1);
+    if start_seq > end_seq {
+        return Ok(false);
+    }
+    let gap_id = missed_leaf_replacement_gap_id(cid, start_seq, end_seq);
     mutate_ledger(tx, cid, now_ms, |ledger| {
         ledger.entries.retain(|entry| entry.record.id != gap_id);
         Ok(())
     })
 }
 
-/// Transition the conversation's `MissedLeafReplacementRange` record from `PendingRecovery` to
-/// `Permanent` once `missed_history` exhausts `MAX_LOOKS`.
+/// Transition the specific `MissedLeafReplacementRange` record for `(after_seq, before_seq)` from
+/// `PendingRecovery` to `Permanent` once `missed_history` exhausts `MAX_LOOKS`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn mark_missed_leaf_replacement_permanent(
     tx: &SqlTx<'_>,
@@ -324,7 +376,7 @@ pub(crate) fn mark_missed_leaf_replacement_permanent(
     if start_seq > end_seq {
         return Ok(false);
     }
-    let gap_id = missed_leaf_replacement_gap_id(cid);
+    let gap_id = missed_leaf_replacement_gap_id(cid, start_seq, end_seq);
     mutate_ledger(tx, cid, now_ms, |ledger| {
         if let Some(existing) = ledger
             .entries
@@ -668,7 +720,7 @@ mod tests {
 
         // PendingRecovery gaps cannot be dismissed.
         let dismiss_err = db.write_tx(|tx| {
-            dismiss_permanent_gap(tx, CID, &missed_leaf_replacement_gap_id(CID), 1_500)
+            dismiss_permanent_gap(tx, CID, &missed_leaf_replacement_gap_id(CID, 5, 7), 1_500)
         });
         assert!(dismiss_err.is_err());
 
@@ -684,7 +736,7 @@ mod tests {
         // Permanent gap can now be dismissed.
         let dismissed = db
             .write_tx(|tx| {
-                dismiss_permanent_gap(tx, CID, &missed_leaf_replacement_gap_id(CID), 3_000)
+                dismiss_permanent_gap(tx, CID, &missed_leaf_replacement_gap_id(CID, 5, 7), 3_000)
             })
             .unwrap();
         assert!(dismissed);
@@ -926,7 +978,7 @@ mod tests {
 
         // Dismissing a PendingRecovery gap fails without emitting an event.
         assert!(reopened
-            .ffi_dismiss_history_gap(CID.to_owned(), missed_leaf_replacement_gap_id(CID))
+            .ffi_dismiss_history_gap(CID.to_owned(), missed_leaf_replacement_gap_id(CID, 11, 13))
             .is_err());
         assert!(observer2.0.lock().unwrap().is_empty());
 
@@ -954,6 +1006,173 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn consecutive_disjoint_missed_leaf_gaps_preserve_independent_records() {
+        let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+
+        // First gap: 5..=7 transitions from PendingRecovery to Permanent.
+        assert!(db
+            .write_tx(|tx| record_missed_leaf_replacement(tx, CID, 4, 8, 1_000))
+            .unwrap());
+        assert!(db
+            .write_tx(|tx| mark_missed_leaf_replacement_permanent(tx, CID, 4, 8, 2_000))
+            .unwrap());
+
+        // Second disjoint gap: 21..=24 must not overwrite the earlier permanent gap.
+        assert!(db
+            .write_tx(|tx| record_missed_leaf_replacement(tx, CID, 20, 25, 3_000))
+            .unwrap());
+
+        let gaps = db.read_tx(|tx| list_active_gaps(tx, CID)).unwrap();
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[0].id, missed_leaf_replacement_gap_id(CID, 5, 7));
+        assert_eq!(gaps[0].status, HistoryGapStatus::Permanent);
+        assert_eq!(gaps[0].range_start_seq, Some(5));
+        assert_eq!(gaps[0].range_end_seq, Some(7));
+        assert_eq!(gaps[0].discovered_at_ms, 1_000);
+
+        assert_eq!(gaps[1].id, missed_leaf_replacement_gap_id(CID, 21, 24));
+        assert_eq!(gaps[1].status, HistoryGapStatus::PendingRecovery);
+        assert_eq!(gaps[1].range_start_seq, Some(21));
+        assert_eq!(gaps[1].range_end_seq, Some(24));
+        assert_eq!(gaps[1].discovered_at_ms, 3_000);
+
+        // Transitioning the second gap to Permanent keeps both independent records intact.
+        assert!(db
+            .write_tx(|tx| mark_missed_leaf_replacement_permanent(tx, CID, 20, 25, 4_000))
+            .unwrap());
+        let gaps = db.read_tx(|tx| list_active_gaps(tx, CID)).unwrap();
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[0].status, HistoryGapStatus::Permanent);
+        assert_eq!(gaps[1].status, HistoryGapStatus::Permanent);
+        assert_eq!(gaps[1].discovered_at_ms, 3_000);
+
+        // Widening a third overlapping PendingRecovery range (31..=33 -> 31..=37) supersedes only
+        // the overlapping pending record and preserves both earlier permanent gaps.
+        assert!(db
+            .write_tx(|tx| record_missed_leaf_replacement(tx, CID, 30, 34, 5_000))
+            .unwrap());
+        assert!(db
+            .write_tx(|tx| record_missed_leaf_replacement(tx, CID, 30, 38, 6_000))
+            .unwrap());
+        let gaps = db.read_tx(|tx| list_active_gaps(tx, CID)).unwrap();
+        assert_eq!(gaps.len(), 3);
+        assert_eq!(gaps[0].id, missed_leaf_replacement_gap_id(CID, 5, 7));
+        assert_eq!(gaps[1].id, missed_leaf_replacement_gap_id(CID, 21, 24));
+        assert_eq!(gaps[2].id, missed_leaf_replacement_gap_id(CID, 31, 37));
+        assert_eq!(gaps[2].status, HistoryGapStatus::PendingRecovery);
+        assert_eq!(gaps[2].discovered_at_ms, 5_000);
+    }
+
+    #[test]
+    fn resolving_second_missed_leaf_gap_preserves_older_unresolved_gap() {
+        let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+
+        // Older unresolved permanent gap: 5..=7.
+        db.write_tx(|tx| record_missed_leaf_replacement(tx, CID, 4, 8, 1_000))
+            .unwrap();
+        db.write_tx(|tx| mark_missed_leaf_replacement_permanent(tx, CID, 4, 8, 2_000))
+            .unwrap();
+
+        // Newer disjoint gap: 21..=24.
+        db.write_tx(|tx| record_missed_leaf_replacement(tx, CID, 20, 25, 3_000))
+            .unwrap();
+
+        // Resolving only the newer gap must remove 21..=24 and preserve 5..=7.
+        let changed = db
+            .write_tx(|tx| resolve_missed_leaf_replacement(tx, CID, 20, 25, 4_000))
+            .unwrap();
+        assert!(changed);
+
+        let gaps = db.read_tx(|tx| list_active_gaps(tx, CID)).unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].id, missed_leaf_replacement_gap_id(CID, 5, 7));
+        assert_eq!(gaps[0].status, HistoryGapStatus::Permanent);
+        assert_eq!(gaps[0].range_start_seq, Some(5));
+        assert_eq!(gaps[0].range_end_seq, Some(7));
+        assert!(db.read_tx(has_unresolved_gaps).unwrap());
+
+        // Reconciling an archive restore that covers a third range (31..=33) must also leave
+        // the older uncovered 5..=7 gap intact.
+        db.write_tx(|tx| record_missed_leaf_replacement(tx, CID, 30, 34, 5_000))
+            .unwrap();
+        let reconciled = db
+            .write_tx(|tx| {
+                reconcile_archive_restore(
+                    tx,
+                    CID,
+                    &[],
+                    &BTreeSet::from([31, 32, 33]),
+                    &BTreeSet::new(),
+                    6_000,
+                )
+            })
+            .unwrap();
+        assert!(reconciled);
+        let gaps = db.read_tx(|tx| list_active_gaps(tx, CID)).unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].id, missed_leaf_replacement_gap_id(CID, 5, 7));
+    }
+
+    #[test]
+    fn unreadable_persisted_ledger_surfaces_error_without_overwriting() {
+        let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+        let key = history_gaps_key(CID);
+        let corrupt = b"{not valid json".to_vec();
+
+        db.write_tx(|tx| tx.put_labyrinth_state(&key, &corrupt, 1_000))
+            .unwrap();
+
+        // Reads must surface the corrupt persisted payload rather than returning an empty ledger.
+        assert!(db.read_tx(|tx| list_active_gaps(tx, CID)).is_err());
+        assert!(db.read_tx(has_unresolved_gaps).is_err());
+
+        // Mutations must fail without overwriting the corrupt persisted payload.
+        assert!(db
+            .write_tx(|tx| record_missed_leaf_replacement(tx, CID, 4, 8, 2_000))
+            .is_err());
+        assert!(db
+            .write_tx(|tx| resolve_missed_leaf_replacement(tx, CID, 4, 8, 2_100))
+            .is_err());
+        assert!(db
+            .write_tx(|tx| mark_missed_leaf_replacement_permanent(tx, CID, 4, 8, 2_200))
+            .is_err());
+        assert!(db
+            .write_tx(|tx| record_undecryptable_entry(tx, &sample_undecryptable("msg-1", 9)))
+            .is_err());
+        assert!(db
+            .write_tx(|tx| {
+                reconcile_archive_restore(tx, CID, &[10], &BTreeSet::new(), &BTreeSet::new(), 2_300)
+            })
+            .is_err());
+        assert!(db
+            .write_tx(|tx| {
+                dismiss_permanent_gap(tx, CID, &missed_leaf_replacement_gap_id(CID, 5, 7), 2_400)
+            })
+            .is_err());
+
+        let persisted_after = db.read_tx(|tx| tx.get_labyrinth_state(&key)).unwrap();
+        assert_eq!(
+            persisted_after,
+            Some(corrupt),
+            "corrupt persisted ledger must not be overwritten by failed mutations"
+        );
+
+        // Unsupported future ledger versions must also surface an error without overwriting.
+        let future_version = br#"{"version":999,"entries":[]}"#.to_vec();
+        db.write_tx(|tx| tx.put_labyrinth_state(&key, &future_version, 3_000))
+            .unwrap();
+        assert!(db.read_tx(|tx| list_active_gaps(tx, CID)).is_err());
+        assert!(db.read_tx(has_unresolved_gaps).is_err());
+        assert!(db
+            .write_tx(|tx| record_missed_leaf_replacement(tx, CID, 4, 8, 3_100))
+            .is_err());
+        assert_eq!(
+            db.read_tx(|tx| tx.get_labyrinth_state(&key)).unwrap(),
+            Some(future_version)
         );
     }
 }

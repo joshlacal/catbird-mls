@@ -234,7 +234,9 @@ impl CatbirdMlsClient {
             }
             store(tx, &missed, now_ms)?;
             if resolved {
-                super::history_gaps::resolve_missed_leaf_replacement(tx, &cid, now_ms)
+                super::history_gaps::resolve_missed_leaf_replacement(
+                    tx, &cid, after_seq, before_seq, now_ms,
+                )
             } else if exhausted {
                 super::history_gaps::mark_missed_leaf_replacement_permanent(
                     tx, &cid, after_seq, before_seq, now_ms,
@@ -469,7 +471,7 @@ mod tests {
 
         let gaps = client.list_history_gaps(CID).unwrap();
         assert_eq!(gaps.len(), 1);
-        assert_eq!(gaps[0].id, missed_leaf_replacement_gap_id(CID));
+        assert_eq!(gaps[0].id, missed_leaf_replacement_gap_id(CID, 5, 7));
         assert_eq!(gaps[0].kind, HistoryGapKind::MissedLeafReplacementRange);
         assert_eq!(gaps[0].status, HistoryGapStatus::PendingRecovery);
         assert_eq!(gaps[0].range_start_seq, Some(5));
@@ -511,5 +513,43 @@ mod tests {
         assert_eq!(final_gaps[0].range_start_seq, Some(5));
         assert_eq!(final_gaps[0].range_end_seq, Some(7));
         assert!(client.db.read_tx(missed_entries).unwrap().is_empty());
+
+        // Recording a second disjoint range (20..25 => 21..=24) must preserve the earlier
+        // permanent gap (5..=7), and resolving the second range must only remove 21..=24.
+        observer.0.lock().unwrap().clear();
+        let now_ms = clock.0.fetch_add(MAX_WAIT_MS, Ordering::SeqCst) + MAX_WAIT_MS;
+        client
+            .db
+            .write_tx(|tx| {
+                let changed = record(tx, CID, 20, 25, now_ms)?;
+                assert!(changed);
+                Ok(())
+            })
+            .unwrap();
+        let two_gaps = client.list_history_gaps(CID).unwrap();
+        assert_eq!(two_gaps.len(), 2);
+        assert_eq!(two_gaps[0].id, missed_leaf_replacement_gap_id(CID, 5, 7));
+        assert_eq!(two_gaps[0].status, HistoryGapStatus::Permanent);
+        assert_eq!(two_gaps[1].id, missed_leaf_replacement_gap_id(CID, 21, 24));
+        assert_eq!(two_gaps[1].status, HistoryGapStatus::PendingRecovery);
+
+        clock.0.fetch_add(MAX_WAIT_MS, Ordering::SeqCst);
+        client
+            .load_missed_entries(|_| Ok(BTreeSet::from([21, 22, 23, 24])))
+            .unwrap();
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![PlatformChangeEvent::HistoryGapsUpdated {
+                conversation_id: CID.to_owned(),
+            }]
+        );
+        let remaining_gaps = client.list_history_gaps(CID).unwrap();
+        assert_eq!(remaining_gaps.len(), 1);
+        assert_eq!(
+            remaining_gaps[0].id,
+            missed_leaf_replacement_gap_id(CID, 5, 7)
+        );
+        assert_eq!(remaining_gaps[0].status, HistoryGapStatus::Permanent);
+        assert!(client.has_unresolved_history_gaps().unwrap());
     }
 }
