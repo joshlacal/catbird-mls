@@ -163,7 +163,7 @@ impl DirectRequestJournal {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) mod native {
     use super::*;
     use crate::{
@@ -248,7 +248,7 @@ pub(crate) mod native {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn retire_published_group(
     inner: &mut crate::mls_context::MLSContext,
     group_id: &[u8],
@@ -346,7 +346,7 @@ pub(crate) fn retire_published_group(
     Ok(Some(true))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn prepare(
     inner: &mut crate::mls_context::MLSContext,
     input: &DirectRequestBootstrapInput,
@@ -405,7 +405,7 @@ pub(crate) fn prepare(
 }
 
 /// Verify exact signed publication before recording any possible transmission.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn persist_publish(
     inner: &mut crate::mls_context::MLSContext,
     id: &str,
@@ -457,7 +457,7 @@ pub(crate) fn persist_publish(
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn resolve(
     inner: &mut crate::mls_context::MLSContext,
     id: &str,
@@ -558,7 +558,7 @@ pub(crate) fn resolve(
     Ok(record)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn projected(
     inner: &mut crate::mls_context::MLSContext,
     id: &str,
@@ -584,7 +584,7 @@ pub(crate) fn projected(
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 fn intent_key(id: &str) -> Result<String, MLSError> {
     if uuid::Uuid::parse_str(id)
         .map_err(native::error)?
@@ -597,7 +597,7 @@ fn intent_key(id: &str) -> Result<String, MLSError> {
     }
     Ok(format!("direct_request_intent_v2:{id}"))
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn intent_read(
     storage: &crate::mls_context::ManifestStorage,
     id: &str,
@@ -614,7 +614,7 @@ pub(crate) fn intent_read(
         .map_err(native::error)
     })
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn intent_cas(
     storage: &crate::mls_context::ManifestStorage,
     id: &str,
@@ -654,7 +654,7 @@ pub(crate) fn intent_cas(
     }
     Ok(changed)
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn intent_list(
     storage: &crate::mls_context::ManifestStorage,
 ) -> Result<Vec<Vec<u8>>, MLSError> {
@@ -668,7 +668,7 @@ pub(crate) fn intent_list(
         rows.collect::<Result<Vec<_>, _>>().map_err(native::error)
     })
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 fn projection_key(id: &str) -> Result<String, MLSError> {
     if uuid::Uuid::parse_str(id)
         .map_err(native::error)?
@@ -681,7 +681,7 @@ fn projection_key(id: &str) -> Result<String, MLSError> {
     }
     Ok(format!("direct_request_projection_v2:{id}"))
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn projection_read(
     storage: &crate::mls_context::ManifestStorage,
     id: &str,
@@ -698,7 +698,7 @@ pub(crate) fn projection_read(
         .map_err(native::error)
     })
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn projection_cas(
     storage: &crate::mls_context::ManifestStorage,
     id: &str,
@@ -738,7 +738,7 @@ pub(crate) fn projection_cas(
     }
     Ok(changed)
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn projection_list(
     storage: &crate::mls_context::ManifestStorage,
 ) -> Result<Vec<Vec<u8>>, MLSError> {
@@ -929,7 +929,7 @@ impl DirectRequestJournal {
 
 /// Commit verified Closed preview custody and retire the exact native group in
 /// one transaction. Host tombstones follow this barrier and can be replayed.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn commit_closed_projection(
     inner: &mut crate::mls_context::MLSContext,
     cid: &str,

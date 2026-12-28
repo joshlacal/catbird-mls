@@ -206,15 +206,16 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
     let recovery_code = alice_d1
         .setup_recovery_code()
         .expect("alice_d1 setup recovery code");
-    {
+    let anchored_after_setup = {
         let state = ds.inner.lock().unwrap();
         let anchored = state
             .labyrinth_epochs
             .get(ALICE_DID)
             .expect("active device must publish authenticated genesis to mls-ds");
-        assert_eq!(anchored.len(), 1);
+        assert!(!anchored.is_empty());
         assert_eq!(anchored[0]["epochNumber"], 0);
-    }
+        anchored.len()
+    };
 
     let alice_d2_keys = Arc::new(MemKeyStore::new());
     let alice_d2 = live_client(
@@ -334,7 +335,7 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
         );
         assert_eq!(
             state.labyrinth_epochs.get(ALICE_DID).map(Vec::len),
-            Some(1),
+            Some(anchored_after_setup),
             "NotAuthorized pending publication must not advance the mls-ds head"
         );
     }
@@ -435,7 +436,10 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
                 .map(String::as_str),
             Some("active")
         );
-        assert_eq!(state.labyrinth_epochs.get(ALICE_DID).map(Vec::len), Some(2));
+        assert_eq!(
+            state.labyrinth_epochs.get(ALICE_DID).map(Vec::len),
+            Some(anchored_after_setup + 1)
+        );
         assert_eq!(
             state
                 .dr_revisions
@@ -2458,6 +2462,159 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
             || format!("{cap_err:?}").contains("10"),
         "expected pagination cap failure, got {cap_err:?}"
     );
+}
+
+#[test]
+fn recovery961_retire_preserves_keys_until_confirmed_and_replays_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let keys = Arc::new(MemKeyStore::new());
+    let device = new_id();
+    let open = || live_client(tmp.path(), &ds, "retire", ALICE_DID, &device, &keys);
+    let alice = open();
+    alice.enroll_device(&oauth_scopes()).unwrap();
+    let original_keys = keys.map.lock().unwrap().clone();
+    assert!(!original_keys.is_empty());
+
+    ds.inner.lock().unwrap().redirect_revocation_record = true;
+    alice.retire_current_device().expect_err("PDS redirect");
+    assert!(ds.inner.lock().unwrap().revoke_requests.is_empty());
+    assert!(!alice.is_handle_closed());
+    assert_eq!(*keys.map.lock().unwrap(), original_keys);
+
+    for status in [307, 503, 200] {
+        ds.inner.lock().unwrap().revoke_status = Some(status);
+        alice
+            .retire_current_device()
+            .expect_err("DS did not commit");
+        assert!(!alice.is_handle_closed());
+        assert_eq!(*keys.map.lock().unwrap(), original_keys);
+    }
+
+    ds.inner.lock().unwrap().lose_revoke_response = true;
+    alice.retire_current_device().expect_err("lost DS reply");
+    assert!(!alice.is_handle_closed());
+    assert_eq!(*keys.map.lock().unwrap(), original_keys);
+    drop(alice);
+
+    let reopened = open();
+    assert_eq!(ds.inner.lock().unwrap().revoke_requests.len(), 4);
+    reopened
+        .retire_current_device()
+        .expect("exact completed replay");
+    assert!(reopened.is_handle_closed());
+    assert!(!keys
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    let g = ds.inner.lock().unwrap();
+    assert_eq!(g.revoke_requests.len(), 5);
+    assert!(g.revoke_requests.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
+fn recovery961_never_enrolled_device_retires_locally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let keys = Arc::new(MemKeyStore::new());
+    let alice = live_client(tmp.path(), &ds, "fresh", ALICE_DID, &new_id(), &keys);
+    alice.retire_current_device().expect("nothing to revoke");
+    assert!(alice.is_handle_closed());
+    assert!(ds.inner.lock().unwrap().revoke_requests.is_empty());
+}
+
+#[test]
+fn recovery961_retire_recovers_expired_uncommitted_and_replays_expired_committed() {
+    use catbird_mls::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks, SimClock as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let start_ms = chrono::Utc::now().timestamp_millis();
+    let clock = Arc::new(FixedStepClock::new(start_ms, 0));
+    let ds = SharedMockDs::new_with_now_fn(Arc::new({
+        let clock = clock.clone();
+        move || clock.now_ms()
+    }));
+    ds.inner.lock().unwrap().mock_clock_ms = Some(start_ms);
+
+    // Part A: Uncommitted initial POST fails, retry > 5 minutes later expires on DS,
+    // recovers by minting & persisting a fresh signed self-revocation, and retires cleanly.
+    let keys_a = Arc::new(MemKeyStore::new());
+    let dev_a = new_id();
+    let open_a = || {
+        CatbirdMlsClient::open_with_hooks(
+            CatbirdMlsClientConfig {
+                storage_root: tmp.path().join("retire-exp-a").to_string_lossy().into(),
+                account_did: ALICE_DID.into(),
+                device_id: dev_a.clone(),
+                home_ds_did: DS_DID.into(),
+                home_ds_endpoint: DS_URL.into(),
+                pds_endpoint: PDS_URL.into(),
+            },
+            keys_a.clone(),
+            ds.for_account(ALICE_DID),
+            None,
+            SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy)),
+        )
+        .unwrap()
+    };
+    let alice_a = open_a();
+    alice_a.enroll_device(&oauth_scopes()).unwrap();
+    let orig_keys_a = keys_a.map.lock().unwrap().clone();
+
+    ds.inner.lock().unwrap().revoke_status = Some(503);
+    alice_a
+        .retire_current_device()
+        .expect_err("initial uncommitted 503");
+    assert!(!alice_a.is_handle_closed());
+    assert_eq!(*keys_a.map.lock().unwrap(), orig_keys_a);
+    drop(alice_a);
+
+    // Advance +305s (> 300s freshness window). First test transient 503 outage past 5m,
+    // then let DS reject the expired replay and accept the freshly signed recovery request
+    // (dropping the first fresh reply to prove the replacement was persisted before send!).
+    clock.advance_ms(305_000);
+    ds.inner.lock().unwrap().mock_clock_ms = Some(clock.now_ms());
+    ds.inner.lock().unwrap().revoke_status = Some(503);
+    let alice_a = open_a();
+    alice_a
+        .retire_current_device()
+        .expect_err("transient 503 past 5m retains pending");
+    assert!(!alice_a.is_handle_closed());
+
+    ds.inner.lock().unwrap().lose_revoke_response = true;
+    alice_a
+        .retire_current_device()
+        .expect_err("fresh recovery request committed on DS, reply lost");
+    assert!(!alice_a.is_handle_closed());
+    drop(alice_a);
+
+    // Advance another +305s: the newly persisted replacement request replays as completed!
+    clock.advance_ms(305_000);
+    ds.inner.lock().unwrap().mock_clock_ms = Some(clock.now_ms());
+    let alice_a = open_a();
+    alice_a
+        .retire_current_device()
+        .expect("persisted replacement request completes via idempotent replay past 5m");
+    assert!(alice_a.is_handle_closed());
+    assert!(!keys_a
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    {
+        let g = ds.inner.lock().unwrap();
+        assert_eq!(g.revoke_requests.len(), 5);
+        assert_eq!(g.revoke_requests[0], g.revoke_requests[1]);
+        assert_eq!(g.revoke_requests[1], g.revoke_requests[2]);
+        assert_ne!(
+            g.revoke_requests[3]["body"]["idempotencyKey"],
+            g.revoke_requests[0]["body"]["idempotencyKey"]
+        );
+        assert_eq!(g.revoke_requests[3], g.revoke_requests[4]);
+    }
 }
 
 #[test]

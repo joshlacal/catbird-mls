@@ -40,6 +40,14 @@ if status.eligible {
 
 `enroll_device` is idempotent. It requires the explicit `blue.catbird.partridge.*` Spaces and repository OAuth scopes (`space:blue.catbird.partridge.mailbox?...`, `space:blue.catbird.partridge.conversation?...`, `repo:blue.catbird.partridge.mailboxKeys`, and `repo:blue.catbird.chat.device`); `MLSAppGroupStorage.requiredSpacesScopes` in CatbirdMLSCore lists the exact strings (`REQUIRED_LABYRINTH_OAUTH_SCOPES` in Rust). Sessions holding only retired `blue.catbird.labyrinth.*` or default-action grants report missing scopes and must re-authorize. On a second device, `is_device_pending_approval()` is true until an active device approves it (`approve_device`) or completes a post-OAuth stateless QR Partridge handoff (`qr_rendezvous`) / 6-digit `CPace + ML-KEM-768` OTC pairing.
 
+`check_spaces_eligibility` probes `{pds_endpoint}/xrpc/com.atproto.space.getSpace` anonymously through the SDK's SSRF-hardened `request_public` transport (64 KiB response cap, 15-second timeout, public HTTPS only, no redirects or proxies, bypassing `PlatformTransport::execute_http` in production builds):
+
+- **HTTP `400` (`InvalidRequest`) / `401` (`AuthMissing`) / `200`:** Treated as Spaces-supported and cached per client handle for 5 minutes (OAuth scopes are still re-evaluated on every call).
+- **HTTP `404` / `501`, `XRPCNotSupported` / `MethodNotImplemented` JSON errors, or `5xx`:** Mapped to `SpacesUnavailableReason::PdsDoesNotSupportSpaces` (`eligible = false`, `bluesky_dms_available = true`) and **never cached**, so the next eligibility check retries immediately.
+- **Timeout (> 15 s), network failure, or > 64 KiB body:** Propagated as an error (`MLSError::Internal` on timeout/network failure, `MLSError::Cryptography` on byte-cap violation) and **never cached**, so callers retry on the next check without mistaking a transient outage for an unsupported PDS.
+
+Current native callers (`CatbirdMLSCore` / Swift, Kotlin, and Rust) keep calling `check_spaces_eligibility` / `enroll_device` with no signature changes; see [Platform traits](platform-traits.md#anonymous-public-reads-and-the-spaces-capability-probe) for removing obsolete `execute_http` probe hooks and configuring `in_memory_public_reads` / `fixture-public-reads` in test harnesses.
+
 The native client advertises MLS private leaf extension `0xFF02` (`PartridgeEpochFloorExt`) on Partridge-enabled KeyPackages and leaves so peers enforce an MLS-tree-authenticated Partridge epoch floor (`#86`). It replenishes ordinary KeyPackages at enrollment and during sync. For push notifications, build and send the registration with `build_signed_push_gateway_registration`.
 
 ## 4. Conversations and messages

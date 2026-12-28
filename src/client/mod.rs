@@ -17,6 +17,8 @@ pub mod deletion_authority;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod did_resolution;
 pub mod did_url;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod hardened_http;
 pub mod invite_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_invite_links;
@@ -146,13 +148,14 @@ pub struct ParsedInviteLinkDto {
 /// Parse and strictly validate a `#fragment` invite link URL or raw fragment (`Spec §5.1`).
 ///
 /// Accepts `https://catbird.blue/join#...`, `https://catmos.catbird.blue/join#...`,
-/// `blue.catbird://join#...`, or a bare canonical base64url fragment. Fails closed on any
-/// malformed input.
+/// `blue.catbird://join#...` (with surrounding whitespace, paired `<...>` wrappers,
+/// scheme/host casing, and optional trailing slash), or a bare canonical base64url
+/// fragment. Fails closed on any other origin, query string, or malformed input.
 pub fn parse_invite_link_url(
     raw_url_or_fragment: &str,
 ) -> Result<ParsedInviteLinkDto, crate::error::MLSError> {
     let trimmed = raw_url_or_fragment.trim();
-    let payload = if trimmed.contains("://") {
+    let payload = if invite_link::strip_invite_url_wrapper(trimmed).contains("://") {
         invite_link::decode_invite_link_url(trimmed)?
     } else {
         invite_link::decode_invite_link_fragment(trimmed)?
@@ -2287,6 +2290,18 @@ pub(crate) mod native_client {
         #[doc(hidden)]
         pub fn expire_verified_device_directories(&self) {
             self.verified_device_directories.clear();
+        }
+
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_parked_native_session(&self) -> bool {
+            self.cached_native_session.has_parked_session()
+        }
+
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_native_epoch_sync_mark(&self) -> bool {
+            self.cached_native_session.has_epoch_sync_mark()
         }
 
         pub fn sim_hooks(&self) -> &crate::sim_hooks::SimClientHooks {
@@ -5031,7 +5046,9 @@ pub(crate) mod native_client {
 
         #[cfg(not(feature = "labyrinth"))]
         pub fn retire_current_device(&self) -> Result<(), MLSError> {
-            self.sign_out_and_wipe()
+            Err(MLSError::InvalidState(
+                "Device retirement requires the Labyrinth feature".into(),
+            ))
         }
 
         #[cfg(not(feature = "labyrinth"))]

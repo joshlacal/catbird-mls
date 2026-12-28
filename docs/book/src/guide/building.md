@@ -48,6 +48,7 @@ cargo test --release --features shuttle --test shuttle_sync_and_circles_cas
 | `fork-resolution` | Legacy fork recovery by re-adding. |
 | `echo-bot` | The `echo-bot` test binary (implies `legacy-orchestrator`). |
 | `test-utils`, `e2e-aad` | Test harnesses and `pq_0x0010` vector generators. Never shipped. |
+| `fixture-public-reads` | Routes `get_public` / `request_public` (including the Spaces capability probe) through `PlatformTransport::execute_http` and permits plaintext loopback endpoints for host-language FFI test suites. Never shipped. |
 | `sim`, `plant_*` | Deterministic simulation, `TornWriteVfs` WAL fault injection, and planted-bug tests. Never shipped. |
 | `shuttle` | Deterministic concurrency schedule exploration via Shuttle (`0.8.1`). Never shipped. |
 

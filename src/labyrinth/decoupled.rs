@@ -80,7 +80,8 @@ use zeroize::Zeroizing;
 
 use super::recovery_shares::{
     load_pinned_custodian_binding, open_hpke_sealed_share, prepare_hpke_ephemeral,
-    validate_and_cache_capability, verify_and_pin_custodian_binding, WitnessedCustodianBinding,
+    sign_custodian_binding, validate_and_cache_capability, verify_and_pin_custodian_binding,
+    WitnessedCustodianBinding,
 };
 use super::service_auth::PdsServiceAuth;
 use super::state::StateVault;
@@ -157,13 +158,36 @@ pub trait HttpTransport: MaybeSend + MaybeSync {
 #[derive(Clone)]
 pub struct ReqwestHttpTransport {
     client: reqwest::Client,
+    validate_public_url: bool,
+    max_response_bytes: usize,
+    request_timeout: std::time::Duration,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ReqwestHttpTransport {
     /// Construct a transport backed by a caller-configured [`reqwest::Client`].
+    ///
+    /// Preserves test/harness loopback support while still enforcing end-to-end request
+    /// timeouts and bounded chunked response reads.
     pub fn with_client(client: reqwest::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            validate_public_url: false,
+            max_response_bytes: crate::client::hardened_http::DEFAULT_MAX_RESPONSE_BYTES,
+            request_timeout: crate::client::hardened_http::DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+
+    /// Override the maximum response body size read by [`HttpTransport::send`].
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Override the end-to-end request timeout enforced by [`HttpTransport::send`].
+    pub fn with_timeout(mut self, request_timeout: std::time::Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
     }
 }
 
@@ -171,10 +195,12 @@ impl ReqwestHttpTransport {
 impl Default for ReqwestHttpTransport {
     fn default() -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("reqwest client"),
+            client: crate::client::hardened_http::hardened_client()
+                .expect("hardened reqwest client")
+                .clone(),
+            validate_public_url: true,
+            max_response_bytes: crate::client::hardened_http::DEFAULT_MAX_RESPONSE_BYTES,
+            request_timeout: crate::client::hardened_http::DEFAULT_REQUEST_TIMEOUT,
         }
     }
 }
@@ -185,7 +211,12 @@ impl HttpTransport for ReqwestHttpTransport {
     async fn send(&self, req: HttpRequest) -> std::result::Result<HttpResponse, String> {
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|e| format!("invalid HTTP method: {e}"))?;
-        let mut builder = self.client.request(method, &req.url);
+        let url = if self.validate_public_url {
+            crate::client::hardened_http::validate_decoupled_request_url(&req.url)?
+        } else {
+            reqwest::Url::parse(&req.url).map_err(|e| format!("invalid request URL: {e}"))?
+        };
+        let mut builder = self.client.request(method, url);
         let mut has_content_type = false;
         for (name, value) in &req.headers {
             if name.eq_ignore_ascii_case("content-type") {
@@ -199,23 +230,34 @@ impl HttpTransport for ReqwestHttpTransport {
             }
             builder = builder.body(body);
         }
-        let resp = builder.send().await.map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
+        let max_bytes = self.max_response_bytes;
+        let send_and_read = async {
+            let mut resp = builder
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                })
+                .collect();
+            let body = crate::client::hardened_http::read_bounded_body(&mut resp, max_bytes, false)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
             })
-            .collect();
-        let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        };
+        tokio::time::timeout(self.request_timeout, send_and_read)
+            .await
+            .map_err(|_| format!("HTTP request timed out after {:?}", self.request_timeout))?
     }
 }
 
@@ -3097,8 +3139,7 @@ pub async fn rotate_recovery_custodian(
         signer_device_id: signer_device_id.into(),
         signature: Vec::new(),
     };
-    next_binding
-        .sign(device_signing_key)
+    sign_custodian_binding(&mut next_binding, device_signing_key)
         .map_err(|_| Error::BadSignature)?;
 
     let witnessed = match witness.publish_custodian_binding(&next_binding).await {
@@ -3111,8 +3152,7 @@ pub async fn rotate_recovery_custodian(
                 return Err(stale);
             }
             next_binding.epoch_number = epoch;
-            next_binding
-                .sign(device_signing_key)
+            sign_custodian_binding(&mut next_binding, device_signing_key)
                 .map_err(|_| Error::BadSignature)?;
             witness.publish_custodian_binding(&next_binding).await?
         }
