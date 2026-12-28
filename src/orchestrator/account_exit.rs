@@ -633,7 +633,7 @@ where
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) mod native {
     use super::AccountExitRecord;
     use crate::{error::MLSError, mls_context::ManifestStorage};

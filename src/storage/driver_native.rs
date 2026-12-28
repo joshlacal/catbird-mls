@@ -1518,6 +1518,7 @@ impl MlsAccountDb {
 
     /// Reconcile `PRAGMA data_version` under `BEGIN IMMEDIATE` (`I7`) before `MLSContext`
     /// touches its in-memory `MlsGroup` cache. Returns `true` if external commits occurred.
+    #[cfg(feature = "legacy-orchestrator")]
     pub(crate) fn reconcile_before_group_op(&self) -> Result<bool, MLSError> {
         let mut evicted = false;
         self.write_tx(|_tx| {

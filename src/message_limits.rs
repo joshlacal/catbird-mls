@@ -5,6 +5,7 @@
 //! reject oversized inputs before padding removal, cloning, or OpenMLS parsing.
 
 use crate::error::MLSError;
+#[cfg(feature = "legacy-orchestrator")]
 use crate::types::KeyPackageData;
 
 /// Maximum encoded size accepted for an inbound MLS wire message.
@@ -16,6 +17,7 @@ pub(crate) const MAX_INBOUND_MLS_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 /// Maximum number of locally generated KeyPackages accepted in one public
 /// call. This matches the bounded remote batch ceiling and prevents an FFI
 /// caller from driving an unbounded allocation/CPU loop.
+#[cfg(feature = "legacy-orchestrator")]
 pub(crate) const MAX_KEY_PACKAGE_BATCH_COUNT: u32 = 100;
 
 pub(crate) fn validate_inbound_mls_message_len(
@@ -30,6 +32,7 @@ pub(crate) fn validate_inbound_mls_message_len(
     Ok(())
 }
 
+#[cfg(feature = "legacy-orchestrator")]
 pub(crate) fn validate_key_package_batch_count(count: u32) -> Result<(), MLSError> {
     if count > MAX_KEY_PACKAGE_BATCH_COUNT {
         return Err(MLSError::invalid_input(format!(
@@ -43,6 +46,7 @@ pub(crate) fn validate_key_package_batch_count(count: u32) -> Result<(), MLSErro
 /// public path that accepts caller-supplied serialized packages. This lives in
 /// the target-neutral limits module because the orchestrator is compiled for
 /// WASM while the direct native API is not.
+#[cfg(feature = "legacy-orchestrator")]
 pub(crate) fn validate_outbound_key_package_lengths(
     package_count: usize,
     package_lengths: impl IntoIterator<Item = usize>,
@@ -78,6 +82,7 @@ pub(crate) fn validate_outbound_key_package_lengths(
     Ok(())
 }
 
+#[cfg(feature = "legacy-orchestrator")]
 pub(crate) fn validate_outbound_key_package_data_batch(
     key_packages: &[KeyPackageData],
 ) -> Result<(), MLSError> {
@@ -104,6 +109,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "legacy-orchestrator")]
     #[test]
     fn key_package_batch_limit_is_bounded() {
         assert!(validate_key_package_batch_count(MAX_KEY_PACKAGE_BATCH_COUNT).is_ok());
