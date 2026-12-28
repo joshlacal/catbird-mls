@@ -1,5 +1,5 @@
 name: Setup build environment
-description: Check out pinned sibling repositories and install native build dependencies for catbird-mls
+description: Check out pinned sibling repositories into a fresh temporary workspace and install native build dependencies for catbird-mls
 
 inputs:
   include-mls-ds:
@@ -10,27 +10,21 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Check out sibling repositories
+    - name: Prepare fresh temporary workspace and check out pinned siblings
       shell: bash
       env:
         INCLUDE_MLS_DS: ${{ inputs.include-mls-ds }}
       run: |
         set -euo pipefail
-        repos=(
-          "catbird-atproto:$CATBIRD_ATPROTO_REV"
-          "labyrinth:$LABYRINTH_REV"
-          "Petrel:$PETREL_REV"
-          "PetrelCatbird:$PETREL_CATBIRD_REV"
-        )
+        ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-ci.XXXXXX")"
+        cp -a . "${ws}/catbird-mls"
+        repos=(catbird-atproto labyrinth Petrel PetrelCatbird)
         if [[ "${INCLUDE_MLS_DS}" == "true" ]]; then
-          repos+=("mls-ds:$MLS_DS_REV")
+          repos+=(mls-ds)
         fi
-        for pair in "${repos[@]}"; do
-          name="${pair%%:*}"; rev="${pair#*:}"
-          git init -q "../$name"
-          git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-          git -C "../$name" checkout -q FETCH_HEAD
-        done
+        ./.github/scripts/checkout-siblings.sh --dest "${ws}" "${repos[@]}"
+        echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+        echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
     - name: Install build dependencies
       shell: bash
       run: |
