@@ -2860,5 +2860,327 @@ fn device_added_security_wake_returns_alert_preview_without_conversation_lookup(
             "DeviceAdded preview must carry dedicated security alert copy: {preview:?}"
         );
         assert_eq!(preview.conversation_id, wake.conversation_id);
+        assert!(preview.is_displayable);
+    }
+}
+
+fn bob_encrypt_raw_payload(
+    fixture: &TwoPeerGroupFixture,
+    payload_bytes: &[u8],
+    message_id: &str,
+) -> Vec<u8> {
+    fixture
+        .bob_db
+        .write_tx(|tx| {
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = OpenMlsKvProvider::new(storage)?;
+            let mut group =
+                MlsGroup::load(provider.storage(), &GroupId::from_slice(&fixture.group_id))
+                    .map_err(|e| MLSError::Internal(format!("load bob group: {e:?}")))?
+                    .expect("bob group present");
+            let (inner_plaintext, aad) = seal_bob_application_message(
+                fixture,
+                &group,
+                &provider,
+                [0x5Au8; 32],
+                payload_bytes,
+                message_id,
+                7,
+                |_, _| {},
+            )?;
+            group.set_aad(aad);
+            let msg_out = group
+                .create_message(&provider, &fixture.bob_signer, &inner_plaintext)
+                .map_err(|e| MLSError::Internal(format!("bob create_message: {e:?}")))?;
+            msg_out
+                .tls_serialize_detached()
+                .map_err(|e| MLSError::Internal(format!("serialize msg: {e:?}")))
+        })
+        .expect("bob encrypt raw payload")
+}
+
+fn receipt_bound_transport_for_payload(
+    fixture: &TwoPeerGroupFixture,
+    message_id: &str,
+    canonical_payload: &[u8],
+    ciphertext: Vec<u8>,
+) -> Arc<ReceiptBoundTransport> {
+    let archive_commitment =
+        labyrinth_protocol::receipt::compute_archive_commitment(&[0x5A; 32], canonical_payload);
+    let payload = labyrinth_protocol::receipt::SequencerReceiptPayload {
+        sequencer_did: "did:web:ds.example".into(),
+        conversation_id: fixture.conversation_id.clone(),
+        group_id: fixture.group_id.clone(),
+        epoch: 1,
+        sender_device_did_url: format!("{}#{}", fixture.bob_did, fixture.bob_device_id),
+        entry_id: message_id.into(),
+        archive_commitment,
+        seq: 2,
+        issued_at_ms: 1_700_000_000_001,
+    };
+    let signed = labyrinth_protocol::receipt::sign_sequencer_receipt(
+        &fixture.sequencer_signer,
+        "did:web:ds.example#mls-receipt-1",
+        &payload,
+    )
+    .unwrap();
+    let receipt = serde_json::json!({
+        "kid": signed.key_id,
+        "sequencerDid": signed.payload.sequencer_did,
+        "conversationId": signed.payload.conversation_id,
+        "generation": 0,
+        "groupId": { "$bytes": STANDARD.encode(&signed.payload.group_id) },
+        "epoch": signed.payload.epoch,
+        "seq": signed.payload.seq,
+        "entryId": signed.payload.entry_id,
+        "senderDid": fixture.bob_did,
+        "senderDeviceId": fixture.bob_device_id,
+        "archiveCommitment": {
+            "$bytes": STANDARD.encode(signed.payload.archive_commitment),
+        },
+        "issuedAtMs": signed.payload.issued_at_ms,
+        "signature": { "$bytes": STANDARD.encode(signed.signature) },
+    });
+    Arc::new(ReceiptBoundTransport {
+        conversation_id: fixture.conversation_id.clone(),
+        bundle: PushFetchBundle {
+            entries: vec![FetchedPushEntry {
+                entry_id: message_id.into(),
+                seq: 2,
+                epoch: 1,
+                entry_kind: catbird_mls::chat_v2::wire::APPLICATION_ENTRY_KIND.into(),
+                sender_did: fixture.bob_did.clone(),
+                mls_bytes: ciphertext,
+                signed_request: None,
+                sequencer_receipt: Some(serde_json::to_vec(&receipt).unwrap()),
+            }],
+            metadata_snapshot: None,
+            authorized_device_keys: Vec::new(),
+        },
+    })
+}
+
+#[test]
+fn push_non_displayable_frames_suppress_preview_and_unread_on_live_and_cached_paths() {
+    let cases = [
+        (
+            "reaction",
+            serde_json::to_string(&catbird_mls::MLSMessagePayload::reaction(
+                INLINE_MESSAGE_ID,
+                "🔥",
+                catbird_mls::ReactionAction::Add,
+            ))
+            .unwrap(),
+        ),
+        (
+            "typing",
+            r#"{"version":1,"messageType":"typing"}"#.to_string(),
+        ),
+        (
+            "readReceipt",
+            r#"{"version":1,"messageType":"readReceipt"}"#.to_string(),
+        ),
+        (
+            "unknown",
+            r#"{"version":1,"messageType":"futureExperimentalEvent","foo":"bar"}"#.to_string(),
+        ),
+    ];
+
+    for (label, payload_json) in cases {
+        let fixture = setup_alice_and_bob_group(true);
+        let keystore = Arc::new(MemoryPushKeystore::new(
+            &fixture.alice_hash,
+            fixture.alice_db_key,
+            Some("cached-chat-dpop-jwt".into()),
+        ));
+        let ciphertext =
+            bob_encrypt_raw_payload(&fixture, payload_json.as_bytes(), INLINE_MESSAGE_ID);
+        let transport = receipt_bound_transport_for_payload(
+            &fixture,
+            INLINE_MESSAGE_ID,
+            payload_json.as_bytes(),
+            ciphertext.clone(),
+        );
+        let wake = inline_wake(&fixture, INLINE_MESSAGE_ID, ciphertext);
+
+        // Live decrypt path
+        let live_preview = process_push_notification(
+            fixture.temp_dir.path(),
+            &fixture.alice_hash,
+            keystore.clone(),
+            Some(transport),
+            &wake,
+        )
+        .unwrap_or_else(|e| panic!("live push decrypt failed for {label}: {e:?}"));
+        assert!(
+            !live_preview.is_displayable,
+            "{label}: live preview must set is_displayable = false: {live_preview:?}"
+        );
+        assert!(
+            live_preview.body.is_empty(),
+            "{label}: live preview body must be empty, got {:?}",
+            live_preview.body
+        );
+        assert!(!live_preview.from_cache);
+
+        // Verify unread_count was NOT incremented and canonical JSON was stored unwrapped with is_displayable = 0
+        let db =
+            MlsAccountDb::open_native(&fixture.alice_db_path, &fixture.alice_db_key, OpenMode::App)
+                .unwrap();
+        let (unread_count, stored_json, stored_displayable): (i64, String, i64) = db
+            .read_tx(|tx| {
+                let convo = tx.get_conversation(&fixture.conversation_id)?.unwrap();
+                let (json, disp): (String, i64) = tx
+                    .conn()
+                    .query_row(
+                        "SELECT plaintext_json, is_displayable FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
+                        rusqlite::params![fixture.conversation_id, INLINE_MESSAGE_ID],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| MLSError::Internal(e.to_string()))?;
+                Ok((convo.unread_count, json, disp))
+            })
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            unread_count, 0,
+            "{label}: control frame must not increment unread_count"
+        );
+        assert_eq!(
+            stored_json, payload_json,
+            "{label}: stored plaintext_json must remain unwrapped canonical JSON"
+        );
+        assert_eq!(
+            stored_displayable, 0,
+            "{label}: stored messages.is_displayable must be 0"
+        );
+
+        // Cached push path
+        let cached_preview = process_push_notification(
+            fixture.temp_dir.path(),
+            &fixture.alice_hash,
+            keystore,
+            None,
+            &wake,
+        )
+        .unwrap_or_else(|e| panic!("cached push preview failed for {label}: {e:?}"));
+        assert!(cached_preview.from_cache);
+        assert!(
+            !cached_preview.is_displayable,
+            "{label}: cached preview must set is_displayable = false: {cached_preview:?}"
+        );
+        assert!(
+            cached_preview.body.is_empty(),
+            "{label}: cached preview body must be empty, got {:?}",
+            cached_preview.body
+        );
+    }
+}
+
+#[test]
+fn push_captionless_image_and_audio_embeds_produce_readable_previews_and_increment_unread() {
+    let image_payload = serde_json::json!({
+        "version": 1,
+        "messageType": "text",
+        "text": "",
+        "embed": {
+            "type": "image",
+            "data": {
+                "blob_id": "blob-img-push",
+                "key": STANDARD.encode([1u8; 32]),
+                "iv": STANDARD.encode([2u8; 12]),
+                "sha256": "abc123",
+                "content_type": "image/jpeg",
+                "size": 2048,
+                "width": 1024,
+                "height": 768
+            }
+        }
+    })
+    .to_string();
+    let audio_payload = serde_json::json!({
+        "version": 1,
+        "messageType": "text",
+        "text": "",
+        "embed": {
+            "type": "audio",
+            "data": {
+                "blob_id": "blob-aud-push",
+                "key": STANDARD.encode([3u8; 32]),
+                "iv": STANDARD.encode([4u8; 12]),
+                "sha256": "def456",
+                "content_type": "audio/ogg",
+                "size": 4096,
+                "duration_ms": 4200,
+                "waveform": [0.2, 0.8]
+            }
+        }
+    })
+    .to_string();
+
+    let cases = [
+        ("captionless_image", image_payload, "[Attachment]"),
+        ("captionless_audio", audio_payload, "🎤 Voice message"),
+    ];
+
+    for (label, payload_json, expected_body) in cases {
+        let fixture = setup_alice_and_bob_group(true);
+        let keystore = Arc::new(MemoryPushKeystore::new(
+            &fixture.alice_hash,
+            fixture.alice_db_key,
+            Some("cached-chat-dpop-jwt".into()),
+        ));
+        let ciphertext =
+            bob_encrypt_raw_payload(&fixture, payload_json.as_bytes(), INLINE_MESSAGE_ID);
+        let transport = receipt_bound_transport_for_payload(
+            &fixture,
+            INLINE_MESSAGE_ID,
+            payload_json.as_bytes(),
+            ciphertext.clone(),
+        );
+        let mut wake = inline_wake(&fixture, INLINE_MESSAGE_ID, ciphertext);
+        wake.inline_ciphertext = None;
+        wake.fetch_required = true;
+
+        let live_preview = process_push_notification(
+            fixture.temp_dir.path(),
+            &fixture.alice_hash,
+            keystore.clone(),
+            Some(transport),
+            &wake,
+        )
+        .unwrap_or_else(|e| panic!("live push decrypt failed for {label}: {e:?}"));
+        assert!(live_preview.is_displayable, "{label}: {live_preview:?}");
+        assert_eq!(live_preview.body, expected_body, "{label}");
+
+        let db =
+            MlsAccountDb::open_native(&fixture.alice_db_path, &fixture.alice_db_key, OpenMode::App)
+                .unwrap();
+        let unread_count = db
+            .read_tx(|tx| {
+                Ok(tx
+                    .get_conversation(&fixture.conversation_id)?
+                    .unwrap()
+                    .unread_count)
+            })
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            unread_count, 1,
+            "{label}: displayable embed must increment unread_count by 1"
+        );
+
+        // Cached preview must match
+        let cached_preview = process_push_notification(
+            fixture.temp_dir.path(),
+            &fixture.alice_hash,
+            keystore,
+            None,
+            &wake,
+        )
+        .unwrap();
+        assert!(cached_preview.from_cache);
+        assert!(cached_preview.is_displayable);
+        assert_eq!(cached_preview.body, expected_body, "{label} cached");
     }
 }

@@ -28,7 +28,7 @@ env:
 jobs:
   fmt-clippy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,14 +36,21 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         with:
           include-mls-ds: 'false'
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fmt-clippy
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-machete@0.9.1
+      - name: Check unused dependencies
+        run: cargo machete
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --lib -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
 
   unit-and-core-tests:
     runs-on: ubuntu-24.04
@@ -55,7 +62,11 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         with:
           include-mls-ds: 'false'
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: unit-and-core-tests
@@ -93,7 +104,11 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         with:
           include-mls-ds: 'true'
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: integration-tests
@@ -120,7 +135,11 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         with:
           include-mls-ds: 'false'
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sim-and-shuttle
@@ -139,11 +158,16 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Verify all parallel Rust CI jobs succeeded
+        env:
+          FMT_CLIPPY_RESULT: ${{ needs.fmt-clippy.result }}
+          UNIT_CORE_RESULT: ${{ needs.unit-and-core-tests.result }}
+          INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
+          SIM_SHUTTLE_RESULT: ${{ needs.sim-and-shuttle.result }}
         run: |
-          if [[ "${{ needs.fmt-clippy.result }}" != "success" || \
-                "${{ needs.unit-and-core-tests.result }}" != "success" || \
-                "${{ needs.integration-tests.result }}" != "success" || \
-                "${{ needs.sim-and-shuttle.result }}" != "success" ]]; then
+          if [[ "${FMT_CLIPPY_RESULT}" != "success" || \
+                "${UNIT_CORE_RESULT}" != "success" || \
+                "${INTEGRATION_RESULT}" != "success" || \
+                "${SIM_SHUTTLE_RESULT}" != "success" ]]; then
             echo "One or more required Rust CI jobs did not succeed."
             exit 1
           fi
@@ -152,7 +176,7 @@ jobs:
     name: cargo-mutants PR diff gate
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -160,11 +184,13 @@ jobs:
           persist-credentials: false
       - name: Check changed security-critical files
         id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          changed_files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs)"
+          changed_files="$(git diff --name-only "origin/${BASE_REF}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs)"
           if [ -n "${changed_files}" ]; then
-            git diff "origin/${{ github.base_ref }}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs > "${RUNNER_TEMP}/mutants.diff"
+            git diff "origin/${BASE_REF}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs > "${RUNNER_TEMP}/mutants.diff"
             echo "changed=true" >> "${GITHUB_OUTPUT}"
           else
             echo "changed=false" >> "${GITHUB_OUTPUT}"
@@ -185,8 +211,12 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
         if: steps.diff.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.diff.outputs.changed == 'true'
         with:

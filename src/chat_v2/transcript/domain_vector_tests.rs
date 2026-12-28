@@ -15,7 +15,6 @@
 //! standing rule applies: a vector that fails against this encoder is a finding
 //! to report, never a vector to adjust.
 
-use super::contract::*;
 use super::strict_json::decode_strict_json;
 use super::*;
 use serde_json::Value;
