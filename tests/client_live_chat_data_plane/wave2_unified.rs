@@ -2501,3 +2501,308 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
         "expected pagination cap failure, got {cap_err:?}"
     );
 }
+
+#[test]
+fn attachment_download_and_unified_voice_roundtrip_and_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+
+    let alice_dev = new_id();
+    let bob_dev = new_id();
+
+    let alice = enrolled(&tmp, &ds, "att-voice-alice", ALICE_DID, &alice_dev);
+    let bob = enrolled(&tmp, &ds, "att-voice-bob", BOB_DID, &bob_dev);
+    alice.setup_recovery_code().expect("alice mailbox");
+    bob.setup_recovery_code().expect("bob mailbox");
+
+    let grp_cid = new_id();
+    let grp_row = alice
+        .create_group(
+            &grp_cid,
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Attachment & Voice E2E".into()),
+            Some("group".into()),
+        )
+        .expect("create group");
+    join_invited_group(&alice, &[&bob]);
+    bob.sync().expect("bob reaches head");
+
+    // 1. Round-trip media attachment upload -> download (same member & peer member, plus FFI).
+    let original_plaintext = b"end-to-end encrypted attachment payload bytes".to_vec();
+    let uploaded = alice
+        .upload_conversation_attachment(
+            &grp_cid,
+            original_plaintext.clone(),
+            "image/png".to_string(),
+        )
+        .expect("upload_conversation_attachment");
+
+    let alice_downloaded = alice
+        .download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        )
+        .expect("alice download_conversation_attachment");
+    assert_eq!(alice_downloaded.plaintext, original_plaintext);
+    assert_eq!(alice_downloaded.mime_type.as_deref(), Some("image/png"));
+
+    let bob_downloaded = bob
+        .ffi_download_conversation_attachment(
+            grp_cid.clone(),
+            uploaded.repo_did.clone(),
+            uploaded.rkey.clone(),
+            uploaded.symmetric_key.clone(),
+            uploaded.iv.clone(),
+            uploaded.ciphertext_sha256.clone(),
+        )
+        .expect("bob ffi_download_conversation_attachment");
+    assert_eq!(bob_downloaded.plaintext, original_plaintext);
+    assert_eq!(bob_downloaded.mime_type.as_deref(), Some("image/png"));
+
+    // 2. Standalone decrypt_blob FFI function on raw cached Space ciphertext.
+    let raw_ciphertext = ds
+        .archive_auth
+        .space_blob(&uploaded.repo_did, &uploaded.cid)
+        .expect("space blob present");
+    let expected_sha256_hex = hex::encode(&uploaded.ciphertext_sha256);
+    let cached_plaintext = catbird_mls::ffi_decrypt_blob(
+        raw_ciphertext.clone(),
+        uploaded.symmetric_key.clone(),
+        uploaded.iv.clone(),
+        expected_sha256_hex.clone(),
+    )
+    .expect("ffi_decrypt_blob recovers plaintext from cached ciphertext");
+    assert_eq!(cached_plaintext, original_plaintext);
+
+    // 3. Fail-closed validation checks before network or crypto.
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            "   ",
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        ),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            "",
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        ),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            "",
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        ),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &[0x11u8; 16],
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        ),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &[0x22u8; 8],
+            &uploaded.ciphertext_sha256,
+        ),
+        Err(MLSError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &[0x33u8; 31],
+        ),
+        Err(MLSError::InvalidInput { .. })
+    ));
+
+    // 4. Mismatched ciphertext_sha256, wrong key, wrong IV fail closed with MLSError::Cryptography.
+    let mut bad_sha = uploaded.ciphertext_sha256.clone();
+    bad_sha[0] ^= 0xff;
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &bad_sha,
+        ),
+        Err(MLSError::Cryptography(_))
+    ));
+
+    let mut wrong_key = uploaded.symmetric_key.clone();
+    wrong_key[0] ^= 0xff;
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &wrong_key,
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        ),
+        Err(MLSError::Cryptography(_))
+    ));
+
+    let mut wrong_iv = uploaded.iv.clone();
+    wrong_iv[0] ^= 0xff;
+    assert!(matches!(
+        bob.download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &wrong_iv,
+            &uploaded.ciphertext_sha256,
+        ),
+        Err(MLSError::Cryptography(_))
+    ));
+
+    // 5. Tampered ciphertext in Space host fails closed with MLSError.
+    let mut tampered_ct = raw_ciphertext.clone();
+    tampered_ct[0] ^= 0x55;
+    ds.archive_auth
+        .overwrite_space_blob(&uploaded.repo_did, &uploaded.cid, tampered_ct);
+    let tamper_err = bob
+        .download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        )
+        .expect_err("tampered Space ciphertext must fail closed");
+    assert!(
+        !matches!(tamper_err, MLSError::InvalidInput { .. }),
+        "expected crypto/integrity failure on tampered blob, got {tamper_err:?}"
+    );
+    ds.archive_auth
+        .overwrite_space_blob(&uploaded.repo_did, &uploaded.cid, raw_ciphertext);
+
+    // 6. Unauthorized Space access fails closed with MLSError.
+    let carol_dev = new_id();
+    let carol = enrolled(&tmp, &ds, "att-voice-carol", CAROL_DID, &carol_dev);
+    carol.setup_recovery_code().expect("carol mailbox");
+    ds.archive_auth
+        .set_space_denied(CAROL_DID, &uploaded.space_uri, Some(&grp_row.group_id));
+    let denied_err = carol
+        .download_conversation_attachment(
+            &grp_cid,
+            &uploaded.repo_did,
+            &uploaded.rkey,
+            &uploaded.symmetric_key,
+            &uploaded.iv,
+            &uploaded.ciphertext_sha256,
+        )
+        .expect_err("unauthorized Space read must fail closed");
+    assert!(
+        !matches!(denied_err, MLSError::InvalidInput { .. }),
+        "expected Space authorization error, got {denied_err:?}"
+    );
+    ds.archive_auth
+        .set_space_denied(CAROL_DID, &uploaded.space_uri, None);
+
+    // 7. Voice round-trip: upload_voice_message encrypts once and download_and_decode_voice_message
+    //    recovers playable 48 kHz 16-bit LE mono PCM.
+    #[cfg(feature = "voice")]
+    {
+        let pcm_path = tmp.path().join("voice_roundtrip.pcm");
+        let mut pcm_bytes = Vec::with_capacity(19_200 * 2);
+        for i in 0..19_200usize {
+            let phase = (i as f32) * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
+            let sample = (phase.sin() * 12_000.0) as i16;
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&pcm_path, &pcm_bytes).unwrap();
+
+        let voice = alice
+            .ffi_upload_voice_message(grp_cid.clone(), pcm_path.display().to_string(), 48_000)
+            .expect("ffi_upload_voice_message");
+        assert_eq!(voice.mime_type, "audio/ogg");
+        assert_eq!(voice.waveform.len(), 64);
+        assert!(voice.duration_ms >= 350);
+        assert_eq!(voice.symmetric_key.len(), 32);
+        assert_eq!(voice.iv.len(), 12);
+        assert_eq!(voice.ciphertext_sha256.len(), 32);
+
+        // Verify single encryption: decrypting the Space blob once yields plaintext Opus-in-OGG.
+        let raw_voice_ct = ds
+            .archive_auth
+            .space_blob(&voice.repo_did, &voice.cid)
+            .expect("voice blob present in Space");
+        let voice_sha256_hex = hex::encode(&voice.ciphertext_sha256);
+        let single_decrypted_opus = catbird_mls::ffi_decrypt_blob(
+            raw_voice_ct.clone(),
+            voice.symmetric_key.clone(),
+            voice.iv.clone(),
+            voice_sha256_hex.clone(),
+        )
+        .expect("single decrypt_blob on Space voice blob");
+        assert!(
+            single_decrypted_opus.starts_with(b"OggS"),
+            "single-encrypted voice payload must decrypt directly to OGG container bytes"
+        );
+        assert!(
+            single_decrypted_opus
+                .windows(b"OpusHead".len())
+                .any(|w| w == b"OpusHead"),
+            "single-encrypted voice payload must contain OpusHead header"
+        );
+
+        let decoded_from_cache = catbird_mls::ffi_decrypt_and_decode_voice_blob(
+            raw_voice_ct,
+            voice.symmetric_key.clone(),
+            voice.iv.clone(),
+            voice_sha256_hex,
+        )
+        .expect("ffi_decrypt_and_decode_voice_blob");
+
+        let decoded_from_space = bob
+            .ffi_download_and_decode_voice_message(
+                grp_cid.clone(),
+                voice.repo_did.clone(),
+                voice.rkey.clone(),
+                voice.symmetric_key.clone(),
+                voice.iv.clone(),
+                voice.ciphertext_sha256.clone(),
+            )
+            .expect("bob ffi_download_and_decode_voice_message");
+
+        assert!(!decoded_from_space.is_empty());
+        assert_eq!(decoded_from_space.len() % 2, 0);
+        assert_eq!(decoded_from_space, decoded_from_cache);
+    }
+}

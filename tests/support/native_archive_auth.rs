@@ -206,6 +206,25 @@ impl NativeArchiveAuthFixture {
     }
 
     #[allow(dead_code)]
+    pub fn space_blob(&self, writer: &str, cid: &str) -> Option<Vec<u8>> {
+        self.world
+            .lock()
+            .unwrap()
+            .blobs
+            .get(&(writer.to_owned(), cid.to_owned()))
+            .cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn overwrite_space_blob(&self, writer: &str, cid: &str, bytes: Vec<u8>) {
+        self.world
+            .lock()
+            .unwrap()
+            .blobs
+            .insert((writer.to_owned(), cid.to_owned()), bytes);
+    }
+
+    #[allow(dead_code)]
     pub fn set_repo_proof_fault(&self, fault: Option<(&str, &str, &'static str)>) {
         self.world.lock().unwrap().repo_proof_fault =
             fault.map(|(did, collection, kind)| (did.to_owned(), collection.to_owned(), kind));

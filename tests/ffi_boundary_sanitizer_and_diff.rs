@@ -387,6 +387,46 @@ fn asan_ubsan_libopus_c_voice_ffi_roundtrip_and_adversarial() {
     assert!(!decoded.is_empty());
     assert_eq!(decoded.len() % 2, 0);
 
+    // Standalone decrypt_blob and ffi_decrypt_and_decode_voice_blob round-trip + tamper checks.
+    let decrypted_opus = catbird_mls::ffi_decrypt_blob(
+        prepared.encrypted_blob.clone(),
+        prepared.key.clone(),
+        prepared.iv.clone(),
+        prepared.sha256.clone(),
+    )
+    .expect("ffi_decrypt_blob");
+    assert_eq!(decrypted_opus, prepared.opus_data);
+
+    let decoded_from_sealed = catbird_mls::ffi_decrypt_and_decode_voice_blob(
+        prepared.encrypted_blob.clone(),
+        prepared.key.clone(),
+        prepared.iv.clone(),
+        prepared.sha256.clone(),
+    )
+    .expect("ffi_decrypt_and_decode_voice_blob");
+    assert_eq!(decoded_from_sealed, decoded);
+
+    let mut tampered = prepared.encrypted_blob.clone();
+    tampered[0] ^= 0xff;
+    assert!(matches!(
+        catbird_mls::ffi_decrypt_blob(
+            tampered.clone(),
+            prepared.key.clone(),
+            prepared.iv.clone(),
+            prepared.sha256.clone(),
+        ),
+        Err(catbird_mls::MlsFfiError::Cryptography { .. })
+    ));
+    assert!(matches!(
+        catbird_mls::ffi_decrypt_and_decode_voice_blob(
+            tampered,
+            prepared.key.clone(),
+            prepared.iv.clone(),
+            prepared.sha256.clone(),
+        ),
+        Err(catbird_mls::MlsFfiError::Cryptography { .. })
+    ));
+
     // Adversarial libopus C boundary inputs: must fail closed with zero UB/overflow/leak.
     assert!(ffi_prepare_voice_message(pcm_path.display().to_string(), 11_025).is_err());
     assert!(ffi_prepare_voice_message(

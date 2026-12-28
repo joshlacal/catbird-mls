@@ -21,21 +21,25 @@ pub static CATBIRD_MLS_XCTEST_FIXTURE_ONLY: u8 = 1;
 use std::path::Path;
 use std::sync::Arc;
 
+use zeroize::Zeroizing;
+
 use super::callbacks::{
     adapt_platform_keystore, adapt_platform_transport, adapt_push_fetch_transport,
     adapt_push_keystore, PlatformKeyStore, PlatformTransport, PushFetchTransport, PushKeystore,
 };
+#[cfg(feature = "voice")]
+use crate::client::UploadedVoiceAttachment;
 use crate::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, parse_invite_link_url,
     wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig,
-    CreateInviteLinkInput, DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode,
-    InviteLinkInfo, InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus,
-    LabyrinthFlushReport, LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence,
-    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
-    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-    OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload, OutgoingReactionAction,
-    OutgoingReplyReference, OutgoingVoiceAttachment, OwnJoinRequestInfo, ParsedInviteLinkDto,
-    PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
+    CreateInviteLinkInput, DeviceRevocationReport, DownloadedConversationAttachment,
+    EnrollmentReceipt, GeneratedRecoveryCode, InviteLinkInfo, InviteLinkPreviewInfo,
+    JoinRequestInfo, LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthRecoveryMethodInfo,
+    LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LeaveConversationOutcome,
+    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+    OtcPairingOffer, OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload,
+    OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment, OwnJoinRequestInfo,
+    ParsedInviteLinkDto, PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
     PlatformChangeObserver, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
     RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
     SignedPushGatewayRegistration, SpacesEligibilityInput, SpacesEligibilityStatus,
@@ -108,7 +112,26 @@ pub fn ffi_process_push_notification(
     .map_err(MlsFfiError::from)
 }
 
-/// Encode a recorded 16-bit LE mono PCM file to Opus-in-OGG, extract a 64-bar waveform, and seal an AES-256-GCM blob (`FC-09`).
+/// Verify SHA-256 integrity and decrypt a locally cached AES-256-GCM attachment blob.
+#[uniffi::export(name = "decrypt_blob")]
+pub fn ffi_decrypt_blob(
+    ciphertext: Vec<u8>,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    expected_sha256: String,
+) -> Result<Vec<u8>, MlsFfiError> {
+    let key = Zeroizing::new(key);
+    crate::blob_crypto::decrypt_blob(&ciphertext, &key, &iv, &expected_sha256)
+        .map_err(|e| MLSError::Cryptography(e.to_string()))
+        .map_err(MlsFfiError::from)
+}
+
+/// Legacy: encode a recorded 16-bit LE mono PCM file to Opus-in-OGG, extract a 64-bar waveform,
+/// and seal an AES-256-GCM blob (`FC-09`).
+///
+/// **Legacy note:** `VoicePrepareResult.encrypted_blob` is already encrypted and must **not** be
+/// passed to `CatbirdMlsClient::upload_conversation_attachment`. Use
+/// `CatbirdMlsClient::upload_voice_message` for Space-backed voice attachments.
 #[cfg(feature = "voice")]
 #[uniffi::export]
 pub fn ffi_prepare_voice_message(
@@ -122,10 +145,29 @@ pub fn ffi_prepare_voice_message(
     })
 }
 
-/// Decode Opus-in-OGG bytes back to 16-bit LE mono PCM at 48 kHz (`FC-09`).
+/// Decode plaintext Opus-in-OGG bytes back to 16-bit LE mono PCM at 48 kHz (`FC-09`).
 #[cfg(feature = "voice")]
 #[uniffi::export]
 pub fn ffi_decode_opus_to_pcm(opus_data: Vec<u8>) -> Result<Vec<u8>, MlsFfiError> {
+    crate::voice::decode_opus_to_pcm(&opus_data).map_err(|e| MlsFfiError::InvalidInput {
+        message: e.to_string(),
+    })
+}
+
+/// Verify SHA-256 integrity, decrypt a cached AES-256-GCM voice blob, and decode Opus-in-OGG
+/// back to 16-bit LE mono PCM at 48 kHz.
+#[cfg(feature = "voice")]
+#[uniffi::export]
+pub fn ffi_decrypt_and_decode_voice_blob(
+    ciphertext: Vec<u8>,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    expected_sha256: String,
+) -> Result<Vec<u8>, MlsFfiError> {
+    let key = Zeroizing::new(key);
+    let opus_data = crate::blob_crypto::decrypt_blob(&ciphertext, &key, &iv, &expected_sha256)
+        .map_err(|e| MLSError::Cryptography(e.to_string()))
+        .map_err(MlsFfiError::from)?;
     crate::voice::decode_opus_to_pcm(&opus_data).map_err(|e| MlsFfiError::InvalidInput {
         message: e.to_string(),
     })
@@ -964,6 +1006,28 @@ impl CatbirdMlsClient {
             .map_err(MlsFfiError::from)
     }
 
+    #[uniffi::method(name = "download_conversation_attachment")]
+    pub fn ffi_download_conversation_attachment(
+        &self,
+        conversation_id: String,
+        author_did: String,
+        rkey: String,
+        symmetric_key: Vec<u8>,
+        iv: Vec<u8>,
+        ciphertext_sha256: Vec<u8>,
+    ) -> Result<DownloadedConversationAttachment, MlsFfiError> {
+        let symmetric_key = Zeroizing::new(symmetric_key);
+        self.download_conversation_attachment(
+            &conversation_id,
+            &author_did,
+            &rkey,
+            &symmetric_key,
+            &iv,
+            &ciphertext_sha256,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
     #[uniffi::method(name = "get_read_state")]
     pub fn ffi_get_read_state(
         &self,
@@ -1072,6 +1136,44 @@ impl CatbirdMlsClient {
     ) -> Result<Vec<OwnJoinRequestInfo>, MlsFfiError> {
         self.list_own_join_requests(include_resolved)
             .map_err(MlsFfiError::from)
+    }
+}
+
+/// Unified voice attachment upload and download+decode methods (`feature = "voice"`).
+#[cfg(feature = "voice")]
+#[uniffi::export]
+impl CatbirdMlsClient {
+    #[uniffi::method(name = "upload_voice_message")]
+    pub fn ffi_upload_voice_message(
+        &self,
+        conversation_id: String,
+        pcm_path: String,
+        sample_rate: u32,
+    ) -> Result<UploadedVoiceAttachment, MlsFfiError> {
+        self.upload_voice_message(&conversation_id, &pcm_path, sample_rate)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "download_and_decode_voice_message")]
+    pub fn ffi_download_and_decode_voice_message(
+        &self,
+        conversation_id: String,
+        author_did: String,
+        rkey: String,
+        symmetric_key: Vec<u8>,
+        iv: Vec<u8>,
+        ciphertext_sha256: Vec<u8>,
+    ) -> Result<Vec<u8>, MlsFfiError> {
+        let symmetric_key = Zeroizing::new(symmetric_key);
+        self.download_and_decode_voice_message(
+            &conversation_id,
+            &author_did,
+            &rkey,
+            &symmetric_key,
+            &iv,
+            &ciphertext_sha256,
+        )
+        .map_err(MlsFfiError::from)
     }
 }
 
