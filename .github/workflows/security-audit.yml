@@ -28,10 +28,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out sibling repositories
-        run: ./.github/scripts/checkout-siblings.sh catbird-atproto labyrinth Petrel PetrelCatbird
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-audit.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
 
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -42,6 +48,7 @@ jobs:
           tool: cargo-deny
 
       - name: Run cargo-deny advisories check
+        working-directory: ${{ env.CI_REPO }}
         run: cargo-deny check advisories
 
       - name: Install verified osv-scanner
@@ -55,4 +62,5 @@ jobs:
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
       - name: Run OSV-Scanner on Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
         run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml

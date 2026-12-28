@@ -8,7 +8,8 @@
 # Defaults:
 #   --dest defaults to the parent directory of this repository (<repo-root>/..),
 #   so siblings are placed adjacent to this repository whether checked out at "."
-#   or at "<this-repo>/".
+#   or at "<this-repo>/". Existing destination paths are never overwritten or
+#   deleted; pass --dest <fresh-dir> to check out into a clean workspace.
 #
 # Environment:
 #   SIBLING_GIT_BASE_URL  Base Git URL (default: https://github.com/joshlacal)
@@ -78,8 +79,7 @@ if [[ ${#repos[@]} -eq 0 ]]; then
   exit 2
 fi
 
-mkdir -p "${dest}"
-
+resolved_revs=()
 for repo in "${repos[@]}"; do
   if [[ ! "${repo}" =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "error: invalid sibling repository name: ${repo}" >&2
@@ -99,7 +99,23 @@ print(sha)
 PY
   )
   target="${dest}/${repo}"
-  rm -rf "${target}"
+  if [[ -e "${target}" || -L "${target}" ]]; then
+    echo "error: destination already exists: ${target}; refusing to overwrite or delete existing sibling (pass --dest <fresh-dir> to use a separate workspace)" >&2
+    exit 1
+  fi
+  resolved_revs+=("${rev}")
+done
+
+mkdir -p "${dest}"
+
+for i in "${!repos[@]}"; do
+  repo="${repos[$i]}"
+  rev="${resolved_revs[$i]}"
+  target="${dest}/${repo}"
+  if [[ -e "${target}" || -L "${target}" ]]; then
+    echo "error: destination already exists: ${target}; refusing to overwrite or delete existing sibling" >&2
+    exit 1
+  fi
   git init -q "${target}"
   git -C "${target}" fetch -q --depth 1 "${base_url}/${repo}.git" "${rev}"
   git -C "${target}" checkout -q --detach FETCH_HEAD
