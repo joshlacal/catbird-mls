@@ -149,12 +149,14 @@ pub use workspaces::{
     ChannelJoinAccessRecord, ChannelReconciliationOutcome, ChannelRecord, ChannelRecordDto,
     ChannelRoleTimeline, ControlLogRoleEvent, CreateAtmosphereGroupParams, CreateChannelInput,
     CreateWorkspaceInput, CreatedAtmosphereGroup, EnableChannelsInput, GroupAuthGrant,
-    GroupRosterReconciler, JoinAddAdmissionDecision, JoinChannelInput, JoinedGroupWithoutChannels,
-    MlsSessionRouting, PostPolicyChangeEvent, PostPolicyCheckOutcome, PostPolicyRejectionRecord,
+    GroupRosterReconciler, InitializeWorkspaceSpacesInput, InitializedWorkspaceSpaces,
+    JoinAddAdmissionDecision, JoinChannelInput, JoinedGroupWithoutChannels, MlsSessionRouting,
+    PostPolicyChangeEvent, PostPolicyCheckOutcome, PostPolicyRejectionRecord,
     ReconcilerFaultConfig, ResolvedGroupHost, SessionIdentityContext, UpdateChannelCategoryInput,
-    WorkspaceChannelSpaceSnapshot, WorkspaceClient, WorkspaceConfigDto, WorkspaceConfigRecord,
-    WorkspaceDriftReport, WorkspaceEjectionPlan, WorkspaceHostTransport, WorkspaceMembersSnapshot,
-    WorkspaceRoleUpdate, WorkspaceSummary,
+    WorkspaceChannelSpaceDto, WorkspaceChannelSpaceSnapshot, WorkspaceClient, WorkspaceConfigDto,
+    WorkspaceConfigRecord, WorkspaceDiscoveryResult, WorkspaceDriftReport, WorkspaceEjectionPlan,
+    WorkspaceHostTransport, WorkspaceMemberEntryDto, WorkspaceMembersSnapshot, WorkspaceRoleUpdate,
+    WorkspaceSnapshotDto, WorkspaceSummary,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

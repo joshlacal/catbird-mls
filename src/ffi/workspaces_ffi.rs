@@ -1,0 +1,604 @@
+//! UniFFI exports for Atmosphere Groups Workspaces & MLS Channels (`Phase 1`, Task W1-3).
+//!
+//! Exposes [`WorkspaceClient`] and all Phase 1 workspace/channel methods on
+//! [`CatbirdMlsClient`] to Swift (`CatbirdMLSCore`) and Kotlin (`android/Catbird/mlsffi`)
+//! without breaking any existing UniFFI signatures or error discriminants.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use super::callbacks::{
+    adapt_platform_keystore, adapt_platform_transport, PlatformKeyStore, PlatformTransport,
+};
+use crate::client::{
+    CatbirdMlsClient, CatbirdMlsClientConfig, PlatformChangeObserver, RedeemInviteLinkResult,
+};
+use crate::error::{MLSError, MlsFfiError};
+use crate::metadata::{validate_workspace_binding, WorkspaceBinding};
+use crate::storage::{ConversationRow, GroupMetadataRow};
+use crate::workspaces::{
+    require_personal_mls_identity, resolve_mls_actor_identity, CategoryRecordDto,
+    ChannelMessageRow, ChannelReconciliationOutcome, ChannelRecordDto, CreateChannelInput,
+    CreateWorkspaceInput, EnableChannelsInput, InitializeWorkspaceSpacesInput,
+    InitializedWorkspaceSpaces, JoinChannelInput, JoinedGroupWithoutChannels, MlsSessionRouting,
+    PostPolicyRejectionRecord, SessionIdentityContext, UpdateChannelCategoryInput, WorkspaceClient,
+    WorkspaceDiscoveryResult, WorkspaceDriftReport, WorkspaceSnapshotDto, WorkspaceSummary,
+};
+
+/// Resolve how Chat should route MLS operations for an active OAuth session (`Spec §9.2`).
+#[uniffi::export(name = "resolve_mls_actor_identity")]
+pub fn ffi_resolve_mls_actor_identity(
+    session: SessionIdentityContext,
+) -> Result<MlsSessionRouting, MlsFfiError> {
+    resolve_mls_actor_identity(&session).map_err(MlsFfiError::from)
+}
+
+/// Hard guard refusing MLS enrollment / leaf operations whenever `Session.member != nil`.
+#[uniffi::export(name = "require_personal_mls_identity")]
+pub fn ffi_require_personal_mls_identity(
+    session: SessionIdentityContext,
+) -> Result<String, MlsFfiError> {
+    require_personal_mls_identity(&session).map_err(MlsFfiError::from)
+}
+
+/// Validate a [`WorkspaceBinding`]'s DID, Space URI authority/type, record key, and channel mode.
+#[uniffi::export(name = "validate_workspace_binding")]
+pub fn ffi_validate_workspace_binding(binding: WorkspaceBinding) -> Result<(), MlsFfiError> {
+    validate_workspace_binding(&binding)
+        .map_err(MLSError::from)
+        .map_err(MlsFfiError::from)
+}
+
+/// Atmosphere Groups & MLS Channels methods on [`CatbirdMlsClient`].
+#[uniffi::export]
+impl CatbirdMlsClient {
+    #[uniffi::constructor(name = "open_for_session")]
+    pub fn ffi_open_for_session(
+        config: CatbirdMlsClientConfig,
+        approving_member_did: Option<String>,
+        keystore: Arc<dyn PlatformKeyStore>,
+        transport: Arc<dyn PlatformTransport>,
+        observer: Option<Arc<dyn PlatformChangeObserver>>,
+    ) -> Result<Arc<Self>, MlsFfiError> {
+        let keystore = adapt_platform_keystore(keystore);
+        let transport = adapt_platform_transport(transport);
+        #[cfg(catbird_mls_xctest_fixture)]
+        let transport = crate::client::traits::in_memory_public_reads(transport);
+        Self::open_for_session(config, approving_member_did, keystore, transport, observer)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "set_session_member_did")]
+    pub fn ffi_set_session_member_did(
+        &self,
+        approving_member_did: Option<String>,
+    ) -> Result<(), MlsFfiError> {
+        self.set_session_member_did(approving_member_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "approving_member_did")]
+    pub fn ffi_approving_member_did(&self) -> Option<String> {
+        self.approving_member_did()
+    }
+
+    #[uniffi::method(name = "is_group_session")]
+    pub fn ffi_is_group_session(&self) -> bool {
+        self.is_group_session()
+    }
+
+    #[uniffi::method(name = "session_mls_routing")]
+    pub fn ffi_session_mls_routing(&self) -> Result<MlsSessionRouting, MlsFfiError> {
+        self.session_mls_routing().map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "workspace_client")]
+    pub fn ffi_workspace_client(self: Arc<Self>) -> Arc<WorkspaceClient> {
+        Arc::new(self.workspace_client())
+    }
+
+    #[uniffi::method(name = "create_channel_conversation")]
+    pub fn ffi_create_channel_conversation(
+        &self,
+        conversation_id: String,
+        sequencer_did: String,
+        member_dids: Vec<String>,
+        title: Option<String>,
+        description: Option<String>,
+        workspace_binding: WorkspaceBinding,
+    ) -> Result<ConversationRow, MlsFfiError> {
+        self.create_channel_conversation(
+            &conversation_id,
+            &sequencer_did,
+            member_dids,
+            title,
+            description,
+            workspace_binding,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "update_channel_workspace_binding")]
+    pub fn ffi_update_channel_workspace_binding(
+        &self,
+        conversation_id: String,
+        binding: WorkspaceBinding,
+    ) -> Result<GroupMetadataRow, MlsFfiError> {
+        self.update_channel_workspace_binding(&conversation_id, binding)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "set_local_blocked_dids")]
+    pub fn ffi_set_local_blocked_dids(&self, blocked_dids: Vec<String>) -> Result<(), MlsFfiError> {
+        self.set_local_blocked_dids(blocked_dids)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_local_blocked_dids")]
+    pub fn ffi_list_local_blocked_dids(&self) -> Result<Vec<String>, MlsFfiError> {
+        self.list_local_blocked_dids().map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "is_sender_locally_blocked_in_channel")]
+    pub fn ffi_is_sender_locally_blocked_in_channel(
+        &self,
+        conversation_id: String,
+        sender_did: String,
+    ) -> Result<bool, MlsFfiError> {
+        self.is_sender_locally_blocked_in_channel(&conversation_id, &sender_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_channel_messages_with_block_flags")]
+    pub fn ffi_list_channel_messages_with_block_flags(
+        &self,
+        conversation_id: String,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<ChannelMessageRow>, MlsFfiError> {
+        self.list_channel_messages_with_block_flags(&conversation_id, before_seq, limit)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_post_policy_rejections")]
+    pub fn ffi_list_post_policy_rejections(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<PostPolicyRejectionRecord>, MlsFfiError> {
+        self.list_post_policy_rejections(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "cache_workspace_host_hint")]
+    pub fn ffi_cache_workspace_host_hint(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+    ) -> Result<(), MlsFfiError> {
+        self.cache_workspace_host_hint(&group_did, &host_origin, &host_did)
+            .map_err(MlsFfiError::from)
+    }
+}
+
+/// UniFFI exports for [`WorkspaceClient`].
+#[uniffi::export]
+impl WorkspaceClient {
+    #[uniffi::constructor(name = "new")]
+    pub fn ffi_new(
+        transport: Arc<dyn PlatformTransport>,
+        account_did: String,
+        pds_endpoint: String,
+    ) -> Arc<Self> {
+        let transport = adapt_platform_transport(transport);
+        Arc::new(Self::new(transport, account_did, pds_endpoint))
+    }
+
+    #[uniffi::constructor(name = "with_mls_client")]
+    pub fn ffi_with_mls_client(mls_client: Arc<CatbirdMlsClient>) -> Arc<Self> {
+        Arc::new(Self::with_mls_client(mls_client))
+    }
+
+    #[uniffi::method(name = "create_workspace")]
+    pub fn ffi_create_workspace(
+        &self,
+        input: CreateWorkspaceInput,
+    ) -> Result<WorkspaceSummary, MlsFfiError> {
+        self.create_workspace(input).map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "enable_channels_for_group")]
+    pub fn ffi_enable_channels_for_group(
+        &self,
+        input: EnableChannelsInput,
+    ) -> Result<WorkspaceSummary, MlsFfiError> {
+        self.enable_channels_for_group(input)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "initialize_workspace_spaces")]
+    pub fn ffi_initialize_workspace_spaces(
+        &self,
+        input: InitializeWorkspaceSpacesInput,
+    ) -> Result<InitializedWorkspaceSpaces, MlsFfiError> {
+        self.initialize_workspace_spaces_with_input(input)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "discover_joined_groups_partitioned")]
+    pub fn ffi_discover_joined_groups_partitioned(
+        &self,
+    ) -> Result<WorkspaceDiscoveryResult, MlsFfiError> {
+        self.discover_joined_groups().map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_workspaces")]
+    pub fn ffi_list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, MlsFfiError> {
+        self.list_workspaces().map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_joined_groups_without_channels")]
+    pub fn ffi_list_joined_groups_without_channels(
+        &self,
+    ) -> Result<Vec<JoinedGroupWithoutChannels>, MlsFfiError> {
+        self.list_joined_groups_without_channels()
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "create_category")]
+    pub fn ffi_create_category(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        name: String,
+        order: i64,
+        collapsed_by_default: bool,
+    ) -> Result<CategoryRecordDto, MlsFfiError> {
+        self.create_category(
+            &group_did,
+            &host_origin,
+            &host_did,
+            name,
+            order,
+            collapsed_by_default,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "create_channel")]
+    pub fn ffi_create_channel(
+        &self,
+        input: CreateChannelInput,
+    ) -> Result<ChannelRecordDto, MlsFfiError> {
+        self.create_channel(input).map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "join_channel")]
+    pub fn ffi_join_channel(
+        &self,
+        input: JoinChannelInput,
+    ) -> Result<RedeemInviteLinkResult, MlsFfiError> {
+        self.join_channel(input).map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "update_channel_category")]
+    pub fn ffi_update_channel_category(
+        &self,
+        input: UpdateChannelCategoryInput,
+    ) -> Result<ChannelRecordDto, MlsFfiError> {
+        self.update_channel_category(input)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "fetch_workspace_snapshot")]
+    pub fn ffi_fetch_workspace_snapshot(
+        &self,
+        host_origin: String,
+        host_did: String,
+        group_did: String,
+        extra_channel_space_uris: Vec<String>,
+    ) -> Result<WorkspaceSnapshotDto, MlsFfiError> {
+        self.fetch_workspace_snapshot_dto(
+            &host_origin,
+            &host_did,
+            &group_did,
+            &extra_channel_space_uris,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "inspect_workspace_channel_drift")]
+    pub fn ffi_inspect_workspace_channel_drift(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        channel_space_uri: String,
+        channel_rkey: String,
+        conversation_id: String,
+    ) -> Result<WorkspaceDriftReport, MlsFfiError> {
+        self.inspect_workspace_channel_drift(
+            &group_did,
+            &host_origin,
+            &host_did,
+            &channel_space_uri,
+            &channel_rkey,
+            &conversation_id,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "reconcile_workspace_channel")]
+    pub fn ffi_reconcile_workspace_channel(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        channel_space_uri: String,
+        channel_rkey: String,
+        conversation_id: String,
+    ) -> Result<ChannelReconciliationOutcome, MlsFfiError> {
+        self.reconcile_workspace_channel(
+            &group_did,
+            &host_origin,
+            &host_did,
+            &channel_space_uri,
+            &channel_rkey,
+            &conversation_id,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "reconcile_workspace_ejection")]
+    pub fn ffi_reconcile_workspace_ejection(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        ejected_did: String,
+        ejected_prior_roles: Option<Vec<String>>,
+    ) -> Result<Vec<ChannelReconciliationOutcome>, MlsFfiError> {
+        self.reconcile_workspace_ejection(
+            &group_did,
+            &host_origin,
+            &host_did,
+            &ejected_did,
+            ejected_prior_roles.as_deref(),
+        )
+        .map_err(MlsFfiError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{PlatformHttpRequest, PlatformHttpResponse};
+    use crate::error::PlatformCallbackError;
+    use crate::metadata::{ChannelHistoryPolicy, ChannelPostPolicy};
+
+    struct TestKeyStore;
+
+    impl PlatformKeyStore for TestKeyStore {
+        fn load_or_create_db_key(&self, _hash: String) -> Result<Vec<u8>, PlatformCallbackError> {
+            Ok(vec![0x5a; 32])
+        }
+
+        fn load_signature_keypair(
+            &self,
+            _key_id: String,
+        ) -> Result<Option<Vec<u8>>, PlatformCallbackError> {
+            Ok(None)
+        }
+
+        fn store_signature_keypair(
+            &self,
+            _key_id: String,
+            _bytes: Vec<u8>,
+        ) -> Result<(), PlatformCallbackError> {
+            Ok(())
+        }
+
+        fn delete_account_keys(&self, _hash: String) -> Result<(), PlatformCallbackError> {
+            Ok(())
+        }
+
+        fn load_cached_chat_dpop_token(
+            &self,
+            _hash: String,
+        ) -> Result<Option<String>, PlatformCallbackError> {
+            Ok(None)
+        }
+
+        fn store_cached_chat_dpop_token(
+            &self,
+            _hash: String,
+            _token: String,
+            _expires_at_ms: i64,
+        ) -> Result<(), PlatformCallbackError> {
+            Ok(())
+        }
+    }
+
+    struct RejectingTransport;
+
+    impl PlatformTransport for RejectingTransport {
+        fn execute_http(
+            &self,
+            _request: PlatformHttpRequest,
+        ) -> Result<PlatformHttpResponse, PlatformCallbackError> {
+            Err(PlatformCallbackError::transport(
+                Some(503),
+                true,
+                "network must not be called in unit test",
+            ))
+        }
+
+        fn connect_realtime_stream(
+            &self,
+            _home_ds_endpoint: String,
+            _cursor_seq: Option<i64>,
+        ) -> Result<(), PlatformCallbackError> {
+            Ok(())
+        }
+
+        fn disconnect_realtime_stream(&self) -> Result<(), PlatformCallbackError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ffi_session_routing_and_binding_helpers_enforce_invariants() {
+        let personal = ffi_resolve_mls_actor_identity(SessionIdentityContext {
+            session_did: "did:plc:alice123456789012345678".into(),
+            approving_member_did: None,
+        })
+        .expect("personal session resolves");
+        assert_eq!(
+            personal,
+            MlsSessionRouting::PersonalAccount {
+                actor_did: "did:plc:alice123456789012345678".into(),
+            }
+        );
+
+        let group = ffi_resolve_mls_actor_identity(SessionIdentityContext {
+            session_did: "did:plc:group123456789012345678".into(),
+            approving_member_did: Some("did:plc:alice123456789012345678".into()),
+        })
+        .expect("group session routes to approving member");
+        assert_eq!(
+            group,
+            MlsSessionRouting::RouteToApprovingMember {
+                group_did: "did:plc:group123456789012345678".into(),
+                member_did: "did:plc:alice123456789012345678".into(),
+            }
+        );
+
+        let denied = ffi_require_personal_mls_identity(SessionIdentityContext {
+            session_did: "did:plc:group123456789012345678".into(),
+            approving_member_did: Some("did:plc:alice123456789012345678".into()),
+        })
+        .unwrap_err();
+        assert!(matches!(denied, MlsFfiError::AuthRequired { .. }));
+
+        let valid_binding = WorkspaceBinding {
+            group_did: "did:plc:group123456789012345678".into(),
+            channel_space_uri:
+                "at:space/did:plc:group123456789012345678/blue.catbird.chat.channels/default".into(),
+            channel_rkey: "3m2a4b5c6d7e8".into(),
+            channel_mode: "mls".into(),
+            history_policy: ChannelHistoryPolicy::Shared,
+            post_policy: ChannelPostPolicy::AllMembers,
+            predecessor_conversation_id: None,
+        };
+        ffi_validate_workspace_binding(valid_binding).expect("valid binding");
+
+        let mismatched_binding = WorkspaceBinding {
+            group_did: "did:plc:group123456789012345678".into(),
+            channel_space_uri:
+                "at:space/did:plc:other123456789012345678/blue.catbird.chat.channels/default".into(),
+            channel_rkey: "3m2a4b5c6d7e8".into(),
+            channel_mode: "mls".into(),
+            history_policy: ChannelHistoryPolicy::Shared,
+            post_policy: ChannelPostPolicy::AllMembers,
+            predecessor_conversation_id: None,
+        };
+        assert!(ffi_validate_workspace_binding(mismatched_binding).is_err());
+    }
+
+    #[test]
+    fn ffi_client_session_and_block_and_workspace_handle_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = CatbirdMlsClientConfig {
+            account_did: "did:plc:group123456789012345678".into(),
+            device_id: "11111111-1111-4111-8111-111111111111".into(),
+            storage_root: dir.path().to_string_lossy().into_owned(),
+            home_ds_did: "did:web:chat.catbird.blue".into(),
+            home_ds_endpoint: "https://chat.catbird.blue".into(),
+            pds_endpoint: "https://pds.example".into(),
+        };
+        let client = CatbirdMlsClient::ffi_open_for_session(
+            cfg,
+            Some("did:plc:alice123456789012345678".into()),
+            Arc::new(TestKeyStore),
+            Arc::new(RejectingTransport),
+            None,
+        )
+        .expect("open_for_session");
+
+        assert!(client.ffi_is_group_session());
+        assert_eq!(
+            client.ffi_approving_member_did().as_deref(),
+            Some("did:plc:alice123456789012345678")
+        );
+        assert_eq!(
+            client.ffi_session_mls_routing().expect("routing"),
+            MlsSessionRouting::RouteToApprovingMember {
+                group_did: "did:plc:group123456789012345678".into(),
+                member_did: "did:plc:alice123456789012345678".into(),
+            }
+        );
+
+        // Local blocked DIDs, host hints, and rejections work cleanly through FFI wrappers.
+        client
+            .ffi_set_local_blocked_dids(vec!["did:plc:mallory1234567890123456".into()])
+            .expect("set blocked");
+        assert_eq!(
+            client.ffi_list_local_blocked_dids().expect("list blocked"),
+            vec!["did:plc:mallory1234567890123456".to_string()]
+        );
+        assert!(client
+            .ffi_list_post_policy_rejections("22222222-2222-4222-8222-222222222222".into())
+            .expect("rejections")
+            .is_empty());
+        client
+            .ffi_cache_workspace_host_hint(
+                "did:plc:group123456789012345678".into(),
+                "https://groups.catbird.blue".into(),
+                "did:web:groups.catbird.blue".into(),
+            )
+            .expect("host hint");
+
+        // WorkspaceClient UniFFI constructors construct cleanly and enforce group-session guard
+        // before any network traffic occurs.
+        let ws = Arc::clone(&client).ffi_workspace_client();
+        let err = ws
+            .ffi_create_channel(CreateChannelInput {
+                group_did: "did:plc:group123456789012345678".into(),
+                host_origin: "https://groups.catbird.blue".into(),
+                host_did: "did:web:groups.catbird.blue".into(),
+                channel_space_uri: None,
+                category_rkey: None,
+                name: "general".into(),
+                topic: None,
+                order: 100,
+                history_policy: ChannelHistoryPolicy::Shared,
+                rolling_days: None,
+                post_policy: ChannelPostPolicy::AllMembers,
+                unlisted: false,
+                allowed_roles: vec![],
+                approval_required: None,
+                sequencer_did: "did:web:chat.catbird.blue".into(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, MlsFfiError::AuthRequired { .. }));
+
+        let standalone = WorkspaceClient::ffi_new(
+            Arc::new(RejectingTransport),
+            "did:plc:alice123456789012345678".into(),
+            "https://pds.example".into(),
+        );
+        assert!(standalone
+            .ffi_inspect_workspace_channel_drift(
+                "did:plc:group123456789012345678".into(),
+                "https://groups.catbird.blue".into(),
+                "did:web:groups.catbird.blue".into(),
+                "at:space/did:plc:group123456789012345678/blue.catbird.chat.channels/default"
+                    .into(),
+                "3m2a4b5c6d7e8".into(),
+                "22222222-2222-4222-8222-222222222222".into(),
+            )
+            .is_err());
+    }
+}

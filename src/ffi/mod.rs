@@ -8,6 +8,7 @@ pub mod circle_story_ffi;
 #[cfg(feature = "labyrinth")]
 pub mod circles_ffi;
 pub mod uniffi_exports;
+pub mod workspaces_ffi;
 
 pub use crate::error::{
     ConversationSyncFailureItem, MlsFfiError, PlatformCallbackError, SyncFailureCode,
@@ -27,3 +28,4 @@ pub use circles_ffi::{
     CirclePostSealRequest, CircleUnapprovedAccount,
 };
 pub use uniffi_exports::*;
+pub use workspaces_ffi::*;
