@@ -42,6 +42,8 @@ macro_rules! with_entry {
             ConversationEntry::InviteLinkRevokedEntry($entry) => $body,
             ConversationEntry::InviteLinkRedemptionEntry($entry) => $body,
             ConversationEntry::JoinRequestApprovedEntry($entry) => $body,
+            ConversationEntry::BatchMembershipFulfillmentEntry($entry) => $body,
+            ConversationEntry::SetWorkspaceBindingEntry($entry) => $body,
         }
     };
 }
@@ -97,6 +99,12 @@ pub const INVITE_LINK_REDEMPTION_ENTRY_KIND: &str =
 /// `#joinRequestApprovedEntry`, signed by `#signedJoinRequestApprove`. Carries optional `{recovery}`.
 pub const JOIN_REQUEST_APPROVED_ENTRY_KIND: &str =
     "blue.catbird.chat.defs#joinRequestApprovedEntry";
+/// `#batchMembershipFulfillmentEntry`, signed by `#signedBatchMembershipFulfillment`.
+pub const BATCH_MEMBERSHIP_FULFILLMENT_ENTRY_KIND: &str =
+    "blue.catbird.chat.defs#batchMembershipFulfillmentEntry";
+/// `#setWorkspaceBindingEntry`, signed by `#signedSetWorkspaceBinding`.
+pub const SET_WORKSPACE_BINDING_ENTRY_KIND: &str =
+    "blue.catbird.chat.defs#setWorkspaceBindingEntry";
 
 /// Every arm of the closed `#conversationEntry` union: the application entry
 /// plus the seventeen control kinds.
@@ -172,6 +180,8 @@ impl WireEntry for ConversationEntry {
             Self::InviteLinkRevokedEntry(_) => INVITE_LINK_REVOKED_ENTRY_KIND,
             Self::InviteLinkRedemptionEntry(_) => INVITE_LINK_REDEMPTION_ENTRY_KIND,
             Self::JoinRequestApprovedEntry(_) => JOIN_REQUEST_APPROVED_ENTRY_KIND,
+            Self::BatchMembershipFulfillmentEntry(_) => BATCH_MEMBERSHIP_FULFILLMENT_ENTRY_KIND,
+            Self::SetWorkspaceBindingEntry(_) => SET_WORKSPACE_BINDING_ENTRY_KIND,
         }
     }
 }
@@ -210,6 +220,8 @@ impl AppendLogEntry for ConversationEntry {
             Self::InviteLinkRevokedEntry(entry) => entry.conversation_id.as_ref(),
             Self::InviteLinkRedemptionEntry(entry) => entry.conversation_id.as_ref(),
             Self::JoinRequestApprovedEntry(entry) => entry.conversation_id.as_ref(),
+            Self::BatchMembershipFulfillmentEntry(entry) => entry.conversation_id.as_ref(),
+            Self::SetWorkspaceBindingEntry(entry) => entry.conversation_id.as_ref(),
         }
     }
 }

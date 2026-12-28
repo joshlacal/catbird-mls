@@ -886,6 +886,7 @@ pub fn decode_request_metadata(
         description: signed.content.description.unwrap_or_default(),
         avatar_blob_locator: None,
         avatar_content_type: None,
+        workspace_binding: None,
         extra: Default::default(),
         space_avatar: None,
     })
@@ -903,6 +904,7 @@ pub fn encrypt_request_metadata<P: OpenMlsProvider>(
     if metadata.avatar_blob_locator.is_some()
         || metadata.avatar_content_type.is_some()
         || metadata.space_avatar.is_some()
+        || metadata.workspace_binding.is_some()
     {
         return Err(invalid("Request bootstrap has no avatar binding"));
     }
@@ -1394,6 +1396,7 @@ mod opening_vector_tests {
                     description: String::new(),
                     avatar_blob_locator: None,
                     avatar_content_type: None,
+                    workspace_binding: None,
                     extra: Default::default(),
                     space_avatar: None,
                 },

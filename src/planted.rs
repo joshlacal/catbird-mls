@@ -48,6 +48,10 @@ pub enum PlantedBug {
     MutationJournalRollForward,
     /// Allow ciphertext larger than the 2,200-byte inline-push limit.
     OversizedInlinePush,
+    /// Skip §5.5 OD-1A fulfiller membership/policy check and cross-channel link rotation on
+    /// workspace ejection, letting a banned workspace member redeem a harvested channel secret
+    /// for a channel they never joined.
+    AdmitEjectedWorkspaceMemberViaHarvestedChannelSecret,
 }
 
 #[cfg(feature = "sim")]
@@ -117,6 +121,9 @@ pub fn is_planted_bug_active(bug: PlantedBug) -> bool {
                 cfg!(feature = "plant_mutation_journal_roll_forward")
             }
             PlantedBug::OversizedInlinePush => cfg!(feature = "plant_oversized_inline_push"),
+            PlantedBug::AdmitEjectedWorkspaceMemberViaHarvestedChannelSecret => {
+                cfg!(feature = "plant_admit_ejected_workspace_member")
+            }
         }
     }
     #[cfg(not(feature = "sim"))]
@@ -216,6 +223,7 @@ mod tests {
             PlantedBug::P17OmitSpaceMacHeaderForwarding,
             PlantedBug::MutationJournalRollForward,
             PlantedBug::OversizedInlinePush,
+            PlantedBug::AdmitEjectedWorkspaceMemberViaHarvestedChannelSecret,
         ] {
             assert!(!is_planted_bug_active(phase2));
             with_planted_bug(Some(phase2), || assert!(is_planted_bug_active(phase2)));

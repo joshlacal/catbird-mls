@@ -896,6 +896,7 @@ fn fetch_required_defers_peer_commits_and_their_tail_to_foreground_sync() {
                 description: "Updated across 2 epochs".to_string(),
                 avatar_blob_locator: None,
                 avatar_content_type: None,
+                workspace_binding: None,
                 extra: Default::default(),
                 space_avatar: None,
             };

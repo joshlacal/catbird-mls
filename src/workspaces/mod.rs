@@ -1,0 +1,1540 @@
+//! Atmosphere Groups Workspaces & MLS Channels (`catbird-mls` Phase 1).
+//!
+//! Owns the unified, `#![forbid(unsafe_code)]`, wasm32-compatible Atmosphere Group Space I/O,
+//! policy engine, mandatory §5.5 OD-1A reconciler, group-session non-enrollment guard, and
+//! FFI-ready [`WorkspaceClient`] API surface shared by Catbird (iOS/macOS), Android, Catmos
+//! (GPUI desktop + SvelteKit Web WASM), and `catmos-cli`.
+
+#![forbid(unsafe_code)]
+
+pub mod reconciler;
+pub mod spaces;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::json;
+
+pub use reconciler::{
+    channel_post_policy_rejections_key, channel_role_timeline_key, is_post_allowed,
+    ChannelEjectionAction, ChannelRoleTimeline, ControlLogRoleEvent, GroupRosterReconciler,
+    JoinAddAdmissionDecision, PostPolicyChangeEvent, PostPolicyCheckOutcome,
+    PostPolicyRejectionRecord, ReconcilerFaultConfig, WorkspaceChannelSpaceSnapshot,
+    WorkspaceDriftReport, WorkspaceEjectionPlan, WorkspaceMembersSnapshot, WorkspaceRoleUpdate,
+    LOCAL_BLOCKED_DIDS_META_KEY,
+};
+pub use spaces::{
+    build_channels_space_policy, build_workspace_space_policy, channels_space_uri,
+    evaluate_channel_space_read_access, evaluate_roles_read_policy, extract_rkey_from_at_uri,
+    generate_tid_rkey, map_atgrp_roles_to_mls_role, members_space_uri, now_rfc3339_millis,
+    parse_org_atgrp_policy_json, workspace_space_uri, CategoryRecord,
+    ChannelHistoryVisibilityRecord, ChannelJoinAccessRecord, ChannelRecord,
+    CreateAtmosphereGroupParams, CreatedAtmosphereGroup, EphemeralDpopKey, GroupAuthGrant,
+    ResolvedGroupHost, WorkspaceConfigRecord, WorkspaceHostTransport, ATGRP_DECLARATION_COLLECTION,
+    ATGRP_MEMBERSHIP_COLLECTION, ATGRP_MEMBERS_SPACE_TYPE, ATGRP_ROLE_COLLECTION,
+    CATEGORY_COLLECTION, CHANNEL_COLLECTION, DEFAULT_CHANNELS_SKEY, SPACE_POLICY_COLLECTION,
+    WORKSPACE_CONFIG_COLLECTION, WORKSPACE_SPACE_TYPE,
+};
+
+use crate::client::traits::PlatformTransport;
+use crate::error::MLSError;
+use crate::groups::lifecycle::MemberRole;
+use crate::metadata::{
+    verify_two_way_workspace_binding, ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBinding,
+    WorkspaceBindingStatus, WorkspaceSpaceRecordObservation, WORKSPACE_CHANNELS_SPACE_TYPE,
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Group-Session Non-Enrollment Guard (`Catbird#570` Follow-Up, §9.2, Addendum §4.2)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// OAuth session identity context passed by host apps to enforce the personal-device-leaves-only
+/// MLS boundary (`Spec §3.2`, `§9.2`, Review Focus #3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionIdentityContext {
+    /// Subject DID of the active OAuth session (`Session.did`).
+    pub session_did: String,
+    /// Optional approving personal member DID (`Session.member` when `"Acting as @group via @member"`).
+    /// When `Some(_)`, this session is a group session and MUST NEVER enroll or perform MLS leaf ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approving_member_did: Option<String>,
+}
+
+/// Result of resolving which DID owns MLS operations for an active OAuth session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum MlsSessionRouting {
+    /// Personal session: `actor_did` may enroll devices and hold MLS leaves.
+    PersonalAccount { actor_did: String },
+    /// Group session (`Session.member != nil`): MUST NEVER enroll `group_did`; select `group_did`
+    /// in the Workspace rail and route all MLS device/key/mailbox operations to `member_did`.
+    RouteToApprovingMember {
+        group_did: String,
+        member_did: String,
+    },
+}
+
+/// Determine how Chat should route MLS operations for `session` (`Spec §9.2`).
+pub fn resolve_mls_actor_identity(
+    session: &SessionIdentityContext,
+) -> Result<MlsSessionRouting, MLSError> {
+    let session_did = crate::client::config::normalize_account_did(&session.session_did)?;
+    match session.approving_member_did.as_deref().map(str::trim) {
+        Some(raw_member) if !raw_member.is_empty() => {
+            let member_did = crate::client::config::normalize_account_did(raw_member)?;
+            if member_did == session_did {
+                return Err(MLSError::NotAuthorized {
+                    reason: format!(
+                        "GroupSessionMlsForbidden: invalid group session where member DID equals group DID `{session_did}`"
+                    ),
+                });
+            }
+            Ok(MlsSessionRouting::RouteToApprovingMember {
+                group_did: session_did,
+                member_did,
+            })
+        }
+        _ => Ok(MlsSessionRouting::PersonalAccount {
+            actor_did: session_did,
+        }),
+    }
+}
+
+/// Hard guard refusing MLS enrollment / leaf operations whenever `Session.member != nil`.
+pub fn require_personal_mls_identity(session: &SessionIdentityContext) -> Result<String, MLSError> {
+    match resolve_mls_actor_identity(session)? {
+        MlsSessionRouting::PersonalAccount { actor_did } => Ok(actor_did),
+        MlsSessionRouting::RouteToApprovingMember {
+            group_did,
+            member_did,
+        } => Err(MLSError::NotAuthorized {
+            reason: format!(
+                "GroupSessionMlsForbidden: group DID `{group_did}` cannot enroll or hold MLS leaves; route MLS operations to approving member `{member_did}`"
+            ),
+        }),
+    }
+}
+
+/// Full enrollment guard combining `Session.member != nil` check AND live `org.atgrp.declaration`
+/// repository check against the target DID's PDS (`Spec §3.2`, `§9.2`, Review Focus #3).
+pub fn guard_against_group_did_mls_enrollment(
+    transport: &WorkspaceHostTransport,
+    session: &SessionIdentityContext,
+    repo_pds_override: Option<&str>,
+) -> Result<MlsSessionRouting, MLSError> {
+    let routing = resolve_mls_actor_identity(session)?;
+    match routing {
+        MlsSessionRouting::RouteToApprovingMember { .. } => Ok(routing),
+        MlsSessionRouting::PersonalAccount { ref actor_did } => {
+            if transport.check_did_has_atgrp_declaration(actor_did, repo_pds_override)? {
+                return Err(MLSError::NotAuthorized {
+                    reason: format!(
+                        "GroupDidCannotEnrollInMls: `{actor_did}` publishes `org.atgrp.declaration` and cannot enroll as an MLS leaf"
+                    ),
+                });
+            }
+            Ok(routing)
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// FFI-Ready Workspace / Channel DTOs (consumed by `ffi-propagate-w1`)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// FFI-ready `blue.catbird.chat.workspaceConfig` projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceConfigDto {
+    pub default_sequencer_did: String,
+    pub archive_indexer_did: Option<String>,
+    pub default_channel_space: String,
+    pub default_channel_id: Option<String>,
+    pub default_history_visibility: Option<String>,
+    pub created_at: String,
+}
+
+impl From<WorkspaceConfigRecord> for WorkspaceConfigDto {
+    fn from(rec: WorkspaceConfigRecord) -> Self {
+        Self {
+            default_sequencer_did: rec.default_sequencer_did,
+            archive_indexer_did: rec.archive_indexer_did,
+            default_channel_space: rec.default_channel_space,
+            default_channel_id: rec.default_channel_id,
+            default_history_visibility: rec.default_history_visibility,
+            created_at: rec.created_at,
+        }
+    }
+}
+
+/// FFI-ready `blue.catbird.chat.category` projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryRecordDto {
+    pub rkey: String,
+    pub name: String,
+    pub order: i64,
+    pub collapsed_by_default: bool,
+    pub created_at: String,
+}
+
+/// FFI-ready `blue.catbird.chat.channel` projection with two-way binding verification status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelRecordDto {
+    pub rkey: String,
+    pub space_uri: String,
+    pub channel_mode: String,
+    pub conversation_id: String,
+    pub sequencer_did: String,
+    pub category_rkey: Option<String>,
+    pub name: String,
+    pub topic: Option<String>,
+    pub order: i64,
+    pub history_policy: ChannelHistoryPolicy,
+    pub rolling_days: Option<u32>,
+    pub post_policy: ChannelPostPolicy,
+    pub invite_link_id: Option<String>,
+    pub invite_secret: Option<String>,
+    pub invite_mode: Option<String>,
+    pub archived: bool,
+    pub created_at: String,
+    pub binding_status: WorkspaceBindingStatus,
+}
+
+impl ChannelRecordDto {
+    pub fn from_record(
+        rkey: String,
+        space_uri: String,
+        rec: ChannelRecord,
+        binding_status: WorkspaceBindingStatus,
+    ) -> Self {
+        let (invite_link_id, invite_secret, invite_mode) = match rec.join_access {
+            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                invite_link_id,
+                invite_secret,
+                mode,
+            }) => (Some(invite_link_id), invite_secret, mode),
+            Some(ChannelJoinAccessRecord::DelegationAccess { approval_required }) => (
+                None,
+                None,
+                approval_required.map(|a| {
+                    if a {
+                        "approvalRequired".to_owned()
+                    } else {
+                        "open".to_owned()
+                    }
+                }),
+            ),
+            None => (None, None, None),
+        };
+        Self {
+            rkey,
+            space_uri,
+            channel_mode: rec.channel_mode,
+            conversation_id: rec.conversation_id,
+            sequencer_did: rec.sequencer_did,
+            category_rkey: rec.category_rkey,
+            name: rec.name,
+            topic: rec.topic,
+            order: rec.order,
+            history_policy: rec.history_visibility.policy(),
+            rolling_days: rec.history_visibility.rolling_days(),
+            post_policy: rec.post_policy,
+            invite_link_id,
+            invite_secret,
+            invite_mode,
+            archived: rec.archived.unwrap_or(false),
+            created_at: rec.created_at,
+            binding_status,
+        }
+    }
+}
+
+/// FFI-ready chat-enabled Atmosphere Group Workspace summary (populated in the Workspace Rail).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummary {
+    pub group_did: String,
+    pub handle: String,
+    pub display_name: String,
+    pub description: Option<String>,
+    pub host_origin: String,
+    pub host_did: String,
+    pub member_count: u64,
+    pub viewer_roles: Vec<String>,
+    pub viewer_mls_role: MemberRole,
+    pub config: WorkspaceConfigDto,
+    pub categories: Vec<CategoryRecordDto>,
+    pub channels: Vec<ChannelRecordDto>,
+}
+
+/// FFI-ready summary of a joined Atmosphere Group that does NOT yet have
+/// `blue.catbird.chat.workspace/self` initialized (shown under `+ → Enable Channels on Your Groups`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct JoinedGroupWithoutChannels {
+    pub group_did: String,
+    pub handle: String,
+    pub display_name: String,
+    pub description: Option<String>,
+    pub host_origin: String,
+    pub host_did: String,
+    pub member_count: u64,
+    pub viewer_roles: Vec<String>,
+    pub viewer_is_admin: bool,
+}
+
+/// Input for [`WorkspaceClient::create_workspace`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkspaceInput {
+    pub host_origin: String,
+    pub host_did: String,
+    pub handle: String,
+    pub display_name: String,
+    pub description: Option<String>,
+    pub join_policy: Option<String>,
+    pub meta_public_read: Option<bool>,
+    pub stewards: Vec<String>,
+    /// Optional Option 5A founder admission JWT (from `blue.catbird.chat.requestWorkspaceAdmission`).
+    pub admission_token: Option<String>,
+    pub default_sequencer_did: String,
+    pub archive_indexer_did: Option<String>,
+    pub default_history_visibility: Option<ChannelHistoryPolicy>,
+}
+
+/// Input for [`WorkspaceClient::enable_channels_for_group`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct EnableChannelsInput {
+    pub group_did: String,
+    pub host_origin: String,
+    pub host_did: String,
+    pub default_sequencer_did: String,
+    pub archive_indexer_did: Option<String>,
+    pub default_history_visibility: Option<ChannelHistoryPolicy>,
+}
+
+/// Input for [`WorkspaceClient::create_channel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateChannelInput {
+    pub group_did: String,
+    pub host_origin: String,
+    pub host_did: String,
+    /// Target `blue.catbird.chat.channels/<tier>` Space URI. When `None`:
+    /// - if `unlisted == false` and `allowed_roles` is empty, uses `channels/default`;
+    /// - otherwise creates a fresh unlisted role-gated `channels/<tid>` Space.
+    pub channel_space_uri: Option<String>,
+    pub category_rkey: Option<String>,
+    pub name: String,
+    pub topic: Option<String>,
+    pub order: i64,
+    pub history_policy: ChannelHistoryPolicy,
+    pub rolling_days: Option<u32>,
+    pub post_policy: ChannelPostPolicy,
+    pub unlisted: bool,
+    /// Roles permitted to read a newly created private/role-gated channel Space (e.g. `["moderator"]`).
+    pub allowed_roles: Vec<String>,
+    /// Override invite link admission mode. Defaults to `true` (`approvalRequired`) for
+    /// unlisted/role-gated Spaces and `false` (`open`) for `channels/default` (`OQ-3`).
+    pub approval_required: Option<bool>,
+    pub sequencer_did: String,
+}
+
+/// Input for [`WorkspaceClient::join_channel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct JoinChannelInput {
+    pub group_did: String,
+    pub host_origin: String,
+    pub host_did: String,
+    pub channel_space_uri: String,
+    pub channel_rkey: String,
+    pub conversation_id: String,
+    pub sequencer_did: String,
+    pub invite_link_id: String,
+    pub invite_secret: String,
+}
+
+/// Input for [`WorkspaceClient::update_channel_category`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChannelCategoryInput {
+    pub group_did: String,
+    pub host_origin: String,
+    pub host_did: String,
+    pub channel_space_uri: String,
+    pub channel_rkey: String,
+    pub category_rkey: Option<String>,
+    pub order: Option<i64>,
+}
+
+/// Outcome of reconciling a single workspace channel (MLS removals, role updates, link rotation,
+/// and Space record update).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelReconciliationOutcome {
+    pub conversation_id: String,
+    pub channel_space_uri: String,
+    pub channel_rkey: String,
+    pub removed_dids: Vec<String>,
+    pub updated_roles: Vec<WorkspaceRoleUpdate>,
+    pub rotated_invite_link_id: Option<String>,
+    pub updated_channel_space_record: bool,
+}
+
+/// Channel message row annotated with local Bluesky block collapsing state (`Spec §6.1`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelMessageRow {
+    pub message: crate::storage::MessageRow,
+    /// `true` iff `message.sender_did` is in the signed-in user's locally cached Bluesky block list
+    /// and this conversation is a workspace `channel`. UI renders a collapsed placeholder with
+    /// optional reveal without triggering any server-side pairwise `getRelationships` calls.
+    pub collapsed_by_local_block: bool,
+}
+
+/// Verified MLS metadata snapshot input for two-way binding checks on discovered channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalChannelBindingInfo {
+    pub workspace_binding: Option<WorkspaceBinding>,
+    pub role_at_origin: Option<String>,
+    pub sequencer_did: String,
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Unified `WorkspaceClient` (WASM32 Space/Policy Engine + Native Full-Stack MLS)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Unified, FFI-ready Workspace & Channel client built over [`WorkspaceHostTransport`] and
+/// [`GroupRosterReconciler`].
+///
+/// Works on both WASM32 (via [`WorkspaceClient::new`]) and native platforms (via
+/// [`WorkspaceClient::with_mls_client`] or forwarding methods on [`crate::client::CatbirdMlsClient`]).
+pub struct WorkspaceClient {
+    host_transport: WorkspaceHostTransport,
+    reconciler: GroupRosterReconciler,
+    #[cfg(not(target_arch = "wasm32"))]
+    mls_client: Option<Arc<crate::client::CatbirdMlsClient>>,
+}
+
+impl std::fmt::Debug for WorkspaceClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceClient")
+            .field("host_transport", &self.host_transport)
+            .field("reconciler", &self.reconciler)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkspaceClient {
+    /// Construct a standalone Space/policy [`WorkspaceClient`] over [`PlatformTransport`]
+    /// (works identically on WASM32 and native).
+    pub fn new(
+        transport: Arc<dyn PlatformTransport>,
+        account_did: impl Into<String>,
+        pds_endpoint: impl Into<String>,
+    ) -> Self {
+        Self {
+            host_transport: WorkspaceHostTransport::new(transport, account_did, pds_endpoint),
+            reconciler: GroupRosterReconciler::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            mls_client: None,
+        }
+    }
+
+    /// Construct a native full-stack [`WorkspaceClient`] bound to a [`crate::client::CatbirdMlsClient`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_mls_client(mls_client: Arc<crate::client::CatbirdMlsClient>) -> Self {
+        let host_transport = WorkspaceHostTransport::new(
+            Arc::clone(mls_client.transport_handle()),
+            mls_client.account_did().to_owned(),
+            mls_client.pds_base(),
+        );
+        Self {
+            host_transport,
+            reconciler: GroupRosterReconciler::new(),
+            mls_client: Some(mls_client),
+        }
+    }
+
+    pub fn with_reconciler_faults(mut self, faults: ReconcilerFaultConfig) -> Self {
+        self.reconciler = GroupRosterReconciler::with_faults(faults);
+        self
+    }
+
+    pub fn host_transport(&self) -> &WorkspaceHostTransport {
+        &self.host_transport
+    }
+
+    pub fn reconciler(&self) -> &GroupRosterReconciler {
+        &self.reconciler
+    }
+
+    /// Initialize `blue.catbird.chat.workspace/self` + `blue.catbird.chat.channels/default` +
+    /// `workspaceConfig` + default `General` category + initial `#general` channel record in an
+    /// Atmosphere Group's Spaces via short-lived DPoP `org.atgrp.internal.getGroupAuth`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_workspace_spaces(
+        &self,
+        host_origin: &str,
+        host_did: &str,
+        group_did: &str,
+        default_sequencer_did: &str,
+        archive_indexer_did: Option<String>,
+        default_history_visibility: ChannelHistoryPolicy,
+        default_channel_rkey: &str,
+        default_channel_conversation_id: &str,
+        default_channel_join_access: Option<ChannelJoinAccessRecord>,
+    ) -> Result<(WorkspaceConfigDto, CategoryRecordDto, ChannelRecordDto), MLSError> {
+        let ws_uri = workspace_space_uri(group_did);
+        let default_ch_uri = channels_space_uri(group_did, DEFAULT_CHANNELS_SKEY);
+        let now = now_rfc3339_millis();
+
+        // 1. Acquire getGroupAuth for workspace Space, create it, and write config + General category.
+        let ws_grant =
+            self.host_transport
+                .get_group_auth(host_origin, host_did, group_did, &ws_uri)?;
+        let ws_policy = build_workspace_space_policy()?;
+        let _ = self.host_transport.create_space_as_group(
+            &ws_grant,
+            WORKSPACE_SPACE_TYPE,
+            "self",
+            &ws_policy,
+        )?;
+        // Refresh grant for record writes in the newly created workspace Space.
+        let ws_write_grant =
+            self.host_transport
+                .get_group_auth(host_origin, host_did, group_did, &ws_uri)?;
+
+        let general_cat_rkey = generate_tid_rkey();
+        let general_cat = CategoryRecord {
+            record_type: CATEGORY_COLLECTION.to_owned(),
+            name: "General".to_owned(),
+            order: 100,
+            collapsed_by_default: Some(false),
+            created_at: now.clone(),
+        };
+        let _ = self.host_transport.put_space_record_as_group(
+            &ws_write_grant,
+            &ws_uri,
+            CATEGORY_COLLECTION,
+            &general_cat_rkey,
+            &serde_json::to_value(&general_cat)?,
+        )?;
+
+        let config = WorkspaceConfigRecord {
+            record_type: WORKSPACE_CONFIG_COLLECTION.to_owned(),
+            default_sequencer_did: default_sequencer_did.to_owned(),
+            archive_indexer_did,
+            default_channel_space: default_ch_uri.clone(),
+            default_channel_id: Some(default_channel_conversation_id.to_owned()),
+            default_history_visibility: Some(default_history_visibility.as_wire_str().to_owned()),
+            created_at: now.clone(),
+        };
+        let _ = self.host_transport.put_space_record_as_group(
+            &ws_write_grant,
+            &ws_uri,
+            WORKSPACE_CONFIG_COLLECTION,
+            "self",
+            &serde_json::to_value(&config)?,
+        )?;
+
+        // 2. Acquire getGroupAuth for channels/default Space, create it, and write #general record.
+        let ch_grant = self.host_transport.get_group_auth(
+            host_origin,
+            host_did,
+            group_did,
+            &default_ch_uri,
+        )?;
+        let ch_policy =
+            build_channels_space_policy(DEFAULT_CHANNELS_SKEY, false, &["member".to_owned()], &[])?;
+        let _ = self.host_transport.create_space_as_group(
+            &ch_grant,
+            WORKSPACE_CHANNELS_SPACE_TYPE,
+            DEFAULT_CHANNELS_SKEY,
+            &ch_policy,
+        )?;
+        let ch_write_grant = self.host_transport.get_group_auth(
+            host_origin,
+            host_did,
+            group_did,
+            &default_ch_uri,
+        )?;
+
+        let general_channel = ChannelRecord {
+            record_type: CHANNEL_COLLECTION.to_owned(),
+            channel_mode: "mls".to_owned(),
+            conversation_id: default_channel_conversation_id.to_owned(),
+            sequencer_did: default_sequencer_did.to_owned(),
+            category_rkey: Some(general_cat_rkey.clone()),
+            name: "general".to_owned(),
+            topic: Some("General workspace chat".to_owned()),
+            order: 100,
+            history_visibility: ChannelHistoryVisibilityRecord::from_policy(
+                default_history_visibility,
+                None,
+            ),
+            post_policy: ChannelPostPolicy::AllMembers,
+            join_access: default_channel_join_access,
+            archived: Some(false),
+            created_at: now.clone(),
+        };
+        let _ = self.host_transport.put_space_record_as_group(
+            &ch_write_grant,
+            &default_ch_uri,
+            CHANNEL_COLLECTION,
+            default_channel_rkey,
+            &serde_json::to_value(&general_channel)?,
+        )?;
+
+        Ok((
+            WorkspaceConfigDto::from(config),
+            CategoryRecordDto {
+                rkey: general_cat_rkey,
+                name: general_cat.name,
+                order: general_cat.order,
+                collapsed_by_default: general_cat.collapsed_by_default.unwrap_or(false),
+                created_at: general_cat.created_at,
+            },
+            ChannelRecordDto::from_record(
+                default_channel_rkey.to_owned(),
+                default_ch_uri,
+                general_channel,
+                WorkspaceBindingStatus::Verified,
+            ),
+        ))
+    }
+
+    /// Discover all joined Atmosphere Groups via `org.atgrp.authParticipate`, separating
+    /// chat-enabled workspaces (with `blue.catbird.chat.workspace/self`) from joined groups
+    /// without channels (`Spec §4.2`).
+    pub fn discover_joined_groups_partitioned(
+        &self,
+        local_channel_bindings: &BTreeMap<String, LocalChannelBindingInfo>,
+    ) -> Result<(Vec<WorkspaceSummary>, Vec<JoinedGroupWithoutChannels>), MLSError> {
+        let group_dids = self.host_transport.discover_joined_group_dids()?;
+        let mut workspaces = Vec::new();
+        let mut without_channels = Vec::new();
+
+        for group_did in group_dids {
+            let Ok(resolved) = self.host_transport.resolve_group_host(&group_did) else {
+                continue;
+            };
+            let Ok(group_resp) = self.host_transport.get_group(
+                &resolved.host_origin,
+                &resolved.host_did,
+                &group_did,
+            ) else {
+                continue;
+            };
+            let viewer_roles: Vec<String> = group_resp
+                .group
+                .viewer
+                .as_ref()
+                .map(|v| v.roles.iter().map(|r| r.role.clone()).collect())
+                .unwrap_or_default();
+            let role_defs = self
+                .host_transport
+                .fetch_group_role_definitions(&resolved.host_origin, &resolved.host_did, &group_did)
+                .unwrap_or_default();
+            let viewer_mls_role = map_atgrp_roles_to_mls_role(&viewer_roles, &role_defs);
+            let display_name = group_resp
+                .group
+                .display_name
+                .clone()
+                .unwrap_or_else(|| group_resp.group.handle.as_str().to_owned());
+            let member_count = group_resp.group.member_count.unwrap_or(0).max(0) as u64;
+
+            let maybe_config = self
+                .host_transport
+                .read_workspace_config(&resolved.host_origin, &resolved.host_did, &group_did)
+                .ok()
+                .flatten();
+
+            if let Some(config) = maybe_config {
+                let categories = self
+                    .host_transport
+                    .read_categories(&resolved.host_origin, &resolved.host_did, &group_did)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(rkey, c)| CategoryRecordDto {
+                        rkey,
+                        name: c.name,
+                        order: c.order,
+                        collapsed_by_default: c.collapsed_by_default.unwrap_or(false),
+                        created_at: c.created_at,
+                    })
+                    .collect();
+
+                let mut channel_spaces: BTreeSet<String> = BTreeSet::new();
+                channel_spaces.insert(config.default_channel_space.clone());
+                for sp in group_resp.spaces.unwrap_or_default() {
+                    if sp.space_type.as_str() == WORKSPACE_CHANNELS_SPACE_TYPE {
+                        channel_spaces.insert(sp.uri.as_str().to_owned());
+                    }
+                }
+
+                let mut channels = Vec::new();
+                for space_uri in channel_spaces {
+                    let Ok(recs) = self.host_transport.read_channels_in_space(
+                        &resolved.host_origin,
+                        &resolved.host_did,
+                        &group_did,
+                        &space_uri,
+                    ) else {
+                        continue;
+                    };
+                    for (rkey, rec) in recs {
+                        let status = match local_channel_bindings.get(&rec.conversation_id) {
+                            Some(local) => verify_two_way_workspace_binding(
+                                &rec.conversation_id,
+                                &local.sequencer_did,
+                                local.workspace_binding.as_ref(),
+                                local.role_at_origin.as_deref(),
+                                WorkspaceSpaceRecordObservation::Found {
+                                    group_did: &group_did,
+                                    channel_space_uri: &space_uri,
+                                    channel_rkey: &rkey,
+                                    record_conversation_id: &rec.conversation_id,
+                                    record_sequencer_did: &rec.sequencer_did,
+                                },
+                            ),
+                            None => WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                                reason: "channel not yet joined locally; two-way binding will be verified upon join".into(),
+                            },
+                        };
+                        channels.push(ChannelRecordDto::from_record(
+                            rkey,
+                            space_uri.clone(),
+                            rec,
+                            status,
+                        ));
+                    }
+                }
+                channels.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+
+                workspaces.push(WorkspaceSummary {
+                    group_did: group_did.clone(),
+                    handle: group_resp.group.handle.as_str().to_owned(),
+                    display_name,
+                    description: group_resp.group.description,
+                    host_origin: resolved.host_origin,
+                    host_did: resolved.host_did,
+                    member_count,
+                    viewer_roles,
+                    viewer_mls_role,
+                    config: WorkspaceConfigDto::from(config),
+                    categories,
+                    channels,
+                });
+            } else {
+                without_channels.push(JoinedGroupWithoutChannels {
+                    group_did,
+                    handle: group_resp.group.handle.as_str().to_owned(),
+                    display_name,
+                    description: group_resp.group.description,
+                    host_origin: resolved.host_origin,
+                    host_did: resolved.host_did,
+                    member_count,
+                    viewer_is_admin: viewer_mls_role == MemberRole::Admin,
+                    viewer_roles,
+                });
+            }
+        }
+
+        Ok((workspaces, without_channels))
+    }
+
+    /// List chat-enabled Atmosphere Group workspaces the signed-in user belongs to.
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, MLSError> {
+        let local_bindings = self.collect_local_channel_bindings();
+        let (workspaces, _) = self.discover_joined_groups_partitioned(&local_bindings)?;
+        Ok(workspaces)
+    }
+
+    /// List joined Atmosphere Groups that do NOT yet have `blue.catbird.chat.workspace/self`.
+    pub fn list_joined_groups_without_channels(
+        &self,
+    ) -> Result<Vec<JoinedGroupWithoutChannels>, MLSError> {
+        let local_bindings = self.collect_local_channel_bindings();
+        let (_, without) = self.discover_joined_groups_partitioned(&local_bindings)?;
+        Ok(without)
+    }
+
+    /// Create a new sidebar `blue.catbird.chat.category` record in `workspace/self`.
+    pub fn create_category(
+        &self,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        name: String,
+        order: i64,
+        collapsed_by_default: bool,
+    ) -> Result<CategoryRecordDto, MLSError> {
+        if name.trim().is_empty() {
+            return Err(MLSError::invalid_input("category name must not be empty"));
+        }
+        let ws_uri = workspace_space_uri(group_did);
+        let grant =
+            self.host_transport
+                .get_group_auth(host_origin, host_did, group_did, &ws_uri)?;
+        let rkey = generate_tid_rkey();
+        let created_at = now_rfc3339_millis();
+        let rec = CategoryRecord {
+            record_type: CATEGORY_COLLECTION.to_owned(),
+            name: name.clone(),
+            order,
+            collapsed_by_default: Some(collapsed_by_default),
+            created_at: created_at.clone(),
+        };
+        let _ = self.host_transport.put_space_record_as_group(
+            &grant,
+            &ws_uri,
+            CATEGORY_COLLECTION,
+            &rkey,
+            &serde_json::to_value(&rec)?,
+        )?;
+        Ok(CategoryRecordDto {
+            rkey,
+            name,
+            order,
+            collapsed_by_default,
+            created_at,
+        })
+    }
+
+    /// Update a channel's category assignment (`categoryRkey`) and/or sort `order` in its
+    /// `blue.catbird.chat.channel` Space record via `getGroupAuth`.
+    pub fn update_channel_category(
+        &self,
+        input: UpdateChannelCategoryInput,
+    ) -> Result<ChannelRecordDto, MLSError> {
+        let existing = self
+            .host_transport
+            .read_channels_in_space(
+                &input.host_origin,
+                &input.host_did,
+                &input.group_did,
+                &input.channel_space_uri,
+            )?
+            .into_iter()
+            .find(|(rkey, _)| rkey == &input.channel_rkey)
+            .map(|(_, rec)| rec)
+            .ok_or_else(|| {
+                MLSError::InvalidState(format!(
+                    "channel `{}` not found in `{}`",
+                    input.channel_rkey, input.channel_space_uri
+                ))
+            })?;
+
+        let mut updated = existing;
+        updated.category_rkey = input.category_rkey;
+        if let Some(order) = input.order {
+            updated.order = order;
+        }
+        let grant = self.host_transport.get_group_auth(
+            &input.host_origin,
+            &input.host_did,
+            &input.group_did,
+            &input.channel_space_uri,
+        )?;
+        let _ = self.host_transport.put_space_record_as_group(
+            &grant,
+            &input.channel_space_uri,
+            CHANNEL_COLLECTION,
+            &input.channel_rkey,
+            &serde_json::to_value(&updated)?,
+        )?;
+        Ok(ChannelRecordDto::from_record(
+            input.channel_rkey,
+            input.channel_space_uri,
+            updated,
+            WorkspaceBindingStatus::Verified,
+        ))
+    }
+
+    /// Fetch a complete [`WorkspaceMembersSnapshot`] (members, role definitions, and all readable
+    /// `blue.catbird.chat.channels/*` Spaces with policies and channel records) from `group-host`.
+    pub fn fetch_workspace_snapshot(
+        &self,
+        host_origin: &str,
+        host_did: &str,
+        group_did: &str,
+        extra_channel_space_uris: &[String],
+    ) -> Result<WorkspaceMembersSnapshot, MLSError> {
+        let members_list = self
+            .host_transport
+            .list_members(host_origin, host_did, group_did)?;
+        let members = members_list
+            .into_iter()
+            .map(|m| {
+                let did = m.actor.did.as_str().to_owned();
+                let roles = m.roles.into_iter().map(|r| r.role).collect();
+                (did, roles)
+            })
+            .collect();
+        let role_definitions = self
+            .host_transport
+            .fetch_group_role_definitions(host_origin, host_did, group_did)
+            .unwrap_or_default();
+
+        let mut space_uris = BTreeSet::new();
+        let mut preloaded_policies = BTreeMap::new();
+        for sp in self
+            .host_transport
+            .list_channel_spaces(host_origin, host_did, group_did)
+            .unwrap_or_default()
+        {
+            let uri = sp.uri.as_str().to_owned();
+            space_uris.insert(uri.clone());
+            if let Some(pol) = sp.policy {
+                preloaded_policies.insert(uri, *pol);
+            }
+        }
+        for extra in extra_channel_space_uris {
+            space_uris.insert(extra.clone());
+        }
+
+        let mut channel_spaces = Vec::with_capacity(space_uris.len());
+        for space_uri in space_uris {
+            let policy = match preloaded_policies.remove(&space_uri) {
+                Some(p) => p,
+                None => self.host_transport.fetch_space_policy(
+                    host_origin,
+                    host_did,
+                    group_did,
+                    &space_uri,
+                )?,
+            };
+            let channels = self
+                .host_transport
+                .read_channels_in_space(host_origin, host_did, group_did, &space_uri)
+                .unwrap_or_default();
+            channel_spaces.push(WorkspaceChannelSpaceSnapshot {
+                space_uri,
+                policy,
+                channels,
+            });
+        }
+
+        Ok(WorkspaceMembersSnapshot {
+            group_did: group_did.to_owned(),
+            members,
+            role_definitions,
+            channel_spaces,
+        })
+    }
+
+    fn collect_local_channel_bindings(&self) -> BTreeMap<String, LocalChannelBindingInfo> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref client) = self.mls_client {
+            return client.collect_local_channel_bindings();
+        }
+        BTreeMap::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WorkspaceClient {
+    fn require_mls_client(&self) -> Result<&Arc<crate::client::CatbirdMlsClient>, MLSError> {
+        self.mls_client.as_ref().ok_or_else(|| {
+            MLSError::InvalidState("WorkspaceClient has no attached CatbirdMlsClient".into())
+        })
+    }
+
+    /// 1-tap Workspace Creation (`Spec §4.2`, `§9.4`):
+    /// 1. Optional Option 5A `redeemAdmission` + `org.atgrp.internal.createGroup` directly against `host_origin`;
+    /// 2. Creates `#general` MLS `channel` conversation with admin-signed two-way `WorkspaceBinding`;
+    /// 3. Creates an unbounded `open` channel invite link for `#general`;
+    /// 4. Initializes `workspace/self` (`workspaceConfig` + `General` category) and `channels/default`
+    ///    (`#general` channel record) via short-lived DPoP `org.atgrp.internal.getGroupAuth`.
+    pub fn create_workspace(
+        &self,
+        input: CreateWorkspaceInput,
+    ) -> Result<WorkspaceSummary, MLSError> {
+        let client = self.require_mls_client()?;
+        client.require_personal_session_for_mls_ops()?;
+
+        let created = self.host_transport.create_group(
+            &input.host_origin,
+            &input.host_did,
+            &CreateAtmosphereGroupParams {
+                handle: input.handle.clone(),
+                display_name: input.display_name.clone(),
+                description: input.description.clone(),
+                join_policy: input.join_policy.clone(),
+                meta_public_read: input.meta_public_read,
+                stewards: input.stewards.clone(),
+                admission_token: input.admission_token.clone(),
+            },
+        )?;
+
+        let history_policy = input
+            .default_history_visibility
+            .unwrap_or(ChannelHistoryPolicy::Shared);
+        let default_ch_space = channels_space_uri(&created.did, DEFAULT_CHANNELS_SKEY);
+        let general_rkey = generate_tid_rkey();
+        let general_convo_id = uuid::Uuid::new_v4().hyphenated().to_string();
+
+        let binding = WorkspaceBinding {
+            group_did: created.did.clone(),
+            channel_space_uri: default_ch_space,
+            channel_rkey: general_rkey.clone(),
+            channel_mode: "mls".to_owned(),
+            history_policy,
+            post_policy: ChannelPostPolicy::AllMembers,
+            predecessor_conversation_id: None,
+        };
+        let _ = client.create_channel_conversation(
+            &general_convo_id,
+            &input.default_sequencer_did,
+            Vec::new(),
+            Some("general".to_owned()),
+            Some("General workspace chat".to_owned()),
+            binding,
+        )?;
+        let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
+            &general_convo_id,
+            crate::client::InviteLinkModeDto::Open,
+            None,
+            Some("general".to_owned()),
+            Some("General workspace chat".to_owned()),
+        )?;
+
+        let join_access = Some(ChannelJoinAccessRecord::InviteLinkAccess {
+            invite_link_id: link_info.invite_link_id,
+            invite_secret: Some(raw_secret_b64),
+            mode: Some("open".to_owned()),
+        });
+
+        let (config, category, channel) = self.initialize_workspace_spaces(
+            &input.host_origin,
+            &input.host_did,
+            &created.did,
+            &input.default_sequencer_did,
+            input.archive_indexer_did,
+            history_policy,
+            &general_rkey,
+            &general_convo_id,
+            join_access,
+        )?;
+
+        Ok(WorkspaceSummary {
+            group_did: created.did,
+            handle: input.handle,
+            display_name: input.display_name,
+            description: input.description,
+            host_origin: input.host_origin,
+            host_did: input.host_did,
+            member_count: 1 + input.stewards.len() as u64,
+            viewer_roles: vec!["member".to_owned(), "admin".to_owned()],
+            viewer_mls_role: MemberRole::Admin,
+            config,
+            categories: vec![category],
+            channels: vec![channel],
+        })
+    }
+
+    /// Enable Catbird MLS Channels on an existing joined Atmosphere Group (e.g. from Tidder or
+    /// ATProtoDrive) where the viewer is an admin (`Spec §4.2`).
+    pub fn enable_channels_for_group(
+        &self,
+        input: EnableChannelsInput,
+    ) -> Result<WorkspaceSummary, MLSError> {
+        let client = self.require_mls_client()?;
+        client.require_personal_session_for_mls_ops()?;
+
+        let group_resp =
+            self.host_transport
+                .get_group(&input.host_origin, &input.host_did, &input.group_did)?;
+        let viewer_roles: Vec<String> = group_resp
+            .group
+            .viewer
+            .as_ref()
+            .map(|v| v.roles.iter().map(|r| r.role.clone()).collect())
+            .unwrap_or_default();
+        let role_defs = self
+            .host_transport
+            .fetch_group_role_definitions(&input.host_origin, &input.host_did, &input.group_did)
+            .unwrap_or_default();
+        let viewer_mls_role = map_atgrp_roles_to_mls_role(&viewer_roles, &role_defs);
+        if viewer_mls_role != MemberRole::Admin {
+            return Err(MLSError::insufficient_permissions(
+                "only a workspace admin may enable channels on an Atmosphere Group",
+            ));
+        }
+
+        let history_policy = input
+            .default_history_visibility
+            .unwrap_or(ChannelHistoryPolicy::Shared);
+        let default_ch_space = channels_space_uri(&input.group_did, DEFAULT_CHANNELS_SKEY);
+        let general_rkey = generate_tid_rkey();
+        let general_convo_id = uuid::Uuid::new_v4().hyphenated().to_string();
+
+        let binding = WorkspaceBinding {
+            group_did: input.group_did.clone(),
+            channel_space_uri: default_ch_space,
+            channel_rkey: general_rkey.clone(),
+            channel_mode: "mls".to_owned(),
+            history_policy,
+            post_policy: ChannelPostPolicy::AllMembers,
+            predecessor_conversation_id: None,
+        };
+        let _ = client.create_channel_conversation(
+            &general_convo_id,
+            &input.default_sequencer_did,
+            Vec::new(),
+            Some("general".to_owned()),
+            Some("General workspace chat".to_owned()),
+            binding,
+        )?;
+        let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
+            &general_convo_id,
+            crate::client::InviteLinkModeDto::Open,
+            None,
+            Some("general".to_owned()),
+            Some("General workspace chat".to_owned()),
+        )?;
+        let join_access = Some(ChannelJoinAccessRecord::InviteLinkAccess {
+            invite_link_id: link_info.invite_link_id,
+            invite_secret: Some(raw_secret_b64),
+            mode: Some("open".to_owned()),
+        });
+
+        let (config, category, channel) = self.initialize_workspace_spaces(
+            &input.host_origin,
+            &input.host_did,
+            &input.group_did,
+            &input.default_sequencer_did,
+            input.archive_indexer_did,
+            history_policy,
+            &general_rkey,
+            &general_convo_id,
+            join_access,
+        )?;
+
+        Ok(WorkspaceSummary {
+            group_did: input.group_did,
+            handle: group_resp.group.handle.as_str().to_owned(),
+            display_name: group_resp
+                .group
+                .display_name
+                .unwrap_or_else(|| group_resp.group.handle.as_str().to_owned()),
+            description: group_resp.group.description,
+            host_origin: input.host_origin,
+            host_did: input.host_did,
+            member_count: group_resp.group.member_count.unwrap_or(1).max(1) as u64,
+            viewer_roles,
+            viewer_mls_role,
+            config,
+            categories: vec![category],
+            channels: vec![channel],
+        })
+    }
+
+    /// Create a new encrypted `#channel` in a workspace (creating an unlisted role-gated
+    /// `blue.catbird.chat.channels/<tid>` Space when `unlisted == true` or custom `allowed_roles`
+    /// are requested, sealing two-way `WorkspaceBinding`, creating an unbounded invite link, and
+    /// writing the `blue.catbird.chat.channel` Space record).
+    pub fn create_channel(&self, input: CreateChannelInput) -> Result<ChannelRecordDto, MLSError> {
+        let client = self.require_mls_client()?;
+        client.require_personal_session_for_mls_ops()?;
+        if input.name.trim().is_empty() {
+            return Err(MLSError::invalid_input("channel name must not be empty"));
+        }
+
+        let is_private_tier = input.unlisted || !input.allowed_roles.is_empty();
+        let target_space_uri = match input.channel_space_uri {
+            Some(uri) => uri,
+            None if !is_private_tier => channels_space_uri(&input.group_did, DEFAULT_CHANNELS_SKEY),
+            None => {
+                let tier_skey = generate_tid_rkey();
+                let uri = channels_space_uri(&input.group_did, &tier_skey);
+                let grant = self.host_transport.get_group_auth(
+                    &input.host_origin,
+                    &input.host_did,
+                    &input.group_did,
+                    &uri,
+                )?;
+                let policy =
+                    build_channels_space_policy(&tier_skey, true, &input.allowed_roles, &[])?;
+                let _ = self.host_transport.create_space_as_group(
+                    &grant,
+                    WORKSPACE_CHANNELS_SPACE_TYPE,
+                    &tier_skey,
+                    &policy,
+                )?;
+                uri
+            }
+        };
+
+        let rkey = generate_tid_rkey();
+        let conversation_id = uuid::Uuid::new_v4().hyphenated().to_string();
+        let binding = WorkspaceBinding {
+            group_did: input.group_did.clone(),
+            channel_space_uri: target_space_uri.clone(),
+            channel_rkey: rkey.clone(),
+            channel_mode: "mls".to_owned(),
+            history_policy: input.history_policy,
+            post_policy: input.post_policy,
+            predecessor_conversation_id: None,
+        };
+
+        let _ = client.create_channel_conversation(
+            &conversation_id,
+            &input.sequencer_did,
+            Vec::new(),
+            Some(input.name.clone()),
+            input.topic.clone(),
+            binding,
+        )?;
+
+        // Per OQ-3: unlisted/role-gated Spaces default to `approvalRequired`, `channels/default` to `open`.
+        let approval_required = input.approval_required.unwrap_or(is_private_tier);
+        let link_mode = if approval_required {
+            crate::client::InviteLinkModeDto::ApprovalRequired
+        } else {
+            crate::client::InviteLinkModeDto::Open
+        };
+        let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
+            &conversation_id,
+            link_mode,
+            None,
+            Some(input.name.clone()),
+            input.topic.clone(),
+        )?;
+
+        let created_at = now_rfc3339_millis();
+        let rec = ChannelRecord {
+            record_type: CHANNEL_COLLECTION.to_owned(),
+            channel_mode: "mls".to_owned(),
+            conversation_id,
+            sequencer_did: input.sequencer_did,
+            category_rkey: input.category_rkey,
+            name: input.name,
+            topic: input.topic,
+            order: input.order,
+            history_visibility: ChannelHistoryVisibilityRecord::from_policy(
+                input.history_policy,
+                input.rolling_days,
+            ),
+            post_policy: input.post_policy,
+            join_access: Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                invite_link_id: link_info.invite_link_id,
+                invite_secret: Some(raw_secret_b64),
+                mode: Some(if approval_required {
+                    "approvalRequired".to_owned()
+                } else {
+                    "open".to_owned()
+                }),
+            }),
+            archived: Some(false),
+            created_at,
+        };
+
+        let grant = self.host_transport.get_group_auth(
+            &input.host_origin,
+            &input.host_did,
+            &input.group_did,
+            &target_space_uri,
+        )?;
+        let _ = self.host_transport.put_space_record_as_group(
+            &grant,
+            &target_space_uri,
+            CHANNEL_COLLECTION,
+            &rkey,
+            &serde_json::to_value(&rec)?,
+        )?;
+
+        Ok(ChannelRecordDto::from_record(
+            rkey,
+            target_space_uri,
+            rec,
+            WorkspaceBindingStatus::Verified,
+        ))
+    }
+
+    /// Join a workspace channel using raw `{ inviteLinkId, inviteSecret }` from its
+    /// `blue.catbird.chat.channel` Space record (never requiring a `#fragment` URL, `Spec §5.2`),
+    /// enforcing the group-session guard and recording the expected workspace binding so spoofed
+    /// rooms fail closed on Welcome join.
+    pub fn join_channel(
+        &self,
+        input: JoinChannelInput,
+    ) -> Result<crate::client::RedeemInviteLinkResult, MLSError> {
+        let client = self.require_mls_client()?;
+        client.require_personal_session_for_mls_ops()?;
+        client.record_expected_channel_binding(
+            &input.conversation_id,
+            &input.group_did,
+            &input.channel_space_uri,
+            &input.channel_rkey,
+            &input.sequencer_did,
+        )?;
+        client.redeem_channel_invite_secret(
+            &input.invite_link_id,
+            &input.invite_secret,
+            &input.sequencer_did,
+        )
+    }
+
+    /// Reconcile one workspace channel against `org.atgrp.members` + `org.atgrp.policy`:
+    /// removes drifted MLS members, applies role updates (when caller is admin), rotates the
+    /// channel's invite link (`replaceInviteLinkId`), and updates its `blue.catbird.chat.channel`
+    /// Space record via `getGroupAuth`.
+    pub fn reconcile_workspace_channel(
+        &self,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_space_uri: &str,
+        channel_rkey: &str,
+        conversation_id: &str,
+    ) -> Result<ChannelReconciliationOutcome, MLSError> {
+        let client = self.require_mls_client()?;
+        client.require_personal_session_for_mls_ops()?;
+
+        let snapshot = self.fetch_workspace_snapshot(
+            host_origin,
+            host_did,
+            group_did,
+            &[channel_space_uri.to_owned()],
+        )?;
+        let (binding, role_at_origin, sequencer_did) =
+            client.load_channel_binding_and_sequencer(conversation_id)?;
+        let binding = binding.ok_or_else(|| {
+            MLSError::InvalidState(
+                "UnverifiedWorkspaceBinding: conversation carries no workspaceBinding".into(),
+            )
+        })?;
+        let mls_roster = client.active_mls_role_map(conversation_id)?;
+        let drift = self.reconciler.diff_channel(
+            &snapshot,
+            &binding,
+            role_at_origin.as_deref(),
+            conversation_id,
+            &sequencer_did,
+            &mls_roster,
+        )?;
+
+        let local_role = mls_roster
+            .get(client.account_did())
+            .copied()
+            .unwrap_or(MemberRole::Member);
+
+        let mut removed_dids = Vec::new();
+        for target_did in &drift.members_to_remove {
+            if target_did == client.account_did() {
+                continue;
+            }
+            client.remove_group_member(local_role, conversation_id, target_did)?;
+            removed_dids.push(target_did.clone());
+        }
+
+        let mut updated_roles = Vec::new();
+        if local_role == MemberRole::Admin {
+            for upd in &drift.role_updates {
+                if upd.user_did == client.account_did() {
+                    continue;
+                }
+                client.change_participant_role(
+                    conversation_id,
+                    &upd.user_did,
+                    upd.desired_mls_role,
+                )?;
+                updated_roles.push(upd.clone());
+            }
+        }
+
+        let mut rotated_invite_link_id = None;
+        let mut updated_space_record = false;
+        if drift.invite_link_rotation_needed {
+            let (new_id, updated) = self.rotate_channel_link_and_space_record(
+                client,
+                host_origin,
+                host_did,
+                group_did,
+                channel_space_uri,
+                channel_rkey,
+                conversation_id,
+            )?;
+            rotated_invite_link_id = Some(new_id);
+            updated_space_record = updated;
+        }
+
+        Ok(ChannelReconciliationOutcome {
+            conversation_id: conversation_id.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            channel_rkey: channel_rkey.to_owned(),
+            removed_dids,
+            updated_roles,
+            rotated_invite_link_id,
+            updated_channel_space_record: updated_space_record,
+        })
+    }
+
+    /// Execute §5.5 Check (b) across an entire workspace when `ejected_did` is kicked/banned:
+    /// removes `ejected_did` from every joined channel AND rotates open invite links + updates
+    /// `blue.catbird.chat.channel` Space records across EVERY channel Space `ejected_did` could
+    /// read (including unjoined channels like `#engineering`).
+    pub fn reconcile_workspace_ejection(
+        &self,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        ejected_did: &str,
+        ejected_prior_roles: Option<&[String]>,
+    ) -> Result<Vec<ChannelReconciliationOutcome>, MLSError> {
+        let client = self.require_mls_client()?;
+        client.require_personal_session_for_mls_ops()?;
+
+        let snapshot = self.fetch_workspace_snapshot(host_origin, host_did, group_did, &[])?;
+        let mut joined_rosters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for sp in &snapshot.channel_spaces {
+            for (_, rec) in &sp.channels {
+                if let Ok(roster) = client.active_mls_role_map(&rec.conversation_id) {
+                    joined_rosters
+                        .insert(rec.conversation_id.clone(), roster.into_keys().collect());
+                }
+            }
+        }
+        let plan = self.reconciler.plan_workspace_ejection(
+            &snapshot,
+            ejected_did,
+            ejected_prior_roles,
+            &joined_rosters,
+        );
+
+        let mut outcomes = Vec::with_capacity(plan.channel_actions.len());
+        for action in plan.channel_actions {
+            let mut removed_dids = Vec::new();
+            if action.remove_from_mls_roster && ejected_did != client.account_did() {
+                let mls_roster = client.active_mls_role_map(&action.conversation_id)?;
+                let local_role = mls_roster
+                    .get(client.account_did())
+                    .copied()
+                    .unwrap_or(MemberRole::Member);
+                client.remove_group_member(local_role, &action.conversation_id, ejected_did)?;
+                removed_dids.push(ejected_did.to_owned());
+            }
+            let (rotated_id, updated_space) = if action.rotate_invite_link {
+                let (id, upd) = self.rotate_channel_link_and_space_record(
+                    client,
+                    host_origin,
+                    host_did,
+                    group_did,
+                    &action.channel_space_uri,
+                    &action.channel_rkey,
+                    &action.conversation_id,
+                )?;
+                (Some(id), upd)
+            } else {
+                (None, false)
+            };
+            outcomes.push(ChannelReconciliationOutcome {
+                conversation_id: action.conversation_id,
+                channel_space_uri: action.channel_space_uri,
+                channel_rkey: action.channel_rkey,
+                removed_dids,
+                updated_roles: Vec::new(),
+                rotated_invite_link_id: rotated_id,
+                updated_channel_space_record: updated_space,
+            });
+        }
+        Ok(outcomes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rotate_channel_link_and_space_record(
+        &self,
+        client: &Arc<crate::client::CatbirdMlsClient>,
+        host_origin: &str,
+        host_did: &str,
+        group_did: &str,
+        channel_space_uri: &str,
+        channel_rkey: &str,
+        conversation_id: &str,
+    ) -> Result<(String, bool), MLSError> {
+        let existing = self
+            .host_transport
+            .read_channels_in_space(host_origin, host_did, group_did, channel_space_uri)?
+            .into_iter()
+            .find(|(rk, _)| rk == channel_rkey)
+            .map(|(_, rec)| rec)
+            .ok_or_else(|| {
+                MLSError::InvalidState(format!(
+                    "channel `{channel_rkey}` missing from `{channel_space_uri}`"
+                ))
+            })?;
+
+        let (replace_id, mode_dto, mode_str) = match existing.join_access.as_ref() {
+            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                invite_link_id,
+                mode,
+                ..
+            }) => {
+                let m_str = mode.as_deref().unwrap_or("open").to_owned();
+                let m_dto = if m_str == "approvalRequired" {
+                    crate::client::InviteLinkModeDto::ApprovalRequired
+                } else {
+                    crate::client::InviteLinkModeDto::Open
+                };
+                (Some(invite_link_id.clone()), m_dto, m_str)
+            }
+            _ => (
+                None,
+                crate::client::InviteLinkModeDto::Open,
+                "open".to_owned(),
+            ),
+        };
+
+        let (new_link, new_secret_b64) = client.create_channel_invite_link_raw(
+            conversation_id,
+            mode_dto,
+            replace_id,
+            Some(existing.name.clone()),
+            existing.topic.clone(),
+        )?;
+
+        let mut updated = existing;
+        updated.join_access = Some(ChannelJoinAccessRecord::InviteLinkAccess {
+            invite_link_id: new_link.invite_link_id.clone(),
+            invite_secret: Some(new_secret_b64),
+            mode: Some(mode_str),
+        });
+
+        let grant = self.host_transport.get_group_auth(
+            host_origin,
+            host_did,
+            group_did,
+            channel_space_uri,
+        )?;
+        let _ = self.host_transport.put_space_record_as_group(
+            &grant,
+            channel_space_uri,
+            CHANNEL_COLLECTION,
+            channel_rkey,
+            &json!(updated),
+        )?;
+        Ok((new_link.invite_link_id, true))
+    }
+}

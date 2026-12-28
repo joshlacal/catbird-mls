@@ -1835,6 +1835,7 @@ impl MLSContext {
                         description: reseal.description.clone().unwrap_or_default(),
                         avatar_blob_locator: reseal.avatar_blob_locator.clone(),
                         avatar_content_type: reseal.avatar_content_type.clone(),
+                        workspace_binding: None,
                         extra: Default::default(),
                         space_avatar: None,
                     };

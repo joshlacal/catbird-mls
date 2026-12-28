@@ -358,20 +358,39 @@ impl CatbirdMlsClient {
     fn require_active_group_for_invite_admin(
         &self,
         cid: &str,
-    ) -> Result<(String, Value, Option<String>, Option<String>), MLSError> {
+    ) -> Result<
+        (
+            String,
+            Value,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        MLSError,
+    > {
+        self.require_personal_session_for_mls_ops()?;
         CanonicalUuid::parse(cid)
             .map_err(|e| MLSError::invalid_input(format!("invalid conversationId: {e}")))?;
-        let (convo, kind_meta, group_meta) = self.db.read_tx(|tx| {
+        let (convo, kind_meta, group_meta, stored_roster) = self.db.read_tx(|tx| {
             let convo = tx.get_conversation(cid)?;
             let kind = tx.get_account_meta(&format!("conversation_kind:{cid}"))?;
             let meta = tx.get_group_metadata(cid)?;
-            Ok((convo, kind, meta))
+            let roster = stored_roster(tx, cid)?;
+            Ok((convo, kind, meta, roster))
         })?;
         let convo = convo.ok_or_else(|| MLSError::InvalidState("ConversationNotFound".into()))?;
         if kind_meta.as_deref() == Some("direct") {
             return Err(MLSError::InvalidState(
                 "DirectParticipantMutationForbidden".into(),
             ));
+        }
+        if stored_roster.is_some() {
+            chat_wire::require_active_admin_or_channel_moderator(
+                stored_roster.as_ref(),
+                kind_meta.as_deref(),
+                &self.normalized_did,
+                cid,
+            )?;
         }
         let prior = self
             .local_coordinates(cid)?
@@ -392,10 +411,10 @@ impl CatbirdMlsClient {
         let default_desc = group_meta
             .and_then(|m| m.description)
             .filter(|s| !s.trim().is_empty());
-        Ok((sequencer_did, prior, default_title, default_desc))
+        Ok((sequencer_did, prior, default_title, default_desc, kind_meta))
     }
 
-    /// Create a zero-trust cryptographic invite link for a group conversation (`Spec §5.2`, `§5.4`).
+    /// Create a zero-trust cryptographic invite link for a group or channel conversation (`Spec §5.2`, `§5.4`).
     ///
     /// Generates a fresh 32-byte `inviteSecret` client-side, derives `pk_inv` and
     /// `invitePreviewKey`, encrypts the group preview under AES-256-GCM, commits only `pk_inv`,
@@ -406,9 +425,41 @@ impl CatbirdMlsClient {
         &self,
         input: CreateInviteLinkInput,
     ) -> Result<InviteLinkInfo, MLSError> {
+        let (info, _) = self.create_invite_link_internal(input)?;
+        Ok(info)
+    }
+
+    /// Create a channel invite link (`maxUses` omitted/unbounded) and return both the
+    /// [`InviteLinkInfo`] and the raw base64url 32-byte `inviteSecret` for embedding directly
+    /// in `blue.catbird.chat.channel#inviteLinkAccess` (`Spec §5.2`).
+    pub(crate) fn create_channel_invite_link_raw(
+        &self,
+        conversation_id: &str,
+        mode: InviteLinkModeDto,
+        replace_invite_link_id: Option<String>,
+        preview_title: Option<String>,
+        preview_description: Option<String>,
+    ) -> Result<(InviteLinkInfo, String), MLSError> {
+        self.create_invite_link_internal(CreateInviteLinkInput {
+            conversation_id: conversation_id.to_owned(),
+            mode,
+            allowed_dids: None,
+            max_uses: None,
+            expires_at: None,
+            replace_invite_link_id,
+            preview_title,
+            preview_description,
+            inviter_handle: None,
+        })
+    }
+
+    fn create_invite_link_internal(
+        &self,
+        input: CreateInviteLinkInput,
+    ) -> Result<(InviteLinkInfo, String), MLSError> {
         let (canonical_dev_id, signer, auth_generation) = self.require_active_enrolled_device()?;
         let cid = input.conversation_id.trim();
-        let (sequencer_did, prior, default_title, default_desc) =
+        let (sequencer_did, prior, default_title, default_desc, kind_meta) =
             self.require_active_group_for_invite_admin(cid)?;
 
         let prior_sv = prior["stateVersion"].as_i64().ok_or_else(|| {
@@ -443,8 +494,15 @@ impl CatbirdMlsClient {
         };
 
         if let Some(max_uses) = input.max_uses {
-            if !(1..=invite_link::MAX_INVITE_LINK_USES as u32).contains(&max_uses) {
-                return Err(MLSError::invalid_input("maxUses must be in 1..=100"));
+            let cap = if kind_meta.as_deref() == Some("channel") {
+                2_000u32
+            } else {
+                invite_link::MAX_INVITE_LINK_USES as u32
+            };
+            if !(1..=cap).contains(&max_uses) {
+                return Err(MLSError::invalid_input(format!(
+                    "maxUses must be in 1..={cap}"
+                )));
             }
         }
         if let Some(ref exp) = input.expires_at {
@@ -720,7 +778,9 @@ impl CatbirdMlsClient {
         self.notify_change(PlatformChangeEvent::InviteLinksUpdated {
             conversation_id: cid.to_owned(),
         });
-        parse_invite_link_view(&answer["inviteLink"], &sequencer_did, Some(invite_url))
+        let raw_secret_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret_bytes);
+        let info = parse_invite_link_view(&answer["inviteLink"], &sequencer_did, Some(invite_url))?;
+        Ok((info, raw_secret_b64))
     }
 
     /// Revoke an active group invite link (`Spec §5.4`, `I14`).
@@ -734,7 +794,7 @@ impl CatbirdMlsClient {
         let link_id = CanonicalUuid::parse(invite_link_id.trim())
             .map_err(|e| MLSError::invalid_input(format!("invalid inviteLinkId: {e}")))?
             .to_string();
-        let (sequencer_did, prior, _, _) = self.require_active_group_for_invite_admin(cid)?;
+        let (sequencer_did, prior, _, _, _) = self.require_active_group_for_invite_admin(cid)?;
         let prior_sv = prior["stateVersion"].as_i64().ok_or_else(|| {
             MLSError::Cryptography("prior coordinate missing stateVersion".into())
         })?;
@@ -1025,10 +1085,32 @@ impl CatbirdMlsClient {
     /// SQLCipher, signs both `sk_inv` `linkProofSignature` and the device-signed
     /// `#inviteLinkRedemptionBody`, and handles `joinedAwaitingLeaf`, `joinRequested`, and
     /// `alreadyParticipant`.
+    /// Redeem a channel invite using raw `{ inviteLinkId, inviteSecret }` read directly from a
+    /// `blue.catbird.chat.channel` Space record (no `#fragment` URL required, `Spec §5.2`).
+    pub(crate) fn redeem_channel_invite_secret(
+        &self,
+        invite_link_id: &str,
+        invite_secret_b64: &str,
+        sequencer_did: &str,
+    ) -> Result<RedeemInviteLinkResult, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let raw_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(invite_secret_b64.trim())
+            .or_else(|_| STANDARD.decode(invite_secret_b64.trim()))
+            .map_err(|e| MLSError::invalid_input(format!("invalid channel inviteSecret: {e}")))?;
+        let secret: [u8; invite_link::INVITE_SECRET_LEN] = raw_bytes
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("channel inviteSecret must decode to 32 bytes"))?;
+        let bare_seq = chat_wire::bare_sequencer_did(sequencer_did);
+        let url = invite_link::encode_invite_link_url(invite_link_id.trim(), &secret, bare_seq)?;
+        self.redeem_invite_link(&url)
+    }
+
     pub fn redeem_invite_link(
         &self,
         raw_url_or_fragment: &str,
     ) -> Result<RedeemInviteLinkResult, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         let (canonical_dev_id, signer, auth_generation) = self.require_active_enrolled_device()?;
         let parsed = parse_url_or_fragment(raw_url_or_fragment)?;
         let preview = self.preview_invite_link(raw_url_or_fragment)?;
@@ -1248,7 +1330,7 @@ impl CatbirdMlsClient {
         let jr_id = CanonicalUuid::parse(join_request_id.trim())
             .map_err(|e| MLSError::invalid_input(format!("invalid joinRequestId: {e}")))?
             .to_string();
-        let (sequencer_did, prior, _, _) = self.require_active_group_for_invite_admin(cid)?;
+        let (sequencer_did, prior, _, _, _) = self.require_active_group_for_invite_admin(cid)?;
 
         let transition_id = self.hooks.uuid_v4().to_string();
         let signed_at = self.hooks.now_rfc3339_millis();

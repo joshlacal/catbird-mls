@@ -286,6 +286,7 @@ fn corpus_variant(count: usize, legacy: bool) {
         description: "Encrypted first contact".into(),
         avatar_blob_locator: None,
         avatar_content_type: None,
+        workspace_binding: None,
         extra: Default::default(),
         space_avatar: None,
     };
@@ -553,6 +554,7 @@ fn native_unpublished_journal_survives_reopen_without_live_inventory() {
             description: String::new(),
             avatar_blob_locator: None,
             avatar_content_type: None,
+            workspace_binding: None,
             extra: Default::default(),
             space_avatar: None,
         },

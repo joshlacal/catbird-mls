@@ -491,6 +491,12 @@ pub struct PendingGroupCreation {
     /// [`PendingGroupCreationStatus::last_server_refusal`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_server_refusal: Option<String>,
+    /// Conversation kind (`"group"` when absent, `"channel"` for workspace channels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_kind: Option<String>,
+    /// Optional admin-only `workspaceBinding` sealed in genesis metadata (`Spec §5.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_binding: Option<crate::metadata::WorkspaceBinding>,
 }
 
 impl PendingGroupCreation {
@@ -2079,11 +2085,16 @@ pub fn roster_from_participants(participants: &Value) -> Result<Value, MLSError>
         .ok_or_else(|| refused("participants"))?;
     let mut roster = serde_json::Map::new();
     for row in rows {
-        let (Some(did), Some(role @ ("admin" | "member")), Some(status @ ("active" | "pending"))) = (
+        let (
+            Some(did),
+            Some(role @ ("admin" | "moderator" | "member")),
+            Some(status @ ("active" | "pending")),
+        ) = (
             row["userDid"].as_str(),
             row["role"].as_str(),
             row["status"].as_str(),
-        ) else {
+        )
+        else {
             return Err(refused("participant row"));
         };
         let mut verified = json!({ "role": role, "status": status });
@@ -2218,9 +2229,27 @@ fn canonical_invitation_provenance_value(provenance: &Value) -> Option<Value> {
     })
 }
 
+/// Return `did`'s active [`crate::groups::lifecycle::MemberRole`] in `roster`, if active.
+pub fn active_roster_role(
+    roster: Option<&Value>,
+    did: &str,
+) -> Option<crate::groups::lifecycle::MemberRole> {
+    let row = roster?.get(did)?;
+    if row["status"].as_str() != Some("active") {
+        return None;
+    }
+    match row["role"].as_str()? {
+        "admin" => Some(crate::groups::lifecycle::MemberRole::Admin),
+        "moderator" => Some(crate::groups::lifecycle::MemberRole::Moderator),
+        "member" => Some(crate::groups::lifecycle::MemberRole::Member),
+        _ => None,
+    }
+}
+
 /// `did` is an active admin of `cid` by this device's verified `roster`, the only authority an
-/// admin action (a reset activation) is accepted under. Without a verified roster nothing
-/// establishes it ([`MLSError::RosterUnverified`]): a participant's signature alone never does.
+/// admin action (a reset activation, metadata/workspaceBinding update, role change, or close) is
+/// accepted under. Without a verified roster nothing establishes it ([`MLSError::RosterUnverified`]):
+/// a participant's signature alone never does.
 pub fn require_active_admin(roster: Option<&Value>, did: &str, cid: &str) -> Result<(), MLSError> {
     let roster = roster.ok_or_else(|| MLSError::RosterUnverified {
         conversation_id: cid.to_owned(),
@@ -2231,6 +2260,41 @@ pub fn require_active_admin(roster: Option<&Value>, did: &str, cid: &str) -> Res
     Err(MLSError::insufficient_permissions(format!(
         "{did} is not an active admin of {cid}"
     )))
+}
+
+/// On `conversationKind == "channel"`, permit an active `admin` OR active `moderator` (`OQ-4B`:
+/// member removal of non-admins and channel invite-link create/revoke/rotate). On `direct` /
+/// `group` (or unknown kind), strictly require active `admin`.
+pub fn require_active_admin_or_channel_moderator(
+    roster: Option<&Value>,
+    conversation_kind: Option<&str>,
+    did: &str,
+    cid: &str,
+) -> Result<crate::groups::lifecycle::MemberRole, MLSError> {
+    let roster = roster.ok_or_else(|| MLSError::RosterUnverified {
+        conversation_id: cid.to_owned(),
+    })?;
+    if roster[did]["status"] != "active" {
+        return Err(MLSError::insufficient_permissions(format!(
+            "{did} is not an active participant of {cid}"
+        )));
+    }
+    match roster[did]["role"].as_str() {
+        Some("admin") => Ok(crate::groups::lifecycle::MemberRole::Admin),
+        Some("moderator") if conversation_kind == Some("channel") => {
+            Ok(crate::groups::lifecycle::MemberRole::Moderator)
+        }
+        _ => Err(MLSError::insufficient_permissions(format!(
+            "{did} lacks admin/moderator permission on {cid}"
+        ))),
+    }
+}
+
+/// Extract `authorProof.roleAtOrigin` from a clean-chat `#metadataSnapshot` JSON object.
+pub fn metadata_snapshot_role_at_origin(snapshot_json: &Value) -> Option<&str> {
+    snapshot_json
+        .pointer("/authorProof/roleAtOrigin")
+        .and_then(Value::as_str)
 }
 
 /// Private-use (`RFC 9420` §17.3) GroupInfo extension type of a recovery Welcome's
@@ -4024,6 +4088,16 @@ pub fn group_metadata_v1_from_row(row: &crate::storage::GroupMetadataRow) -> Gro
     meta.space_avatar = space_avatar_from_metadata_row(row);
     meta.avatar_content_type = meta.space_avatar.as_ref().and_then(|a| a.mime_type.clone());
     if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&row.metadata_json) {
+        if let Some(binding_val) = fields
+            .get("workspace_binding")
+            .or_else(|| fields.get("workspaceBinding"))
+        {
+            if let Ok(binding) =
+                serde_json::from_value::<crate::metadata::WorkspaceBinding>(binding_val.clone())
+            {
+                meta.workspace_binding = Some(binding);
+            }
+        }
         for (key, value) in fields {
             if !matches!(
                 key.as_str(),
@@ -4033,6 +4107,8 @@ pub fn group_metadata_v1_from_row(row: &crate::storage::GroupMetadataRow) -> Gro
                     | "avatar_blob_locator"
                     | "avatar_content_type"
                     | "space_avatar"
+                    | "workspace_binding"
+                    | "workspaceBinding"
             ) {
                 meta.extra.insert(key, value);
             }

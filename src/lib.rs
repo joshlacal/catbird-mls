@@ -63,10 +63,11 @@ pub mod storage;
 pub mod sync;
 #[doc(hidden)]
 pub mod sync_primitives;
-mod types;
+pub mod types;
 // Voice depends on audiopus which has no wasm32 sysroot and is gated behind `voice`.
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub mod voice;
+pub mod workspaces;
 
 // ATProto serde helpers (standalone, no external dependency)
 pub mod atproto_bytes;
@@ -104,6 +105,10 @@ pub use error::*;
 pub use ffi::{ffi_decode_opus_to_pcm, ffi_prepare_voice_message};
 #[cfg(not(target_arch = "wasm32"))]
 pub use keychain::*;
+pub use metadata::{
+    ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBinding, WorkspaceBindingStatus,
+    WorkspaceSpaceRecordObservation,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use mls_context::canonical_signer_keychain_key;
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,6 +142,20 @@ pub use storage::SqlDriver;
 pub use types::*;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub use voice::{decode_opus_to_pcm, prepare_voice_message, VoicePrepareResult};
+#[cfg(not(target_arch = "wasm32"))]
+pub use workspaces::ChannelMessageRow;
+pub use workspaces::{
+    CategoryRecord, CategoryRecordDto, ChannelEjectionAction, ChannelHistoryVisibilityRecord,
+    ChannelJoinAccessRecord, ChannelReconciliationOutcome, ChannelRecord, ChannelRecordDto,
+    ChannelRoleTimeline, ControlLogRoleEvent, CreateAtmosphereGroupParams, CreateChannelInput,
+    CreateWorkspaceInput, CreatedAtmosphereGroup, EnableChannelsInput, GroupAuthGrant,
+    GroupRosterReconciler, JoinAddAdmissionDecision, JoinChannelInput, JoinedGroupWithoutChannels,
+    MlsSessionRouting, PostPolicyChangeEvent, PostPolicyCheckOutcome, PostPolicyRejectionRecord,
+    ReconcilerFaultConfig, ResolvedGroupHost, SessionIdentityContext, UpdateChannelCategoryInput,
+    WorkspaceChannelSpaceSnapshot, WorkspaceClient, WorkspaceConfigDto, WorkspaceConfigRecord,
+    WorkspaceDriftReport, WorkspaceEjectionPlan, WorkspaceHostTransport, WorkspaceMembersSnapshot,
+    WorkspaceRoleUpdate, WorkspaceSummary,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]

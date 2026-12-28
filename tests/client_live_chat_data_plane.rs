@@ -50,6 +50,8 @@ mod typed_send_payloads;
 mod verified_roster;
 #[path = "client_live_chat_data_plane/wave2_unified.rs"]
 mod wave2_unified;
+#[path = "client_live_chat_data_plane/workspaces_live.rs"]
+mod workspaces_live;
 use native_archive_auth::NativeArchiveAuthFixture;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use rand::RngCore;
@@ -1882,7 +1884,7 @@ impl SharedMockDs {
             g.conversations.insert(
                 cid.clone(),
                 json!({
-                    "conversationKind": "group",
+                    "conversationKind": b["conversationKind"].as_str().unwrap_or("group"),
                     "sequencerDid": DS_DID,
                     "coordinates": coords.clone(),
                     "participants": parts,
@@ -2393,6 +2395,14 @@ impl SharedMockDs {
                     if change["$type"] == "blue.catbird.chat.defs#removeParticipant" {
                         if let Some(parts) = st["participants"].as_array_mut() {
                             parts.retain(|p| p["userDid"] != change["userDid"]);
+                        }
+                    } else if change["$type"] == "blue.catbird.chat.defs#changeParticipantRole" {
+                        if let Some(parts) = st["participants"].as_array_mut() {
+                            for p in parts.iter_mut() {
+                                if p["userDid"] == change["userDid"] {
+                                    p["role"] = change["role"].clone();
+                                }
+                            }
                         }
                     }
                 }

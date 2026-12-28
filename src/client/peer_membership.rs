@@ -11,7 +11,7 @@ use tls_codec::Deserialize as _;
 use super::{
     canonicalize_wire_coordinate, conversation_roster_key, derive_key_id, fulfillment_welcome_next,
     json_bytes, leaf_recovery_authorization_key, parse_scoped_credential_did_device,
-    recovery_request_entitled, require_active_admin, require_coordinate_names_group, roster_active,
+    recovery_request_entitled, require_coordinate_names_group, roster_active,
     verified_participant_admission_key,
 };
 use crate::{chat_v2::transcript::SignedMutationKind, error::MLSError, storage::SqlTx};
@@ -296,7 +296,32 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
     match kind {
         SignedMutationKind::CommitTransition if participants.is_empty() => {
             if changes.removes.iter().any(|(did, _)| did != &actor.0) {
-                require_active_admin(roster.as_ref(), &actor.0, cid)?;
+                let conversation_kind = tx.get_account_meta(&format!("conversation_kind:{cid}"))?;
+                crate::client::chat_wire::require_active_admin_or_channel_moderator(
+                    roster.as_ref(),
+                    conversation_kind.as_deref(),
+                    &actor.0,
+                    cid,
+                )?;
+                if crate::client::chat_wire::active_roster_role(roster.as_ref(), &actor.0)
+                    == Some(crate::groups::lifecycle::MemberRole::Moderator)
+                {
+                    for (target_did, _) in &changes.removes {
+                        if target_did != &actor.0
+                            && crate::client::chat_wire::active_roster_role(
+                                roster.as_ref(),
+                                target_did,
+                            ) == Some(crate::groups::lifecycle::MemberRole::Admin)
+                        {
+                            return Err(MLSError::NotAuthorized {
+                                reason: format!(
+                                    "ChannelModeratorCannotRemoveAdmin: moderator {} cannot remove admin {} in {cid}",
+                                    actor.0, target_did
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
         SignedMutationKind::LeafRecoveryFulfillment if participants.is_empty() => {

@@ -93,8 +93,11 @@ pub const MAX_ACTIVE_INVITE_LINKS: usize = 10;
 /// Maximum `allowedDids` count on a single invite link (`Spec §5.6`).
 pub const MAX_INVITE_ALLOWED_DIDS: usize = 99;
 
-/// Maximum `maxUses` bound on an invite link (`Spec §5.6`).
+/// Maximum `maxUses` bound on a group invite link (`Spec §5.6`).
 pub const MAX_INVITE_LINK_USES: u64 = 100;
+
+/// Maximum explicit `maxUses` bound on a workspace channel invite link (`blue.catbird.chat.defs`).
+pub const MAX_CHANNEL_INVITE_LINK_USES: u64 = 2_000;
 
 /// Invite-link admission mode (`open` vs `approvalRequired`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -867,9 +870,9 @@ impl VerifiedActiveInviteLink {
             }
         }
         if let Some(max_uses) = self.max_uses {
-            if !(1..=MAX_INVITE_LINK_USES).contains(&max_uses) {
+            if !(1..=MAX_CHANNEL_INVITE_LINK_USES).contains(&max_uses) {
                 return Err(MLSError::Cryptography(
-                    "invite link maxUses must be in 1..=100".into(),
+                    "invite link maxUses must be in 1..=2000".into(),
                 ));
             }
             if self.use_count > max_uses {
