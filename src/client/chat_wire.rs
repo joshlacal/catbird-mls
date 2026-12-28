@@ -83,6 +83,21 @@ pub fn is_only_active_device(inventory: &Value, device_id: &str) -> bool {
     found
 }
 
+/// The `getOwnDevices` item for `device_id` under `signature_public_key`, regardless of
+/// `status` (`active`, `pending_approval`, or `revoked`).
+pub fn own_device_view<'a>(
+    own_devices: &'a Value,
+    device_id: &str,
+    signature_public_key: &[u8],
+) -> Option<&'a Value> {
+    own_devices["items"].as_array()?.iter().find(|item| {
+        let device = &item["device"];
+        device["deviceId"] == device_id
+            && json_bytes(&device["signaturePublicKey"])
+                .is_ok_and(|key| key == signature_public_key)
+    })
+}
+
 /// The active `getOwnDevices` item for `device_id` under `signature_public_key`. After a lost
 /// `enrollDevice` response (`DeviceAlreadyExists` on retry) it is the only proof that `mls-ds`
 /// holds this signer; without it enrollment fails closed (a new key needs a new device ID).
@@ -91,13 +106,8 @@ pub fn own_active_device<'a>(
     device_id: &str,
     signature_public_key: &[u8],
 ) -> Option<&'a Value> {
-    own_devices["items"].as_array()?.iter().find(|item| {
-        let device = &item["device"];
-        device["deviceId"] == device_id
-            && device["status"] == "active"
-            && json_bytes(&device["signaturePublicKey"])
-                .is_ok_and(|key| key == signature_public_key)
-    })
+    own_device_view(own_devices, device_id, signature_public_key)
+        .filter(|item| item["device"]["status"] == "active")
 }
 
 /// `mls-ds` error for a send whose `(prior.generation, prior.epoch, sendCounter)` does not exceed
