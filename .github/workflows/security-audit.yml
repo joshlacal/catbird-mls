@@ -47,9 +47,12 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Run cargo-deny advisories and bans check
+      - name: Run cargo-deny policy check (root and fuzz manifests)
         working-directory: ${{ env.CI_REPO }}
-        run: cargo-deny check advisories bans
+        run: |
+          set -euo pipefail
+          cargo-deny check
+          cargo-deny --config deny.toml --manifest-path fuzz/Cargo.toml check
 
       - name: Install verified osv-scanner
         run: |
@@ -61,6 +64,9 @@ jobs:
           "${RUNNER_TEMP}/osv-scanner" --version
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
-      - name: Run OSV-Scanner on Cargo.lock
+      - name: Run OSV-Scanner on Cargo.lock files
         working-directory: ${{ env.CI_REPO }}
-        run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
+        run: |
+          set -euo pipefail
+          osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
+          osv-scanner scan source --lockfile=fuzz/Cargo.lock --config=osv-scanner.toml

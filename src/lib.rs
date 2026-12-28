@@ -21,7 +21,7 @@ pub mod circles;
 pub mod client;
 #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub mod engine;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 mod epoch_storage;
 mod error;
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,9 +41,9 @@ pub mod logging;
 mod message_limits;
 pub mod messaging;
 pub mod metadata;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 mod mls_context;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 mod mls_engine_context;
 #[cfg(feature = "legacy-orchestrator")]
 pub mod orchestrator;
@@ -108,11 +108,11 @@ pub use ffi::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use keychain::*;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub use mls_context::canonical_signer_keychain_key;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub use mls_context::validate_serialized_signer_keypair_coherence;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub use mls_engine_context::*;
 pub use orchestrator::direct_request_types::{
     DirectRequestInput, DirectRequestOutcome, DirectRequestView, GroupInvitationReference,
@@ -123,7 +123,7 @@ pub use orchestrator::types::{
     MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, MLSMessageType, MLSReplyPayload,
     ReactionAction,
 };
-#[cfg(not(all(feature = "legacy-orchestrator", not(target_arch = "wasm32"))))]
+#[cfg(all(feature = "legacy-orchestrator", target_arch = "wasm32"))]
 pub use orchestrator::MessageProcessingResult;
 pub use orchestrator::{
     canonical_transport, constants, direct_request_bootstrap, direct_request_keys,
@@ -142,10 +142,10 @@ pub use types::*;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub use voice::{decode_opus_to_pcm, prepare_voice_message, VoicePrepareResult};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub use mls_context::set_simulate_extension_process_for_test;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub use mls_engine_context::set_post_build_key_package_hook;
 

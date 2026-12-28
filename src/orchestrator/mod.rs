@@ -8,6 +8,7 @@ pub mod constants;
 pub mod control_journal;
 pub mod credential_binding;
 pub mod credentials;
+#[cfg(feature = "legacy-orchestrator")]
 pub mod crypto_provider;
 #[cfg(feature = "legacy-orchestrator")]
 pub mod devices;
@@ -20,6 +21,7 @@ pub mod direct_request_shared_crypto;
 pub mod direct_request_types;
 pub mod direct_requests;
 pub mod error;
+#[cfg(feature = "legacy-orchestrator")]
 pub mod event_observer;
 #[cfg(feature = "legacy-orchestrator")]
 pub mod groups;
@@ -42,6 +44,7 @@ pub mod orchestrator;
 #[cfg(feature = "legacy-orchestrator")]
 pub mod ordering;
 pub(crate) mod pagination;
+#[cfg(feature = "legacy-orchestrator")]
 pub mod projection_commit;
 #[cfg(feature = "legacy-orchestrator")]
 pub mod recovery;
@@ -104,7 +107,7 @@ pub use credentials::{CleanChatSigningAuthority, CredentialStore};
 pub use direct_request_types::*;
 #[cfg_attr(not(feature = "legacy-orchestrator"), allow(unused_imports))]
 pub use error::{OrchestratorError, Result};
-#[cfg_attr(not(feature = "legacy-orchestrator"), allow(unused_imports))]
+#[cfg(feature = "legacy-orchestrator")]
 pub use event_observer::EngineEvent;
 #[cfg_attr(not(feature = "legacy-orchestrator"), allow(unused_imports))]
 pub use mls_provider::{
@@ -123,5 +126,6 @@ pub use types::*;
 #[cfg_attr(not(feature = "legacy-orchestrator"), allow(unused_imports))]
 pub use welcome_recovery::*;
 
+#[cfg(feature = "legacy-orchestrator")]
 pub mod authenticated_inventory;
 pub mod subscription;

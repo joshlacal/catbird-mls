@@ -1918,6 +1918,33 @@ mod tests {
     /// Signed requests verify only under syntactically valid DIDs.
     const ALICE_DID: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 
+    /// Admits `joiner` into `cid` as a native fulfiller so `joiner` holds a leaf before testing
+    /// legacy orchestrator `"replace"` recovery flows. Under P0 S2b, legacy orchestrator
+    /// intentionally fails closed on `"add"` because it lacks live-tree leaf key + CARv1
+    /// `mailboxKeys` `admissionProof` verification.
+    async fn admit_device_via_native_fulfiller(
+        world: &TestWorld,
+        fulfiller: &str,
+        joiner: &str,
+        cid: &str,
+    ) -> serde_json::Value {
+        let client = world.client(joiner);
+        let device = client.orchestrator.require_actor_device_id().await.unwrap();
+        let did = client.did.clone();
+        let kp = client
+            .orchestrator
+            .mls_context()
+            .create_key_package(format!("{did}#{device}").into_bytes())
+            .unwrap();
+        let view = world
+            .signed_leaf_recovery_view(joiner, cid, "add", &kp)
+            .await;
+        world
+            .delivery_service()
+            .add_pending_leaf_recovery_request(view);
+        world.admit_as_native_fulfiller(fulfiller, &did, cid).await
+    }
+
     /// Contract §Orchestrator: only a verified signed request of an entitled requester is
     /// fulfilled; every other view is refused, typed, before any MLS change.
     #[tokio::test(flavor = "multi_thread")]
@@ -1935,6 +1962,8 @@ mod tests {
             world: &TestWorld,
             cid: &str,
             view: serde_json::Value,
+            expected_epoch: u64,
+            expected_transitions: usize,
         ) -> OrchestratorError {
             world
                 .delivery_service()
@@ -1957,16 +1986,20 @@ mod tests {
                     .mls_context()
                     .get_epoch(hex::decode(gid).unwrap())
                     .unwrap(),
-                0
+                expected_epoch
             );
-            assert!(!world
-                .delivery_service()
-                .submitted_prepared_requests()
-                .iter()
-                .any(|request| {
-                    request.operation
-                        == super::super::canonical_transport::CanonicalOperation::SubmitTransition
-                }));
+            assert_eq!(
+                world
+                    .delivery_service()
+                    .submitted_prepared_requests()
+                    .iter()
+                    .filter(|request| {
+                        request.operation
+                            == super::super::canonical_transport::CanonicalOperation::SubmitTransition
+                    })
+                    .count(),
+                expected_transitions
+            );
             error
         }
         let mut world = TestWorld::new();
@@ -1990,43 +2023,54 @@ mod tests {
             matches!(error, OrchestratorError::Mls(MLSError::Cryptography(_)))
         };
 
-        // An acceptance-created view carries no signed request.
-        let mut unsigned = world
+        // P0 S2b: legacy orchestrator fails closed on same-account "add" (no admissionProof).
+        let same_account_add = world
             .signed_leaf_recovery_view("Phone", cid, "add", &package(&world, "Phone").await)
             .await;
+        assert!(matches!(
+            refusal(&world, cid, same_account_add, 0, 0).await,
+            OrchestratorError::Mls(MLSError::InsufficientPermissions { .. })
+        ));
+        // Admit Phone as a native fulfiller so Phone holds a leaf for the replace checks below.
+        world.admit_as_native_fulfiller("Alice", &did, cid).await;
+
+        // An acceptance-created view carries no signed request.
+        let mut unsigned = world
+            .signed_leaf_recovery_view("Phone", cid, "replace", &package(&world, "Phone").await)
+            .await;
         unsigned.as_object_mut().unwrap().remove("signedRequest");
-        assert!(cryptography(refusal(&world, cid, unsigned).await));
+        assert!(cryptography(refusal(&world, cid, unsigned, 1, 1).await));
 
         let mut forged = world
-            .signed_leaf_recovery_view("Phone", cid, "add", &package(&world, "Phone").await)
+            .signed_leaf_recovery_view("Phone", cid, "replace", &package(&world, "Phone").await)
             .await;
         let mut signature = STANDARD
             .decode(forged["signedRequest"]["signature"].as_str().unwrap())
             .unwrap();
         signature[0] ^= 1;
         forged["signedRequest"]["signature"] = serde_json::json!(STANDARD.encode(signature));
-        assert!(cryptography(refusal(&world, cid, forged).await));
+        assert!(cryptography(refusal(&world, cid, forged, 1, 1).await));
 
         // Bob holds no leaf: without a verified roster his DID is never entitled.
         let stranger = world
             .signed_leaf_recovery_view("Bob", cid, "add", &package(&world, "Bob").await)
             .await;
         assert!(matches!(
-            refusal(&world, cid, stranger).await,
+            refusal(&world, cid, stranger, 1, 1).await,
             OrchestratorError::Mls(MLSError::InsufficientPermissions { .. })
         ));
 
         // The phone's signed request with another device's KeyPackage reserved.
         let mut mismatched = world
-            .signed_leaf_recovery_view("Phone", cid, "add", &package(&world, "Bob").await)
+            .signed_leaf_recovery_view("Phone", cid, "replace", &package(&world, "Bob").await)
             .await;
         mismatched["reservation"]["requesterKeyId"] =
             mismatched["signedRequest"]["body"]["keyId"].clone();
-        assert!(cryptography(refusal(&world, cid, mismatched).await));
+        assert!(cryptography(refusal(&world, cid, mismatched, 1, 1).await));
 
-        // The refused views stay pending and never block the valid member add.
+        // The refused views stay pending and never block the valid member replace.
         let valid = world
-            .signed_leaf_recovery_view("Phone", cid, "add", &package(&world, "Phone").await)
+            .signed_leaf_recovery_view("Phone", cid, "replace", &package(&world, "Phone").await)
             .await;
         world
             .delivery_service()
@@ -2038,11 +2082,10 @@ mod tests {
             manifest["leafRecoveryRequestId"],
             valid["recoveryRequestId"]
         );
-        assert_eq!(manifest["leafChanges"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            manifest["leafChanges"][0]["deviceId"],
-            valid["requesterDeviceId"]
-        );
+        let leaf_changes = manifest["leafChanges"].as_array().unwrap();
+        assert_eq!(leaf_changes.len(), 2);
+        assert_eq!(leaf_changes[0]["deviceId"], valid["requesterDeviceId"]);
+        assert_eq!(leaf_changes[1]["deviceId"], valid["requesterDeviceId"]);
         let gid = hex::decode(&group.group_id).unwrap();
         assert_eq!(
             alice
@@ -2050,7 +2093,7 @@ mod tests {
                 .mls_context()
                 .get_epoch(gid.clone())
                 .unwrap(),
-            1
+            2
         );
         assert!(alice
             .orchestrator
@@ -2085,8 +2128,10 @@ mod tests {
             .create_group("a", None, None)
             .await
             .expect("create conversation");
+        admit_device_via_native_fulfiller(&world, "Alice", "AlicePhone", &created.conversation_id)
+            .await;
 
-        // The phone signs its own request; the DS state alone presents it.
+        // The phone signs its own replace request; the DS state alone presents it.
         let phone_device_id = phone
             .orchestrator
             .require_actor_device_id()
@@ -2098,7 +2143,7 @@ mod tests {
             .create_key_package(format!("{did}#{phone_device_id}").into_bytes())
             .expect("create key package for phone");
         let view = world
-            .signed_leaf_recovery_view("AlicePhone", &created.conversation_id, "add", &kp_res)
+            .signed_leaf_recovery_view("AlicePhone", &created.conversation_id, "replace", &kp_res)
             .await;
         world
             .delivery_service()
@@ -2109,7 +2154,7 @@ mod tests {
             .mls_context()
             .get_epoch(hex::decode(&created.group_id).unwrap())
             .expect("alice initial epoch");
-        assert_eq!(initial_epoch, 0);
+        assert_eq!(initial_epoch, 1);
         world
             .delivery_service()
             .reject_recovery_requests(409, "StaleCoordinate", 3);
@@ -2124,7 +2169,7 @@ mod tests {
             .mls_context()
             .get_epoch(hex::decode(&created.group_id).unwrap())
             .expect("unconfirmed transition preserves current epoch");
-        assert_eq!(unconfirmed_epoch, 0);
+        assert_eq!(unconfirmed_epoch, 1);
         assert!(
             alice
                 .orchestrator
@@ -2160,10 +2205,10 @@ mod tests {
             .orchestrator
             .mls_context()
             .get_epoch(hex::decode(&created.group_id).unwrap())
-            .expect("alice epoch after add");
+            .expect("alice epoch after replace");
         assert_eq!(
-            updated_epoch, 1,
-            "local epoch must advance after Add commit"
+            updated_epoch, 2,
+            "local epoch must advance after Replace commit"
         );
 
         use crate::orchestrator::canonical_transport::CanonicalOperation;
@@ -2242,19 +2287,35 @@ mod tests {
                 .delivery_service()
                 .add_pending_leaf_recovery_request(view);
         };
+        // P0 S2b: legacy orchestrator fails closed on same-account "add" (no admissionProof).
         seed("add").await;
-        world
-            .delivery_service()
-            .drop_next_recovery_fulfillment_response();
+        assert!(matches!(
+            alice
+                .orchestrator
+                .fulfill_leaf_recovery(&group.conversation_id)
+                .await,
+            Err(OrchestratorError::Mls(
+                MLSError::InsufficientPermissions { .. }
+            ))
+        ));
         assert_eq!(
             alice
                 .orchestrator
                 .fulfill_pending_leaf_recoveries()
                 .await
                 .unwrap(),
-            1,
-            "a same-account device add succeeds through current-leaf discovery"
+            0
         );
+        assert_eq!(
+            alice
+                .orchestrator
+                .mls_context()
+                .get_epoch(group_id.clone())
+                .unwrap(),
+            0
+        );
+        // Admit AlicePhone as a native fulfiller so it holds a leaf for the replace checks below.
+        world.admit_as_native_fulfiller("Alice", &did, cid).await;
         let members = alice
             .orchestrator
             .mls_context()
@@ -2263,23 +2324,6 @@ mod tests {
         assert_eq!(members.len(), 2);
         assert!(members.contains(&format!("{did}#{actor}").into_bytes()));
         assert!(members.contains(&format!("{did}#{target}").into_bytes()));
-        let requests = world.delivery_service().submitted_prepared_requests();
-        let sent = requests
-            .iter()
-            .rfind(|r| {
-                r.operation
-                    == super::super::canonical_transport::CanonicalOperation::SubmitTransition
-            })
-            .unwrap();
-        let body: serde_json::Value =
-            serde_json::from_slice(sent.body.as_deref().unwrap()).unwrap();
-        let changes = body
-            .pointer("/signedRequest/body/manifest/leafChanges")
-            .unwrap()
-            .as_array()
-            .unwrap();
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0]["deviceId"], *target);
 
         // Self-replace (actor device attempting to replace its own leaf) is ineligible.
         let own_package = alice
@@ -2340,8 +2384,12 @@ mod tests {
             ))
         ));
 
-        // A sibling device (`device != own_device`) holding a leaf may fulfill a replace.
+        // A sibling device (`device != own_device`) holding a leaf may fulfill a replace,
+        // including retrying after a dropped fulfillment response.
         seed("replace").await;
+        world
+            .delivery_service()
+            .drop_next_recovery_fulfillment_response();
         assert_eq!(
             alice
                 .orchestrator
@@ -2354,10 +2402,28 @@ mod tests {
             alice
                 .orchestrator
                 .mls_context()
-                .get_epoch(group_id)
+                .get_epoch(group_id.clone())
                 .unwrap(),
             2
         );
+        let requests = world.delivery_service().submitted_prepared_requests();
+        let sent = requests
+            .iter()
+            .rfind(|r| {
+                r.operation
+                    == super::super::canonical_transport::CanonicalOperation::SubmitTransition
+            })
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(sent.body.as_deref().unwrap()).unwrap();
+        let changes = body
+            .pointer("/signedRequest/body/manifest/leafChanges")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["deviceId"], *target);
+        assert_eq!(changes[1]["deviceId"], *target);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2387,7 +2453,8 @@ mod tests {
             .await
             .unwrap();
         let gid = hex::decode(&group.group_id).unwrap();
-        let (kind, expected_epoch) = ("add", 1);
+        admit_device_via_native_fulfiller(&world, "Alice", "Phone", &group.conversation_id).await;
+        let (kind, expected_epoch) = ("replace", 2);
         let package = world
             .client("Phone")
             .orchestrator
@@ -2508,24 +2575,9 @@ mod tests {
             .require_actor_device_id()
             .await
             .unwrap();
-        let peer_package = world
-            .client("Peer")
-            .orchestrator
-            .mls_context()
-            .create_key_package(format!("{did}#{peer_device}").into_bytes())
-            .unwrap();
-        let view = world
-            .signed_leaf_recovery_view("Peer", &group.conversation_id, "add", &peer_package)
-            .await;
-        world
-            .delivery_service()
-            .add_pending_leaf_recovery_request(view);
-        let initial = world
-            .client("Alice")
-            .orchestrator
-            .fulfill_leaf_recovery(&group.conversation_id)
-            .await
-            .unwrap();
+        let initial =
+            admit_device_via_native_fulfiller(&world, "Alice", "Peer", &group.conversation_id)
+                .await;
         let welcome = STANDARD
             .decode(
                 initial["entry"]["signedRequest"]["body"]["manifest"]["welcomeBundle"]
@@ -2557,6 +2609,39 @@ mod tests {
             .client("Peer")
             .storage
             .set_group_state(&initial_projection)
+            .await
+            .unwrap();
+        // Admit Phone as a native fulfiller so Phone holds a leaf at epoch 2, then let Alice
+        // fulfill one replace (epoch 3, snapshot_seq 4) to produce a completed PreparedControl
+        // authored by Alice and sync Peer to epoch 3 before the competing-device race.
+        admit_device_via_native_fulfiller(&world, "Alice", "Phone", &group.conversation_id).await;
+        let seed_replace_pkg = world
+            .client("Phone")
+            .orchestrator
+            .mls_context()
+            .create_key_package(format!("{did}#{target_device}").into_bytes())
+            .unwrap();
+        let seed_replace_view = world
+            .signed_leaf_recovery_view(
+                "Phone",
+                &group.conversation_id,
+                "replace",
+                &seed_replace_pkg,
+            )
+            .await;
+        world
+            .delivery_service()
+            .add_pending_leaf_recovery_request(seed_replace_view);
+        world
+            .client("Alice")
+            .orchestrator
+            .fulfill_leaf_recovery(&group.conversation_id)
+            .await
+            .unwrap();
+        world
+            .client("Peer")
+            .orchestrator
+            .sync_with_server(false)
             .await
             .unwrap();
         // A database retained across device rotation can contain completed
@@ -2614,7 +2699,7 @@ mod tests {
             .create_key_package(format!("{did}#{target_device}").into_bytes())
             .unwrap();
         let view = world
-            .signed_leaf_recovery_view("Phone", &group.conversation_id, "add", &phone_package)
+            .signed_leaf_recovery_view("Phone", &group.conversation_id, "replace", &phone_package)
             .await;
         world
             .delivery_service()
@@ -2636,7 +2721,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(pending.attempted);
-        assert_eq!(pending.prior_snapshot_seq, Some(2));
+        assert_eq!(pending.prior_snapshot_seq, Some(4));
         let winner = world
             .client("Peer")
             .orchestrator
@@ -2644,7 +2729,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(winner["entry"]["entryId"], pending.transition_id);
-        assert_eq!(winner["entry"]["seq"], 3);
+        assert_eq!(winner["entry"]["seq"], 5);
         world.restart_client("Alice").await;
         let reopened = world.client("Alice");
         reopened.orchestrator.sync_with_server(false).await.unwrap();
@@ -2663,7 +2748,7 @@ mod tests {
                 .mls_context()
                 .get_epoch(gid.clone())
                 .unwrap(),
-            2,
+            4,
             "normal sync processes the competing device Commit after clearing pending crypto"
         );
         assert!(!reopened
@@ -2709,7 +2794,7 @@ mod tests {
                 .mls_context()
                 .get_epoch(gid.clone())
                 .unwrap(),
-            2
+            4
         );
         let replacement = world
             .client("Phone")
@@ -2738,7 +2823,7 @@ mod tests {
                 .mls_context()
                 .get_epoch(gid.clone())
                 .unwrap(),
-            3
+            5
         );
         assert_eq!(
             reopened
@@ -2783,6 +2868,7 @@ mod tests {
             .await
             .unwrap();
         let gid = hex::decode(&group.group_id).unwrap();
+        admit_device_via_native_fulfiller(&world, "Alice", "Phone", &group.conversation_id).await;
         let target = world
             .client("Phone")
             .orchestrator
@@ -2796,7 +2882,7 @@ mod tests {
             .create_key_package(format!("{did}#{target}").into_bytes())
             .unwrap();
         let view = world
-            .signed_leaf_recovery_view("Phone", &group.conversation_id, "add", &package)
+            .signed_leaf_recovery_view("Phone", &group.conversation_id, "replace", &package)
             .await;
         world
             .delivery_service()
@@ -2873,7 +2959,7 @@ mod tests {
                 .mls_context()
                 .get_epoch(gid.clone())
                 .unwrap(),
-            0
+            1
         );
         assert!(!alice
             .orchestrator
@@ -2888,7 +2974,7 @@ mod tests {
             .create_key_package(format!("{did}#{target}").into_bytes())
             .unwrap();
         let view = world
-            .signed_leaf_recovery_view("Phone", &group.conversation_id, "add", &replacement)
+            .signed_leaf_recovery_view("Phone", &group.conversation_id, "replace", &replacement)
             .await;
         world
             .delivery_service()
@@ -2898,7 +2984,7 @@ mod tests {
             .fulfill_leaf_recovery(&group.conversation_id)
             .await
             .unwrap();
-        assert_eq!(alice.orchestrator.mls_context().get_epoch(gid).unwrap(), 1);
+        assert_eq!(alice.orchestrator.mls_context().get_epoch(gid).unwrap(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2915,6 +3001,7 @@ mod tests {
             .create_group("retired pending", None, None)
             .await
             .unwrap();
+        admit_device_via_native_fulfiller(&world, "Alice", "Phone", &old.conversation_id).await;
         let actor = alice.orchestrator.require_actor_device_id().await.unwrap();
         let target = world
             .client("Phone")
@@ -2929,7 +3016,7 @@ mod tests {
             .create_key_package(format!("{did}#{target}").into_bytes())
             .unwrap();
         let view = world
-            .signed_leaf_recovery_view("Phone", &old.conversation_id, "add", &package)
+            .signed_leaf_recovery_view("Phone", &old.conversation_id, "replace", &package)
             .await;
         world
             .delivery_service()
@@ -3033,7 +3120,7 @@ mod tests {
                 .mls_context()
                 .get_epoch(hex::decode(&old.group_id).unwrap())
                 .unwrap(),
-            0,
+            1,
             "old cryptographic state is preserved"
         );
         assert_eq!(

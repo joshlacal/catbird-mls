@@ -1,13 +1,10 @@
 //! Anonymous native HTTP for federation. No account cookies, proxy or transport callback
 //! participate in a public fetch. The validated addresses are the connector's only answers.
 
-use std::{
-    net::SocketAddr,
-    sync::{Arc, LazyLock},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use super::{PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
+use crate::client::hardened_http::{self, BoundedReadError};
 use crate::MLSError;
 
 /// Response headers preserved on anonymous relay/witness HTTP responses.
@@ -26,48 +23,8 @@ fn anonymous_network_error(reason: impl std::fmt::Display) -> MLSError {
     MLSError::Internal(format!("anonymous public HTTP request: {reason}"))
 }
 
-/// This resolver supplies the socket addresses to the connector. There is no second lookup
-/// or fallback resolver between the policy check and the TCP connection.
-struct PublicDns;
-
-fn approved_addresses(
-    host: &str,
-    addresses: Vec<SocketAddr>,
-) -> Result<reqwest::dns::Addrs, petrel::net::policy::PolicyError> {
-    let ips: Vec<_> = addresses.iter().map(SocketAddr::ip).collect();
-    petrel::net::policy::validate_resolved_addresses(host, &ips)?;
-    Ok(Box::new(addresses.into_iter()))
-}
-impl reqwest::dns::Resolve for PublicDns {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let host = name.as_str();
-            let fqdn = format!("{host}.");
-            let addresses = tokio::net::lookup_host((fqdn.as_str(), 0)).await?.collect();
-            Ok(approved_addresses(host, addresses)?)
-        })
-    }
-}
-
-static PUBLIC_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-    // Reuse TLS/HTTP2 connections across public CAR and record reads while keeping
-    // the SSRF-checked DNS resolver and hostname SNI/cert verification intact.
-    reqwest::Client::builder()
-        .use_rustls_tls()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .dns_resolver(Arc::new(PublicDns))
-        .build()
-        .map_err(|e| e.to_string())
-});
-
 fn public_client() -> Result<&'static reqwest::Client, MLSError> {
-    PUBLIC_CLIENT.as_ref().map_err(network_error)
+    hardened_http::hardened_client().map_err(network_error)
 }
 
 /// Pauses before the second and third attempt of a public GET whose request never got a
@@ -149,31 +106,15 @@ async fn read_public_response_with_headers(
             body: vec![],
         });
     }
-    if response
-        .headers()
-        .get_all(reqwest::header::CONTENT_ENCODING)
-        .iter()
-        .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
-    {
-        return Err(invalid_response("unexpected content encoding"));
-    }
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err(invalid_response("response exceeds byte limit"));
-    }
-    let mut body = Vec::new();
-    while let Some(bytes) = response
-        .chunk()
+    let body = hardened_http::read_bounded_body(&mut response, limit, true)
         .await
-        .map_err(|e| network_error(e.without_url()))?
-    {
-        if bytes.len() > limit - body.len() {
-            return Err(invalid_response("response exceeds byte limit"));
-        }
-        body.extend_from_slice(&bytes);
-    }
+        .map_err(|err| match err {
+            BoundedReadError::UnexpectedContentEncoding => {
+                invalid_response("unexpected content encoding")
+            }
+            BoundedReadError::ExceedsByteLimit => invalid_response("response exceeds byte limit"),
+            BoundedReadError::Network(msg) => network_error(msg),
+        })?;
     Ok(PlatformHttpResponse {
         status,
         headers,
@@ -252,20 +193,13 @@ async fn native_request_bounded(
 
 /// Parse `url` and refuse anything but a plain public HTTPS destination.
 fn public_destination(url: &str) -> Result<reqwest::Url, MLSError> {
-    if url.bytes().any(|b| b.is_ascii_control()) {
-        return Err(invalid_response("invalid public HTTPS destination"));
-    }
-    let parsed = reqwest::Url::parse(url).map_err(network_error)?;
-    if parsed.scheme() != "https"
-        || parsed.port_or_known_default().is_none_or(|port| port == 0)
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.fragment().is_some()
-        || !crate::client::did_url::public_dns_host(parsed.host_str().unwrap_or_default())
-    {
-        return Err(invalid_response("invalid public HTTPS destination"));
-    }
-    Ok(parsed)
+    hardened_http::validate_public_https_url(url).map_err(|reason| {
+        if reason == "invalid public HTTPS destination" {
+            invalid_response(&reason)
+        } else {
+            network_error(reason)
+        }
+    })
 }
 
 /// Validate destination for fixture transports: allows public HTTPS, plus plaintext loopback
@@ -510,6 +444,8 @@ impl PlatformTransport for InMemoryPublicReads {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::hardened_http::approved_addresses;
+    use std::net::SocketAddr;
     #[tokio::test]
     async fn bounded_response_and_redirect_handling() {
         fn reply(status: u16, encoding: Option<&str>) -> reqwest::Response {

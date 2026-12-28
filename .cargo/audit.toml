@@ -1,6 +1,0 @@
-# Risk-accepted upstream-pinned advisories for `catbird-mls` (tracked in `docs/DECISIONS.md`).
-[advisories]
-ignore = [
-    # `jacquard 0.13` transitive pin on `elliptic-curve 0.13` -> `crypto-bigint 0.5.5`.
-    "RUSTSEC-2026-0387",
-]
