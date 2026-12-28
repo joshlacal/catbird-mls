@@ -27,7 +27,7 @@ def test_types_available():
     expected_types = [
         'CatbirdMlsClient',
         'CatbirdMlsClientConfig',
-        'CatbirdMlsError',
+        'MlsFfiError',
     ]
 
     missing = [t for t in expected_types if not hasattr(catbird_mls, t)]
