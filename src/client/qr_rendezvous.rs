@@ -1180,6 +1180,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn uniffi_handles_preserve_state_on_retry_and_consume_on_completion_or_exhaustion() {
+        use crate::error::MlsFfiError;
         use crate::ffi::uniffi_exports::{
             QrRendezvousInitiatorHandle, QrRendezvousResponderHandle,
         };
@@ -1210,7 +1211,7 @@ mod tests {
         let err = resp_handle
             .seal_confirmed_handoff(wrong_code.clone(), bundle.clone())
             .unwrap_err();
-        assert!(matches!(err, MLSError::InsufficientPermissions { .. }));
+        assert!(matches!(err, MlsFfiError::InsufficientPermissions { .. }));
         assert_eq!(resp_handle.check_code().unwrap(), expected_code);
 
         // Correct check code seals and consumes responder handle.
@@ -1219,23 +1220,23 @@ mod tests {
             .unwrap();
         assert!(matches!(
             resp_handle.check_code().unwrap_err(),
-            MLSError::InvalidState(_)
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
         ));
         assert!(matches!(
             resp_handle
                 .seal_confirmed_handoff(expected_code, bundle.clone())
                 .unwrap_err(),
-            MLSError::InvalidState(_)
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
         ));
 
         // Bad handoff frame keeps initiator handle alive; valid frame succeeds and consumes handle.
         let bad_err = init_handle.finish_handoff(b"{}".to_vec()).unwrap_err();
-        assert!(matches!(bad_err, MLSError::Cryptography(_)));
+        assert!(matches!(bad_err, MlsFfiError::Cryptography { .. }));
         let recovered = init_handle.finish_handoff(frame.clone()).unwrap();
         assert_eq!(recovered, bundle);
         assert!(matches!(
             init_handle.finish_handoff(frame).unwrap_err(),
-            MLSError::InvalidState(_)
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
         ));
 
         // 2. Exhausting check-code retries consumes responder handle.
@@ -1246,13 +1247,13 @@ mod tests {
             let err = resp_exhaust
                 .seal_confirmed_handoff(wrong2.clone(), bundle.clone())
                 .unwrap_err();
-            assert!(matches!(err, MLSError::InsufficientPermissions { .. }));
+            assert!(matches!(err, MlsFfiError::InsufficientPermissions { .. }));
         }
         assert!(matches!(
             resp_exhaust
                 .seal_confirmed_handoff(code2, bundle)
                 .unwrap_err(),
-            MLSError::InvalidState(_)
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
         ));
     }
 

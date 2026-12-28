@@ -1260,7 +1260,10 @@ fn poll_otc_pairing_preserves_initiator_across_pending_wrong_code_and_transient_
         .ffi_poll_otc_pairing(wrong_code)
         .expect_err("wrong 6-digit code fails");
     assert!(
-        matches!(wrong_err, MLSError::InsufficientPermissions { .. }),
+        matches!(
+            wrong_err,
+            catbird_mls::MlsFfiError::InsufficientPermissions { .. }
+        ),
         "expected InsufficientPermissions, got {wrong_err:?}"
     );
 
@@ -1548,6 +1551,45 @@ fn enroll_device_already_exists_plus_401_returns_mismatch_and_rolls_back_state()
     );
 }
 
+#[test]
+fn enrollment_identity_verdict_requires_local_evidence_on_both_apis() {
+    use catbird_mls::MlsFfiError;
+
+    for ffi in [true, false] {
+        let (world, clock) = PlumbingWorld::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+        world.push_json_fault(
+            "blue.catbird.chat.enrollDevice",
+            409,
+            json!({"error": "EnrollmentDeviceIdentityMismatch", "message": "EnrollmentDeviceIdentityMismatch"}),
+        );
+        if ffi {
+            let error = alice.ffi_enroll_device(all_scopes()).unwrap_err();
+            assert_ne!(error, MlsFfiError::EnrollmentDeviceIdentityMismatch);
+        } else {
+            let error = alice.enroll_device(&all_scopes()).unwrap_err();
+            assert!(!is_identity_mismatch(&error));
+        }
+        assert!(
+            local_signer_json(dir.path()).is_some(),
+            "a remote refusal cannot erase local identity"
+        );
+    }
+
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+    push_device_already_exists(&world);
+    push_signed_read_refusal(&world, "NotAuthorized");
+    push_signed_read_refusal(&world, "NotAuthorized");
+    assert_eq!(
+        alice.ffi_enroll_device(all_scopes()).unwrap_err(),
+        MlsFfiError::EnrollmentDeviceIdentityMismatch
+    );
+    assert!(local_signer_json(dir.path()).is_none());
+}
+
 fn push_device_already_exists(world: &PlumbingWorld) {
     world.push_json_fault(
         "blue.catbird.chat.enrollDevice",
@@ -1715,7 +1757,7 @@ fn enroll_device_repeated_refusal_is_not_mismatch_when_pds_holds_this_key() {
         .enroll_device(&all_scopes())
         .expect_err("the repeated refusal fails enrollment");
     assert!(
-        matches!(err, MLSError::InvalidState(ref code) if code == "NotAuthorized"),
+        matches!(err, MLSError::NotAuthorized { .. }),
         "expected the original NotAuthorized, got {err:?}"
     );
     assert_eq!(
@@ -1777,7 +1819,7 @@ fn list_devices_propagates_401_auth_error_and_keeps_503_pds_fallback() {
         .list_devices()
         .expect_err("401 NotAuthorized must propagate");
     assert!(
-        matches!(err, MLSError::InvalidState(ref code) if code == "NotAuthorized"),
+        matches!(err, MLSError::NotAuthorized { .. }),
         "expected NotAuthorized, got {err:?}"
     );
 
@@ -1791,7 +1833,7 @@ fn list_devices_propagates_401_auth_error_and_keeps_503_pds_fallback() {
         .list_devices()
         .expect_err("401 InsufficientPermissions must propagate");
     assert!(
-        matches!(err, MLSError::InvalidState(ref code) if code == "InsufficientPermissions"),
+        matches!(err, MLSError::InsufficientPermissions { .. }),
         "expected InsufficientPermissions, got {err:?}"
     );
 
@@ -1801,8 +1843,15 @@ fn list_devices_propagates_401_auth_error_and_keeps_503_pds_fallback() {
         .list_devices()
         .expect_err("raw HTTP 401 must propagate");
     assert!(
-        matches!(err, MLSError::Internal(ref msg) if msg.contains("HTTP 401")),
-        "expected HTTP 401 error, got {err:?}"
+        matches!(
+            err,
+            MLSError::Transport {
+                status: Some(401),
+                retryable: false,
+                ..
+            }
+        ),
+        "expected HTTP 401 transport error, got {err:?}"
     );
 
     // 4. 503 Unavailable still falls back to verified PDS inventory with ds_unavailable.
