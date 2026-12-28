@@ -62,7 +62,12 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
@@ -199,7 +204,12 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
@@ -374,7 +384,12 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
@@ -428,7 +443,12 @@ jobs:
           set -euo pipefail
           brew install llvm
           rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
@@ -592,9 +612,13 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android
+      - name: Install Rust toolchain
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
@@ -646,9 +670,20 @@ jobs:
           persist-credentials: false
       - name: Ensure cmake is installed
         run: command -v cmake >/dev/null || brew install cmake
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios, aarch64-apple-ios-macabi, x86_64-apple-ios-macabi, aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Install Rust toolchain
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup target add \
+            aarch64-apple-ios \
+            aarch64-apple-ios-sim \
+            x86_64-apple-ios \
+            aarch64-apple-ios-macabi \
+            x86_64-apple-ios-macabi \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
@@ -698,7 +733,12 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls

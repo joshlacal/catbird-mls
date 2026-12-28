@@ -4262,7 +4262,7 @@ mod native_archive_space_auth {
                     *host.fault.lock().unwrap() = fault;
                     let error = restore_outcome(refused).expect_err(fault);
                     assert!(
-                        matches!(&error, crate::MLSError::InvalidState(code) if code == "ArchiveRestorePending"),
+                        matches!(&error, crate::MLSError::ArchiveRestorePending),
                         "{home_ds_did} {fault}: {error}"
                     );
                 }
@@ -4308,7 +4308,7 @@ mod native_archive_space_auth {
                     "{home_ds_did}: the read followed a granted credential"
                 );
                 assert!(
-                    matches!(&error, crate::MLSError::InvalidState(code) if code == "ArchiveRestorePending"),
+                    matches!(&error, crate::MLSError::ArchiveRestorePending),
                     "{home_ds_did}: {error}"
                 );
             }
