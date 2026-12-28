@@ -517,15 +517,18 @@ impl QrRendezvousInitiator {
         Ok(code)
     }
 
-    /// Decrypt Stage-3 `handoff_bundle` frame (`seq = 3`) and consume/zeroize the session.
+    /// Decrypt Stage-3 `handoff_bundle` frame (`seq = 3`) and consume/zeroize the session
+    /// only once the frame is verified and decrypted.
     pub fn finish_handoff(
-        mut self,
+        &mut self,
         handoff_frame_bytes: &[u8],
     ) -> Result<RendezvousHandoffBundle, MLSError> {
-        let session = self.session.take().ok_or_else(|| {
+        let session = self.session.as_ref().ok_or_else(|| {
             MLSError::InvalidState("accept_kem_reply must succeed before finish_handoff".into())
         })?;
-        session.open_handoff_frame(handoff_frame_bytes)
+        let bundle = session.open_handoff_frame(handoff_frame_bytes)?;
+        self.session = None;
+        Ok(bundle)
     }
 }
 
@@ -533,7 +536,7 @@ impl QrRendezvousInitiator {
 pub struct QrRendezvousResponder {
     pub offer: QrRendezvousOffer,
     pub kem_accept_bytes: Vec<u8>,
-    session: DerivedRendezvousSession,
+    session: Option<DerivedRendezvousSession>,
 }
 
 impl QrRendezvousResponder {
@@ -647,33 +650,63 @@ impl QrRendezvousResponder {
         Ok(Self {
             offer,
             kem_accept_bytes,
-            session,
+            session: Some(session),
         })
     }
 
     /// 2-digit transcript check code that MUST be confirmed against the New Device after OS
     /// biometric authentication before calling [`Self::seal_confirmed_handoff`].
+    /// Returns an empty string once the session has been consumed.
     pub fn check_code(&self) -> &str {
-        &self.session.check_code
+        self.session
+            .as_ref()
+            .map(|s| s.check_code.as_str())
+            .unwrap_or("")
+    }
+
+    /// Returns `true` if the responder session has already been consumed (either after a
+    /// successful handoff seal or after a check-code mismatch).
+    pub fn is_consumed(&self) -> bool {
+        self.session.is_none()
     }
 
     /// Verify user-entered 2-digit `entered_check_code` in constant time and seal the unified
     /// encrypted handoff bundle (`seq = 3`).
+    ///
+    /// Validates inputs (supported bundle version and 2-ASCII-digit check-code format) before
+    /// consuming the session. Preserves the single-attempt check-code budget: a mismatched
+    /// 2-digit code immediately consumes and zeroizes `self.session`. Likewise, a successful
+    /// seal immediately consumes and zeroizes `self.session` so the single derived AES-256-GCM
+    /// nonce is never reused.
     pub fn seal_confirmed_handoff(
-        self,
+        &mut self,
         entered_check_code: &str,
         bundle: &RendezvousHandoffBundle,
     ) -> Result<Vec<u8>, MLSError> {
+        let Some(session) = self.session.as_ref() else {
+            return Err(MLSError::InvalidState(
+                "QR rendezvous responder already consumed".into(),
+            ));
+        };
+        if bundle.v != RENDEZVOUS_PROTOCOL_VERSION {
+            return Err(MLSError::invalid_input("handoff bundle version must be 1"));
+        }
         let entered = entered_check_code.trim();
-        let expected = self.session.check_code.as_str();
-        if entered.len() != expected.len()
-            || !bool::from(entered.as_bytes().ct_eq(expected.as_bytes()))
-        {
+        if entered.len() != 2 || !entered.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(MLSError::invalid_input(
+                "2-digit rendezvous check code must be 2 ASCII digits",
+            ));
+        }
+        let expected = session.check_code.as_str();
+        if !bool::from(entered.as_bytes().ct_eq(expected.as_bytes())) {
+            self.session = None;
             return Err(MLSError::insufficient_permissions(
                 "2-digit rendezvous check code mismatch",
             ));
         }
-        self.session.seal_handoff_frame(bundle)
+        let frame = session.seal_handoff_frame(bundle)?;
+        self.session = None;
+        Ok(frame)
     }
 }
 
@@ -935,7 +968,7 @@ mod tests {
         assert!(QrRendezvousResponder::accept_offer(&scanned_qr, &tampered_offer).is_err());
 
         // Existing device accepts verified offer -> Stage 2 `kem_accept` + 2-digit check code.
-        let responder =
+        let mut responder =
             QrRendezvousResponder::accept_offer(&scanned_qr, &new_dev.offer_bytes).unwrap();
         let old_check_code = responder.check_code().to_owned();
         assert_eq!(old_check_code.len(), 2);
@@ -964,7 +997,7 @@ mod tests {
 
         // Wrong 2-digit check code MUST fail and never emit encrypted handoff secrets.
         let wrong_code = format!("{:02}", (old_check_code.parse::<u32>().unwrap() + 1) % 100);
-        let responder_for_wrong =
+        let mut responder_for_wrong =
             QrRendezvousResponder::accept_offer(&scanned_qr, &new_dev.offer_bytes).unwrap();
         let wrong_code2 = format!(
             "{:02}",
@@ -982,6 +1015,271 @@ mod tests {
         assert!(handoff_frame.len() <= MAX_RENDEZVOUS_FRAME_BYTES);
         let recovered = new_dev.finish_handoff(&handoff_frame).unwrap();
         assert_eq!(recovered, bundle);
+    }
+
+    fn sample_handoff_bundle() -> RendezvousHandoffBundle {
+        RendezvousHandoffBundle {
+            v: 1,
+            did: "did:plc:alice".to_owned(),
+            issuer: Some("https://swan.example".to_owned()),
+            token_endpoint: Some("https://swan.example/oauth/token".to_owned()),
+            delegated_auth_code: Some("single-use-60s-delegated-code".to_owned()),
+            scope: Some("atproto".to_owned()),
+            app_handoff: Some(PartridgeAppHandoff {
+                partridge_epoch_root: URL_SAFE_NO_PAD.encode([0xAAu8; 32]),
+                sibling_approve_sig: URL_SAFE_NO_PAD.encode([0xBBu8; 64]),
+                sibling_leaf_cert_json: r#"{"$type":"blue.catbird.chat.defs#siblingLeafApproval"}"#
+                    .to_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn responder_validates_inputs_before_consuming_and_consumes_on_success() {
+        let jkt_new = URL_SAFE_NO_PAD.encode([0x51u8; 32]);
+        let mut initiator = QrRendezvousInitiator::start(&jkt_new, None, Some("iPad")).unwrap();
+        let channel_url =
+            "https://chat.catbird.blue/rendezvous/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+        let qr = initiator.qr_payload(channel_url).unwrap();
+
+        let mut responder =
+            QrRendezvousResponder::accept_offer(&qr, &initiator.offer_bytes).unwrap();
+        let expected_code = responder.check_code().to_owned();
+        let initiator_code = initiator
+            .accept_kem_reply(&responder.kem_accept_bytes)
+            .unwrap();
+        assert_eq!(initiator_code, expected_code);
+
+        let bundle = sample_handoff_bundle();
+
+        // Malformed check-code inputs fail with InvalidInput without consuming the session.
+        for bad_input in ["", "1", "123", "ab", "1a"] {
+            let err = responder
+                .seal_confirmed_handoff(bad_input, &bundle)
+                .unwrap_err();
+            assert!(
+                matches!(err, MLSError::InvalidInput { .. }),
+                "expected InvalidInput on malformed check code {bad_input:?}, got {err:?}"
+            );
+            assert!(!responder.is_consumed());
+            assert_eq!(responder.check_code(), expected_code);
+        }
+
+        // Unsupported bundle version fails with InvalidInput without consuming the session.
+        let mut bad_bundle = bundle.clone();
+        bad_bundle.v = 99;
+        let version_err = responder
+            .seal_confirmed_handoff(&expected_code, &bad_bundle)
+            .unwrap_err();
+        assert!(
+            matches!(version_err, MLSError::InvalidInput { .. }),
+            "expected InvalidInput on unsupported bundle version, got {version_err:?}"
+        );
+        assert!(!responder.is_consumed());
+        assert_eq!(responder.check_code(), expected_code);
+
+        // Entering the right check code with a valid bundle succeeds and consumes the session.
+        let handoff_frame = responder
+            .seal_confirmed_handoff(&expected_code, &bundle)
+            .unwrap();
+        assert!(responder.is_consumed());
+        assert_eq!(responder.check_code(), "");
+
+        // Reusing the responder after successful seal must fail with InvalidState (no nonce reuse).
+        let reuse_err = responder
+            .seal_confirmed_handoff(&expected_code, &bundle)
+            .unwrap_err();
+        assert!(
+            matches!(reuse_err, MLSError::InvalidState(_)),
+            "expected InvalidState after responder consumption, got {reuse_err:?}"
+        );
+
+        // Initiator recovers the bundle cleanly and consumes its session.
+        let recovered = initiator.finish_handoff(&handoff_frame).unwrap();
+        assert_eq!(recovered, bundle);
+        let init_reuse_err = initiator.finish_handoff(&handoff_frame).unwrap_err();
+        assert!(
+            matches!(init_reuse_err, MLSError::InvalidState(_)),
+            "expected InvalidState after initiator consumption, got {init_reuse_err:?}"
+        );
+    }
+
+    #[test]
+    fn responder_consumes_session_on_check_code_mismatch() {
+        let jkt_new = URL_SAFE_NO_PAD.encode([0x52u8; 32]);
+        let initiator = QrRendezvousInitiator::start(&jkt_new, None, None).unwrap();
+        let channel_url =
+            "https://chat.catbird.blue/rendezvous/DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+        let qr = initiator.qr_payload(channel_url).unwrap();
+
+        let mut responder =
+            QrRendezvousResponder::accept_offer(&qr, &initiator.offer_bytes).unwrap();
+        let expected_code = responder.check_code().to_owned();
+        let wrong_code = format!("{:02}", (expected_code.parse::<u32>().unwrap() + 7) % 100);
+        let bundle = sample_handoff_bundle();
+
+        // A single 2-digit check-code mismatch immediately consumes the session (1-attempt budget).
+        let err = responder
+            .seal_confirmed_handoff(&wrong_code, &bundle)
+            .unwrap_err();
+        assert!(
+            matches!(err, MLSError::InsufficientPermissions { .. }),
+            "expected InsufficientPermissions on check-code mismatch, got {err:?}"
+        );
+        assert!(responder.is_consumed());
+        assert_eq!(responder.check_code(), "");
+
+        // Subsequent call even with the correct code must fail with InvalidState.
+        let retry_err = responder
+            .seal_confirmed_handoff(&expected_code, &bundle)
+            .unwrap_err();
+        assert!(
+            matches!(retry_err, MLSError::InvalidState(_)),
+            "expected InvalidState after check-code mismatch consumption, got {retry_err:?}"
+        );
+    }
+
+    #[test]
+    fn initiator_retries_after_malformed_handoff_frame_and_consumes_on_success() {
+        let jkt_new = URL_SAFE_NO_PAD.encode([0x53u8; 32]);
+        let mut initiator = QrRendezvousInitiator::start(&jkt_new, None, None).unwrap();
+        let channel_url =
+            "https://chat.catbird.blue/rendezvous/EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
+        let qr = initiator.qr_payload(channel_url).unwrap();
+
+        let mut responder =
+            QrRendezvousResponder::accept_offer(&qr, &initiator.offer_bytes).unwrap();
+        let expected_code = responder.check_code().to_owned();
+        let initiator_code = initiator
+            .accept_kem_reply(&responder.kem_accept_bytes)
+            .unwrap();
+        assert_eq!(initiator_code, expected_code);
+
+        let bundle = sample_handoff_bundle();
+        let valid_frame = responder
+            .seal_confirmed_handoff(&expected_code, &bundle)
+            .unwrap();
+
+        // Malformed JSON and tampered ciphertext must fail without consuming initiator session.
+        let bad_json_err = initiator.finish_handoff(b"not-json").unwrap_err();
+        assert!(
+            matches!(bad_json_err, MLSError::Cryptography(_)),
+            "expected Cryptography error on malformed frame, got {bad_json_err:?}"
+        );
+
+        let mut tampered_frame = valid_frame.clone();
+        let mid = tampered_frame.len() / 2;
+        tampered_frame[mid] ^= 0xFF;
+        let tampered_err = initiator.finish_handoff(&tampered_frame).unwrap_err();
+        assert!(
+            matches!(tampered_err, MLSError::Cryptography(_)),
+            "expected Cryptography error on tampered frame, got {tampered_err:?}"
+        );
+
+        // Retry with the valid frame succeeds and consumes the session.
+        let recovered = initiator.finish_handoff(&valid_frame).unwrap();
+        assert_eq!(recovered, bundle);
+
+        // Subsequent call must fail with InvalidState.
+        let reuse_err = initiator.finish_handoff(&valid_frame).unwrap_err();
+        assert!(
+            matches!(reuse_err, MLSError::InvalidState(_)),
+            "expected InvalidState after initiator consumption, got {reuse_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn uniffi_handles_preserve_state_on_invalid_input_and_consume_on_mismatch_or_success() {
+        use crate::error::MlsFfiError;
+        use crate::ffi::uniffi_exports::{
+            QrRendezvousInitiatorHandle, QrRendezvousResponderHandle,
+        };
+
+        let jkt_new = URL_SAFE_NO_PAD.encode([0x54u8; 32]);
+        let channel_url =
+            "https://chat.catbird.blue/rendezvous/FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        let bundle = sample_handoff_bundle();
+
+        // 1. Invalid input / malformed frame keeps handles alive; successful transfer consumes them.
+        let init_handle =
+            QrRendezvousInitiatorHandle::start(jkt_new.clone(), None, Some("Phone".to_owned()))
+                .unwrap();
+        let qr_json = init_handle.qr_payload_json(channel_url.to_owned()).unwrap();
+        let offer_bytes = init_handle.offer_bytes().unwrap();
+
+        let resp_handle =
+            QrRendezvousResponderHandle::accept_offer(qr_json.clone(), offer_bytes.clone())
+                .unwrap();
+        let expected_code = resp_handle.check_code().unwrap();
+        let kem_accept = resp_handle.kem_accept_bytes().unwrap();
+
+        let derived_code = init_handle.accept_kem_reply(kem_accept).unwrap();
+        assert_eq!(derived_code, expected_code);
+
+        // Malformed check-code syntax keeps responder handle alive.
+        let syntax_err = resp_handle
+            .seal_confirmed_handoff("ab".to_owned(), bundle.clone())
+            .unwrap_err();
+        assert!(matches!(syntax_err, MlsFfiError::InvalidInput { .. }));
+        assert_eq!(resp_handle.check_code().unwrap(), expected_code);
+
+        // Invalid bundle version keeps responder handle alive.
+        let mut bad_bundle = bundle.clone();
+        bad_bundle.v = 2;
+        let version_err = resp_handle
+            .seal_confirmed_handoff(expected_code.clone(), bad_bundle)
+            .unwrap_err();
+        assert!(matches!(version_err, MlsFfiError::InvalidInput { .. }));
+        assert_eq!(resp_handle.check_code().unwrap(), expected_code);
+
+        // Correct check code seals and consumes responder handle.
+        let frame = resp_handle
+            .seal_confirmed_handoff(expected_code.clone(), bundle.clone())
+            .unwrap();
+        assert!(matches!(
+            resp_handle.check_code().unwrap_err(),
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
+        ));
+        assert!(matches!(
+            resp_handle
+                .seal_confirmed_handoff(expected_code, bundle.clone())
+                .unwrap_err(),
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
+        ));
+
+        // Bad handoff frame keeps initiator handle alive; valid frame succeeds and consumes handle.
+        let bad_err = init_handle.finish_handoff(b"{}".to_vec()).unwrap_err();
+        assert!(matches!(bad_err, MlsFfiError::Cryptography { .. }));
+        let recovered = init_handle.finish_handoff(frame.clone()).unwrap();
+        assert_eq!(recovered, bundle);
+        assert!(matches!(
+            init_handle.finish_handoff(frame).unwrap_err(),
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
+        ));
+
+        // 2. A single 2-digit check-code mismatch immediately consumes the responder handle.
+        let resp_mismatch =
+            QrRendezvousResponderHandle::accept_offer(qr_json, offer_bytes).unwrap();
+        let code2 = resp_mismatch.check_code().unwrap();
+        let wrong2 = format!("{:02}", (code2.parse::<u32>().unwrap() + 3) % 100);
+        let mismatch_err = resp_mismatch
+            .seal_confirmed_handoff(wrong2, bundle.clone())
+            .unwrap_err();
+        assert!(matches!(
+            mismatch_err,
+            MlsFfiError::InsufficientPermissions { .. }
+        ));
+        assert!(matches!(
+            resp_mismatch.check_code().unwrap_err(),
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
+        ));
+        assert!(matches!(
+            resp_mismatch
+                .seal_confirmed_handoff(code2, bundle)
+                .unwrap_err(),
+            MlsFfiError::Internal { ref message } if message.contains("already consumed")
+        ));
     }
 
     #[test]
