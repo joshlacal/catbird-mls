@@ -71,7 +71,9 @@ pub use client::{
     partridge_epoch_floor_extension_type, partridge_leaf_extensions, resolve_sequencer_precedence,
     ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, DeviceRevocationReport,
     LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome, MailboxReadStateRecord,
-    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome, PartridgeEpochFloorExt,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome, OutgoingImageAttachment,
+    OutgoingMessagePayload, OutgoingPostAttachment, OutgoingPostImage, OutgoingReactionAction,
+    OutgoingReplyReference, OutgoingVoiceAttachment, PartridgeEpochFloorExt,
     PartridgeFloorRollbackError, PartridgeLocalAnchor, PeerRepinProposalInfo,
     PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
     PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
@@ -97,7 +99,8 @@ pub use orchestrator::direct_request_types::{
     RequestPreview,
 };
 pub use orchestrator::types::{
-    MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, MLSMessageType, ReactionAction,
+    MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, MLSMessageType, MLSReplyPayload,
+    ReactionAction,
 };
 pub use orchestrator::{
     canonical_transport, constants, direct_request_bootstrap, direct_request_journal,

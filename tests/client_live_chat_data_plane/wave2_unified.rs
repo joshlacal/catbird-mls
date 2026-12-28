@@ -706,8 +706,10 @@ fn multidevice_direct_onboarding_auto_history_restore_auto_ack_and_sibling_push_
                 .map_err(|e| MLSError::Internal(e.to_string()))?;
             for index in 0..550 {
                 tx.conn().execute(
-                    "INSERT INTO messages SELECT ?1, conversation_id, group_id, epoch, seq, sender_did,
-                     sender_device_id, plaintext_json, archive_commitment, receipt_json, created_at_ms, is_own
+                    "INSERT INTO messages (message_id, conversation_id, group_id, epoch, seq, sender_did,
+                     sender_device_id, plaintext_json, archive_commitment, receipt_json, created_at_ms, is_own)
+                     SELECT ?1, conversation_id, group_id, epoch, seq, sender_did, sender_device_id,
+                     plaintext_json, archive_commitment, receipt_json, created_at_ms, is_own
                      FROM messages WHERE message_id=?2",
                     rusqlite::params![format!("unverified-row-{index}"), forged_id],
                 ).map_err(|error| MLSError::Internal(error.to_string()))?;

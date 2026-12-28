@@ -785,6 +785,17 @@ pub enum ReactionAction {
     Remove,
 }
 
+/// Reply reference targeting an earlier message in the same conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MLSReplyPayload {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_text: Option<String>,
+}
+
 /// MLS message payload format, matching the iOS Catbird app's MLSMessagePayload.
 ///
 /// All MLS application messages are JSON-encoded using this envelope so that
@@ -798,6 +809,8 @@ pub struct MLSMessagePayload {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embed: Option<MLSEmbedData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MLSReplyPayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reaction: Option<MLSReactionPayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -965,6 +978,7 @@ impl MLSMessagePayload {
             message_type: MLSMessageType::System,
             text: Some(content_key.to_string()),
             embed: None,
+            reply_to: None,
             reaction: None,
             delivery_ack: None,
             recovery_request: None,
@@ -978,6 +992,7 @@ impl MLSMessagePayload {
             message_type: MLSMessageType::Text,
             text: Some(content.to_string()),
             embed: None,
+            reply_to: None,
             reaction: None,
             delivery_ack: None,
             recovery_request: None,
@@ -986,11 +1001,35 @@ impl MLSMessagePayload {
 
     /// Create a text message with an embed payload.
     pub fn text_with_embed(content: &str, embed: MLSEmbedData) -> Self {
+        Self::text_with_embed_and_reply(content, embed, None)
+    }
+
+    /// Create a text message with an embed payload and optional reply reference.
+    pub fn text_with_embed_and_reply(
+        content: &str,
+        embed: MLSEmbedData,
+        reply_to: Option<MLSReplyPayload>,
+    ) -> Self {
         Self {
             version: 1,
             message_type: MLSMessageType::Text,
             text: Some(content.to_string()),
             embed: Some(embed),
+            reply_to,
+            reaction: None,
+            delivery_ack: None,
+            recovery_request: None,
+        }
+    }
+
+    /// Create a text reply payload referencing an earlier message.
+    pub fn reply(content: &str, reply_to: MLSReplyPayload) -> Self {
+        Self {
+            version: 1,
+            message_type: MLSMessageType::Text,
+            text: Some(content.to_string()),
+            embed: None,
+            reply_to: Some(reply_to),
             reaction: None,
             delivery_ack: None,
             recovery_request: None,
@@ -1004,6 +1043,7 @@ impl MLSMessagePayload {
             message_type: MLSMessageType::Reaction,
             text: None,
             embed: None,
+            reply_to: None,
             reaction: Some(MLSReactionPayload {
                 message_id: message_id.to_string(),
                 emoji: emoji.to_string(),
@@ -1050,6 +1090,7 @@ impl MLSMessagePayload {
                     .text
                     .as_ref()
                     .is_none_or(|text| text.trim().is_empty() || text.len() > crate::chat_v2::transcript::direct_request::MAX_REQUEST_TEXT_UTF8_BYTES)
+                || self.reply_to.is_some()
                 || self.reaction.is_some()
                 || self.delivery_ack.is_some()
                 || self.recovery_request.is_some())
