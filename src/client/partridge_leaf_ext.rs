@@ -742,7 +742,7 @@ mod tests {
     use super::*;
     use openmls::prelude::{
         BasicCredential, CredentialWithKey, GroupId, KeyPackage, Lifetime, MlsGroupCreateConfig,
-        MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent, ProtocolMessage, StagedWelcome,
+        MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent, StagedWelcome,
     };
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_traits::OpenMlsProvider as _;
@@ -898,7 +898,7 @@ mod tests {
 
         for (peer_group, peer_p) in [(&mut bob_group, &bob_p), (&mut carol_group, &carol_p)] {
             let msg_in = MlsMessageIn::tls_deserialize(&mut update_bytes.as_slice()).unwrap();
-            let proto = ProtocolMessage::from(msg_in.try_into_protocol_message().unwrap());
+            let proto = msg_in.try_into_protocol_message().unwrap();
             let proc = peer_group.process_message(peer_p, proto).unwrap();
             let ProcessedMessageContent::StagedCommitMessage(staged) = proc.into_content() else {
                 panic!("expected commit");
