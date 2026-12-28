@@ -50,8 +50,13 @@ pub struct LiveState {
     pub fail_device_keys_for: std::collections::BTreeSet<String>,
     /// When true, all HTTP requests fail as if the device is offline.
     pub offline: bool,
+    /// When `Some(n)`, allow `n` `blue.catbird.partridge.readState` writes and fail the next one.
+    pub fail_read_state_write_after: Option<usize>,
     /// Number of `blue.catbird.partridge.readState` writes sent to Space storage.
     pub read_state_writes: usize,
+    /// Optional callback invoked on each HTTP request (outside the `LiveState` lock).
+    #[allow(clippy::type_complexity)]
+    pub on_http_request: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -682,12 +687,16 @@ impl LiveTransport {
 
 impl PlatformTransport for LiveTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
-        {
+        let on_http_request = {
             let mut st = self.state.lock().unwrap();
             st.log.push(format!("{} {}", request.method, request.url));
             if st.offline {
                 return Err(MLSError::Internal("simulated offline".into()));
             }
+            st.on_http_request.clone()
+        };
+        if let Some(hook) = on_http_request {
+            hook(&request.url);
         }
         if let Some(did) = request.url.strip_prefix(PLC_URL) {
             return ok(self.archive_auth.did_document(did, PDS_URL)?);
@@ -761,7 +770,18 @@ impl PlatformTransport for LiveTransport {
                                 w["collection"].as_str() == Some("blue.catbird.partridge.readState")
                             })
                             .count();
-                        self.state.lock().unwrap().read_state_writes += count;
+                        if count > 0 {
+                            let mut st = self.state.lock().unwrap();
+                            if let Some(remaining) = st.fail_read_state_write_after {
+                                if remaining == 0 {
+                                    return Err(MLSError::Internal(
+                                        "simulated mid-batch read-state network error".into(),
+                                    ));
+                                }
+                                st.fail_read_state_write_after = Some(remaining - 1);
+                            }
+                            st.read_state_writes += count;
+                        }
                     }
                 }
                 self.archive_auth.execute_for(&self.did, &request, |_| {

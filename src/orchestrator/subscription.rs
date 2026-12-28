@@ -245,7 +245,7 @@ pub enum SubscriptionDispatchOutcome {
     },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn request_value_read(
     storage: &crate::mls_context::ManifestStorage,
     namespace: &str,
@@ -266,7 +266,7 @@ pub(crate) fn request_value_read(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn request_value_exists(
     storage: &crate::mls_context::ManifestStorage,
     namespace: &str,
@@ -285,7 +285,7 @@ pub(crate) fn request_value_exists(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn request_value_cas(
     storage: &crate::mls_context::ManifestStorage,
     namespace: &str,
@@ -333,7 +333,7 @@ pub(crate) fn request_value_cas(
 }
 
 /// Deletes one request value; `Ok(false)` if it did not exist.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn request_value_delete(
     storage: &crate::mls_context::ManifestStorage,
     namespace: &str,
@@ -350,7 +350,7 @@ pub(crate) fn request_value_delete(
     Ok(n > 0)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn request_values_list(
     storage: &crate::mls_context::ManifestStorage,
     namespace: &str,
@@ -371,7 +371,7 @@ pub(crate) fn request_values_list(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn request_values_total_bytes(
     storage: &crate::mls_context::ManifestStorage,
     namespace: &str,
@@ -1277,6 +1277,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
     use crate::orchestrator::mls_provider::MlsCryptoContext;
 
     pub(super) struct NoopKeychain;
@@ -1293,7 +1294,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
     #[test]
     fn request_value_cas_and_bounds_work_as_expected() {
         let dir = tempfile::tempdir().unwrap();

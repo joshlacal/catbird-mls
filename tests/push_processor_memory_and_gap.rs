@@ -1494,7 +1494,7 @@ fn catbird_mls_client_enforces_i8_i9_i15_d3_d4_and_pq_otc() {
             pds_endpoint: "https://swan.place".to_string(),
         },
         keystore,
-        transport.clone(),
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
         None,
     )
     .expect("open CatbirdMlsClient");
