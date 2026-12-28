@@ -968,7 +968,7 @@ pub struct DirectRequestWelcomeInput {
     pub preparation_request_digest: [u8; 32],
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn adopt_request_welcome(
     inner: &mut crate::mls_context::MLSContext,
     input: &DirectRequestWelcomeInput,
@@ -1107,7 +1107,7 @@ pub enum DirectRequestIntroductionResult {
     },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) fn decrypt_introduction(
     inner: &mut crate::mls_context::MLSContext,
     input: &DirectRequestWelcomeInput,

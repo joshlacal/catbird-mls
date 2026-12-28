@@ -1,6 +1,7 @@
 //! Authenticated admission policy is distinct from cryptographic MLS access.
 use crate::atproto::chat::defs::ConversationState as CanonicalState;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "legacy-orchestrator")]
 use serde::{Deserialize, Serialize};
 
 use super::{ConversationView, OrchestratorError, Result};
@@ -651,7 +652,7 @@ where
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub(crate) mod native {
     use super::*;
     use crate::{error::MLSError, mls_context::ManifestStorage};
@@ -844,6 +845,7 @@ mod tests {
         decode_conversation_state, decode_conversations_inventory, encode_conversation_state,
     };
     use super::*;
+    #[cfg(feature = "legacy-orchestrator")]
     use crate::orchestrator::mls_provider::MlsCryptoContext;
     const SWIFT: &[u8] =
         include_bytes!("../../tests/fixtures/swift_pending_conversation_state.json");
@@ -901,6 +903,7 @@ mod tests {
         assert_eq!(*item.state, state);
     }
 
+    #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
     #[test]
     fn native_policy_is_monotonic_account_scoped_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -952,6 +955,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
     #[test]
     fn departure_anchor_is_exact_monotonic_account_scoped_and_durable() {
         let dir = tempfile::tempdir().unwrap();

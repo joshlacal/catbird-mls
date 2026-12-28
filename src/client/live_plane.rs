@@ -919,14 +919,14 @@ impl CatbirdMlsClient {
         }
     }
 
-    fn execute_json_post_with_pending_commit(
+    pub(super) fn execute_json_post_with_pending_commit(
         &self,
         url: String,
         body: Vec<u8>,
         pending_transition_id: Option<&str>,
     ) -> Result<PlatformHttpResponse, MLSError> {
         let resp = self.post_json_raw(&url, body)?;
-        if resp.status >= 400 {
+        if !(200..300).contains(&resp.status) {
             if serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body)
                 .is_ok_and(|failure| failure.error == "StaleCoordinates")
             {
@@ -1151,7 +1151,7 @@ impl CatbirdMlsClient {
         url: &str,
         resp: &PlatformHttpResponse,
     ) -> Result<Option<Value>, MLSError> {
-        if resp.status >= 400 {
+        if !(200..300).contains(&resp.status) {
             let error = chat_response_error(format_args!("GET {url}"), resp);
             if resp.status == 400
                 && matches!(&error, MLSError::InvalidState(code) if code == "InvalidRequest")
@@ -2575,7 +2575,7 @@ impl CatbirdMlsClient {
             }],
             body: Some(create_body),
         })?;
-        if resp.status < 400 {
+        if (200..300).contains(&resp.status) {
             return Ok(());
         }
         if create_refusal_may_mean_record_exists(resp.status) {
@@ -2710,8 +2710,13 @@ impl CatbirdMlsClient {
         if dev_view["status"].as_str() == Some("active")
             && dev_view["verificationTier"].as_str() == Some("verified")
         {
-            self.sign_sibling_leaf_approval(&canonical_target, &ds_pub_key, target_auth_gen)?;
-            return Ok(());
+            return self.record_confirmed_sibling(
+                &signer,
+                &actor_dev_id,
+                &canonical_target,
+                &ds_pub_key,
+                target_auth_gen,
+            );
         }
 
         self.approve_device_with_key(&canonical_target, &ds_pub_key, target_auth_gen)
@@ -2761,25 +2766,52 @@ impl CatbirdMlsClient {
             "idempotencyKey": self.hooks.uuid_v4().to_string(),
             "signedAt": self.hooks.now_rfc3339_millis(),
         });
-        let _ = self.submit_signed_chat_op(
+        let confirmation = self.submit_signed_chat_op(
             &actor_dev_id,
             Some(actor_auth_gen),
             CanonicalOperation::ApproveDevice,
             &body,
             &signer,
         )?;
-        // The explicit approval is the only automatic recognition of another device. A
-        // getOwnDevices read by itself never silently accepts a new or changed key.
-        // Also mint a canonical `#siblingLeafApproval` certificate (`P0 S2b`) so the approved
-        // sibling can attach it as `admissionProof` when requesting leaf recovery `add`.
+        // Bind the acknowledgement to the signed target before recording trust.
+        let device = &confirmation["device"];
+        if device["deviceId"] != canonical_target
+            || device["status"] != "active"
+            || device["authGeneration"] != target_auth_generation
+            || device["keyId"] != body["targetKeyId"]
+            || chat_wire::json_bytes(&device["signaturePublicKey"])? != target_signature_public_key
+        {
+            return Err(MLSError::InvalidState(
+                "Sibling approval not confirmed".into(),
+            ));
+        }
+        self.record_confirmed_sibling(
+            &signer,
+            &actor_dev_id,
+            &canonical_target,
+            target_signature_public_key,
+            target_auth_generation,
+        )
+    }
+
+    // Called only after the DS accepts approval or an explicit confirmation matches
+    // the active, verified DS device against its PDS record. Persist both facts atomically.
+    fn record_confirmed_sibling(
+        &self,
+        signer: &SignatureKeyPair,
+        actor_dev_id: &str,
+        canonical_target: &str,
+        target_signature_public_key: &[u8],
+        target_auth_generation: i64,
+    ) -> Result<(), MLSError> {
         let target_pk_arr: [u8; 32] = target_signature_public_key
             .try_into()
             .map_err(|_| MLSError::invalid_input("target_signature_public_key must be 32 bytes"))?;
         let sibling_proof = chat_wire::build_sibling_leaf_approval(
-            &signer,
-            &actor_dev_id,
+            signer,
+            actor_dev_id,
             &self.normalized_did,
-            &canonical_target,
+            canonical_target,
             &target_pk_arr,
             target_auth_generation,
             &self.hooks.now_rfc3339_millis(),
@@ -2794,7 +2826,7 @@ impl CatbirdMlsClient {
                 now_ms,
             )?;
             tx.put_account_meta(
-                &chat_wire::sibling_approval_issued_key(&canonical_target),
+                &chat_wire::sibling_approval_issued_key(canonical_target),
                 &sibling_proof_json,
                 now_ms,
             )
@@ -2804,7 +2836,8 @@ impl CatbirdMlsClient {
 
     /// Sign and return a canonical `blue.catbird.chat.defs#siblingLeafApproval` JSON
     /// certificate (`P0 S2b`) for `target_device_id` (used in QR pairing handoffs and
-    /// out-of-band approval delivery).
+    /// out-of-band approval delivery). This caches the certificate without recognizing
+    /// the sibling. Delivery and server approval may still fail or be cancelled.
     pub fn sign_sibling_leaf_approval(
         &self,
         target_device_id: &str,
@@ -2835,11 +2868,6 @@ impl CatbirdMlsClient {
         let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
             tx.put_account_meta(
-                &format!("recognized_own_device:{canonical_target}"),
-                &hex::encode(target_pk),
-                now_ms,
-            )?;
-            tx.put_account_meta(
                 &chat_wire::sibling_approval_issued_key(&canonical_target),
                 &encoded,
                 now_ms,
@@ -2850,7 +2878,7 @@ impl CatbirdMlsClient {
     }
 
     /// Read the most recently issued `#siblingLeafApproval` JSON certificate signed by this
-    /// device for `target_device_id` during [`Self::approve_device_with_key`] (`P0 S2b`).
+    /// device for `target_device_id`. Its presence alone does not confirm approval.
     pub fn issued_sibling_leaf_approval(
         &self,
         target_device_id: &str,

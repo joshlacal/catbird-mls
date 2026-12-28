@@ -14,7 +14,7 @@ use catbird_mls::labyrinth::decoupled::{
     HttpTransport, WitnessDirectoryClient,
 };
 use catbird_mls::labyrinth::recovery_shares::{
-    load_pinned_custodian_binding, verify_and_pin_custodian_binding,
+    load_pinned_custodian_binding, sign_custodian_binding, verify_and_pin_custodian_binding,
 };
 use catbird_mls::labyrinth::service_auth::PdsServiceAuth;
 use catbird_mls::labyrinth::state::StateVault;
@@ -278,7 +278,7 @@ impl Rotation {
             signer_device_id: "phone".to_owned(),
             signature: Vec::new(),
         };
-        pinned.sign(&device_key).expect("sign initial binding");
+        sign_custodian_binding(&mut pinned, &device_key).expect("sign initial binding");
         let vault = Arc::new(MemoryVault::default());
         verify_and_pin_custodian_binding(&*vault, &pinned, &device_key.verifying_key(), None)
             .expect("pin initial binding");
@@ -373,7 +373,7 @@ async fn a_device_that_is_behind_attests_the_newest_epoch_before_publishing() {
     assert_eq!(published[0].epoch_number, rotation.phone.latest_epoch());
     assert!(rotation.phone_attested_latest());
     published[0]
-        .verify(&rotation.device_key.verifying_key())
+        .verify_bytes(&rotation.device_key.verifying_key().to_bytes())
         .expect("binding is signed by the device that attested its epoch");
     let pinned = load_pinned_custodian_binding(&*rotation.vault, DID).expect("load pin");
     assert_eq!(pinned.as_ref(), Some(&published[0]));
@@ -404,7 +404,7 @@ async fn rotation_catches_up_when_another_device_rotates_during_publish() {
     assert!(published[1].epoch_number > published[0].epoch_number);
     assert!(rotation.phone_attested_latest());
     published[1]
-        .verify(&rotation.device_key.verifying_key())
+        .verify_bytes(&rotation.device_key.verifying_key().to_bytes())
         .expect("second binding is signed over the newer epoch");
     // The witness accepts each service token once, so the retry needs its own.
     let auth = rotation.services.publish_auth.lock().unwrap();
