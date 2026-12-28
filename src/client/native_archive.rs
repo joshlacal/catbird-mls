@@ -1950,6 +1950,12 @@ fn read_join_restores(raw: Option<String>) -> std::collections::BTreeMap<String,
         .unwrap_or_default()
 }
 
+enum RetiringDeviceDsState {
+    Active(serde_json::Value),
+    ConfirmedInactive(Option<serde_json::Value>),
+    Unavailable,
+}
+
 impl CatbirdMlsClient {
     /// Register an owner-authority conversation Space shard configuration (`CB-45`)
     /// so reads/writes target the writer's `#atproto_spaces` host directly with
@@ -9099,7 +9105,9 @@ impl CatbirdMlsClient {
         let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
         // A completed self-revocation disables ordinary signed reads. Only the exact
         // signed request can recover a lost response, including across process death.
-        // Keep it until wipe. Never treat a generic DeviceRevoked error as success.
+        // Keep it until wipe. Only wipe without a 200 revokeDevice confirmation when the
+        // server explicitly confirms this device is not active or already revoked (never on
+        // transient/unknown failures or a failed PDS revocation record).
         const PENDING: &str = "native.pending_self_revocation";
         const FIRST_EXECUTION_PAST_SKEW_MS: i64 = 300_000;
         const FIRST_EXECUTION_FUTURE_SKEW_MS: i64 = 60_000;
@@ -9107,69 +9115,56 @@ impl CatbirdMlsClient {
             Some(request) => request,
             None => {
                 let _ = self.flush_labyrinth_queue();
-                // The inventory only decides whether to leave groups first. When it cannot be
-                // read the device does not leave them; the revocation below still has to be
-                // confirmed by the server before anything is wiped.
-                let inventory = self
-                    .query_signed_chat_ds(
-                        "blue.catbird.chat.getOwnDevices",
-                        &[("actorDeviceId", &own_device_id), ("limit", "100")],
-                        &own_device_id,
-                        &signer,
-                    )
-                    .ok();
-                let mut enrolled_map = std::collections::BTreeMap::new();
-                if let Some(inventory) = inventory.as_ref() {
-                    let own = super::chat_wire::own_active_device(
-                        inventory,
-                        &own_device_id,
-                        signer.public(),
-                    )
-                    .ok_or_else(|| MLSError::InvalidState("No active retiring device".into()))?;
-                    if own["device"]["authGeneration"] != auth_gen {
-                        return Err(MLSError::InvalidState(
-                            "Retiring device generation changed".into(),
-                        ));
+                // Query own-device inventory to detect whether the server already holds this
+                // device as `pending_approval` or `revoked`, or whether this is the sole active
+                // device that should leave conversations first. Transient/unknown read failures
+                // fall through to the explicit `revokeDevice` confirmation below (fail-closed).
+                let ds_state = match self.query_signed_chat_ds(
+                    "blue.catbird.chat.getOwnDevices",
+                    &[("actorDeviceId", &own_device_id), ("limit", "100")],
+                    &own_device_id,
+                    &signer,
+                ) {
+                    Ok(inventory) => {
+                        self.classify_retiring_device_inventory(
+                            &inventory,
+                            &own_device_id,
+                            &signer,
+                            auth_gen,
+                        )?
                     }
-                    if super::chat_wire::is_only_active_device(inventory, &own_device_id) {
-                        if let Ok(convs) = self.list_conversations(None, 500) {
-                            for conv in convs {
-                                let _ = self.leave_conversation(&conv.conversation_id);
+                    Err(ref error) if Self::is_server_confirmed_inactive_device_error(error) => {
+                        RetiringDeviceDsState::ConfirmedInactive(None)
+                    }
+                    Err(_) => RetiringDeviceDsState::Unavailable,
+                };
+                match ds_state {
+                    RetiringDeviceDsState::ConfirmedInactive(inventory) => {
+                        self.publish_own_pds_device_revocation(
+                            &own_device_id,
+                            &signer,
+                            inventory.as_ref(),
+                        )?;
+                        return self.sign_out_and_wipe();
+                    }
+                    RetiringDeviceDsState::Active(inventory) => {
+                        if super::chat_wire::is_only_active_device(&inventory, &own_device_id) {
+                            if let Ok(convs) = self.list_conversations(None, 500) {
+                                for conv in convs {
+                                    let _ = self.leave_conversation(&conv.conversation_id);
+                                }
                             }
                         }
+                        self.publish_own_pds_device_revocation(
+                            &own_device_id,
+                            &signer,
+                            Some(&inventory),
+                        )?;
                     }
-                    for item in Self::extract_own_device_views(inventory) {
-                        if let Some(dev_id) = item["deviceId"].as_str() {
-                            let pk = Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
-                            if pk.len() == 32 {
-                                enrolled_map.insert(dev_id.to_owned(), pk);
-                            }
-                        }
+                    RetiringDeviceDsState::Unavailable => {
+                        self.publish_own_pds_device_revocation(&own_device_id, &signer, None)?;
                     }
                 }
-                enrolled_map.insert(own_device_id.clone(), signer.public().to_vec());
-                let body = super::chat_wire::build_pds_device_revocation_create_record_body_at(
-                    &self.normalized_did,
-                    &own_device_id,
-                    &own_device_id,
-                    &self.hooks.now_rfc3339_millis(),
-                    &signer,
-                    Some("retired"),
-                )?;
-                self.publish_pds_record_create_only(
-                    "blue.catbird.chat.deviceRevocation",
-                    &own_device_id,
-                    body,
-                    |existing_val| {
-                        super::chat_wire::verify_pds_device_revocation_record(
-                            &self.normalized_did,
-                            &own_device_id,
-                            existing_val,
-                            &enrolled_map,
-                        )
-                        .is_ok()
-                    },
-                )?;
                 let request = self.prepare_self_revocation(&own_device_id, &signer, auth_gen)?;
                 self.db.write_tx(|tx| {
                     // A competing handle may already have reserved a request.
@@ -9191,6 +9186,44 @@ impl CatbirdMlsClient {
         ) {
             Ok(response) => (response, body["keyId"].clone()),
             Err(error) => {
+                // On `mls-ds`, exact completed self-revocation replays return `200 OK`.
+                // `DeviceRevoked`, `DevicePendingApproval`, or `DeviceNotRegistered` here
+                // explicitly confirm the device is already revoked or never active on DS
+                // (PDS revocation already succeeded before `PENDING` was written).
+                if Self::is_server_confirmed_inactive_device_error(&error) {
+                    return self.sign_out_and_wipe();
+                }
+                // `mls-ds` `revokeDevice` does not declare `DevicePendingApproval` and maps a
+                // pending-approval actor to `NotAuthorized`. Probe `getOwnDevices` and wipe
+                // only when the server explicitly confirms the device is not active/revoked.
+                if matches!(&error, MLSError::NotAuthorized { .. }) {
+                    match self.query_signed_chat_ds(
+                        "blue.catbird.chat.getOwnDevices",
+                        &[("actorDeviceId", &own_device_id), ("limit", "100")],
+                        &own_device_id,
+                        &signer,
+                    ) {
+                        Ok(inventory)
+                            if matches!(
+                                self.classify_retiring_device_inventory(
+                                    &inventory,
+                                    &own_device_id,
+                                    &signer,
+                                    auth_gen,
+                                ),
+                                Ok(RetiringDeviceDsState::ConfirmedInactive(_))
+                            ) =>
+                        {
+                            return self.sign_out_and_wipe();
+                        }
+                        Err(ref probe_err)
+                            if Self::is_server_confirmed_inactive_device_error(probe_err) =>
+                        {
+                            return self.sign_out_and_wipe();
+                        }
+                        _ => return Err(error),
+                    }
+                }
                 let now_ms = self.hooks.now_ms();
                 let outside_first_execution_window = !(now_ms
                     .saturating_sub(FIRST_EXECUTION_PAST_SKEW_MS)
@@ -9207,25 +9240,35 @@ impl CatbirdMlsClient {
                 // Completed idempotent replays bypass `signedAt` freshness on `mls-ds`, while
                 // expired first executions fail `validate_first_execution_signed_at` (`401
                 // InvalidSignature`). Before superseding the stored request, prove via an
-                // authenticated `getOwnDevices` read that `mls-ds` still holds this exact
-                // device row as `active` at `auth_gen` (so the prior attempt never committed).
-                let inventory = self.query_signed_chat_ds(
+                // authenticated `getOwnDevices` read whether `mls-ds` still holds this exact
+                // device row as `active` at `auth_gen` (so the prior attempt never committed)
+                // or explicitly confirms it is no longer active / already revoked.
+                let inventory = match self.query_signed_chat_ds(
                     "blue.catbird.chat.getOwnDevices",
                     &[("actorDeviceId", &own_device_id), ("limit", "100")],
                     &own_device_id,
                     &signer,
-                )?;
-                let own = super::chat_wire::own_active_device(
+                ) {
+                    Ok(inventory) => inventory,
+                    Err(ref probe_err)
+                        if Self::is_server_confirmed_inactive_device_error(probe_err) =>
+                    {
+                        return self.sign_out_and_wipe();
+                    }
+                    Err(probe_err) => return Err(probe_err),
+                };
+                let inventory = match self.classify_retiring_device_inventory(
                     &inventory,
                     &own_device_id,
-                    signer.public(),
-                )
-                .ok_or_else(|| MLSError::InvalidState("No active retiring device".into()))?;
-                if own["device"]["authGeneration"] != auth_gen {
-                    return Err(MLSError::InvalidState(
-                        "Retiring device generation changed".into(),
-                    ));
-                }
+                    &signer,
+                    auth_gen,
+                )? {
+                    RetiringDeviceDsState::ConfirmedInactive(_) => {
+                        return self.sign_out_and_wipe();
+                    }
+                    RetiringDeviceDsState::Active(inventory) => inventory,
+                    RetiringDeviceDsState::Unavailable => unreachable!(),
+                };
                 if super::chat_wire::is_only_active_device(&inventory, &own_device_id) {
                     if let Ok(convs) = self.list_conversations(None, 500) {
                         for conv in convs {
@@ -9247,11 +9290,19 @@ impl CatbirdMlsClient {
                     &signer,
                     auth_gen,
                 )?;
-                let response = self.execute_json_post_with_pending_commit(
+                let response = match self.execute_json_post_with_pending_commit(
                     url,
                     replacement.into_bytes(),
                     None,
-                )?;
+                ) {
+                    Ok(response) => response,
+                    Err(ref fresh_err)
+                        if Self::is_server_confirmed_inactive_device_error(fresh_err) =>
+                    {
+                        return self.sign_out_and_wipe();
+                    }
+                    Err(fresh_err) => return Err(fresh_err),
+                };
                 (response, replacement_body["keyId"].clone())
             }
         };
@@ -9266,6 +9317,104 @@ impl CatbirdMlsClient {
             ));
         }
         self.sign_out_and_wipe()
+    }
+
+    fn is_server_confirmed_inactive_device_error(error: &MLSError) -> bool {
+        matches!(
+            error,
+            MLSError::DeviceRevoked { .. }
+                | MLSError::PendingDeviceAccess { .. }
+                | MLSError::DeviceNotRegistered { .. }
+        )
+    }
+
+    fn classify_retiring_device_inventory(
+        &self,
+        inventory: &serde_json::Value,
+        own_device_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+    ) -> Result<RetiringDeviceDsState, MLSError> {
+        let own =
+            super::chat_wire::own_device_view(inventory, own_device_id, signer.public())
+                .ok_or_else(|| MLSError::InvalidState("No active retiring device".into()))?;
+        if own["device"]["authGeneration"] != auth_gen {
+            return Err(MLSError::InvalidState(
+                "Retiring device generation changed".into(),
+            ));
+        }
+        match own["device"]["status"].as_str() {
+            Some("active") => Ok(RetiringDeviceDsState::Active(inventory.clone())),
+            Some("pending_approval") | Some("revoked") => {
+                Ok(RetiringDeviceDsState::ConfirmedInactive(Some(inventory.clone())))
+            }
+            _ => Err(MLSError::InvalidState("No active retiring device".into())),
+        }
+    }
+
+    fn publish_own_pds_device_revocation(
+        &self,
+        own_device_id: &str,
+        signer: &SignatureKeyPair,
+        inventory: Option<&serde_json::Value>,
+    ) -> Result<(), MLSError> {
+        let mut enrolled_map = std::collections::BTreeMap::new();
+        if let Some(inventory) = inventory {
+            for item in Self::extract_own_device_views(inventory) {
+                if let Some(dev_id) = item["deviceId"].as_str() {
+                    let pk = Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
+                    if pk.len() == 32 {
+                        enrolled_map.insert(dev_id.to_owned(), pk);
+                    }
+                }
+            }
+        }
+        enrolled_map.insert(own_device_id.to_owned(), signer.public().to_vec());
+        let body = super::chat_wire::build_pds_device_revocation_create_record_body_at(
+            &self.normalized_did,
+            own_device_id,
+            own_device_id,
+            &self.hooks.now_rfc3339_millis(),
+            signer,
+            Some("retired"),
+        )?;
+        self.publish_pds_record_create_only(
+            "blue.catbird.chat.deviceRevocation",
+            own_device_id,
+            body,
+            |existing_val| {
+                if super::chat_wire::verify_pds_device_revocation_record(
+                    &self.normalized_did,
+                    own_device_id,
+                    existing_val,
+                    &enrolled_map,
+                )
+                .is_ok()
+                {
+                    return true;
+                }
+                // When this device was already revoked on DS by a sibling, `getOwnDevices`
+                // returned `DeviceRevoked` without an inventory. Resolve the account's verified
+                // PDS device directory so an existing sibling-signed revocation record still
+                // verifies instead of deadlocking sign-out.
+                if let Ok(pds_keys) =
+                    self.authorized_pds_device_keys_reusing_verified_directory(&self.normalized_did)
+                {
+                    let mut pds_enrolled = enrolled_map.clone();
+                    for record in pds_keys {
+                        pds_enrolled.insert(record.device_id, record.signature_public_key);
+                    }
+                    return super::chat_wire::verify_pds_device_revocation_record(
+                        &self.normalized_did,
+                        own_device_id,
+                        existing_val,
+                        &pds_enrolled,
+                    )
+                    .is_ok();
+                }
+                false
+            },
+        )
     }
 
     fn verify_self_revocation_request(

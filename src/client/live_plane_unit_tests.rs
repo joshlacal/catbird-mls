@@ -742,9 +742,26 @@ fn recovery961_retire_completed_replay_past_5m_bypasses_freshness_without_resign
             "/xrpc/com.atproto.repo.createRecord".into(),
             Box::new(|_| http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))),
         ));
+        let completed_for_own = completed_revoke.clone();
+        let pub_for_own = signer_pub.clone();
         st.route_handlers.push((
             "/xrpc/blue.catbird.chat.getOwnDevices".into(),
-            Box::new(|_| http_json(401, &json!({"error": "DeviceRevoked"}))),
+            Box::new(move |_| {
+                if completed_for_own.lock().unwrap().is_some() {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
         ));
         let clock_for_revoke = clock.clone();
         let lose_for_revoke = lose_response.clone();
@@ -934,6 +951,249 @@ fn recovery961_retire_transient_outage_past_5m_retains_pending_request() {
     let revokes = seen_revokes.lock().unwrap().clone();
     assert_eq!(revokes.len(), 4);
     assert!(revokes.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn recovery961_pending_approval_device_retires_locally_only_after_pds_revocation() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) = new_clocked_enrolled_plane_client(clock, transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+    let fail_pds = Arc::new(Mutex::new(true));
+    let revoke_calls = Arc::new(Mutex::new(0usize));
+
+    {
+        let mut st = state.lock().unwrap();
+        let fail_pds_for_create = fail_pds.clone();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(move |_| {
+                if *fail_pds_for_create.lock().unwrap() {
+                    return http_json(503, &json!({"error": "ServiceUnavailable"}));
+                }
+                http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))
+            }),
+        ));
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "pending_approval",
+                        "verificationTier": "unattested"
+                    }}]}),
+                )
+            }),
+        ));
+        let calls = revoke_calls.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |_| {
+                *calls.lock().unwrap() += 1;
+                http_json(403, &json!({"error": "NotAuthorized"}))
+            }),
+        ));
+    }
+
+    // Failed PDS revocation record must block retirement (fail-closed, no wipe).
+    client
+        .retire_current_device()
+        .expect_err("failed PDS revocation must block pending-device retirement");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+    assert_eq!(*revoke_calls.lock().unwrap(), 0);
+
+    // Once PDS succeeds, server-confirmed `pending_approval` wipes locally without calling revokeDevice.
+    *fail_pds.lock().unwrap() = false;
+    client
+        .retire_current_device()
+        .expect("server-confirmed pending_approval wipes locally after PDS revocation");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    assert_eq!(*revoke_calls.lock().unwrap(), 0);
+}
+
+#[test]
+fn recovery961_already_revoked_device_retires_locally_and_accepts_sibling_signed_pds_revocation() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) = new_clocked_enrolled_plane_client(clock, transport);
+    let sibling_signer = SignatureKeyPair::new(openmls::prelude::SignatureScheme::ED25519).unwrap();
+    let sibling_revocation: Value = serde_json::from_slice(
+        &chat_wire::build_pds_device_revocation_create_record_body_at(
+            ALICE_DID,
+            DEV_B1,
+            DEV_A1,
+            "2026-12-28T11:00:00.000Z",
+            &sibling_signer,
+            Some("revoked_by_sibling"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let original_keys = keystore.map.lock().unwrap().clone();
+    let pds_outage = Arc::new(Mutex::new(true));
+
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, ALICE_DID, DEV_B1, sibling_signer.public());
+        let outage_for_create = pds_outage.clone();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(move |_| {
+                if *outage_for_create.lock().unwrap() {
+                    return http_json(503, &json!({"error": "ServiceUnavailable"}));
+                }
+                http_json(
+                    400,
+                    &json!({"error": "InvalidSwap", "message": "record already exists"}),
+                )
+            }),
+        ));
+        let existing_record = sibling_revocation["record"].clone();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.getRecord".into(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({
+                        "uri": format!("at://{ALICE_DID}/blue.catbird.chat.deviceRevocation/{DEV_A1}"),
+                        "cid": "bafyreisiblingrev",
+                        "value": existing_record
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(|_| http_json(401, &json!({"error": "DeviceRevoked"}))),
+        ));
+    }
+
+    // Even when DS reports `DeviceRevoked`, a PDS failure blocks retirement fail-closed.
+    client
+        .retire_current_device()
+        .expect_err("PDS outage must block already-revoked retirement");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // Once PDS responds with the sibling-signed existing revocation, it verifies against the
+    // PDS device directory and wipes locally.
+    *pds_outage.lock().unwrap() = false;
+    client
+        .retire_current_device()
+        .expect("already-revoked device verifies sibling PDS revocation and wipes locally");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+}
+
+#[test]
+fn recovery961_not_authorized_on_revoke_wipes_only_when_server_confirms_inactive() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) = new_clocked_enrolled_plane_client(clock, transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+    let own_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("outage_503"));
+    let revoke_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("not_authorized"));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))),
+        ));
+        let own_mode_for_handler = own_mode.clone();
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| match *own_mode_for_handler.lock().unwrap() {
+                "outage_503" => http_json(503, &json!({"error": "ServiceUnavailable"})),
+                "active" => http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                ),
+                "pending_approval" => http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "pending_approval",
+                        "verificationTier": "unattested"
+                    }}]}),
+                ),
+                _ => http_json(401, &json!({"error": "DeviceRevoked"})),
+            }),
+        ));
+        let revoke_mode_for_handler = revoke_mode.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |_| match *revoke_mode_for_handler.lock().unwrap() {
+                "not_authorized" => http_json(403, &json!({"error": "NotAuthorized"})),
+                "device_revoked" => http_json(401, &json!({"error": "DeviceRevoked"})),
+                _ => http_json(503, &json!({"error": "ServiceUnavailable"})),
+            }),
+        ));
+    }
+
+    // 1. Initial getOwnDevices is 503; PDS succeeds; PENDING saved; revokeDevice returns
+    //    NotAuthorized; probe getOwnDevices is still 503 -> fail closed, no wipe.
+    client
+        .retire_current_device()
+        .expect_err("transient probe outage must not wipe on NotAuthorized");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // 2. Probe returns `active` -> NotAuthorized is NOT inactive -> fail closed, no wipe.
+    *own_mode.lock().unwrap() = "active";
+    client
+        .retire_current_device()
+        .expect_err("active device must not wipe on NotAuthorized");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // 3. Probe explicitly confirms `pending_approval` -> wipes locally!
+    *own_mode.lock().unwrap() = "pending_approval";
+    client
+        .retire_current_device()
+        .expect("server-confirmed pending_approval after NotAuthorized wipes locally");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
 }
 
 #[test]
