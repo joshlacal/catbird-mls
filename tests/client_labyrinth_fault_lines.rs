@@ -1466,7 +1466,7 @@ fn uniffi_exports_serialize_concurrent_flushes_and_emit_restore_events() {
         .expect("ffi_prepare_for_background");
     assert!(matches!(
         client1.ffi_flush_labyrinth_queue(),
-        Err(MLSError::ContextClosed)
+        Err(catbird_mls::MlsFfiError::ContextClosed)
     ));
     client1
         .ffi_resume_from_background()
@@ -1506,10 +1506,11 @@ fn uniffi_exports_serialize_concurrent_flushes_and_emit_restore_events() {
             rustix::fs::FlockOperation::NonBlockingLockExclusive,
         )
         .unwrap();
-        assert!(
-            matches!(space_client1.ffi_setup_recovery_code_with_receipt(),
-            Err(MLSError::InvalidState(reason)) if reason == "RecoveryOperationInProgress")
-        );
+        assert!(matches!(
+            space_client1.ffi_setup_recovery_code_with_receipt(),
+            Err(catbird_mls::MlsFfiError::Internal { message: reason })
+                if reason.contains("RecoveryOperationInProgress")
+        ));
         assert_eq!(
             space_client1
                 .ffi_labyrinth_status()
@@ -1526,7 +1527,8 @@ fn uniffi_exports_serialize_concurrent_flushes_and_emit_restore_events() {
     assert_ne!(current.recovery_generation, previous.recovery_generation);
     assert!(matches!(
         space_client1.ffi_acknowledge_recovery_generation(previous.recovery_generation),
-        Err(MLSError::InvalidState(reason)) if reason == "StaleRecoveryReceipt"
+        Err(catbird_mls::MlsFfiError::Internal { message: reason })
+            if reason.contains("StaleRecoveryReceipt")
     ));
     assert!(
         space_client1

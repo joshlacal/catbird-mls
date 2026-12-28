@@ -548,7 +548,6 @@ dependencies = [
  "libcrux-kem",
  "multibase",
  "ogg",
- "once_cell",
  "openmls",
  "openmls_basic_credential",
  "openmls_libcrux_crypto",

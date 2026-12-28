@@ -302,7 +302,7 @@ text = original
 # it compile we rename the constructor property from `message` to
 # `errorMessage`, then update the converter to match.
 #
-# This collision hits every sealed-exception Generic variant. We need to
+# This collision hits structured exceptions with a message field. We need to
 # patch BOTH the class body AND the FfiConverter for each exception type.
 # A pure-global replace is wrong: classes whose Generic variant has NO
 # override-getter collision (hypothetical) would get renamed needlessly.
@@ -323,7 +323,7 @@ def rescope(text, head, tail):
 
 # Apply to each sealed-exception class and its converter. Order matters —
 # do the class body first (bounded by companion object), then the
-# FfiConverterTypeXxxError (bounded by the next top-level `public object `).
+# FfiConverterTypeXxxError (bounded by its closing brace or the next converter).
 targets = [
     # (class_head_marker, class_tail_marker, converter_head_marker, converter_tail_marker)
     (
@@ -331,6 +331,18 @@ targets = [
         '\n\n    companion object ErrorHandler',
         'public object FfiConverterTypeOrchestratorBridgeError',
         '\npublic object ',
+    ),
+    (
+        'sealed class MlsFfiException: kotlin.Exception() {',
+        '\n\n    companion object ErrorHandler',
+        'public object FfiConverterTypeMlsFfiError',
+        '\n}',
+    ),
+    (
+        'sealed class PlatformCallbackException: kotlin.Exception() {',
+        '\n\n    companion object ErrorHandler',
+        'public object FfiConverterTypePlatformCallbackError',
+        '\n}',
     ),
     (
         'sealed class MlsCommitException: kotlin.Exception() {',
@@ -354,7 +366,7 @@ if text != original:
     path.write_text(text)
 PY
 log_info "✓ Kotlin bindings generated under $KOTLIN_DIR"
-log_info "✓ Patched OrchestratorBridgeException.message field names for Kotlin compatibility"
+log_info "✓ Patched exception message field names for Kotlin compatibility"
 python3 scripts/native-artifact-manifest.py finish-android \
   --inputs "$BUILD_INPUTS" --root "$STAGING_DIR" --abis arm64-v8a armeabi-v7a x86 x86_64 \
   "${PIPELINE_INPUT_ARGS[@]}" --output "$STAGING_DIR/native-build-manifest.json"

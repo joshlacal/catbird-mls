@@ -750,7 +750,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use ed25519_dalek::{Signer as _, SigningKey};
+    use ed25519_dalek::SigningKey;
 
     use crate::labyrinth::signer::ChatKeySigner;
     use crate::labyrinth::LabyrinthRequest;
