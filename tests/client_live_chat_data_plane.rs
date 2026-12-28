@@ -1573,6 +1573,16 @@ impl SharedMockDs {
                     "invalid device revocation signature",
                 );
             }
+            if let Some(mock_now_ms) = g.mock_clock_ms {
+                let signed_at_ms = b["signedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(i64::MIN);
+                if !(mock_now_ms - 300_000..=mock_now_ms + 60_000).contains(&signed_at_ms) {
+                    return xrpc_error(401, "InvalidSignature", "signedAt outside trusted window");
+                }
+            }
             let target_dev = b["targetDeviceId"].as_str().unwrap_or_default().to_string();
             let signed_at = b["signedAt"]
                 .as_str()

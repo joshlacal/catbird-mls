@@ -2562,3 +2562,95 @@ fn recovery961_never_enrolled_device_retires_locally() {
     assert!(alice.is_handle_closed());
     assert!(ds.inner.lock().unwrap().revoke_requests.is_empty());
 }
+
+#[test]
+fn recovery961_retire_recovers_expired_uncommitted_and_replays_expired_committed() {
+    use catbird_mls::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks, SimClock as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let start_ms = chrono::Utc::now().timestamp_millis();
+    let clock = Arc::new(FixedStepClock::new(start_ms, 0));
+    let ds = SharedMockDs::new_with_now_fn(Arc::new({
+        let clock = clock.clone();
+        move || clock.now_ms()
+    }));
+    ds.inner.lock().unwrap().mock_clock_ms = Some(start_ms);
+
+    // Part A: Uncommitted initial POST fails, retry > 5 minutes later expires on DS,
+    // recovers by minting & persisting a fresh signed self-revocation, and retires cleanly.
+    let keys_a = Arc::new(MemKeyStore::new());
+    let dev_a = new_id();
+    let open_a = || {
+        CatbirdMlsClient::open_with_hooks(
+            CatbirdMlsClientConfig {
+                storage_root: tmp.path().join("retire-exp-a").to_string_lossy().into(),
+                account_did: ALICE_DID.into(),
+                device_id: dev_a.clone(),
+                home_ds_did: DS_DID.into(),
+                home_ds_endpoint: DS_URL.into(),
+                pds_endpoint: PDS_URL.into(),
+            },
+            keys_a.clone(),
+            ds.for_account(ALICE_DID),
+            None,
+            SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy)),
+        )
+        .unwrap()
+    };
+    let alice_a = open_a();
+    alice_a.enroll_device(&oauth_scopes()).unwrap();
+    let orig_keys_a = keys_a.map.lock().unwrap().clone();
+
+    ds.inner.lock().unwrap().revoke_status = Some(503);
+    alice_a
+        .retire_current_device()
+        .expect_err("initial uncommitted 503");
+    assert!(!alice_a.is_handle_closed());
+    assert_eq!(*keys_a.map.lock().unwrap(), orig_keys_a);
+    drop(alice_a);
+
+    // Advance +305s (> 300s freshness window). First test transient 503 outage past 5m,
+    // then let DS reject the expired replay and accept the freshly signed recovery request
+    // (dropping the first fresh reply to prove the replacement was persisted before send!).
+    clock.advance_ms(305_000);
+    ds.inner.lock().unwrap().mock_clock_ms = Some(clock.now_ms());
+    ds.inner.lock().unwrap().revoke_status = Some(503);
+    let alice_a = open_a();
+    alice_a
+        .retire_current_device()
+        .expect_err("transient 503 past 5m retains pending");
+    assert!(!alice_a.is_handle_closed());
+
+    ds.inner.lock().unwrap().lose_revoke_response = true;
+    alice_a
+        .retire_current_device()
+        .expect_err("fresh recovery request committed on DS, reply lost");
+    assert!(!alice_a.is_handle_closed());
+    drop(alice_a);
+
+    // Advance another +305s: the newly persisted replacement request replays as completed!
+    clock.advance_ms(305_000);
+    ds.inner.lock().unwrap().mock_clock_ms = Some(clock.now_ms());
+    let alice_a = open_a();
+    alice_a
+        .retire_current_device()
+        .expect("persisted replacement request completes via idempotent replay past 5m");
+    assert!(alice_a.is_handle_closed());
+    assert!(!keys_a
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    {
+        let g = ds.inner.lock().unwrap();
+        assert_eq!(g.revoke_requests.len(), 5);
+        assert_eq!(g.revoke_requests[0], g.revoke_requests[1]);
+        assert_eq!(g.revoke_requests[1], g.revoke_requests[2]);
+        assert_ne!(
+            g.revoke_requests[3]["body"]["idempotencyKey"],
+            g.revoke_requests[0]["body"]["idempotencyKey"]
+        );
+        assert_eq!(g.revoke_requests[3], g.revoke_requests[4]);
+    }
+}

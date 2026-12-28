@@ -503,6 +503,439 @@ fn recovery961_active_verified_sibling_is_recognized_without_resubmission() {
         .any(|url| url.contains("approveDevice")));
 }
 
+fn new_clocked_enrolled_plane_client(
+    clock: Arc<crate::sim_hooks::FixedStepClock>,
+    transport: Arc<PlaneMockTransport>,
+) -> (
+    tempfile::TempDir,
+    Arc<PlaneMemKeyStore>,
+    Arc<CatbirdMlsClient>,
+    SignatureKeyPair,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(PlaneMemKeyStore::new());
+    let cfg = CatbirdMlsClientConfig {
+        account_did: ALICE_DID.to_string(),
+        device_id: DEV_A1.to_string(),
+        storage_root: dir.path().to_string_lossy().into_owned(),
+        home_ds_did: SEQUENCER_DID.to_string(),
+        home_ds_endpoint: DS_URL.to_string(),
+        pds_endpoint: PDS_URL.to_string(),
+    };
+    let hooks =
+        crate::sim_hooks::SimClientHooks::new(clock, Arc::new(crate::sim_hooks::OsSimEntropy));
+    let client =
+        CatbirdMlsClient::open_with_hooks(cfg, keystore.clone(), transport, None, hooks).unwrap();
+    let signer = client
+        .hooks
+        .signature_keypair(CIPHERSUITE.signature_algorithm())
+        .unwrap();
+    let signer_json = serde_json::to_string(&signer).unwrap();
+    let key_id = derive_key_id(signer.public());
+    let now_ms = client.hooks.now_ms();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta("enrolled_signer_json", &signer_json, now_ms)?;
+            tx.put_account_meta("enrolled_device_id", DEV_A1, now_ms)?;
+            tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)?;
+            tx.put_account_meta("auth_generation", "1", now_ms)?;
+            Ok(())
+        })
+        .unwrap();
+    (dir, keystore, client, signer)
+}
+
+#[test]
+fn recovery961_retire_recovers_expired_uncommitted_self_revocation() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) =
+        new_clocked_enrolled_plane_client(clock.clone(), transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+
+    let revoke_fault: Arc<Mutex<Option<(u16, Value)>>> = Arc::new(Mutex::new(None));
+    let own_devices_fault: Arc<Mutex<Option<(u16, Value)>>> = Arc::new(Mutex::new(None));
+    let seen_revokes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let completed_revoke: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let device_status: Arc<Mutex<String>> = Arc::new(Mutex::new("active".into()));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| {
+                http_json(
+                    200,
+                    &json!({"uri": "at://did:plc:aliceplaneaaaaaaaaaaaaaa/blue.catbird.chat.deviceRevocation/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "cid": "bafyreimock"}),
+                )
+            }),
+        ));
+        let status_for_own = device_status.clone();
+        let fault_for_own = own_devices_fault.clone();
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                if let Some((code, payload)) = fault_for_own.lock().unwrap().take() {
+                    return http_json(code, &payload);
+                }
+                let st = status_for_own.lock().unwrap().clone();
+                if st == "revoked" {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": st,
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
+        ));
+        let clock_for_revoke = clock.clone();
+        let fault_for_revoke = revoke_fault.clone();
+        let seen_for_revoke = seen_revokes.clone();
+        let completed_for_revoke = completed_revoke.clone();
+        let status_for_revoke = device_status.clone();
+        let pub_for_revoke = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |req| {
+                let body_val: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = body_val["signedRequest"].clone();
+                seen_for_revoke.lock().unwrap().push(sr.clone());
+                if let Some((code, payload)) = fault_for_revoke.lock().unwrap().take() {
+                    return http_json(code, &payload);
+                }
+                let answer = json!({"device": {
+                    "deviceId": DEV_A1,
+                    "keyId": derive_key_id(&pub_for_revoke),
+                    "status": "revoked"
+                }});
+                if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
+                    return http_json(200, &answer);
+                }
+                if *status_for_revoke.lock().unwrap() != "active" {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                let signed_at_ms = sr["body"]["signedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap();
+                let now_ms = clock_for_revoke.peek_ms();
+                if !(now_ms - 300_000..=now_ms + 60_000).contains(&signed_at_ms) {
+                    return http_json(401, &json!({"error": "InvalidSignature"}));
+                }
+                *status_for_revoke.lock().unwrap() = "revoked".into();
+                *completed_for_revoke.lock().unwrap() = Some(sr);
+                http_json(200, &answer)
+            }),
+        ));
+    }
+
+    // 1. Initial self-revocation POST fails before server commit.
+    *revoke_fault.lock().unwrap() = Some((503, json!({"error": "CapacityUnavailable"})));
+    client
+        .retire_current_device()
+        .expect_err("initial POST failed before commit");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+    let first_pending = client
+        .db
+        .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+        .unwrap()
+        .expect("pending self-revocation persisted");
+
+    // In-window fault must keep exact replay rather than replacing an in-window signature.
+    clock.advance_ms(60_000);
+    *revoke_fault.lock().unwrap() = Some((401, json!({"error": "InvalidSignature"})));
+    client
+        .retire_current_device()
+        .expect_err("in-window InvalidSignature must not supersede pending request");
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+            .unwrap(),
+        Some(first_pending.clone())
+    );
+
+    // 2. Advance past the 5-minute signedAt freshness window (total +301s > 300s).
+    // If getOwnDevices cannot yet verify active device state (transient 503), retain first_pending.
+    clock.advance_ms(241_000);
+    let first_sr: Value =
+        serde_json::from_str::<Value>(&first_pending).unwrap()["signedRequest"].clone();
+    *own_devices_fault.lock().unwrap() = Some((503, json!({"error": "ServiceUnavailable"})));
+    client
+        .retire_current_device()
+        .expect_err("unverified own-device probe must not discard pending request");
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+            .unwrap(),
+        Some(first_pending.clone())
+    );
+
+    // Once getOwnDevices confirms the device is still active, supersede with a fresh signed
+    // request, revoke on DS, and wipe local state.
+    client
+        .retire_current_device()
+        .expect("expired uncommitted self-revocation recovers with fresh signed request");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    assert_eq!(*device_status.lock().unwrap(), "revoked");
+
+    let revokes = seen_revokes.lock().unwrap().clone();
+    assert_eq!(
+        revokes.len(),
+        5,
+        "expected initial attempt, in-window replay, unverified-probe expired replay, verified expired replay, and fresh recovery request"
+    );
+    assert_eq!(revokes[0], first_sr);
+    assert_eq!(revokes[1], first_sr);
+    assert_eq!(revokes[2], first_sr);
+    assert_eq!(
+        revokes[3], first_sr,
+        "must try exact replay before superseding"
+    );
+    assert_ne!(
+        revokes[4]["body"]["idempotencyKey"], first_sr["body"]["idempotencyKey"],
+        "recovered request must mint a fresh operation id"
+    );
+    assert_ne!(
+        revokes[4]["body"]["signedAt"], first_sr["body"]["signedAt"],
+        "recovered request must carry a fresh signedAt"
+    );
+}
+
+#[test]
+fn recovery961_retire_completed_replay_past_5m_bypasses_freshness_without_resigning() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) =
+        new_clocked_enrolled_plane_client(clock.clone(), transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+
+    let lose_response = Arc::new(Mutex::new(true));
+    let seen_revokes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let completed_revoke: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(|_| http_json(401, &json!({"error": "DeviceRevoked"}))),
+        ));
+        let clock_for_revoke = clock.clone();
+        let lose_for_revoke = lose_response.clone();
+        let seen_for_revoke = seen_revokes.clone();
+        let completed_for_revoke = completed_revoke.clone();
+        let pub_for_revoke = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |req| {
+                let body_val: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = body_val["signedRequest"].clone();
+                seen_for_revoke.lock().unwrap().push(sr.clone());
+                let answer = json!({"device": {
+                    "deviceId": DEV_A1,
+                    "keyId": derive_key_id(&pub_for_revoke),
+                    "status": "revoked"
+                }});
+                if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
+                    return http_json(200, &answer);
+                }
+                if completed_for_revoke.lock().unwrap().is_some() {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                let signed_at_ms = sr["body"]["signedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap();
+                let now_ms = clock_for_revoke.peek_ms();
+                if !(now_ms - 300_000..=now_ms + 60_000).contains(&signed_at_ms) {
+                    return http_json(401, &json!({"error": "InvalidSignature"}));
+                }
+                *completed_for_revoke.lock().unwrap() = Some(sr);
+                if std::mem::take(&mut *lose_for_revoke.lock().unwrap()) {
+                    return Err(MLSError::Transport {
+                        status: None,
+                        retryable: true,
+                        message: "timed out after server commit".into(),
+                    });
+                }
+                http_json(200, &answer)
+            }),
+        ));
+    }
+
+    client
+        .retire_current_device()
+        .expect_err("initial POST timed out after server commit");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // Retry 10 minutes later (> 5m window): exact idempotent replay bypasses freshness window.
+    clock.advance_ms(600_000);
+    client
+        .retire_current_device()
+        .expect("completed replay past 5m succeeds without minting new signature");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    let revokes = seen_revokes.lock().unwrap().clone();
+    assert_eq!(revokes.len(), 2);
+    assert_eq!(revokes[0], revokes[1]);
+}
+
+#[test]
+fn recovery961_retire_transient_outage_past_5m_retains_pending_request() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) =
+        new_clocked_enrolled_plane_client(clock.clone(), transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+
+    let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("commit_then_timeout"));
+    let seen_revokes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let completed_revoke: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))),
+        ));
+        let completed_for_own = completed_revoke.clone();
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                if completed_for_own.lock().unwrap().is_some() {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
+        ));
+        let mode_for_revoke = mode.clone();
+        let seen_for_revoke = seen_revokes.clone();
+        let completed_for_revoke = completed_revoke.clone();
+        let pub_for_revoke = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |req| {
+                let body_val: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = body_val["signedRequest"].clone();
+                seen_for_revoke.lock().unwrap().push(sr.clone());
+                let answer = json!({"device": {
+                    "deviceId": DEV_A1,
+                    "keyId": derive_key_id(&pub_for_revoke),
+                    "status": "revoked"
+                }});
+                match *mode_for_revoke.lock().unwrap() {
+                    "commit_then_timeout" => {
+                        *completed_for_revoke.lock().unwrap() = Some(sr);
+                        Err(MLSError::Transport {
+                            status: None,
+                            retryable: true,
+                            message: "network drop after commit".into(),
+                        })
+                    }
+                    "outage_503" => http_json(503, &json!({"error": "ServiceUnavailable"})),
+                    "outage_transport" => Err(MLSError::Transport {
+                        status: None,
+                        retryable: true,
+                        message: "offline".into(),
+                    }),
+                    _ => {
+                        if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
+                            http_json(200, &answer)
+                        } else {
+                            http_json(401, &json!({"error": "DeviceRevoked"}))
+                        }
+                    }
+                }
+            }),
+        ));
+    }
+
+    client
+        .retire_current_device()
+        .expect_err("initial POST dropped after commit");
+    let first_pending = client
+        .db
+        .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+        .unwrap()
+        .expect("pending stored");
+
+    // Retry > 5 minutes later during transient 503 and transport outages:
+    // ambiguous whether initial POST committed, so pending request MUST be retained!
+    clock.advance_ms(360_000);
+    for transient_mode in ["outage_503", "outage_transport"] {
+        *mode.lock().unwrap() = transient_mode;
+        client
+            .retire_current_device()
+            .expect_err("transient outage past 5m");
+        assert!(!client.is_handle_closed());
+        assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+        assert_eq!(
+            client
+                .db
+                .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+                .unwrap(),
+            Some(first_pending.clone()),
+            "transient {transient_mode} past 5m must NOT discard pending self-revocation"
+        );
+    }
+
+    // Once outage resolves, retained exact request completes via idempotent replay.
+    *mode.lock().unwrap() = "healthy";
+    client
+        .retire_current_device()
+        .expect("retained request completes after outage");
+    assert!(client.is_handle_closed());
+    let revokes = seen_revokes.lock().unwrap().clone();
+    assert_eq!(revokes.len(), 4);
+    assert!(revokes.windows(2).all(|w| w[0] == w[1]));
+}
+
 #[test]
 fn directory_refresh_requires_signed_sibling_keys_and_remembers_revocations() {
     let (transport, state) = PlaneMockTransport::new();

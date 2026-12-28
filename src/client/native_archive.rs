@@ -8973,6 +8973,8 @@ impl CatbirdMlsClient {
         // signed request can recover a lost response, including across process death.
         // Keep it until wipe. Never treat a generic DeviceRevoked error as success.
         const PENDING: &str = "native.pending_self_revocation";
+        const FIRST_EXECUTION_PAST_SKEW_MS: i64 = 300_000;
+        const FIRST_EXECUTION_FUTURE_SKEW_MS: i64 = 60_000;
         let request = match self.db.read_tx(|tx| tx.get_account_meta(PENDING))? {
             Some(request) => request,
             None => {
@@ -9051,7 +9053,101 @@ impl CatbirdMlsClient {
                 })?
             }
         };
-        let payload: serde_json::Value = serde_json::from_str(&request)?;
+        let (body, signed_at_ms) =
+            self.verify_self_revocation_request(&request, &own_device_id, &signer, auth_gen)?;
+        let url = format!("{}/xrpc/blue.catbird.chat.revokeDevice", self.ds_base());
+        let (response, confirmed_key_id) = match self.execute_json_post_with_pending_commit(
+            url.clone(),
+            request.as_bytes().to_vec(),
+            None,
+        ) {
+            Ok(response) => (response, body["keyId"].clone()),
+            Err(error) => {
+                let now_ms = self.hooks.now_ms();
+                let outside_first_execution_window = !(now_ms
+                    .saturating_sub(FIRST_EXECUTION_PAST_SKEW_MS)
+                    ..=now_ms.saturating_add(FIRST_EXECUTION_FUTURE_SKEW_MS))
+                    .contains(&signed_at_ms);
+                let expired_rejection = match &error {
+                    MLSError::InvalidState(code) if code == "SignedOperationExpired" => true,
+                    MLSError::InvalidSignature { .. } => outside_first_execution_window,
+                    _ => false,
+                };
+                if !expired_rejection {
+                    return Err(error);
+                }
+                // Completed idempotent replays bypass `signedAt` freshness on `mls-ds`, while
+                // expired first executions fail `validate_first_execution_signed_at` (`401
+                // InvalidSignature`). Before superseding the stored request, prove via an
+                // authenticated `getOwnDevices` read that `mls-ds` still holds this exact
+                // device row as `active` at `auth_gen` (so the prior attempt never committed).
+                let inventory = self.query_signed_chat_ds(
+                    "blue.catbird.chat.getOwnDevices",
+                    &[("actorDeviceId", &own_device_id), ("limit", "100")],
+                    &own_device_id,
+                    &signer,
+                )?;
+                let own = super::chat_wire::own_active_device(
+                    &inventory,
+                    &own_device_id,
+                    signer.public(),
+                )
+                .ok_or_else(|| MLSError::InvalidState("No active retiring device".into()))?;
+                if own["device"]["authGeneration"] != auth_gen {
+                    return Err(MLSError::InvalidState(
+                        "Retiring device generation changed".into(),
+                    ));
+                }
+                if super::chat_wire::is_only_active_device(&inventory, &own_device_id) {
+                    if let Ok(convs) = self.list_conversations(None, 500) {
+                        for conv in convs {
+                            let _ = self.leave_conversation(&conv.conversation_id);
+                        }
+                    }
+                }
+                let fresh = self.prepare_self_revocation(&own_device_id, &signer, auth_gen)?;
+                let replacement = self.db.write_tx(|tx| match tx.get_account_meta(PENDING)? {
+                    Some(current) if current != request => Ok(current),
+                    _ => {
+                        tx.put_account_meta(PENDING, &fresh, self.hooks.now_ms())?;
+                        Ok(fresh)
+                    }
+                })?;
+                let (replacement_body, _) = self.verify_self_revocation_request(
+                    &replacement,
+                    &own_device_id,
+                    &signer,
+                    auth_gen,
+                )?;
+                let response = self.execute_json_post_with_pending_commit(
+                    url,
+                    replacement.into_bytes(),
+                    None,
+                )?;
+                (response, replacement_body["keyId"].clone())
+            }
+        };
+        let result: serde_json::Value = serde_json::from_slice(&response.body)?;
+        let device = &result["device"];
+        if device["deviceId"] != own_device_id
+            || device["keyId"] != confirmed_key_id
+            || device["status"] != "revoked"
+        {
+            return Err(MLSError::InvalidState(
+                "Self-revocation not confirmed".into(),
+            ));
+        }
+        self.sign_out_and_wipe()
+    }
+
+    fn verify_self_revocation_request(
+        &self,
+        request: &str,
+        own_device_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+    ) -> Result<(serde_json::Value, i64), MLSError> {
+        let payload: serde_json::Value = serde_json::from_str(request)?;
         let (body, _) = super::chat_wire::verify_signed_mutation_body_and_digest(
             &payload["signedRequest"],
             crate::chat_v2::transcript::SignedMutationKind::DeviceRevocation,
@@ -9067,22 +9163,12 @@ impl CatbirdMlsClient {
                 "Self-revocation identity changed".into(),
             ));
         }
-        let response = self.execute_json_post_with_pending_commit(
-            format!("{}/xrpc/blue.catbird.chat.revokeDevice", self.ds_base()),
-            request.into_bytes(),
-            None,
-        )?;
-        let result: serde_json::Value = serde_json::from_slice(&response.body)?;
-        let device = &result["device"];
-        if device["deviceId"] != own_device_id
-            || device["keyId"] != body["keyId"]
-            || device["status"] != "revoked"
-        {
-            return Err(MLSError::InvalidState(
-                "Self-revocation not confirmed".into(),
-            ));
-        }
-        self.sign_out_and_wipe()
+        let signed_at_ms = body["signedAt"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis())
+            .ok_or_else(|| MLSError::Cryptography("Self-revocation signedAt invalid".into()))?;
+        Ok((body, signed_at_ms))
     }
 
     fn prepare_self_revocation(
