@@ -2010,6 +2010,18 @@ pub fn witness_epoch_signing_bytes(
 ///
 /// Calls that change the account's record carry a service token from `auth`, addressed to
 /// `witness_did`. That must be the DID the service runs as, or it refuses the token.
+///
+/// # Trust & Multi-Key Migration
+///
+/// Every witness response is verified fail-closed with Ed25519 (`verify_strict`):
+/// - [`Self::new`] and [`Self::with_transport`] require a non-optional `[u8; 32]`
+///   `witness_verifying_key` resolved from the witness's trusted DID document (or pinned
+///   out-of-band). Untrusted `witnessVerifyingKey` fields in JSON responses are ignored.
+/// - For witnesses that rotate keys or publish multiple verification methods (e.g.
+///   `#labyrinth-witness-1` and `#labyrinth-witness-2`), callers **must** chain
+///   [`Self::with_witness_did_document`] with the strictly resolved witness DID document bytes
+///   so `witnessKeyId` fragments resolve to the matching key. Without it, responses signed by
+///   any key other than the constructor's `witness_verifying_key` fail closed.
 pub struct WitnessDirectoryClient {
     owner_did: String,
     witness_did: String,
