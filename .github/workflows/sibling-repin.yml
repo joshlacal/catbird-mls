@@ -1,0 +1,100 @@
+name: Sibling drift validation
+
+# Daily and manual read-only check against current sibling `main` HEADs.
+# Non-blocking on pull requests: runs only on schedule and workflow_dispatch.
+# Publishes a drift summary table to $GITHUB_STEP_SUMMARY and validates the
+# workspace against sibling `main` heads without writing branches or PRs.
+
+on:
+  schedule:
+    - cron: '13 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sibling-repin-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_NET_RETRY: '10'
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+
+jobs:
+  check:
+    name: Test against sibling main heads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and clone sibling main heads
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-repin.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/clone-sibling-heads.sh --dest "${ws}"
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: sibling-repin
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Decide whether Cargo.lock is enforced
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          if cargo metadata --locked --format-version 1 > /dev/null; then
+            echo "CARGO_LOCKED=--locked" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Cargo.lock no longer matches sibling main heads; resolving afresh."
+            echo "CARGO_LOCKED=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Type-check all targets
+        working-directory: ${{ env.CI_REPO }}
+        run: cargo check $CARGO_LOCKED --all-targets
+
+      - name: Run unit, core, and cross-repo consumer tests
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          cargo nextest run $CARGO_LOCKED --no-fail-fast --lib \
+            --test crypto_wire_v09_consumer_tests \
+            --test proptest_mls_group_sqlcipher_state_machine \
+            --test mutants_wire_and_circles_killers \
+            --test migration_and_mixed_version_proptest \
+            --test secret_hygiene_and_dudect \
+            --test ffi_boundary_sanitizer_and_diff \
+            --test sqlcipher_96hex_and_openmls_kv \
+            --test two_process_data_version_and_background
+
+      - name: Run Labyrinth service harness integration tests
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          cargo test $CARGO_LOCKED \
+            --test labyrinth_service_auth \
+            --test labyrinth_decoupling_survival
