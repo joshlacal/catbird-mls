@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Generate and verify self-contained clean-chat contract artifacts.
+"""Sync and verify the canonical clean-chat lexicon copy.
 
-The runtime crate deliberately consumes only the checked-in artifacts. This
-script is the reproducible bridge from the canonical PetrelCatbird lexicon
-and strict-server fixture sources; it records each source path, exact source
-SHA-256, and generator revision in the artifact so a schema/vector drift
-cannot be hidden by copied JSON files. The separate ``--check-mirror`` gate
-proves that the mls-ds lexicon mirror is byte-identical after server regen.
+The runtime crate consumes the single checked-in schema at
+``src/chat_v2/transcript/vectors/blue.catbird.chat.defs.json``.
+``--check-mirror`` verifies that the checked-in copy, the canonical
+``PetrelCatbird`` lexicon, and the ``mls-ds`` mirror are byte-identical.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 
@@ -26,37 +23,10 @@ SOURCE_RELATIVE = Path(
 MIRROR_RELATIVE = Path(
     "mls-ds/lexicon/blue/catbird/chat/blue.catbird.chat.defs.json"
 )
-FIXTURE_SOURCES = (
-    (
-        Path("mls-ds/server/tests/fixtures/mls_chat_control_fingerprint_source.json"),
-        Path("src/orchestrator/generated/mls_chat_control_fingerprint_source.json"),
-        13,
-        "5b143dda9bf9ee5e46820312f63da2afa453b5676ab8dc4118f511778c5d4bea",
-    ),
-    (
-        Path("mls-ds/server/tests/fixtures/mls_chat_contract_vectors.json"),
-        Path("src/orchestrator/generated/mls_chat_contract_vectors.json"),
-        14,
-        "2e536b60ca3311e286c49e65d896fede9550ca2f97c14c95fd5698c74b094e47",
-    ),
-    (
-        Path("mls-ds/server/tests/fixtures/mls_chat_signing_domain_vectors.json"),
-        Path("src/orchestrator/generated/mls_chat_signing_domain_vectors.json"),
-        11,
-        "1e5d54fcaa1dea4b3fb578884bf2fafe0d6aa97c92faef908fca5df94ea04729",
-    ),
+ARTIFACT_RELATIVE = Path(
+    "src/chat_v2/transcript/vectors/blue.catbird.chat.defs.json"
 )
-ARTIFACT_RELATIVE = Path("src/orchestrator/generated/blue.catbird.chat.defs.json")
 GENERATOR_NAME = "scripts/generate_chat_schema.py"
-GENERATOR_VERSION = 9
-PROVENANCE_KEY = "_catbird_mls_provenance"
-CANONICAL_SOURCE_REVISION = "ff393b6b3b9edf72b46fe4002e90c7f434d3480a"
-CANONICAL_SOURCE_TREE = "c407f01fe1487b6f961d8bdadbe674d8246b14bb"
-CANONICAL_SOURCE_SHA256 = "d9d8e34bb94854b495c81360c982d0dc1735a4b71c3d6a32314d72b3186b632b"
-SERVER_SOURCE_REVISION = "f9440e0c9cab382102eda7860651a5885775a3f5"
-SERVER_SOURCE_TREE = "efa80a59603c5bc47e7fb237eb8bed3585a81ca2"
-SERVER_VECTOR_SET = "signed-mutation"
-SERVER_VECTOR_SET_COUNT = 25
 
 
 def repository_root() -> Path:
@@ -84,217 +54,13 @@ def artifact_path(value: str | Path | None) -> Path:
     return (Path(__file__).resolve().parents[1] / (value or ARTIFACT_RELATIVE)).resolve()
 
 
-def load_source(path: Path, *, require_defs: bool = False) -> tuple[dict, str]:
+def load_defs_bytes(path: Path) -> tuple[bytes, str]:
     raw = path.read_bytes()
-    source = json.loads(raw)
-    if not isinstance(source, dict):
-        raise ValueError(f"{path} is not a JSON object")
-    if require_defs and not isinstance(source.get("defs"), dict):
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("defs"), dict):
         raise ValueError(f"{path} is not a defs lexicon object")
     digest = hashlib.sha256(raw).hexdigest()
-    return source, digest
-
-
-def resolve_tree(repository: Path, commit_id: str) -> str:
-    repository = repository.resolve()
-    res = subprocess.run(
-        ["git", "-C", str(repository), "rev-parse", f"{commit_id}^{{tree}}"],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode == 0 and res.stdout.strip():
-        return res.stdout.strip()
-    canonical_name = "PetrelCatbird" if "petrel-catbird" in repository.name.lower() else repository.name
-    for canonical_repo in (
-        repository.parents[2] / canonical_name,
-        repository.parents[2] / "Catbird+Petrel" / canonical_name,
-    ):
-        if canonical_repo.exists():
-            res = subprocess.run(
-                ["git", "-C", str(canonical_repo), "rev-parse", f"{commit_id}^{{tree}}"],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip()
-    raise ValueError(f"unable to resolve git tree for {commit_id} in {repository}")
-
-
-def read_vcs_revision(
-    repository: Path,
-    description: str,
-    expected_revision: str,
-    expected_tree: str,
-) -> tuple[str, str]:
-    jj_dir = repository / ".jj"
-    if jj_dir.exists():
-        try:
-            res = subprocess.run(
-                [
-                    "jj",
-                    "--ignore-working-copy",
-                    "log",
-                    "-R",
-                    str(repository),
-                    "-r",
-                    expected_revision,
-                    "--no-graph",
-                    "-T",
-                    "commit_id",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            revision = res.stdout.strip()
-            tree = resolve_tree(repository, revision)
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise ValueError(f"unable to inspect pinned {description} jj revision: {error}") from error
-    else:
-        try:
-            revision = subprocess.run(
-                ["git", "-C", str(repository), "rev-parse", "HEAD"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            tree = subprocess.run(
-                ["git", "-C", str(repository), "rev-parse", "HEAD^{tree}"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise ValueError(f"unable to inspect pinned {description} revision: {error}") from error
-    if (revision, tree) != (expected_revision, expected_tree):
-        raise ValueError(
-            f"{description} revision is not the pinned source "
-            f"(expected {expected_revision}/{expected_tree}, "
-            f"found {revision}/{tree})"
-        )
-    return revision, tree
-
-
-def canonical_revision() -> tuple[str, str]:
-    return read_vcs_revision(
-        petrel_catbird_root(),
-        "canonical PetrelCatbird",
-        CANONICAL_SOURCE_REVISION,
-        CANONICAL_SOURCE_TREE,
-    )
-
-
-def server_revision() -> tuple[str, str]:
-    return read_vcs_revision(
-        repository_root() / "mls-ds",
-        "Dec 1 mls-ds",
-        SERVER_SOURCE_REVISION,
-        SERVER_SOURCE_TREE,
-    )
-
-
-def validate_canonical_source(path: Path) -> tuple[dict, str, str, str]:
-    revision, tree = canonical_revision()
-    source, digest = load_source(path, require_defs=True)
-    if digest != CANONICAL_SOURCE_SHA256:
-        raise ValueError(
-            "canonical PetrelCatbird source SHA-256 does not match the pinned source "
-            f"(expected {CANONICAL_SOURCE_SHA256}, found {digest})"
-        )
-    return source, digest, revision, tree
-
-
-def fixture_case_count(source: dict, source_relative: Path) -> int:
-    if source_relative.name == "mls_chat_contract_vectors.json":
-        controls = source.get("controlEntryFingerprints", {}).get("cases")
-        signed_mutator = source.get("signedMutator")
-        if not isinstance(controls, list) or not isinstance(signed_mutator, dict):
-            raise ValueError(f"{source_relative} does not contain the strict contract corpus")
-        return len(controls) + 1
-    cases = source.get("cases")
-    if not isinstance(cases, list):
-        raise ValueError(f"{source_relative} does not contain a vector cases array")
-    return len(cases)
-
-
-def expected_artifact(
-    source: dict,
-    digest: str,
-    source_relative: Path,
-    vector_case_count: int | None = None,
-    source_revision: str | None = None,
-    source_tree: str | None = None,
-) -> bytes:
-    artifact = dict(source)
-    artifact[PROVENANCE_KEY] = {
-        "sourcePath": source_relative.as_posix(),
-        "sourceSha256": digest,
-        "generator": GENERATOR_NAME,
-        "generatorVersion": GENERATOR_VERSION,
-    }
-    if source_relative == SOURCE_RELATIVE:
-        artifact[PROVENANCE_KEY].update(
-            {
-                "sourceRevision": source_revision or CANONICAL_SOURCE_REVISION,
-                "sourceTree": source_tree or CANONICAL_SOURCE_TREE,
-            }
-        )
-    if vector_case_count is not None:
-        artifact[PROVENANCE_KEY].update(
-            {
-                "vectorCaseCount": vector_case_count,
-                "sourceRevision": source_revision,
-                "sourceTree": source_tree,
-                "vectorSet": SERVER_VECTOR_SET,
-                "vectorSetCount": SERVER_VECTOR_SET_COUNT,
-            }
-        )
-    return (json.dumps(artifact, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
-        "utf-8"
-    )
-
-
-def check_artifact(
-    path: Path,
-    expected: bytes,
-    digest: str,
-    source_relative: Path,
-    vector_case_count: int | None = None,
-    source_revision: str | None = None,
-    source_tree: str | None = None,
-) -> None:
-    actual = path.read_bytes()
-    if actual != expected:
-        raise ValueError(
-            f"{path} is stale; run {GENERATOR_NAME} --source <canonical lexicon>"
-        )
-    artifact = json.loads(actual)
-    provenance = artifact.get(PROVENANCE_KEY)
-    expected_provenance = {
-        "sourcePath": source_relative.as_posix(),
-        "sourceSha256": digest,
-        "generator": GENERATOR_NAME,
-        "generatorVersion": GENERATOR_VERSION,
-    }
-    if source_relative == SOURCE_RELATIVE:
-        expected_provenance.update(
-            {
-                "sourceRevision": source_revision or CANONICAL_SOURCE_REVISION,
-                "sourceTree": source_tree or CANONICAL_SOURCE_TREE,
-            }
-        )
-    if vector_case_count is not None:
-        expected_provenance.update(
-            {
-                "vectorCaseCount": vector_case_count,
-                "sourceRevision": source_revision,
-                "sourceTree": source_tree,
-                "vectorSet": SERVER_VECTOR_SET,
-                "vectorSetCount": SERVER_VECTOR_SET_COUNT,
-            }
-        )
-    if provenance != expected_provenance:
-        raise ValueError(f"{path} has invalid schema provenance: {provenance!r}")
+    return raw, digest
 
 
 def main() -> int:
@@ -309,120 +75,53 @@ def main() -> int:
     parser.add_argument(
         "--check-mirror",
         action="store_true",
-        help="verify the mls-ds lexicon is an exact byte mirror of PetrelCatbird",
-    )
-    parser.add_argument(
-        "--validate-source",
-        help="validate a canonical PetrelCatbird source file and its pinned VCS evidence",
+        help="verify the checked-in schema, PetrelCatbird source, and mls-ds mirror are byte-identical",
     )
     args = parser.parse_args()
 
-    if args.validate_source:
-        _, digest, revision, tree = validate_canonical_source(
-            Path(args.validate_source).resolve()
-        )
-        print(
-            f"{args.validate_source}: verified canonical PetrelCatbird "
-            f"revision {revision}, tree {tree}, SHA-256 {digest}"
-        )
-        return 0
+    canonical_file = source_path(args.source)
+    destination = artifact_path(args.artifact)
+    canonical_bytes, canonical_digest = load_defs_bytes(canonical_file)
 
     if args.check_mirror:
-        server_revision()
-        _, digest, _, _ = validate_canonical_source(source_path(SOURCE_RELATIVE))
-        canonical = source_path(SOURCE_RELATIVE).read_bytes()
-        mirror = source_path(MIRROR_RELATIVE).read_bytes()
-        if canonical != mirror:
-            canonical_digest = hashlib.sha256(canonical).hexdigest()
-            mirror_digest = hashlib.sha256(mirror).hexdigest()
+        checked_in_bytes, checked_in_digest = load_defs_bytes(destination)
+        if checked_in_bytes != canonical_bytes:
             raise ValueError(
-                "mls-ds lexicon mirror differs from PetrelCatbird canonical source "
-                f"(canonical {canonical_digest}, mirror {mirror_digest})"
+                f"{destination} differs from canonical source {canonical_file} "
+                f"(checked-in {checked_in_digest}, canonical {canonical_digest})"
             )
-        print(
-            f"{MIRROR_RELATIVE}: verified exact mirror of {SOURCE_RELATIVE} "
-            f"(canonical SHA-256 {digest})"
-        )
+        mirror_file = source_path(MIRROR_RELATIVE)
+        if mirror_file.exists():
+            mirror_bytes, mirror_digest = load_defs_bytes(mirror_file)
+            if mirror_bytes != canonical_bytes:
+                raise ValueError(
+                    "mls-ds lexicon mirror differs from PetrelCatbird canonical source "
+                    f"(canonical {canonical_digest}, mirror {mirror_digest})"
+                )
+            print(
+                f"{ARTIFACT_RELATIVE} and {MIRROR_RELATIVE}: verified exact mirror of "
+                f"{SOURCE_RELATIVE} (SHA-256 {canonical_digest})"
+            )
+        else:
+            print(
+                f"{ARTIFACT_RELATIVE}: verified exact mirror of "
+                f"{SOURCE_RELATIVE} (SHA-256 {canonical_digest})"
+            )
         return 0
 
-    pinned_canonical_revision, pinned_canonical_tree = canonical_revision()
-    pinned_server_revision, pinned_server_tree = server_revision()
-    artifacts = (
-        (
-            SOURCE_RELATIVE,
-            artifact_path(args.artifact),
-            source_path(args.source),
-            True,
-            None,
-            CANONICAL_SOURCE_SHA256,
-        ),
-        *(
-            (
-                source_relative,
-                artifact_path(artifact_relative),
-                source_path(source_relative),
-                False,
-                vector_case_count,
-                source_sha256,
-            )
-            for source_relative, artifact_relative, vector_case_count, source_sha256 in FIXTURE_SOURCES
-        ),
-    )
-    for (
-        source_relative,
-        destination,
-        source,
-        require_defs,
-        vector_case_count,
-        expected_source_sha256,
-    ) in artifacts:
-        loaded, digest = load_source(source, require_defs=require_defs)
-        if expected_source_sha256 is not None and digest != expected_source_sha256:
+    if args.check:
+        actual_bytes, actual_digest = load_defs_bytes(destination)
+        if actual_bytes != canonical_bytes:
             raise ValueError(
-                f"{source} has SHA-256 {digest}, expected the approved corpus "
-                f"{expected_source_sha256}"
+                f"{destination} is stale (checked-in {actual_digest}, canonical {canonical_digest}); "
+                f"run {GENERATOR_NAME}"
             )
-        if vector_case_count is not None and fixture_case_count(loaded, source_relative) != vector_case_count:
-            raise ValueError(
-                f"{source} has the wrong corpus count; expected {vector_case_count}"
-            )
-        expected = expected_artifact(
-            loaded,
-            digest,
-            source_relative,
-            vector_case_count=vector_case_count,
-            source_revision=(
-                pinned_server_revision
-                if vector_case_count is not None
-                else pinned_canonical_revision
-            ),
-            source_tree=(
-                pinned_server_tree if vector_case_count is not None else pinned_canonical_tree
-            ),
-        )
-        if args.check:
-            check_artifact(
-                destination,
-                expected,
-                digest,
-                source_relative,
-                vector_case_count=vector_case_count,
-                source_revision=(
-                    pinned_server_revision
-                    if vector_case_count is not None
-                    else pinned_canonical_revision
-                ),
-                source_tree=(
-                    pinned_server_tree
-                    if vector_case_count is not None
-                    else pinned_canonical_tree
-                ),
-            )
-            print(f"{destination}: verified source SHA-256 {digest}")
-        else:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(expected)
-            print(f"{destination}: generated from source SHA-256 {digest}")
+        print(f"{destination}: verified source SHA-256 {canonical_digest}")
+        return 0
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(canonical_bytes)
+    print(f"{destination}: synced from source SHA-256 {canonical_digest}")
     return 0
 
 

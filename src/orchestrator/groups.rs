@@ -3414,16 +3414,9 @@ struct CreateGroupInitialMembers<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CommitAadContext {
-    pub transition_uuid: uuid::Uuid,
     pub transition_id: String,
     pub convo_uuid: uuid::Uuid,
-    pub prior_coord: serde_json::Value,
-    pub prior_clean: serde_json::Value,
-    pub aad_json: serde_json::Value,
     pub aad_bytes: Vec<u8>,
-    pub prior_sv: i64,
-    pub prior_mv: i64,
-    pub leaves: Vec<serde_json::Value>,
 }
 
 impl<'a> GroupCreationGuard<'a> {
@@ -4233,36 +4226,6 @@ where
         final_convo.epoch = ffi_epoch;
         tracing::info!(group_id = %group_id_hex, epoch = final_convo.epoch, "Group creation complete");
         Ok(final_convo)
-    }
-
-    /// Read back the delivery service's accepted epoch for a staged commit
-    /// whose mutation endpoint does not echo one. This is bounded and matches
-    /// either the stable conversation id or the current mutable group id for
-    /// legacy wrapper callers.
-    async fn fetch_server_epoch_for_staged_commit(&self, identifier: &str) -> Result<u64> {
-        let mut pagination =
-            super::pagination::PaginationGuard::for_conversations("staged commit epoch fence");
-        let mut cursor: Option<String> = None;
-        loop {
-            let page = self
-                .api_client()
-                .get_conversations(100, cursor.as_deref())
-                .await?;
-            pagination.observe_page(page.conversations.len(), page.cursor.as_deref())?;
-            if let Some(conversation) = page.conversations.into_iter().find(|conversation| {
-                conversation.conversation_id == identifier || conversation.group_id == identifier
-            }) {
-                return Ok(conversation.epoch);
-            }
-            match page.cursor {
-                Some(next) => cursor = Some(next),
-                None => {
-                    return Err(OrchestratorError::ConversationNotFound(
-                        identifier.to_string(),
-                    ));
-                }
-            }
-        }
     }
 
     /// Fetch + decrypt the encrypted group metadata blob for a conversation and
@@ -6735,6 +6698,7 @@ where
     /// A pending-delete intent is persisted first and cleared only after all
     /// delete steps ran; `reconcile_pending_local_deletes` (called from
     /// `initialize`) finishes any delete a crash interrupted.
+    #[cfg(test)]
     pub(crate) async fn force_delete_local(&self, convo_id: &str) -> Result<()> {
         if self.force_delete_local_with_group(convo_id, None).await {
             Ok(())
@@ -7406,7 +7370,7 @@ where
             }
         }
 
-        let (prior_coord, prior_mv, _next_seq) = match self
+        let (prior_coord, _prior_mv, _next_seq) = match self
             .fetch_current_conversation_coordinates(conversation_id)
             .await
         {
@@ -7475,28 +7439,10 @@ where
         let aad_bytes = super::canonical_transport::canonical_commit_aad_bytes(&aad_json)
             .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
 
-        let prior_clean = serde_json::json!({
-            "confirmationTag": { "$bytes": STANDARD.encode(prior_tag_bytes) },
-            "conversationId": conversation_id,
-            "epoch": prior_epoch,
-            "generation": 0,
-            "groupContextHash": { "$bytes": STANDARD.encode(prior_gch_bytes) },
-            "groupId": { "$bytes": STANDARD.encode(prior_group_id_32) },
-            "lifecycle": "active",
-            "stateVersion": prior_sv
-        });
-
         Ok(CommitAadContext {
-            transition_uuid,
             transition_id,
             convo_uuid,
-            prior_coord,
-            prior_clean,
-            aad_json,
             aad_bytes,
-            prior_sv,
-            prior_mv,
-            leaves: Vec::new(),
         })
     }
     #[allow(clippy::too_many_arguments)]
