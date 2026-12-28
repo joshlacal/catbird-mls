@@ -1426,6 +1426,56 @@ impl WorkspaceClient {
 
         let mut outcomes = Vec::with_capacity(plan.channel_actions.len());
         for action in plan.channel_actions {
+            // Mandatory two-way binding verification (`Spec §5.3`): never remove members or rotate
+            // invite links on a local conversation unless its admin-authored `GroupMetadataV1`
+            // `workspaceBinding` matches this exact `(group_did, channel_space_uri, channel_rkey,
+            // conversation_id, sequencer_did)`.
+            let record_seq_did = snapshot
+                .channel_spaces
+                .iter()
+                .find(|sp| sp.space_uri == action.channel_space_uri)
+                .and_then(|sp| {
+                    sp.channels
+                        .iter()
+                        .find(|(rk, _)| rk == &action.channel_rkey)
+                        .map(|(_, rec)| rec.sequencer_did.as_str())
+                })
+                .ok_or_else(|| MLSError::NotAuthorized {
+                    reason: format!(
+                        "UnverifiedWorkspaceBinding: channel record `{}` missing from `{}` during ejection reconciliation",
+                        action.channel_rkey, action.channel_space_uri
+                    ),
+                })?;
+            let (local_binding, role_at_origin, local_sequencer_did) = client
+                .load_channel_binding_and_sequencer(&action.conversation_id)
+                .map_err(|err| MLSError::NotAuthorized {
+                    reason: format!(
+                        "UnverifiedWorkspaceBinding: cannot verify local workspaceBinding for `{}`: {err}",
+                        action.conversation_id
+                    ),
+                })?;
+            let binding_status = verify_two_way_workspace_binding(
+                &action.conversation_id,
+                &local_sequencer_did,
+                local_binding.as_ref(),
+                role_at_origin.as_deref(),
+                WorkspaceSpaceRecordObservation::Found {
+                    group_did,
+                    channel_space_uri: &action.channel_space_uri,
+                    channel_rkey: &action.channel_rkey,
+                    record_conversation_id: &action.conversation_id,
+                    record_sequencer_did: record_seq_did,
+                },
+            );
+            if binding_status != WorkspaceBindingStatus::Verified {
+                return Err(MLSError::NotAuthorized {
+                    reason: format!(
+                        "UnverifiedWorkspaceBinding: refusing workspace ejection mutation on `{}`: {binding_status:?}",
+                        action.conversation_id
+                    ),
+                });
+            }
+
             let mut removed_dids = Vec::new();
             if action.remove_from_mls_roster && ejected_did != client.account_did() {
                 let mls_roster = client.active_mls_role_map(&action.conversation_id)?;

@@ -623,6 +623,12 @@ impl PlatformTransport for MockGroupHostTransport {
             let proof = header_val(&req, "DPoP").unwrap_or_default();
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default())
                 .unwrap_or(Value::Null);
+            // Stock `group-host` `com.atproto.space.createSpace` schema accepts only
+            // `{ spaceType, skey?, policy }` — never an extra `"space"` URI field.
+            assert!(
+                body.get("space").is_none(),
+                "com.atproto.space.createSpace must not send non-lexicon `space` field: {body}"
+            );
             let mut st = self.state.lock().unwrap();
             let Some((group_did, _space, expected_jkt)) = st.issued_tokens.get(tok).cloned() else {
                 return Ok(err_json(401, vec![], json!({"error": "InvalidToken"})));
@@ -1533,7 +1539,127 @@ fn test_post_policy_historical_role_preserved_after_demotion_and_live_violation_
         }
     );
 
-    // 2. Local Bluesky block collapsing flag for channels (Spec §6.1 — zero pairwise server calls):
+    // 2. Late joiner & departed-member archive restore (`Spec §2 Anti-Goal`, `§5.4`):
+    //    Late joiner joins at seq 20 (seeding timeline at seq 20). Pre-join archive messages
+    //    at seq 5 from an active member AND from a departed member (`CAROL_DID`, absent from
+    //    roster at seq 20) MUST be preserved under BOTH `AllMembers` and `AdminsOnly`, while
+    //    post-demotion (seq 25) and post-removal (seq 30, after `active: false` at seq 28)
+    //    violations inside the observed control log MUST still be rejected!
+    let mut late_join_timeline = ChannelRoleTimeline::default();
+    late_join_timeline
+        .record_post_policy(20, ChannelPostPolicy::AdminsOnly)
+        .unwrap();
+    late_join_timeline
+        .record_role(20, ALICE_DID, MemberRole::Admin, true)
+        .unwrap();
+    late_join_timeline
+        .record_role(20, BOB_DID, MemberRole::Admin, true)
+        .unwrap();
+    late_join_timeline
+        .record_role(22, BOB_DID, MemberRole::Member, true)
+        .unwrap();
+    late_join_timeline
+        .record_role(28, BOB_DID, MemberRole::Member, false)
+        .unwrap();
+
+    let departed_carol = "did:plc:caroldepartedccccccccccc";
+    // Pre-join message at seq 5 by active Bob -> preserved!
+    assert!(matches!(
+        late_join_timeline.evaluate_archived_post_at_seq(
+            BOB_DID,
+            5,
+            ChannelPostPolicy::AdminsOnly,
+            Some(MemberRole::Member),
+        ),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    // Pre-join message at seq 5 by departed Carol (no current roster entry) -> preserved!
+    assert!(matches!(
+        late_join_timeline.evaluate_archived_post_at_seq(
+            departed_carol,
+            5,
+            ChannelPostPolicy::AdminsOnly,
+            None,
+        ),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    // Inside observed AdminsOnly window (seq 25 >= 20), unrecorded departed Carol -> rejected!
+    assert!(matches!(
+        late_join_timeline.evaluate_archived_post_at_seq(
+            departed_carol,
+            25,
+            ChannelPostPolicy::AdminsOnly,
+            None,
+        ),
+        PostPolicyCheckOutcome::Rejected {
+            sender_role: None,
+            required_policy: ChannelPostPolicy::AdminsOnly,
+        }
+    ));
+    // Under an AllMembers channel, even a departed member's frame without role history is NEVER dropped!
+    let mut all_members_timeline = ChannelRoleTimeline::default();
+    all_members_timeline
+        .record_post_policy(20, ChannelPostPolicy::AllMembers)
+        .unwrap();
+    all_members_timeline
+        .record_role(20, ALICE_DID, MemberRole::Admin, true)
+        .unwrap();
+    assert!(matches!(
+        all_members_timeline.evaluate_archived_post_at_seq(
+            departed_carol,
+            5,
+            ChannelPostPolicy::AllMembers,
+            None,
+        ),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    assert!(matches!(
+        all_members_timeline.evaluate_archived_post_at_seq(
+            departed_carol,
+            25,
+            ChannelPostPolicy::AllMembers,
+            None,
+        ),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    // Valid Admin message by Bob at seq 21 (before demotion at seq 22) -> preserved!
+    assert!(matches!(
+        late_join_timeline.evaluate_archived_post_at_seq(
+            BOB_DID,
+            21,
+            ChannelPostPolicy::AdminsOnly,
+            Some(MemberRole::Member),
+        ),
+        PostPolicyCheckOutcome::Allowed { .. }
+    ));
+    // Unauthorized post-demotion message by Bob at seq 25 -> rejected!
+    assert!(matches!(
+        late_join_timeline.evaluate_archived_post_at_seq(
+            BOB_DID,
+            25,
+            ChannelPostPolicy::AdminsOnly,
+            Some(MemberRole::Member),
+        ),
+        PostPolicyCheckOutcome::Rejected {
+            sender_role: Some(MemberRole::Member),
+            required_policy: ChannelPostPolicy::AdminsOnly,
+        }
+    ));
+    // Unauthorized post-removal message by Bob at seq 30 (after `active: false` at seq 28) -> rejected!
+    assert!(matches!(
+        late_join_timeline.evaluate_archived_post_at_seq(
+            BOB_DID,
+            30,
+            ChannelPostPolicy::AdminsOnly,
+            None,
+        ),
+        PostPolicyCheckOutcome::Rejected {
+            sender_role: None,
+            required_policy: ChannelPostPolicy::AdminsOnly,
+        }
+    ));
+
+    // 3. Local Bluesky block collapsing flag for channels (Spec §6.1 — zero pairwise server calls):
     let tmp = tempfile::tempdir().unwrap();
     let state = new_state_with_nonce();
     let transport = Arc::new(MockGroupHostTransport::new(ALICE_DID, Arc::clone(&state)));

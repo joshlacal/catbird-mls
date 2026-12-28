@@ -1744,7 +1744,7 @@ fn retain_unerased_copies(
                 let fallback_role =
                     super::chat_wire::active_roster_role(stored_roster.as_ref(), &row.sender_did);
                 if matches!(
-                    timeline.evaluate_post_at_seq(
+                    timeline.evaluate_archived_post_at_seq(
                         &row.sender_did,
                         row.seq,
                         fallback_policy,

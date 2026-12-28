@@ -985,7 +985,6 @@ impl WorkspaceHostTransport {
         )?;
         let space_uri = format!("at:space/{}/{space_type}/{skey}", grant.group_did);
         let body = json!({
-            "space": space_uri,
             "spaceType": space_type,
             "skey": skey,
             "policy": policy_json,

@@ -565,6 +565,49 @@ pub(super) fn record_role_change_in_timeline(
     Ok(())
 }
 
+/// Record explicit `active: false` departures/removals in the channel's control-log timeline.
+pub(super) fn record_removed_dids_in_timeline(
+    tx: &crate::storage::SqlTx<'_>,
+    cid: &str,
+    seq: i64,
+    removed_dids: &[String],
+    now_ms: i64,
+) -> Result<(), MLSError> {
+    if removed_dids.is_empty() {
+        return Ok(());
+    }
+    let is_channel = tx
+        .get_account_meta(&format!("conversation_kind:{cid}"))?
+        .is_some_and(|k| k == "channel");
+    if !is_channel
+        && tx
+            .get_account_meta(&crate::workspaces::channel_role_timeline_key(cid))?
+            .is_none()
+    {
+        return Ok(());
+    }
+    let mut timeline = load_channel_role_timeline(tx, cid)?;
+    let mut changed = false;
+    for did in removed_dids {
+        let prior_role = timeline
+            .role_at_seq(did, seq.saturating_sub(1))
+            .unwrap_or(crate::groups::lifecycle::MemberRole::Member);
+        if timeline.role_at_seq(did, seq).is_some()
+            || !timeline
+                .role_events
+                .iter()
+                .any(|e| e.seq == seq && e.user_did == *did && !e.active)
+        {
+            timeline.record_role(seq, did, prior_role, false)?;
+            changed = true;
+        }
+    }
+    if changed {
+        save_channel_role_timeline(tx, cid, &timeline, now_ms)?;
+    }
+    Ok(())
+}
+
 /// Record a verified `postPolicy` change from an admin-authored metadata snapshot at `seq`.
 pub(super) fn record_post_policy_in_timeline(
     tx: &crate::storage::SqlTx<'_>,
@@ -4914,11 +4957,15 @@ impl CatbirdMlsClient {
 
             let mut decrypted_title: Option<String> = None;
             let mut decrypted_binding: Option<crate::metadata::WorkspaceBinding> = None;
+            let mut decrypted_role_at_origin: Option<String> = None;
+            let mut metadata_decrypted = false;
             if let Some(snap) = meta_snap_opt {
                 if let Some((m_epoch, m_ver, meta)) =
                     chat_wire::try_decrypt_group_metadata_snapshot(&mut group, &provider, snap)
                 {
+                    metadata_decrypted = true;
                     let role_at_origin = chat_wire::metadata_snapshot_role_at_origin(snap);
+                    decrypted_role_at_origin = role_at_origin.map(str::to_owned);
                     if let Some(ref binding) = meta.workspace_binding {
                         crate::metadata::validate_workspace_binding(binding)?;
                         if role_at_origin != Some("admin") {
@@ -4930,40 +4977,6 @@ impl CatbirdMlsClient {
                             });
                         }
                     }
-                    let expected_key = format!("expected_channel_binding:{cid}");
-                    if let Some(expected_raw) = tx.get_account_meta(&expected_key)? {
-                        let expected_val: Value = serde_json::from_str(&expected_raw)?;
-                        let exp_group_did =
-                            expected_val["groupDid"].as_str().unwrap_or_default();
-                        let exp_space_uri =
-                            expected_val["channelSpaceUri"].as_str().unwrap_or_default();
-                        let exp_rkey =
-                            expected_val["channelRkey"].as_str().unwrap_or_default();
-                        let exp_seq_did =
-                            expected_val["sequencerDid"].as_str().unwrap_or_default();
-                        let status = crate::metadata::verify_two_way_workspace_binding(
-                            cid,
-                            &sequencer,
-                            meta.workspace_binding.as_ref(),
-                            role_at_origin,
-                            crate::metadata::WorkspaceSpaceRecordObservation::Found {
-                                group_did: exp_group_did,
-                                channel_space_uri: exp_space_uri,
-                                channel_rkey: exp_rkey,
-                                record_conversation_id: cid,
-                                record_sequencer_did: exp_seq_did,
-                            },
-                        );
-                        if let crate::metadata::WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
-                            reason,
-                        } = status
-                        {
-                            return Err(MLSError::NotAuthorized {
-                                reason: format!("UnverifiedWorkspaceBinding: {reason}"),
-                            });
-                        }
-                        tx.delete_account_meta(&expected_key)?;
-                    }
                     decrypted_binding = meta.workspace_binding.clone();
                     let meta_row =
                         chat_wire::group_metadata_row_from_v1(cid, m_ver, m_epoch, &meta, now_ms)?;
@@ -4973,6 +4986,45 @@ impl CatbirdMlsClient {
                 if let Ok(snap_s) = serde_json::to_string(snap) {
                     tx.put_account_meta(&format!("metadata_snapshot_json:{cid}"), &snap_s, now_ms)?;
                 }
+            }
+            // Mandatory fail-closed two-way binding verification (`Spec §5.3`): checked
+            // unconditionally outside the metadata `if let`s so a rogue Welcome omitting
+            // `metadataSnapshot` or supplying an undecryptable snapshot NEVER bypasses verification.
+            let expected_key = format!("expected_channel_binding:{cid}");
+            if let Some(expected_raw) = tx.get_account_meta(&expected_key)? {
+                if !metadata_decrypted {
+                    return Err(MLSError::NotAuthorized {
+                        reason: "UnverifiedWorkspaceBinding: Welcome omitted or failed to decrypt group metadata required to verify workspaceBinding".into(),
+                    });
+                }
+                let expected_val: Value = serde_json::from_str(&expected_raw)?;
+                let exp_group_did = expected_val["groupDid"].as_str().unwrap_or_default();
+                let exp_space_uri =
+                    expected_val["channelSpaceUri"].as_str().unwrap_or_default();
+                let exp_rkey = expected_val["channelRkey"].as_str().unwrap_or_default();
+                let exp_seq_did = expected_val["sequencerDid"].as_str().unwrap_or_default();
+                let status = crate::metadata::verify_two_way_workspace_binding(
+                    cid,
+                    &sequencer,
+                    decrypted_binding.as_ref(),
+                    decrypted_role_at_origin.as_deref(),
+                    crate::metadata::WorkspaceSpaceRecordObservation::Found {
+                        group_did: exp_group_did,
+                        channel_space_uri: exp_space_uri,
+                        channel_rkey: exp_rkey,
+                        record_conversation_id: cid,
+                        record_sequencer_did: exp_seq_did,
+                    },
+                );
+                if let crate::metadata::WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                    reason,
+                } = status
+                {
+                    return Err(MLSError::NotAuthorized {
+                        reason: format!("UnverifiedWorkspaceBinding: {reason}"),
+                    });
+                }
+                tx.delete_account_meta(&expected_key)?;
             }
             super::archive_policy::accept_recovery_attestation(
                 tx,
@@ -5721,11 +5773,37 @@ impl CatbirdMlsClient {
                         }
                     }
                     // Mandatory §5.5 OD-1A Check (a): before fulfilling ANY `joinAdd` on a
-                    // workspace-bound channel, verify live `org.atgrp.members` membership AND
-                    // `org.atgrp.policy` read access on `binding.channel_space_uri`.
-                    if let Ok((Some(binding), role_at_origin, seq_did)) =
-                        self.load_channel_binding_and_sequencer(cid)
-                    {
+                    // workspace-bound channel (or any `conversationKind == "channel"`), verify
+                    // live `org.atgrp.members` membership AND `org.atgrp.policy` read access on
+                    // `binding.channel_space_uri`. Fail closed on missing binding or read errors.
+                    let is_channel = self
+                        .db
+                        .read_tx(|tx| tx.get_account_meta(&format!("conversation_kind:{cid}")))?
+                        .is_some_and(|k| k == "channel");
+                    let channel_binding_ctx = match self.load_channel_binding_and_sequencer(cid) {
+                        Ok((Some(binding), role_at_origin, seq_did)) => {
+                            Some((binding, role_at_origin, seq_did))
+                        }
+                        Ok((None, _, _)) if is_channel => {
+                            tracing::warn!(
+                                cid,
+                                requester_did = %did,
+                                "§5.5 OD-1A: channel conversation missing workspaceBinding; failing closed on joinAdd fulfillment"
+                            );
+                            continue;
+                        }
+                        Ok((None, _, _)) => None,
+                        Err(err) => {
+                            tracing::warn!(
+                                cid,
+                                requester_did = %did,
+                                %err,
+                                "§5.5 OD-1A: failed to load channel binding; failing closed on joinAdd fulfillment"
+                            );
+                            continue;
+                        }
+                    };
+                    if let Some((binding, role_at_origin, seq_did)) = channel_binding_ctx {
                         let ws_transport = crate::workspaces::WorkspaceHostTransport::new(
                             std::sync::Arc::clone(&self.transport),
                             self.normalized_did.clone(),
@@ -7852,8 +7930,22 @@ impl CatbirdMlsClient {
                         let removed_dids = chat_wire::removed_participants(kind, &verified);
                         if kind == SignedMutationKind::PolicyTransition {
                             record_invite_link_removals(tx, cid, &removed_dids, entry_seq, now_ms)?;
+                            record_removed_dids_in_timeline(
+                                tx,
+                                cid,
+                                entry_seq,
+                                &removed_dids,
+                                now_ms,
+                            )?;
                         } else if kind == SignedMutationKind::ZeroLeafLeave {
                             purge_pending_join_adds_for_dids(tx, cid, &removed_dids, now_ms)?;
+                            record_removed_dids_in_timeline(
+                                tx,
+                                cid,
+                                entry_seq,
+                                &removed_dids,
+                                now_ms,
+                            )?;
                         }
                     }
                     for did in &invitations_closed {
@@ -8994,8 +9086,22 @@ impl CatbirdMlsClient {
                         }
                         if kind == SignedMutationKind::CommitTransition {
                             record_invite_link_removals(tx, cid, &removed_dids, entry_seq, now_ms)?;
+                            record_removed_dids_in_timeline(
+                                tx,
+                                cid,
+                                entry_seq,
+                                &removed_dids,
+                                now_ms,
+                            )?;
                         } else if kind == SignedMutationKind::LeaveCommitFulfillment {
                             purge_pending_join_adds_for_dids(tx, cid, &removed_dids, now_ms)?;
+                            record_removed_dids_in_timeline(
+                                tx,
+                                cid,
+                                entry_seq,
+                                &removed_dids,
+                                now_ms,
+                            )?;
                         } else if kind == SignedMutationKind::LeafRecoveryFulfillment {
                             if let Some(rec_id) = body["recoveryRequestId"].as_str() {
                                 consume_verified_join_add(tx, cid, rec_id, now_ms)?;

@@ -3740,10 +3740,6 @@ pub(crate) mod native_client {
                     .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
                     .and_then(|snap| {
                         super::chat_wire::metadata_snapshot_role_at_origin(&snap).map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        // Genesis-created channel by this client always originates from an admin.
-                        binding.as_ref().map(|_| "admin".to_owned())
                     });
                 let sequencer_did = if convo.sequencer_did.is_empty() {
                     self.config.home_ds_did.clone()

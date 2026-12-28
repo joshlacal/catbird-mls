@@ -656,12 +656,26 @@ impl ChannelRoleTimeline {
             .unwrap_or(fallback_policy)
     }
 
-    /// Evaluate whether `sender_did` was permitted to post an application message at `seq`.
+    /// Earliest MLS control-log `seq` observed by this device (across role & policy events).
+    pub fn earliest_observed_seq(&self) -> Option<i64> {
+        let min_role = self.role_events.iter().map(|e| e.seq).min();
+        let min_policy = self.policy_events.iter().map(|e| e.seq).min();
+        match (min_role, min_policy) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Evaluate whether `sender_did` was permitted to post a live application message at `seq`.
     ///
-    /// If `self.role_events` has no baseline entry for `sender_did` at or before `seq`, falls back
-    /// to `fallback_current_role` ONLY when no later event exists for `sender_did` (handling rooms
-    /// opened before timeline tracking); if a later demotion/removal exists, `role_at_seq` uses
-    /// the historical entry at or before `seq` exclusively.
+    /// - Under [`ChannelPostPolicy::AllMembers`], every MLS-authenticated sender is permitted even
+    ///   when role history has not been seeded yet (never rejects valid members for missing
+    ///   baseline metadata).
+    /// - Under restricted policies (`ModeratorsAndAdmins` / `AdminsOnly`), uses the sender's
+    ///   immutable MLS control-log role at or before `seq` (falling back to `fallback_current_role`
+    ///   only when `sender_did` has no recorded timeline history yet).
     pub fn evaluate_post_at_seq(
         &self,
         sender_did: &str,
@@ -678,6 +692,94 @@ impl ChannelRoleTimeline {
                 fallback_current_role
             }
         });
+        if policy == ChannelPostPolicy::AllMembers {
+            return PostPolicyCheckOutcome::Allowed {
+                sender_role: role_opt.unwrap_or(MemberRole::Member),
+                policy,
+            };
+        }
+        match role_opt {
+            Some(role) if is_post_allowed(policy, role) => PostPolicyCheckOutcome::Allowed {
+                sender_role: role,
+                policy,
+            },
+            other => PostPolicyCheckOutcome::Rejected {
+                sender_role: other,
+                required_policy: policy,
+            },
+        }
+    }
+
+    /// Evaluate `postPolicy` during historical archive restore (`Spec §2 Anti-Goal`, `§5.4`).
+    ///
+    /// Preserves pre-join history and messages authored by departed members whose control-log
+    /// role predates this device's observation window (`seq < earliest_observed_seq`), while still
+    /// rejecting unauthorized messages where the control log covers `seq` (e.g. post-demotion or
+    /// post-removal frames).
+    pub fn evaluate_archived_post_at_seq(
+        &self,
+        sender_did: &str,
+        seq: i64,
+        fallback_policy: ChannelPostPolicy,
+        fallback_current_role: Option<MemberRole>,
+    ) -> PostPolicyCheckOutcome {
+        let policy = self.post_policy_at_seq(seq, fallback_policy);
+        if policy == ChannelPostPolicy::AllMembers {
+            let role = self
+                .role_at_seq(sender_did, seq)
+                .or(fallback_current_role)
+                .unwrap_or(MemberRole::Member);
+            return PostPolicyCheckOutcome::Allowed {
+                sender_role: role,
+                policy,
+            };
+        }
+
+        // If the observed control log explicitly covers `sender_did` at or before `seq`, enforce
+        // that exact historical status (including explicit `active: false` removals/demotions).
+        if let Some(last_ev) = self
+            .role_events
+            .iter()
+            .rev()
+            .find(|e| e.user_did == sender_did && e.seq <= seq)
+        {
+            return if last_ev.active && is_post_allowed(policy, last_ev.role) {
+                PostPolicyCheckOutcome::Allowed {
+                    sender_role: last_ev.role,
+                    policy,
+                }
+            } else {
+                PostPolicyCheckOutcome::Rejected {
+                    sender_role: last_ev.active.then_some(last_ev.role),
+                    required_policy: policy,
+                }
+            };
+        }
+
+        // No control-log event for `sender_did` at or before `seq`:
+        // If `seq` predates this device's earliest observed control-log entry (late joiner
+        // restoring pre-join shared history, including departed members), preserve the
+        // I13-verified historical message rather than wiping it (`Spec §2`, `§5.4`).
+        let predates_observation = self
+            .earliest_observed_seq()
+            .is_none_or(|min_seq| seq < min_seq);
+        if predates_observation {
+            let role = fallback_current_role.unwrap_or(MemberRole::Admin);
+            return PostPolicyCheckOutcome::Allowed {
+                sender_role: role,
+                policy,
+            };
+        }
+
+        // `seq` is inside this device's observed window, yet `sender_did` has no recorded active
+        // role at or before `seq`: fall back to `fallback_current_role` only if `sender_did` has
+        // no timeline entries at all (pre-timeline legacy room).
+        let has_any_history = self.role_events.iter().any(|e| e.user_did == sender_did);
+        let role_opt = if has_any_history {
+            None
+        } else {
+            fallback_current_role
+        };
         match role_opt {
             Some(role) if is_post_allowed(policy, role) => PostPolicyCheckOutcome::Allowed {
                 sender_role: role,
