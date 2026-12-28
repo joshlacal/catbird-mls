@@ -72,6 +72,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: kani
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Kani 0.68.0
         run: |
           set -euo pipefail
@@ -139,6 +140,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: miri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Miri across pure-Rust catbird-mls slices
         working-directory: catbird-mls
         env:
@@ -214,6 +216,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: mutants
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
         uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
@@ -307,6 +310,7 @@ jobs:
         with:
           workspaces: catbird-mls/fuzz
           shared-key: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run all 9 fuzz targets (60s each)
         working-directory: catbird-mls
         run: |
@@ -394,6 +398,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: proptest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run stateful & migration proptests (PROPTEST_CASES=2000)
         working-directory: catbird-mls
         env:
@@ -453,6 +458,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: macos-san-dudect
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Pass 1 - ASan + C UBSan
         working-directory: catbird-mls
         run: |
@@ -623,6 +629,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: android-targets
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build all 4 Android targets and generate Kotlin bindings
         working-directory: catbird-mls
         run: |
@@ -688,6 +695,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: apple-xcframework
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build 7-target CatbirdMLSFFI.xcframework and Swift bindings
         working-directory: catbird-mls
         run: |
@@ -743,6 +751,7 @@ jobs:
         with:
           workspaces: catbird-mls
           shared-key: python-bindings
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Generate Python bindings and run smoke tests
         working-directory: catbird-mls
         run: |
