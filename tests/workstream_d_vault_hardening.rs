@@ -33,10 +33,13 @@ use catbird_mls::client::partridge_leaf_ext::{
     apply_partridge_leaf_ext_to_group_config_builder, apply_partridge_leaf_ext_to_kp_builder,
     clean_chat_capabilities, derive_partridge_epoch_pk_hash, derive_partridge_genesis_id,
     enforce_partridge_mailbox_key_floor, enforce_partridge_mailbox_key_floor_fields,
-    extract_leaf_partridge_epoch_floor, extract_peer_mls_tree_epoch_floor,
-    leaf_node_parameters_for_partridge, partridge_epoch_floor_extension_type,
+    extract_peer_mls_tree_epoch_floor, leaf_node_parameters_for_partridge,
     verify_loaded_message_mls_binding, PartridgeEpochFloorExt, PartridgeFloorRollbackError,
     PartridgeLocalAnchor, PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+};
+#[cfg(feature = "legacy-orchestrator")]
+use catbird_mls::client::partridge_leaf_ext::{
+    extract_leaf_partridge_epoch_floor, partridge_epoch_floor_extension_type,
 };
 use catbird_mls::client::{
     account_db_path, CatbirdMlsClient, CatbirdMlsClientConfig, PlatformHttpRequest,
@@ -44,7 +47,9 @@ use catbird_mls::client::{
 };
 use catbird_mls::sim_hooks::{FixedStepClock, SimClientHooks, SimClock};
 use catbird_mls::storage::{MlsAccountDb, OpenMode};
-use catbird_mls::{KeychainAccess, MLSContext, MLSError, CLEAN_CHAT_CIPHERSUITE};
+#[cfg(feature = "legacy-orchestrator")]
+use catbird_mls::{KeychainAccess, MLSContext};
+use catbird_mls::{MLSError, CLEAN_CHAT_CIPHERSUITE};
 use labyrinth::message::{
     open_sender_committed_with_binding, seal_sender_mls_bound, sequencer_receipt_hash,
     ArchivedReceipt, MlsTranscriptBinding, OriginalSenderArchiveAttestation,
@@ -52,10 +57,12 @@ use labyrinth::message::{
 };
 use labyrinth::sign::TransportSigner;
 use labyrinth::vault_key_table::{GgmBucket, VaultKeyTable};
+#[cfg(feature = "legacy-orchestrator")]
+use openmls::prelude::ProtocolVersion;
 use openmls::prelude::{
     BasicCredential, CredentialWithKey, Extension, Extensions, GroupId, KeyPackage,
     LeafNodeParameters, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsMessageBodyIn, MlsMessageIn,
-    ProcessedMessageContent, ProtocolVersion, StagedWelcome, UnknownExtension,
+    ProcessedMessageContent, StagedWelcome, UnknownExtension,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
@@ -123,71 +130,75 @@ fn scenario1_openmls_0x0010_0xff02_creator_joiner_self_update_and_legacy_interop
 
     // Verify MLSContext legacy default remains clean (0 extensions), while explicit 0xFF02 helper
     // declares capabilities.extensions = [0xFF02], leaf.extensions = [0xFF02], outer KP empty.
-    struct TestKeychain(Mutex<HashMap<String, Vec<u8>>>);
-    #[async_trait::async_trait]
-    impl KeychainAccess for TestKeychain {
-        async fn read(&self, key: String) -> Result<Option<Vec<u8>>, MLSError> {
-            Ok(self.0.lock().unwrap().get(&key).cloned())
+    #[cfg(feature = "legacy-orchestrator")]
+    {
+        struct TestKeychain(Mutex<HashMap<String, Vec<u8>>>);
+        #[async_trait::async_trait]
+        impl KeychainAccess for TestKeychain {
+            async fn read(&self, key: String) -> Result<Option<Vec<u8>>, MLSError> {
+                Ok(self.0.lock().unwrap().get(&key).cloned())
+            }
+            async fn write(&self, key: String, value: Vec<u8>) -> Result<(), MLSError> {
+                self.0.lock().unwrap().insert(key, value);
+                Ok(())
+            }
+            async fn delete(&self, key: String) -> Result<(), MLSError> {
+                self.0.lock().unwrap().remove(&key);
+                Ok(())
+            }
         }
-        async fn write(&self, key: String, value: Vec<u8>) -> Result<(), MLSError> {
-            self.0.lock().unwrap().insert(key, value);
-            Ok(())
-        }
-        async fn delete(&self, key: String) -> Result<(), MLSError> {
-            self.0.lock().unwrap().remove(&key);
-            Ok(())
-        }
-    }
-    let ctx_dir = tempfile::tempdir().unwrap();
-    let ctx = MLSContext::new(
-        ctx_dir.path().join("ctx.db").to_str().unwrap().to_owned(),
-        "test-key-1234567890123456".to_owned(),
-        Box::new(TestKeychain(Mutex::new(HashMap::new()))),
-    )
-    .expect("MLSContext::new");
-    let validator_provider = openmls_libcrux_crypto::Provider::new().unwrap();
-    let legacy_kp_res = ctx
-        .create_key_package(b"did:plc:bob#22222222-2222-4222-8222-222222222222".to_vec())
-        .expect("legacy KP");
-    let legacy_in =
-        MlsMessageIn::tls_deserialize(&mut legacy_kp_res.key_package_data.as_slice()).unwrap();
-    let MlsMessageBodyIn::KeyPackage(legacy_kp_in) = legacy_in.extract() else {
-        panic!("expected KeyPackage");
-    };
-    let legacy_kp = legacy_kp_in
-        .validate(validator_provider.crypto(), ProtocolVersion::Mls10)
-        .expect("validate legacy KP");
-    assert_eq!(legacy_kp.extensions().iter().count(), 0);
-    assert!(legacy_kp.leaf_node().capabilities().extensions().is_empty());
-    assert_eq!(legacy_kp.leaf_node().extensions().iter().count(), 0);
-
-    let upgraded_kp_res = ctx
-        .create_key_package_with_partridge_ext(
-            b"did:plc:carol#33333333-3333-4333-8333-333333333333".to_vec(),
-            Some(&carol_ext7),
+        let ctx_dir = tempfile::tempdir().unwrap();
+        let ctx = MLSContext::new(
+            ctx_dir.path().join("ctx.db").to_str().unwrap().to_owned(),
+            "test-key-1234567890123456".to_owned(),
+            Box::new(TestKeychain(Mutex::new(HashMap::new()))),
         )
-        .expect("upgraded KP");
-    let upgraded_in =
-        MlsMessageIn::tls_deserialize(&mut upgraded_kp_res.key_package_data.as_slice()).unwrap();
-    let MlsMessageBodyIn::KeyPackage(upgraded_kp_in) = upgraded_in.extract() else {
-        panic!("expected KeyPackage");
-    };
-    let upgraded_kp = upgraded_kp_in
-        .validate(validator_provider.crypto(), ProtocolVersion::Mls10)
-        .expect("validate upgraded KP");
-    assert_eq!(
-        upgraded_kp.extensions().iter().count(),
-        0,
-        "outer KeyPackage.payload.extensions MUST remain empty"
-    );
-    assert_eq!(
-        upgraded_kp.leaf_node().capabilities().extensions(),
-        &[partridge_epoch_floor_extension_type()]
-    );
-    assert_eq!(
-        extract_leaf_partridge_epoch_floor(upgraded_kp.leaf_node()).unwrap(),
-        Some(carol_ext7)
-    );
+        .expect("MLSContext::new");
+        let validator_provider = openmls_libcrux_crypto::Provider::new().unwrap();
+        let legacy_kp_res = ctx
+            .create_key_package(b"did:plc:bob#22222222-2222-4222-8222-222222222222".to_vec())
+            .expect("legacy KP");
+        let legacy_in =
+            MlsMessageIn::tls_deserialize(&mut legacy_kp_res.key_package_data.as_slice()).unwrap();
+        let MlsMessageBodyIn::KeyPackage(legacy_kp_in) = legacy_in.extract() else {
+            panic!("expected KeyPackage");
+        };
+        let legacy_kp = legacy_kp_in
+            .validate(validator_provider.crypto(), ProtocolVersion::Mls10)
+            .expect("validate legacy KP");
+        assert_eq!(legacy_kp.extensions().iter().count(), 0);
+        assert!(legacy_kp.leaf_node().capabilities().extensions().is_empty());
+        assert_eq!(legacy_kp.leaf_node().extensions().iter().count(), 0);
+
+        let upgraded_kp_res = ctx
+            .create_key_package_with_partridge_ext(
+                b"did:plc:carol#33333333-3333-4333-8333-333333333333".to_vec(),
+                Some(&carol_ext7),
+            )
+            .expect("upgraded KP");
+        let upgraded_in =
+            MlsMessageIn::tls_deserialize(&mut upgraded_kp_res.key_package_data.as_slice())
+                .unwrap();
+        let MlsMessageBodyIn::KeyPackage(upgraded_kp_in) = upgraded_in.extract() else {
+            panic!("expected KeyPackage");
+        };
+        let upgraded_kp = upgraded_kp_in
+            .validate(validator_provider.crypto(), ProtocolVersion::Mls10)
+            .expect("validate upgraded KP");
+        assert_eq!(
+            upgraded_kp.extensions().iter().count(),
+            0,
+            "outer KeyPackage.payload.extensions MUST remain empty"
+        );
+        assert_eq!(
+            upgraded_kp.leaf_node().capabilities().extensions(),
+            &[partridge_epoch_floor_extension_type()]
+        );
+        assert_eq!(
+            extract_leaf_partridge_epoch_floor(upgraded_kp.leaf_node()).unwrap(),
+            Some(carol_ext7)
+        );
+    }
 
     // Real 3-member 0x0010 group: upgraded creator Alice (0xFF02@0), legacy joiner Bob (no 0xFF02),
     // upgraded joiner Carol (0xFF02@7).

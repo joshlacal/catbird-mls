@@ -1921,6 +1921,38 @@ fn spaces_pop_credential_cache_eliminates_repeated_exchanges_across_client_archi
             "warm verify_and_reindex_history must make 0 Space cred exchanges"
         );
     }
+
+    // Full archive flush with queued conversation must park the healthy session so a
+    // subsequent read-state-only flush reuses it with 0 Space credential exchanges.
+    alice
+        .send_message(
+            cid,
+            "77777777-7777-4777-8777-777777777799",
+            "full flush parks session",
+        )
+        .unwrap();
+    bob.sync_conversation(cid).unwrap();
+    let full_report = alice.flush_labyrinth_queue_report().unwrap();
+    assert_eq!(
+        full_report.state,
+        catbird_mls::client::LabyrinthFlushState::Flushed
+    );
+    assert_eq!(full_report.flushed_count, 1);
+
+    // Queue a read-state advance (higher than the previous `advance_read_state(cid, 4)`).
+    alice.mark_conversation_read(cid, 10).unwrap();
+    let _ = ds.take_counts();
+    let rs_report = alice.flush_labyrinth_queue_report().unwrap();
+    let (_, rs_flush_creds) = ds.take_counts();
+    assert_eq!(
+        rs_report.state,
+        catbird_mls::client::LabyrinthFlushState::Flushed
+    );
+    assert_eq!(rs_report.flushed_count, 1);
+    assert_eq!(
+        rs_flush_creds, 0,
+        "read-state-only flush after full archive flush must reuse parked session with 0 Space cred exchanges"
+    );
 }
 
 #[test]

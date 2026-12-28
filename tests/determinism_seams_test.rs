@@ -1152,9 +1152,15 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // credential JWT bytes (`aud` is the bare authority DID rather than `{authority}#atproto_pds`,
     // and `JwtHeader` serializes `alg` before `typ`). The HTTP request count, order, URLs,
     // canonical `at:space/...` URIs, and write/read-back parity are unchanged.
+    // Re-pinned 2026-12-28 (two separate processes agree, with and without `--features sim`):
+    // merging `catbird-mls` `main` (`df3bd43` cached-session read-state flushes) and aligning with
+    // `labyrinth@40365ae` (`labyrinth#90` single-fetch CAS compaction and `labyrinth#91` bounded
+    // `epochMember` pagination / audit snapshot reuse) reduces Space reads and shifts subsequent
+    // seeded entropy draws and clock ticks. Pre-flush MLS enrollment + X-Wing ciphertext digest
+    // and cross-process equality (`t1 == t2`) remain unchanged.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "5b45461e50d9fdc5a07fe06523c079a7498fbc2c624c63ff1bec685fedf362cd",
+        "90b8161077a67574cce5043a8d21b12837aae2048f77363853d84467e034346e",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1261,9 +1267,14 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 46 and the
     // signed Circle member list, which owner-key rotation now reads and carries forward. Every other
     // change merged with it reproduces the previous digest on the previous labyrinth.
+    // Re-pinned 2026-12-28 (two separate processes agree, with and without `--features sim`):
+    // merging `catbird-mls` `main` (`df3bd43`) and aligning with `labyrinth@40365ae` (`labyrinth#90`
+    // single-fetch CAS compaction and `labyrinth#91` bounded `epochMember` pagination / audit
+    // snapshot reuse) changes the Space reads before these writes, shifting subsequent seeded
+    // entropy draws. Cross-process equality (`m1 == m2`, `m1 != m3`) remains unchanged.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "02c0d454a1c60c7e3b41393e6fcc4ec38c100df16073d0078471242523425fa2",
+        "a97b6cb2705509e3a5a876bee42bd5a9c8509d4f67ab6162f652009755dbd3aa",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }

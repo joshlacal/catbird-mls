@@ -17,6 +17,8 @@ pub mod deletion_authority;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod did_resolution;
 pub mod did_url;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod hardened_http;
 pub mod invite_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_invite_links;
@@ -143,13 +145,14 @@ pub struct ParsedInviteLinkDto {
 /// Parse and strictly validate a `#fragment` invite link URL or raw fragment (`Spec §5.1`).
 ///
 /// Accepts `https://catbird.blue/join#...`, `https://catmos.catbird.blue/join#...`,
-/// `blue.catbird://join#...`, or a bare canonical base64url fragment. Fails closed on any
-/// malformed input.
+/// `blue.catbird://join#...` (with surrounding whitespace, paired `<...>` wrappers,
+/// scheme/host casing, and optional trailing slash), or a bare canonical base64url
+/// fragment. Fails closed on any other origin, query string, or malformed input.
 pub fn parse_invite_link_url(
     raw_url_or_fragment: &str,
 ) -> Result<ParsedInviteLinkDto, crate::error::MLSError> {
     let trimmed = raw_url_or_fragment.trim();
-    let payload = if trimmed.contains("://") {
+    let payload = if invite_link::strip_invite_url_wrapper(trimmed).contains("://") {
         invite_link::decode_invite_link_url(trimmed)?
     } else {
         invite_link::decode_invite_link_fragment(trimmed)?
@@ -663,6 +666,33 @@ pub struct UploadedConversationAttachment {
     pub ciphertext_sha256: Vec<u8>,
     pub ciphertext_size: u64,
     pub mime_type: String,
+}
+
+/// Verified and decrypted conversation attachment downloaded from the conversation Space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct DownloadedConversationAttachment {
+    pub plaintext: Vec<u8>,
+    pub mime_type: Option<String>,
+}
+
+/// Encrypted voice message attachment encoded to Opus-in-OGG, encrypted once, and uploaded into
+/// the conversation Space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct UploadedVoiceAttachment {
+    pub locator: String,
+    pub space_uri: String,
+    pub repo_did: String,
+    pub cid: String,
+    pub rkey: String,
+    pub symmetric_key: Vec<u8>,
+    pub iv: Vec<u8>,
+    pub ciphertext_sha256: Vec<u8>,
+    pub ciphertext_size: u64,
+    pub mime_type: String,
+    pub duration_ms: u64,
+    pub waveform: Vec<f32>,
 }
 
 /// Preview image in a shared public Bluesky post.
@@ -1237,6 +1267,8 @@ pub(crate) mod native_client {
     #[cfg(feature = "labyrinth")]
     use super::chat_wire;
     use super::PasskeyBundleView;
+    #[cfg(feature = "voice")]
+    use super::UploadedVoiceAttachment;
     use crate::error::MLSError;
     use crate::groups::lifecycle::MemberRole;
     use crate::groups::metadata_v1::SpaceAvatarPointer;
@@ -1256,11 +1288,11 @@ pub(crate) mod native_client {
     use super::{
         account_db_path, account_did_hash_hex, normalize_account_did, personal_mailbox_space_uri,
         wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClientConfig,
-        DeviceRevocationReport, EnrollmentReceipt, GeneratedRecoveryCode, LabyrinthBackupStatus,
-        LabyrinthFlushReport, LabyrinthFlushState, LabyrinthRecoveryMethodInfo,
-        LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, MailboxReadStateRecord,
-        OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-        OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload,
+        DeviceRevocationReport, DownloadedConversationAttachment, EnrollmentReceipt,
+        GeneratedRecoveryCode, LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthFlushState,
+        LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence, LabyrinthRevocationOutcome,
+        MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
+        OtcPairingOffer, OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload,
         OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment,
         PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
         PlatformHttpHeader, PlatformHttpRequest, PlatformKeyStore, PlatformTransport,
@@ -2256,6 +2288,18 @@ pub(crate) mod native_client {
         #[doc(hidden)]
         pub fn expire_verified_device_directories(&self) {
             self.verified_device_directories.clear();
+        }
+
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_parked_native_session(&self) -> bool {
+            self.cached_native_session.has_parked_session()
+        }
+
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_native_epoch_sync_mark(&self) -> bool {
+            self.cached_native_session.has_epoch_sync_mark()
         }
 
         pub fn sim_hooks(&self) -> &crate::sim_hooks::SimClientHooks {
@@ -4875,6 +4919,48 @@ pub(crate) mod native_client {
             _plaintext: Vec<u8>,
             _mime_type: String,
         ) -> Result<UploadedConversationAttachment, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".to_string(),
+            ))
+        }
+
+        #[cfg(not(feature = "labyrinth"))]
+        pub fn download_conversation_attachment(
+            &self,
+            _conversation_id: &str,
+            _author_did: &str,
+            _rkey: &str,
+            _symmetric_key: &[u8],
+            _iv: &[u8],
+            _ciphertext_sha256: &[u8],
+        ) -> Result<DownloadedConversationAttachment, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".to_string(),
+            ))
+        }
+
+        #[cfg(all(feature = "voice", not(feature = "labyrinth")))]
+        pub fn upload_voice_message(
+            &self,
+            _conversation_id: &str,
+            _pcm_path: &str,
+            _sample_rate: u32,
+        ) -> Result<UploadedVoiceAttachment, MLSError> {
+            Err(MLSError::InvalidState(
+                "Labyrinth feature is disabled".to_string(),
+            ))
+        }
+
+        #[cfg(all(feature = "voice", not(feature = "labyrinth")))]
+        pub fn download_and_decode_voice_message(
+            &self,
+            _conversation_id: &str,
+            _author_did: &str,
+            _rkey: &str,
+            _symmetric_key: &[u8],
+            _iv: &[u8],
+            _ciphertext_sha256: &[u8],
+        ) -> Result<Vec<u8>, MLSError> {
             Err(MLSError::InvalidState(
                 "Labyrinth feature is disabled".to_string(),
             ))

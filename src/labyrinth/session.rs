@@ -2322,6 +2322,19 @@ impl LabyrinthSession {
         self.finish(out)
     }
 
+    /// Attaches a handle-level epoch-sync freshness mark to a session that was opened with
+    /// `epoch_sync_mark: None` (forced reconciliation) before parking it for reuse.
+    ///
+    /// Marks the handle's epoch sync fresh only when `mark_fresh` is true and no directory
+    /// publication is pending or errored.
+    pub fn attach_epoch_sync_mark(&mut self, mark: EpochSyncMark, mark_fresh: bool) {
+        let fresh = mark_fresh
+            && self.pending_directory_epoch().is_none()
+            && self.directory_publish_error.is_none();
+        self.epoch_sync_mark = Some(mark);
+        mark_epoch_sync(&self.epoch_sync_mark, fresh);
+    }
+
     pub fn latest_epoch(&self) -> u64 {
         self.lab.latest_epoch()
     }

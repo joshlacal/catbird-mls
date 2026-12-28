@@ -2051,13 +2051,9 @@ impl CatbirdMlsClient {
                                 }
                             }
                         }
-                        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
-                            if let Some(ep) = svc["serviceEndpoint"].as_str() {
-                                witness_endpoint = Some(ep.trim_end_matches('/').to_owned());
-                            }
-                        }
                     }
                 }
+                witness_endpoint = extract_validated_witness_endpoint(&doc_val);
             }
         }
 
@@ -4107,7 +4103,52 @@ impl CatbirdMlsClient {
             ));
         }
         let unread_changed = std::sync::atomic::AtomicBool::new(false);
+        enum FlushOutcome {
+            NotEstablished,
+            FullFlushed(u32),
+            ReadStateFastFlushed(u32),
+        }
+        let read_state_only = !has_missing_kem_marker
+            && conversations.is_empty()
+            && pending_deletes.is_empty()
+            && pending_control_markers.is_empty()
+            && !pending_read_states.is_empty()
+            && self.unfinished_device_removals()?.is_empty();
         let flushed = self.native_archive_run(async {
+            if read_state_only {
+                let checked_out = match self.checkout_native_session().await {
+                    Ok(checked) => {
+                        self.clear_recovery_required_backoff();
+                        checked
+                    }
+                    Err(MLSError::InvalidInput { message })
+                        if message == LABYRINTH_RESTORE_REQUIRED_MESSAGE =>
+                    {
+                        self.record_recovery_required_backoff();
+                        return Err(MLSError::invalid_input(message));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let (mut session, gateway, checkout_gen) = checked_out;
+                if !session.has_pending_removals() {
+                    let published = self
+                        .publish_pending_read_state_advances(
+                            &mut session,
+                            pending_read_states,
+                            &unread_changed,
+                        )
+                        .await;
+                    let succeeded = published.is_ok();
+                    self.park_native_session(session, gateway, checkout_gen, succeeded);
+                    return published.map(FlushOutcome::ReadStateFastFlushed);
+                }
+                // A pending device removal requires full epoch reconciliation and removal
+                // completion; drop the checked-out session and fall through to the full path.
+            }
+            let (_, checkout_gen, epoch_sync_mark) = self
+                .cached_native_session
+                .take_for_checkout()
+                .map_err(|_| MLSError::lock_poisoned("native session cache"))?;
             let (deps, gateway) = self.native_archive_deps_with_gateway()?;
             self.ensure_account_atproto_kem(&gateway, true)?;
             if has_missing_kem_marker
@@ -4121,7 +4162,7 @@ impl CatbirdMlsClient {
                     })?
                     .is_none()
             {
-                return Ok(None);
+                return Ok(FlushOutcome::NotEstablished);
             }
             let mut session = match deps.clone().enable().await {
                 Ok(session) => {
@@ -4155,7 +4196,11 @@ impl CatbirdMlsClient {
                     }
                 }
             }
-            if conversations.is_empty() {
+            if conversations.is_empty()
+                && pending_deletes.is_empty()
+                && pending_read_states.is_empty()
+                && pending_control_markers.is_empty()
+            {
                 // Only on idle passes: it costs a mailbox listing.
                 if let Err(error) = session.finish_revoked_recovery_deletions().await {
                     tracing::warn!(%error, "could not delete a replaced recovery share");
@@ -4478,7 +4523,11 @@ impl CatbirdMlsClient {
             self.save_native_archive_status(&session, false)?;
             match first_error {
                 Some(error) => Err(error),
-                None => Ok(Some(count)),
+                None => {
+                    session.attach_epoch_sync_mark(epoch_sync_mark, true);
+                    self.park_native_session(session, gateway, checkout_gen, true);
+                    Ok(FlushOutcome::FullFlushed(count))
+                }
             }
         });
         drop(_guard);
@@ -4486,14 +4535,18 @@ impl CatbirdMlsClient {
             self.notify(PlatformChangeEvent::ConversationsUpdated);
         }
         match flushed {
-            Ok(Some(flushed_count)) => {
+            Ok(FlushOutcome::FullFlushed(flushed_count)) => {
                 self.record_idle_archive_refresh(true);
                 Ok(LabyrinthFlushReport {
                     state: LabyrinthFlushState::Flushed,
                     flushed_count,
                 })
             }
-            Ok(None) => Ok(LabyrinthFlushReport {
+            Ok(FlushOutcome::ReadStateFastFlushed(flushed_count)) => Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::Flushed,
+                flushed_count,
+            }),
+            Ok(FlushOutcome::NotEstablished) => Ok(LabyrinthFlushReport {
                 state: LabyrinthFlushState::NotEstablished,
                 flushed_count: 0,
             }),
@@ -8090,6 +8143,134 @@ impl CatbirdMlsClient {
         })
     }
 
+    /// Download, verify, and decrypt a conversation attachment stored in the conversation Space.
+    ///
+    /// Performs read-only Space manifest and bounded blob fetches without acquiring
+    /// `outbox_flush_lock` so concurrent reads do not block outgoing sends.
+    pub fn download_conversation_attachment(
+        &self,
+        conversation_id: &str,
+        author_did: &str,
+        rkey: &str,
+        symmetric_key: &[u8],
+        iv: &[u8],
+        ciphertext_sha256: &[u8],
+    ) -> Result<DownloadedConversationAttachment, MLSError> {
+        if conversation_id.trim().is_empty() {
+            return Err(MLSError::invalid_input("conversation_id must not be empty"));
+        }
+        if author_did.trim().is_empty() {
+            return Err(MLSError::invalid_input("author_did must not be empty"));
+        }
+        if rkey.trim().is_empty() {
+            return Err(MLSError::invalid_input("rkey must not be empty"));
+        }
+        if symmetric_key.len() != 32 {
+            return Err(MLSError::invalid_input("symmetric_key must be 32 bytes"));
+        }
+        if iv.len() != 12 {
+            return Err(MLSError::invalid_input("iv must be 12 bytes"));
+        }
+        let expected_sha256: [u8; 32] = ciphertext_sha256
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("ciphertext_sha256 must be 32 bytes"))?;
+        self.pin_native_conversation(conversation_id)?;
+        let (mime_type, ciphertext) = self.native_archive_run(async {
+            use labyrinth::store::ThreadStore as _;
+            let deps = self.native_archive_deps()?;
+            let store = deps
+                .resolving_thread_store()
+                .map_err(native_archive_error)?;
+            let (manifest, ciphertext) = store
+                .download_attachment_verified_with_manifest(
+                    conversation_id,
+                    author_did,
+                    rkey,
+                    Some(&expected_sha256),
+                )
+                .await
+                .map_err(|e| match e {
+                    labyrinth::Error::Decrypt => MLSError::Cryptography(
+                        "attachment manifest or ciphertext sha256 mismatch".into(),
+                    ),
+                    other => native_archive_error(crate::labyrinth::map_error(other)),
+                })?;
+            crate::labyrinth::SessionDeps::persist_writer_rev_floors(
+                &*deps.placements,
+                &deps.did,
+                &store.export_writer_rev_floors(),
+            );
+            Ok::<_, MLSError>((manifest.mime_type_hint, ciphertext))
+        })?;
+        let expected_sha256_hex = hex::encode(ciphertext_sha256);
+        let plaintext =
+            crate::blob_crypto::decrypt_blob(&ciphertext, symmetric_key, iv, &expected_sha256_hex)
+                .map_err(|e| MLSError::Cryptography(format!("decrypt attachment: {e}")))?;
+        Ok(DownloadedConversationAttachment {
+            plaintext,
+            mime_type,
+        })
+    }
+
+    /// Encode a recorded 16-bit LE mono PCM file to Opus-in-OGG, extract duration and waveform,
+    /// encrypt the Opus payload once, and upload it as an `audio/ogg` conversation attachment.
+    #[cfg(feature = "voice")]
+    pub fn upload_voice_message(
+        &self,
+        conversation_id: &str,
+        pcm_path: &str,
+        sample_rate: u32,
+    ) -> Result<UploadedVoiceAttachment, MLSError> {
+        if conversation_id.trim().is_empty() {
+            return Err(MLSError::invalid_input("conversation_id must not be empty"));
+        }
+        let encoded = crate::voice::encode_voice_message(pcm_path, sample_rate)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        let uploaded = self.upload_conversation_attachment(
+            conversation_id,
+            encoded.opus_data,
+            "audio/ogg".to_string(),
+        )?;
+        Ok(UploadedVoiceAttachment {
+            locator: uploaded.locator,
+            space_uri: uploaded.space_uri,
+            repo_did: uploaded.repo_did,
+            cid: uploaded.cid,
+            rkey: uploaded.rkey,
+            symmetric_key: uploaded.symmetric_key,
+            iv: uploaded.iv,
+            ciphertext_sha256: uploaded.ciphertext_sha256,
+            ciphertext_size: uploaded.ciphertext_size,
+            mime_type: uploaded.mime_type,
+            duration_ms: encoded.duration_ms,
+            waveform: encoded.waveform,
+        })
+    }
+
+    /// Download, verify, and decrypt a Space-hosted voice attachment and decode its Opus-in-OGG
+    /// payload to 48 kHz 16-bit LE mono PCM bytes.
+    #[cfg(feature = "voice")]
+    pub fn download_and_decode_voice_message(
+        &self,
+        conversation_id: &str,
+        author_did: &str,
+        rkey: &str,
+        symmetric_key: &[u8],
+        iv: &[u8],
+        ciphertext_sha256: &[u8],
+    ) -> Result<Vec<u8>, MLSError> {
+        let downloaded = self.download_conversation_attachment(
+            conversation_id,
+            author_did,
+            rkey,
+            symmetric_key,
+            iv,
+            ciphertext_sha256,
+        )?;
+        crate::voice::decode_opus_to_pcm(&downloaded.plaintext)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))
+    }
+
     /// The cached enabled session when it is still this device's current one, else a freshly
     /// enabled session. The caller returns it with [`Self::park_native_session`].
     async fn checkout_native_session(
@@ -8289,79 +8470,117 @@ impl CatbirdMlsClient {
     /// Publish each queued read-state advance to `OwnerMailbox`, update `native.read_watermark:`,
     /// reconcile the resulting record into local `conversations.unread_count`, and delete the
     /// completed `pending_ops` row if not superseded by a newer local read mark.
-    /// Stops at the first network failure; the failing and remaining items stay queued.
+    ///
+    /// Filters already-covered items first in a single read transaction, publishes uncovered
+    /// items over the network (stopping at the first failure), and commits all covered and
+    /// completed updates in one `self.db.write_tx` call — including partial progress on mid-batch
+    /// network errors so completed advances are never repeated.
     async fn publish_pending_read_state_advances(
         &self,
         session: &mut crate::labyrinth::LabyrinthSession,
         items: Vec<PendingReadStateAdvance>,
         unread_changed: &std::sync::atomic::AtomicBool,
     ) -> Result<u32, MLSError> {
-        let mut published = 0u32;
-        for item in items {
-            if let Some(watermark) = self.read_watermark(&item.conversation_id) {
-                if item.read_through_seq <= watermark.read_through_seq {
-                    let changed = self.db.write_tx(|tx| {
-                        Self::delete_pending_read_state_if_covered_tx(
-                            tx,
-                            &item.conversation_id,
-                            watermark.read_through_seq,
-                        )?;
-                        let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
-                        let changed = Self::reconcile_local_read_state_tx(
-                            tx,
-                            &watermark.conversation_id,
-                            seq_i64,
-                        )?
-                        .is_some_and(|(_, changed)| changed);
-                        Ok(changed)
-                    })?;
-                    if changed {
-                        unread_changed.store(true, std::sync::atomic::Ordering::Release);
+        let (covered, to_publish) = self.db.read_tx(|tx| {
+            let mut covered = Vec::new();
+            let mut to_publish = Vec::new();
+            for item in items {
+                if let Some(watermark) = Self::read_watermark_tx(tx, &item.conversation_id) {
+                    if item.read_through_seq <= watermark.read_through_seq {
+                        covered.push((item.conversation_id, watermark));
+                        continue;
                     }
-                    continue;
                 }
+                to_publish.push(item);
             }
-            let state = session
+            Ok((covered, to_publish))
+        })?;
+
+        let mut completed = Vec::with_capacity(to_publish.len());
+        let mut network_err = None;
+        for item in to_publish {
+            match session
                 .advance_read_state(&item.conversation_id, item.read_through_seq)
                 .await
-                .map_err(native_archive_error)?;
-            let advanced = MailboxReadStateRecord {
-                conversation_id: state.conversation_id,
-                read_through_seq: state.read_through_seq,
-                updated_at: state.updated_at,
-            };
+                .map_err(native_archive_error)
+            {
+                Ok(state) => {
+                    completed.push((
+                        item.conversation_id,
+                        MailboxReadStateRecord {
+                            conversation_id: state.conversation_id,
+                            read_through_seq: state.read_through_seq,
+                            updated_at: state.updated_at,
+                        },
+                    ));
+                }
+                Err(error) => {
+                    network_err = Some(error);
+                    break;
+                }
+            }
+        }
+
+        if !covered.is_empty() || !completed.is_empty() {
             let now = self.hooks.now_ms();
-            let changed = self.db.write_tx(|tx| {
-                Self::store_read_watermark_tx(tx, &advanced, now)?;
-                Self::delete_pending_read_state_if_covered_tx(
-                    tx,
-                    &item.conversation_id,
-                    advanced.read_through_seq,
-                )?;
-                let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
-                let changed =
-                    Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
-                        .is_some_and(|(_, changed)| changed);
-                Ok(changed)
+            let any_changed = self.db.write_tx(|tx| {
+                let mut any_changed = false;
+                for (pending_conv_id, watermark) in &covered {
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        pending_conv_id,
+                        watermark.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
+                    if Self::reconcile_local_read_state_tx(tx, &watermark.conversation_id, seq_i64)?
+                        .is_some_and(|(_, changed)| changed)
+                    {
+                        any_changed = true;
+                    }
+                }
+                for (pending_conv_id, advanced) in &completed {
+                    Self::store_read_watermark_tx(tx, advanced, now)?;
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        pending_conv_id,
+                        advanced.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
+                    if Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
+                        .is_some_and(|(_, changed)| changed)
+                    {
+                        any_changed = true;
+                    }
+                }
+                Ok(any_changed)
             })?;
-            if changed {
+            if any_changed {
                 unread_changed.store(true, std::sync::atomic::Ordering::Release);
             }
-            published += 1;
         }
-        Ok(published)
+
+        if let Some(error) = network_err {
+            return Err(error);
+        }
+        Ok(completed.len() as u32)
     }
 
-    fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
+    fn read_watermark_tx(
+        tx: &crate::storage::SqlReadTx<'_>,
+        conversation_id: &str,
+    ) -> Option<MailboxReadStateRecord> {
         let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
-        let raw = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&key))
-            .ok()
-            .flatten()?;
+        let raw = tx.get_account_meta(&key).ok().flatten()?;
         serde_json::from_str::<MailboxReadStateRecord>(&raw)
             .ok()
             .filter(|record| record.conversation_id == conversation_id)
+    }
+
+    fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
+        self.db
+            .read_tx(|tx| Ok(Self::read_watermark_tx(tx, conversation_id)))
+            .ok()
+            .flatten()
     }
 
     fn store_read_watermark_tx(
@@ -10300,4 +10519,71 @@ mod native_restore_tests {
         );
         assert_eq!(visible(&db, &mut bob, CONVERSATION, true).unwrap(), ["b1"]);
     }
+
+    #[test]
+    fn invalid_labyrinth_witness_endpoints_are_ignored() {
+        for bad in [
+            "http://witness.example.com",
+            "https://127.0.0.1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://db.internal",
+            "https://service.local",
+            "https://singlelabel",
+            "https://user@witness.example.com",
+            "https://witness.example.com/?q=1",
+            "https://witness.example.com/#frag",
+        ] {
+            let doc = serde_json::json!({
+                "service": [{
+                    "id": "#labyrinth_witness",
+                    "type": "LabyrinthWitness",
+                    "serviceEndpoint": bad,
+                }]
+            });
+            assert_eq!(
+                super::extract_validated_witness_endpoint(&doc),
+                None,
+                "invalid #labyrinth_witness endpoint {bad} must be ignored"
+            );
+        }
+
+        let valid_doc = serde_json::json!({
+            "service": [{
+                "id": "#labyrinth_witness",
+                "type": "LabyrinthWitness",
+                "serviceEndpoint": "https://witness.catbird.blue/",
+            }]
+        });
+        assert_eq!(
+            super::extract_validated_witness_endpoint(&valid_doc).as_deref(),
+            Some("https://witness.catbird.blue")
+        );
+    }
+}
+
+/// Extract and validate the `#labyrinth_witness` (`LabyrinthWitness`) `serviceEndpoint`
+/// from a DID document, ignoring any malformed or non-public URL before instantiating
+/// [`crate::labyrinth::decoupled::WitnessDirectoryClient`].
+pub(crate) fn extract_validated_witness_endpoint(doc_val: &serde_json::Value) -> Option<String> {
+    let services = doc_val["service"].as_array()?;
+    let mut witness_endpoint = None;
+    for svc in services {
+        let id = svc["id"].as_str().unwrap_or_default();
+        let stype = svc["type"].as_str().unwrap_or_default();
+        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
+            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                if let Some(valid_ep) = crate::client::did_url::validated_public_endpoint(ep) {
+                    witness_endpoint = Some(valid_ep);
+                } else {
+                    tracing::warn!(
+                        target: "catbird_mls::native_archive",
+                        "ignoring invalid #labyrinth_witness serviceEndpoint in DID document"
+                    );
+                }
+            }
+        }
+    }
+    witness_endpoint
 }

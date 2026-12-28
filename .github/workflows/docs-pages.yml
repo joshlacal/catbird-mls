@@ -19,6 +19,8 @@ name: Docs
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/**'
       - '.github/workflows/docs-pages.yml'
   pull_request:
     paths:
@@ -26,6 +28,8 @@ name: Docs
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/**'
       - '.github/workflows/docs-pages.yml'
   workflow_dispatch:
 
@@ -41,14 +45,6 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
   MDBOOK_VERSION: 0.4.52
   MDBOOK_SHA256: c0b903f01dd8f4edc644372ad2b80b1fdddd12552d37b6a098657cbd8eddd768
-  # Sibling repositories that Cargo.toml takes by path. These are the at:space/
-  # commits the next CatbirdMLSCore release is built from
-  # (Scripts/ffi-release-inputs.json); move them together with it.
-  CATBIRD_ATPROTO_REV: d2fddb5b75a7ba79b893f8059cdf869e151de5a0
-  # Petrel Rust (AT Protocol types) and its Catbird overlay.
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 66ff40f967b4942a2d83f7e8abb619a2b988be52
 
 jobs:
   build-site:
@@ -59,25 +55,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         run: |
           set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-docs.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install mdBook
         run: |
           set -euo pipefail
@@ -91,10 +89,12 @@ jobs:
       - name: Build the book
         run: mdbook build docs/book
       - name: Verify the Petrel dependency graph
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo tree --target all -e normal,build --prefix none --format '{p}' > dependencies.txt
           if grep -E '^(jacquard([_-][^ ]*)?|catbird-atproto) v' dependencies.txt; then exit 1; fi
       - name: Build the API reference
+        working-directory: ${{ env.CI_REPO }}
         env:
           # A transitive git dependency stalls under libgit2; use the git CLI.
           CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
