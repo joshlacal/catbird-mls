@@ -1655,6 +1655,19 @@ impl MlsAccountDb {
                 .map_err(|e| map_rusqlite_err("set_synchronous_for_test", &e))
         })
     }
+
+    /// Simulation-only read of one pragma from the writer connection. `read_tx` may use a
+    /// pooled read-only connection, whose pragmas say nothing about how writes are made durable.
+    #[cfg(feature = "sim")]
+    pub fn writer_pragma_for_test<T: rusqlite::types::FromSql>(
+        &self,
+        sql: &str,
+    ) -> Result<T, MLSError> {
+        self.with_raw_conn(|conn| {
+            conn.query_row(sql, [], |row| row.get(0))
+                .map_err(|e| map_rusqlite_err("writer_pragma_for_test", &e))
+        })
+    }
 }
 
 /// `KvBackend` over a borrowed `rusqlite::Connection` (inside an active transaction or raw call).
