@@ -191,6 +191,7 @@ fn try_pack_cbor_bytes_iter(
 /// Pure packing kernel called directly by Kani proofs (delegating to [`try_pack_cbor_bytes_iter`]):
 /// packs a non-empty sequence of optional CBOR integer values into raw bytes iff every element is
 /// an integer in `0..=255`.
+#[allow(dead_code)] // referenced only by tests and by `cfg(kani)` proofs
 pub(crate) fn try_pack_cbor_bytes(ints: &[Option<i128>]) -> Option<Vec<u8>> {
     try_pack_cbor_bytes_iter(ints.len(), ints.iter().copied())
 }

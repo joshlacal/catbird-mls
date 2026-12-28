@@ -7,6 +7,10 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
+[package.metadata.cargo-machete]
+# Intentional OpenMLS PQ ciphersuite feature/version pin matching root Cargo.toml.
+ignored = ["openmls_basic_credential"]
+
 [workspace]
 
 [dependencies]
@@ -16,7 +20,7 @@ ed25519-dalek = "3"
 libfuzzer-sys = "0.4"
 catbird_mls = { path = "..", features = ["sim"] }
 atproto-spaces = { path = "../../catbird-atproto/atproto-spaces", default-features = false }
-labyrinth = { path = "../../labyrinth", features = ["space"] }
+labyrinth = { path = "../../labyrinth" }
 labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
 # Keep `draft-ietf-mls-pq-ciphersuites` on the sibling openmls_* crates rather
 # than `openmls` itself (matches root Cargo.toml to avoid libsqlite3-sys conflict).

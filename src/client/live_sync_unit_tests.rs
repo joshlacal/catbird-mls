@@ -2,19 +2,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use labyrinth_protocol::receipt::{
     compute_archive_commitment, expected_receipt_key_id, sign_sequencer_receipt,
     SequencerReceiptPayload,
 };
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
-use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer as _;
 use openmls_traits::OpenMlsProvider;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use super::*;
 use crate::client::chat_wire::sign_clean_chat_mutation;
