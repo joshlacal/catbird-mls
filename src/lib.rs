@@ -79,15 +79,16 @@ pub use client::{
     merge_peer_partridge_epoch_floors, partridge_epoch_floor_extension,
     partridge_epoch_floor_extension_type, partridge_leaf_extensions, resolve_sequencer_precedence,
     ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, DeviceRevocationReport,
-    HistoryGapKind, HistoryGapRecord, HistoryGapStatus, LabyrinthFlushReport, LabyrinthFlushState,
-    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession,
-    OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload, OutgoingPostAttachment,
-    OutgoingPostImage, OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment,
-    PartridgeEpochFloorExt, PartridgeFloorRollbackError, PartridgeLocalAnchor,
-    PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
-    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-    PlatformTransport, RegisteredDeviceInfo, ResetSequencerMigration, SequencerCandidate,
-    SequencerEquivocationAlert, SequencerPrecedenceDecision, UploadedConversationAttachment,
+    DownloadedConversationAttachment, HistoryGapKind, HistoryGapRecord, HistoryGapStatus,
+    LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome, OutgoingImageAttachment,
+    OutgoingMessagePayload, OutgoingPostAttachment, OutgoingPostImage, OutgoingReactionAction,
+    OutgoingReplyReference, OutgoingVoiceAttachment, PartridgeEpochFloorExt,
+    PartridgeFloorRollbackError, PartridgeLocalAnchor, PeerRepinProposalInfo,
+    PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
+    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+    RegisteredDeviceInfo, ResetSequencerMigration, SequencerCandidate, SequencerEquivocationAlert,
+    SequencerPrecedenceDecision, UploadedConversationAttachment, UploadedVoiceAttachment,
     PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
 };
 #[cfg(feature = "labyrinth")]
@@ -100,8 +101,12 @@ pub use client::{CatbirdMlsClient, GeneratedRecoveryCode};
 #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 pub use engine::*;
 pub use error::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use ffi::ffi_decrypt_blob;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
-pub use ffi::{ffi_decode_opus_to_pcm, ffi_prepare_voice_message};
+pub use ffi::{
+    ffi_decode_opus_to_pcm, ffi_decrypt_and_decode_voice_blob, ffi_prepare_voice_message,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use keychain::*;
 #[cfg(not(target_arch = "wasm32"))]

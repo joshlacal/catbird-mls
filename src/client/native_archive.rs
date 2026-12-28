@@ -8161,6 +8161,134 @@ impl CatbirdMlsClient {
         })
     }
 
+    /// Download, verify, and decrypt a conversation attachment stored in the conversation Space.
+    ///
+    /// Performs read-only Space manifest and bounded blob fetches without acquiring
+    /// `outbox_flush_lock` so concurrent reads do not block outgoing sends.
+    pub fn download_conversation_attachment(
+        &self,
+        conversation_id: &str,
+        author_did: &str,
+        rkey: &str,
+        symmetric_key: &[u8],
+        iv: &[u8],
+        ciphertext_sha256: &[u8],
+    ) -> Result<DownloadedConversationAttachment, MLSError> {
+        if conversation_id.trim().is_empty() {
+            return Err(MLSError::invalid_input("conversation_id must not be empty"));
+        }
+        if author_did.trim().is_empty() {
+            return Err(MLSError::invalid_input("author_did must not be empty"));
+        }
+        if rkey.trim().is_empty() {
+            return Err(MLSError::invalid_input("rkey must not be empty"));
+        }
+        if symmetric_key.len() != 32 {
+            return Err(MLSError::invalid_input("symmetric_key must be 32 bytes"));
+        }
+        if iv.len() != 12 {
+            return Err(MLSError::invalid_input("iv must be 12 bytes"));
+        }
+        let expected_sha256: [u8; 32] = ciphertext_sha256
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("ciphertext_sha256 must be 32 bytes"))?;
+        self.pin_native_conversation(conversation_id)?;
+        let (mime_type, ciphertext) = self.native_archive_run(async {
+            use labyrinth::store::ThreadStore as _;
+            let deps = self.native_archive_deps()?;
+            let store = deps
+                .resolving_thread_store()
+                .map_err(native_archive_error)?;
+            let (manifest, ciphertext) = store
+                .download_attachment_verified_with_manifest(
+                    conversation_id,
+                    author_did,
+                    rkey,
+                    Some(&expected_sha256),
+                )
+                .await
+                .map_err(|e| match e {
+                    labyrinth::Error::Decrypt => MLSError::Cryptography(
+                        "attachment manifest or ciphertext sha256 mismatch".into(),
+                    ),
+                    other => native_archive_error(crate::labyrinth::map_error(other)),
+                })?;
+            crate::labyrinth::SessionDeps::persist_writer_rev_floors(
+                &*deps.placements,
+                &deps.did,
+                &store.export_writer_rev_floors(),
+            );
+            Ok::<_, MLSError>((manifest.mime_type_hint, ciphertext))
+        })?;
+        let expected_sha256_hex = hex::encode(ciphertext_sha256);
+        let plaintext =
+            crate::blob_crypto::decrypt_blob(&ciphertext, symmetric_key, iv, &expected_sha256_hex)
+                .map_err(|e| MLSError::Cryptography(format!("decrypt attachment: {e}")))?;
+        Ok(DownloadedConversationAttachment {
+            plaintext,
+            mime_type,
+        })
+    }
+
+    /// Encode a recorded 16-bit LE mono PCM file to Opus-in-OGG, extract duration and waveform,
+    /// encrypt the Opus payload once, and upload it as an `audio/ogg` conversation attachment.
+    #[cfg(feature = "voice")]
+    pub fn upload_voice_message(
+        &self,
+        conversation_id: &str,
+        pcm_path: &str,
+        sample_rate: u32,
+    ) -> Result<UploadedVoiceAttachment, MLSError> {
+        if conversation_id.trim().is_empty() {
+            return Err(MLSError::invalid_input("conversation_id must not be empty"));
+        }
+        let encoded = crate::voice::encode_voice_message(pcm_path, sample_rate)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+        let uploaded = self.upload_conversation_attachment(
+            conversation_id,
+            encoded.opus_data,
+            "audio/ogg".to_string(),
+        )?;
+        Ok(UploadedVoiceAttachment {
+            locator: uploaded.locator,
+            space_uri: uploaded.space_uri,
+            repo_did: uploaded.repo_did,
+            cid: uploaded.cid,
+            rkey: uploaded.rkey,
+            symmetric_key: uploaded.symmetric_key,
+            iv: uploaded.iv,
+            ciphertext_sha256: uploaded.ciphertext_sha256,
+            ciphertext_size: uploaded.ciphertext_size,
+            mime_type: uploaded.mime_type,
+            duration_ms: encoded.duration_ms,
+            waveform: encoded.waveform,
+        })
+    }
+
+    /// Download, verify, and decrypt a Space-hosted voice attachment and decode its Opus-in-OGG
+    /// payload to 48 kHz 16-bit LE mono PCM bytes.
+    #[cfg(feature = "voice")]
+    pub fn download_and_decode_voice_message(
+        &self,
+        conversation_id: &str,
+        author_did: &str,
+        rkey: &str,
+        symmetric_key: &[u8],
+        iv: &[u8],
+        ciphertext_sha256: &[u8],
+    ) -> Result<Vec<u8>, MLSError> {
+        let downloaded = self.download_conversation_attachment(
+            conversation_id,
+            author_did,
+            rkey,
+            symmetric_key,
+            iv,
+            ciphertext_sha256,
+        )?;
+        crate::voice::decode_opus_to_pcm(&downloaded.plaintext)
+            .map_err(|e| MLSError::invalid_input(e.to_string()))
+    }
+
     /// The cached enabled session when it is still this device's current one, else a freshly
     /// enabled session. The caller returns it with [`Self::park_native_session`].
     async fn checkout_native_session(

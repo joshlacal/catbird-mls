@@ -18,12 +18,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
-  # Test fixtures only (crypto_wire_v09_consumer_tests); not a build dependency.
-  MLS_DS_REV: 5f5ca033b41fa7129029616c259d4bcd3249161e
 
 jobs:
   fmt-clippy:
@@ -33,10 +27,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check sibling pin consistency
+        run: python3 .github/scripts/check-sibling-pins.py
+      - name: Test sibling checkout helpers
+        run: python3 .github/scripts/test-sibling-helpers.py
       - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
         with:
           include-mls-ds: 'false'
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -49,11 +48,16 @@ jobs:
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
+        working-directory: ${{ env.CI_REPO }}
         run: cargo machete
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo clippy --locked --lib --no-default-features -- -D warnings
-      - run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo fmt --all -- --check
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo clippy --locked --lib --no-default-features -- -D warnings
+      - working-directory: ${{ env.CI_REPO }}
+        run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
 
   unit-and-core-tests:
     runs-on: ubuntu-24.04
@@ -66,6 +70,7 @@ jobs:
         with:
           include-mls-ds: 'false'
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -78,6 +83,7 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Run unit and core integration tests
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo nextest run --locked --no-fail-fast --lib \
             --test proptest_mls_group_sqlcipher_state_machine \
@@ -88,6 +94,7 @@ jobs:
             --test sqlcipher_96hex_and_openmls_kv \
             --test two_process_data_version_and_background
       - name: Run Labyrinth service harness integration tests
+        working-directory: ${{ env.CI_REPO }}
         # Both targets start the services once per process (tests/support/labyrinth_services/mod.rs),
         # so run them with cargo test: nextest would start them once per test.
         run: |
@@ -95,6 +102,7 @@ jobs:
             --test labyrinth_service_auth \
             --test labyrinth_decoupling_survival
       - name: Run state-v4-compat test
+        working-directory: ${{ env.CI_REPO }}
         run: cargo nextest run --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
 
   integration-tests:
@@ -108,6 +116,7 @@ jobs:
         with:
           include-mls-ds: 'true'
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -120,6 +129,7 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Run heavy integration suites
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo nextest run --locked --no-fail-fast \
             --test client_live_chat_data_plane \
@@ -140,6 +150,7 @@ jobs:
         with:
           include-mls-ds: 'false'
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -152,8 +163,10 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Run sim durability tests
+        working-directory: ${{ env.CI_REPO }}
         run: cargo nextest run --locked --features sim --test torn_write_sqlcipher_durability
       - name: Run shuttle concurrency tests
+        working-directory: ${{ env.CI_REPO }}
         run: cargo nextest run --locked --features shuttle --test shuttle_sync_and_circles_cas
 
   rust:
@@ -196,16 +209,15 @@ jobs:
             echo "changed=false" >> "${GITHUB_OUTPUT}"
             echo "No changes to src/circles/keys.rs or src/client/chat_wire.rs; skipping mutants-pr-diff."
           fi
-      - name: Check out sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         if: steps.diff.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-mutants.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         if: steps.diff.outputs.changed == 'true'
         run: |
@@ -213,6 +225,7 @@ jobs:
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
         if: steps.diff.outputs.changed == 'true'
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -228,6 +241,7 @@ jobs:
           tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants on PR diff
         if: steps.diff.outputs.changed == 'true'
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/mutants-pr-diff"
