@@ -55,6 +55,7 @@ updates:
     open-pull-requests-limit: 5
     groups:
       github-actions-minor-and-patch:
+        applies-to: version-updates
         update-types:
           - "minor"
           - "patch"

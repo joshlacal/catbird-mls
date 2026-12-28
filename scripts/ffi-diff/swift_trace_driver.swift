@@ -222,7 +222,7 @@ final class TracePushKeystoreImpl: PushKeystore {
         if accountDidHash == expectedHash {
             return dbKey
         }
-        throw MlsError.InvalidInput(message: "unexpected account_did_hash")
+        throw PlatformCallbackError.InvalidInput(message: "unexpected account_did_hash")
     }
 
     func loadSignatureKeypair(keyId: String) throws -> Data? {
@@ -330,10 +330,10 @@ final class ProxyPlatformTransport: PlatformTransport {
         sem.wait()
 
         if let err = outErr {
-            throw MlsError.InvalidInput(message: "proxy http failed: \(err)")
+            throw PlatformCallbackError.Transport(status: nil, retryable: true, message: "proxy http failed: \(err)")
         }
         guard let data = outData else {
-            throw MlsError.InvalidInput(message: "proxy empty response")
+            throw PlatformCallbackError.Transport(status: nil, retryable: true, message: "proxy empty response")
         }
         let decoded = try JSONDecoder().decode(ProxyHttpOut.self, from: data)
         let hdrs = decoded.headers.map { PlatformHttpHeader(name: $0[0], value: $0[1]) }

@@ -807,7 +807,7 @@ fn native_archive_error(error: crate::orchestrator::error::OrchestratorError) ->
     }
     // An unproven refusal proves no removal: the restore waits for the authority's signed denial.
     if message.contains(NATIVE_UNAUTHENTICATED_DENIAL) {
-        return MLSError::InvalidState("ArchiveRestorePending".into());
+        return MLSError::ArchiveRestorePending;
     }
     if message.contains("WriterRollback:")
         || message.contains("space writer revision rolled back for ")
