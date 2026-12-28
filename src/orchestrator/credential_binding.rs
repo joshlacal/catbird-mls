@@ -573,22 +573,6 @@ where
         Ok(())
     }
 
-    /// Resolve (with ADR-009 D6 caching) the authorized device signing keys
-    /// for a root DID via the optional `CredentialStore` capability.
-    ///
-    /// Cache semantics: positive, negative, and `Unsupported` outcomes are
-    /// all cached for `constants::DEVICE_KEY_CACHE_TTL`; seam **errors are
-    /// not cached** (the next check retries). Cache keys preserve exact root
-    /// DID bytes, including case-sensitive method-specific identifiers.
-    pub(crate) async fn lookup_authorized_device_keys(
-        &self,
-        root_did: &str,
-    ) -> super::error::Result<DeviceKeyLookup> {
-        self.lookup_authorized_device_keys_with_origin(root_did, false)
-            .await
-            .map(|(lookup, _)| lookup)
-    }
-
     pub(crate) async fn refresh_authorized_device_keys(
         &self,
         root_did: &str,
