@@ -72,10 +72,6 @@ impl IdentityMockTransport {
             .map(|r| r.url.clone())
             .collect()
     }
-
-    pub fn clear(&self) {
-        self.state.lock().unwrap().requests.clear();
-    }
 }
 
 impl PlatformTransport for IdentityMockTransport {

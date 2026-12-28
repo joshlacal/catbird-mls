@@ -11565,7 +11565,6 @@ mod tests {
     #[test]
     fn verified_removal_clears_participant_admission_marker() {
         const CID: &str = "participant-removal";
-        const ALICE: &str = "did:plc:alice";
         const BOB: &str = "did:plc:bob";
         let dir = tempfile::tempdir().unwrap();
         let db = MlsAccountDb::open_native(dir.path().join("removal.db"), &[9; 32], OpenMode::App)
