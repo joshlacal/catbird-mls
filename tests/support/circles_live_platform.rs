@@ -50,6 +50,8 @@ pub struct LiveState {
     pub fail_device_keys_for: std::collections::BTreeSet<String>,
     /// When true, all HTTP requests fail as if the device is offline.
     pub offline: bool,
+    /// When `Some(n)`, allow `n` `blue.catbird.partridge.readState` writes and fail the next one.
+    pub fail_read_state_write_after: Option<usize>,
     /// Number of `blue.catbird.partridge.readState` writes sent to Space storage.
     pub read_state_writes: usize,
 }
@@ -761,7 +763,18 @@ impl PlatformTransport for LiveTransport {
                                 w["collection"].as_str() == Some("blue.catbird.partridge.readState")
                             })
                             .count();
-                        self.state.lock().unwrap().read_state_writes += count;
+                        if count > 0 {
+                            let mut st = self.state.lock().unwrap();
+                            if let Some(remaining) = st.fail_read_state_write_after {
+                                if remaining == 0 {
+                                    return Err(MLSError::Internal(
+                                        "simulated mid-batch read-state network error".into(),
+                                    ));
+                                }
+                                st.fail_read_state_write_after = Some(remaining - 1);
+                            }
+                            st.read_state_writes += count;
+                        }
                     }
                 }
                 self.archive_auth.execute_for(&self.did, &request, |_| {
