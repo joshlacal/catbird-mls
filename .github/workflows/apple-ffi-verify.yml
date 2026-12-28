@@ -1,0 +1,85 @@
+name: Apple FFI Build & Verify
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-ffi-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CATBIRD_MLS_APPLE_SCOPE: apple-all-targets
+
+jobs:
+  build-and-verify-apple:
+    name: Build & Verify Apple XCFramework
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout catbird-mls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-apple-ffi.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: apple-ffi-verify
+
+      - name: Build CatbirdMLSFFI.xcframework and Swift bindings
+        working-directory: ${{ env.CI_REPO }}
+        env:
+          CATBIRD_MLS_APPLE_SCOPE: apple-all-targets
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        run: |
+          set -euo pipefail
+          ./create-xcframework.sh
+          test -d CatbirdMLSFFI.xcframework
+          test -f build/bindings/CatbirdMLS.swift
+
+      - name: Package archive and verify SHA-256 checksums
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          dist_dir="${GITHUB_WORKSPACE}/dist"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
+          ditto -c -k --sequesterRsrc --keepParent CatbirdMLSFFI.xcframework "${dist_dir}/CatbirdMLSFFI.xcframework.zip"
+          cp build/bindings/CatbirdMLS.swift "${dist_dir}/CatbirdMLS.swift"
+          (
+            cd "${dist_dir}"
+            shasum -a 256 CatbirdMLSFFI.xcframework.zip CatbirdMLS.swift > SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+          cat "${dist_dir}/SHA256SUMS.txt"
+
+      - name: Upload verification artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catbird-mls-apple-ffi
+          path: |
+            dist/CatbirdMLSFFI.xcframework.zip
+            dist/CatbirdMLS.swift
+            dist/SHA256SUMS.txt
