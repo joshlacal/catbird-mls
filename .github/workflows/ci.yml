@@ -52,6 +52,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --lib --no-default-features -- -D warnings
+      - run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
 
   unit-and-core-tests:
     runs-on: ubuntu-24.04

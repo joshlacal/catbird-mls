@@ -69,11 +69,12 @@ The last two run the real `atproto-spacesd`, `labyrinth-witness` and `labyrinth-
 
 ## Historical OpenMLS diagnostics
 
-`two_user_messaging_test.rs` and `persistence_repro.rs` date from the OpenMLS 0.7.1 era, when they isolated a `SecretReuseError`. They use classical `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` with `OpenMlsRustCrypto` in-memory storage, not the production hybrid PQ suite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`). Their earlier "all tests pass on OpenMLS 0.7.1" results were not re-run against the current pin.
+`two_user_messaging_test.rs`, `persistence_repro.rs` and `member_removal_test.rs` date from the OpenMLS 0.7.1 era, when they isolated a `SecretReuseError`. They use classical `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` with `OpenMlsRustCrypto` in-memory storage, not the production hybrid PQ suite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`). Their earlier "all tests pass on OpenMLS 0.7.1" results were not re-run against the current pin.
 
 ```bash
 cargo test --test two_user_messaging_test -- --nocapture
 cargo test --test persistence_repro -- --nocapture
+cargo test --features legacy-orchestrator --test member_removal_test -- --nocapture
 ```
 
 ## Debugging
