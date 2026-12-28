@@ -118,7 +118,6 @@ All source is in `src/`. Single crate, no workspace.
 | `client/offline_archive.rs` | Test-only Space archive harness (`test`, `test-utils` or `sim`) |
 | `labyrinth/` | Decoupled `LabyrinthSession` and `SessionDeps` (`CompositeDirectory` over PDS and `#labyrinth_witness`), `#labyrinth_recovery` share custody (`RecoveryCustodianBinding`), `#atproto_spaces` owner-authority shard transports (`CB-44`–`CB-48`) |
 | `push/processor.rs` | NSE/FCM push processor on the shared account DB (`OpenMode::PushExtension`) |
-| `high_level_contract.rs` | Request/response structs for the easy-mode facade |
 
 ### Utilities
 
