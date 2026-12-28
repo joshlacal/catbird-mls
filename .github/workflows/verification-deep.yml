@@ -15,10 +15,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
 
 jobs:
   kani:
@@ -30,30 +26,9 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Check out pinned sibling repositories
+        working-directory: catbird-mls
+        run: ./.github/scripts/checkout-siblings.sh catbird-atproto Petrel PetrelCatbird labyrinth
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -98,30 +73,9 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Check out pinned sibling repositories
+        working-directory: catbird-mls
+        run: ./.github/scripts/checkout-siblings.sh catbird-atproto Petrel PetrelCatbird labyrinth
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -170,30 +124,9 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Check out pinned sibling repositories
+        working-directory: catbird-mls
+        run: ./.github/scripts/checkout-siblings.sh catbird-atproto Petrel PetrelCatbird labyrinth
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -264,30 +197,9 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Check out pinned sibling repositories
+        working-directory: catbird-mls
+        run: ./.github/scripts/checkout-siblings.sh catbird-atproto Petrel PetrelCatbird labyrinth
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -336,30 +248,9 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Check out pinned sibling repositories
+        working-directory: catbird-mls
+        run: ./.github/scripts/checkout-siblings.sh catbird-atproto Petrel PetrelCatbird labyrinth
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -393,30 +284,9 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Check out pinned sibling repositories
+        working-directory: catbird-mls
+        run: ./.github/scripts/checkout-siblings.sh catbird-atproto Petrel PetrelCatbird labyrinth
       - name: Install Homebrew LLVM and nightly toolchain
         run: |
           set -euo pipefail

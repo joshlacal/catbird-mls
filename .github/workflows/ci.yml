@@ -18,12 +18,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
-  # Test fixtures only (crypto_wire_v09_consumer_tests); not a build dependency.
-  MLS_DS_REV: 5f5ca033b41fa7129029616c259d4bcd3249161e
 
 jobs:
   fmt-clippy:
@@ -33,6 +27,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check sibling pin consistency
+        run: python3 .github/scripts/check-sibling-pins.py
       - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
         with:
           include-mls-ds: 'false'
@@ -194,14 +190,7 @@ jobs:
           fi
       - name: Check out sibling repositories
         if: steps.diff.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
+        run: ./.github/scripts/checkout-siblings.sh catbird-atproto labyrinth Petrel PetrelCatbird
       - name: Install build dependencies
         if: steps.diff.outputs.changed == 'true'
         run: |

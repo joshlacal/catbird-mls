@@ -16,21 +16,11 @@ runs:
         INCLUDE_MLS_DS: ${{ inputs.include-mls-ds }}
       run: |
         set -euo pipefail
-        repos=(
-          "catbird-atproto:$CATBIRD_ATPROTO_REV"
-          "labyrinth:$LABYRINTH_REV"
-          "Petrel:$PETREL_REV"
-          "PetrelCatbird:$PETREL_CATBIRD_REV"
-        )
+        repos=(catbird-atproto labyrinth Petrel PetrelCatbird)
         if [[ "${INCLUDE_MLS_DS}" == "true" ]]; then
-          repos+=("mls-ds:$MLS_DS_REV")
+          repos+=(mls-ds)
         fi
-        for pair in "${repos[@]}"; do
-          name="${pair%%:*}"; rev="${pair#*:}"
-          git init -q "../$name"
-          git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-          git -C "../$name" checkout -q FETCH_HEAD
-        done
+        ./.github/scripts/checkout-siblings.sh "${repos[@]}"
     - name: Install build dependencies
       shell: bash
       run: |
