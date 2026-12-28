@@ -58,6 +58,11 @@ struct World {
     omit_atproto_key_for: Option<String>,
     /// `(account, space)` refused, with the MLS group the authority signs into its denial.
     denied_spaces: BTreeMap<(String, String), Vec<u8>>,
+    /// Per-collection `com.atproto.space.getRecord` call counts.
+    get_record_counts: BTreeMap<String, usize>,
+    /// One-shot record replacement applied immediately after serving `com.atproto.space.getRecord`
+    /// for the matching key.
+    after_get_record_swap: Option<(RecordKey, Record)>,
 }
 
 impl World {
@@ -222,6 +227,64 @@ impl NativeArchiveAuthFixture {
             .unwrap()
             .blobs
             .insert((writer.to_owned(), cid.to_owned()), bytes);
+    }
+
+    #[allow(dead_code)]
+    pub fn space_record_value(
+        &self,
+        space: &str,
+        writer: &str,
+        collection: &str,
+        rkey: &str,
+    ) -> Option<Value> {
+        self.world
+            .lock()
+            .unwrap()
+            .records
+            .get(&(
+                space.to_owned(),
+                writer.to_owned(),
+                collection.to_owned(),
+                rkey.to_owned(),
+            ))
+            .map(|r| r.value.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn space_get_record_count(&self, collection: &str) -> usize {
+        self.world
+            .lock()
+            .unwrap()
+            .get_record_counts
+            .get(collection)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_space_get_record_counts(&self) {
+        self.world.lock().unwrap().get_record_counts.clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_after_get_record_swap(
+        &self,
+        space: &str,
+        writer: &str,
+        collection: &str,
+        rkey: &str,
+        replacement: Value,
+    ) {
+        let swapped = record(&replacement).expect("valid replacement record");
+        self.world.lock().unwrap().after_get_record_swap = Some((
+            (
+                space.to_owned(),
+                writer.to_owned(),
+                collection.to_owned(),
+                rkey.to_owned(),
+            ),
+            swapped,
+        ));
     }
 
     #[allow(dead_code)]
@@ -1340,7 +1403,7 @@ impl NativeArchiveAuthFixture {
                 return Ok(reply(status, json!({"error": "SpaceNotFound"})));
             }
         }
-        let world = self.world.lock().unwrap();
+        let mut world = self.world.lock().unwrap();
         let entries: Vec<_> = world
             .records
             .iter()
@@ -1357,14 +1420,28 @@ impl NativeArchiveAuthFixture {
             "com.atproto.space.getRecord" => {
                 let collection = required(params, "collection")?;
                 let rkey = required(params, "rkey")?;
-                let Some(record) = world.records.get(&(
+                *world
+                    .get_record_counts
+                    .entry(collection.to_owned())
+                    .or_insert(0) += 1;
+                let key = (
                     space.raw.clone(),
                     writer.into(),
                     collection.into(),
                     rkey.into(),
-                )) else {
+                );
+                let Some(record) = world.records.get(&key).cloned() else {
                     return Ok(reply(404, json!({"error": "RecordNotFound"})));
                 };
+                if world
+                    .after_get_record_swap
+                    .as_ref()
+                    .is_some_and(|(swap_key, _)| swap_key == &key)
+                {
+                    if let Some((swap_key, replacement)) = world.after_get_record_swap.take() {
+                        world.records.insert(swap_key, replacement);
+                    }
+                }
                 let uri = space
                     .record_uri(writer, collection, rkey)
                     .map_err(failure)?;

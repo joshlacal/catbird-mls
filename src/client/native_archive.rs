@@ -8124,11 +8124,9 @@ impl CatbirdMlsClient {
         if iv.len() != 12 {
             return Err(MLSError::invalid_input("iv must be 12 bytes"));
         }
-        if ciphertext_sha256.len() != 32 {
-            return Err(MLSError::invalid_input(
-                "ciphertext_sha256 must be 32 bytes",
-            ));
-        }
+        let expected_sha256: [u8; 32] = ciphertext_sha256
+            .try_into()
+            .map_err(|_| MLSError::invalid_input("ciphertext_sha256 must be 32 bytes"))?;
         self.pin_native_conversation(conversation_id)?;
         let (mime_type, ciphertext) = self.native_archive_run(async {
             use labyrinth::store::ThreadStore as _;
@@ -8136,24 +8134,25 @@ impl CatbirdMlsClient {
             let store = deps
                 .resolving_thread_store()
                 .map_err(native_archive_error)?;
-            let manifest = store
-                .get_attachment_manifest(conversation_id, author_did, rkey)
+            let (manifest, ciphertext) = store
+                .download_attachment_verified_with_manifest(
+                    conversation_id,
+                    author_did,
+                    rkey,
+                    Some(&expected_sha256),
+                )
                 .await
-                .map_err(|e| native_archive_error(crate::labyrinth::map_error(e)))?
-                .ok_or_else(|| {
-                    native_archive_error(crate::labyrinth::map_error(labyrinth::Error::NotFound(
-                        "attachmentManifest",
-                    )))
+                .map_err(|e| match e {
+                    labyrinth::Error::Decrypt => MLSError::Cryptography(
+                        "attachment manifest or ciphertext sha256 mismatch".into(),
+                    ),
+                    other => native_archive_error(crate::labyrinth::map_error(other)),
                 })?;
-            if manifest.sha256.0.as_slice() != ciphertext_sha256 {
-                return Err(MLSError::Cryptography(
-                    "attachment manifest sha256 mismatch".into(),
-                ));
-            }
-            let ciphertext = store
-                .get_attachment_verified(conversation_id, author_did, rkey)
-                .await
-                .map_err(|e| native_archive_error(crate::labyrinth::map_error(e)))?;
+            crate::labyrinth::SessionDeps::persist_writer_rev_floors(
+                &*deps.placements,
+                &deps.did,
+                &store.export_writer_rev_floors(),
+            );
             Ok::<_, MLSError>((manifest.mime_type_hint, ciphertext))
         })?;
         let expected_sha256_hex = hex::encode(ciphertext_sha256);

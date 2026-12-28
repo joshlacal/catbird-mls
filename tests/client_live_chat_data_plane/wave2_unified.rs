@@ -2806,3 +2806,138 @@ fn attachment_download_and_unified_voice_roundtrip_and_fail_closed() {
         assert_eq!(decoded_from_space, decoded_from_cache);
     }
 }
+
+#[test]
+fn attachment_download_uses_single_manifest_snapshot_across_concurrent_replacement() {
+    const MANIFEST_COLLECTION: &str = "blue.catbird.partridge.attachmentManifest";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+
+    let alice_dev = new_id();
+    let bob_dev = new_id();
+
+    let alice = enrolled(&tmp, &ds, "att-snap-alice", ALICE_DID, &alice_dev);
+    let bob = enrolled(&tmp, &ds, "att-snap-bob", BOB_DID, &bob_dev);
+    alice.setup_recovery_code().expect("alice mailbox");
+    bob.setup_recovery_code().expect("bob mailbox");
+
+    let grp_cid = new_id();
+    alice
+        .create_group(
+            &grp_cid,
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Attachment Manifest Snapshot".into()),
+            Some("group".into()),
+        )
+        .expect("create group");
+    join_invited_group(&alice, &[&bob]);
+    bob.sync().expect("bob reaches head");
+
+    let first_plaintext = b"first attachment payload bytes".to_vec();
+    let first = alice
+        .upload_conversation_attachment(&grp_cid, first_plaintext.clone(), "image/png".to_string())
+        .expect("upload first attachment");
+
+    // 1. A normal download must read the attachmentManifest record exactly once.
+    ds.archive_auth.reset_space_get_record_counts();
+    let initial = bob
+        .download_conversation_attachment(
+            &grp_cid,
+            &first.repo_did,
+            &first.rkey,
+            &first.symmetric_key,
+            &first.iv,
+            &first.ciphertext_sha256,
+        )
+        .expect("initial download_conversation_attachment");
+    assert_eq!(initial.plaintext, first_plaintext);
+    assert_eq!(initial.mime_type.as_deref(), Some("image/png"));
+    assert_eq!(
+        ds.archive_auth.space_get_record_count(MANIFEST_COLLECTION),
+        1,
+        "download_conversation_attachment must read attachmentManifest once"
+    );
+
+    // 2. Upload a second attachment with a different MIME type, CID, and SHA-256, then
+    //    swap the first rkey's manifest immediately after the first getRecord returns.
+    let second_plaintext = b"second replacement attachment payload bytes".to_vec();
+    let second = alice
+        .upload_conversation_attachment(
+            &grp_cid,
+            second_plaintext.clone(),
+            "application/pdf".to_string(),
+        )
+        .expect("upload second attachment");
+    let second_manifest = ds
+        .archive_auth
+        .space_record_value(
+            &second.space_uri,
+            &second.repo_did,
+            MANIFEST_COLLECTION,
+            &second.rkey,
+        )
+        .expect("second attachmentManifest present");
+
+    ds.archive_auth.set_after_get_record_swap(
+        &first.space_uri,
+        &first.repo_did,
+        MANIFEST_COLLECTION,
+        &first.rkey,
+        second_manifest,
+    );
+    ds.archive_auth.reset_space_get_record_counts();
+
+    let consistent = bob
+        .download_conversation_attachment(
+            &grp_cid,
+            &first.repo_did,
+            &first.rkey,
+            &first.symmetric_key,
+            &first.iv,
+            &first.ciphertext_sha256,
+        )
+        .expect("concurrent manifest replacement after first read must not break download");
+    assert_eq!(consistent.plaintext, first_plaintext);
+    assert_eq!(consistent.mime_type.as_deref(), Some("image/png"));
+    assert_eq!(
+        ds.archive_auth.space_get_record_count(MANIFEST_COLLECTION),
+        1,
+        "single-snapshot download must not re-read attachmentManifest"
+    );
+
+    // 3. Subsequent reads now see the swapped manifest: old credentials fail closed with
+    //    Cryptography (before any blob fetch mismatch), while the replacement credentials
+    //    recover the replacement payload and MIME type cleanly.
+    let stale_err = bob
+        .download_conversation_attachment(
+            &grp_cid,
+            &first.repo_did,
+            &first.rkey,
+            &first.symmetric_key,
+            &first.iv,
+            &first.ciphertext_sha256,
+        )
+        .expect_err("stale sha256 against swapped manifest must fail closed");
+    assert!(
+        matches!(stale_err, MLSError::Cryptography(_)),
+        "expected MLSError::Cryptography for swapped manifest sha256, got {stale_err:?}"
+    );
+
+    let swapped_download = bob
+        .download_conversation_attachment(
+            &grp_cid,
+            &first.repo_did,
+            &first.rkey,
+            &second.symmetric_key,
+            &second.iv,
+            &second.ciphertext_sha256,
+        )
+        .expect("download with replacement credentials against swapped manifest");
+    assert_eq!(swapped_download.plaintext, second_plaintext);
+    assert_eq!(
+        swapped_download.mime_type.as_deref(),
+        Some("application/pdf")
+    );
+}
