@@ -3600,11 +3600,23 @@ impl CatbirdMlsClient {
             ));
         }
 
-        if let Some(conversation) = self
-            .db
-            .read_tx(|tx| tx.get_conversation(&canonical_convo_id))?
-        {
-            return Ok(conversation);
+        if let Some((conversation, matches_peer)) = self.db.read_tx(|tx| {
+            let Some(conversation) = tx.get_conversation(&canonical_convo_id)? else {
+                return Ok(None);
+            };
+            let matches = self.existing_direct_conversation_matches_peer(
+                tx,
+                &conversation,
+                &normalized_peer,
+            )?;
+            Ok(Some((conversation, matches)))
+        })? {
+            if matches_peer {
+                return Ok(conversation);
+            }
+            return Err(MLSError::invalid_input(format!(
+                "conversation {canonical_convo_id} already exists and is not a 1:1 direct conversation with {normalized_peer}"
+            )));
         }
 
         self.create_c33_direct_request_live(
@@ -3615,6 +3627,106 @@ impl CatbirdMlsClient {
         .ok_or_else(|| {
             MLSError::Internal("direct request creation returned no conversation".into())
         })
+    }
+
+    /// Returns `true` only when `conversation` is locally proven to be a 1:1 direct conversation
+    /// with `normalized_peer`. Fails closed for group conversations, direct conversations with
+    /// another peer, or unattributed rows.
+    fn existing_direct_conversation_matches_peer(
+        &self,
+        tx: &crate::storage::SqlReadTx<'_>,
+        conversation: &ConversationRow,
+        normalized_peer: &str,
+    ) -> Result<bool, MLSError> {
+        use rusqlite::OptionalExtension as _;
+
+        let cid = &conversation.conversation_id;
+        let is_direct = tx
+            .get_account_meta(&format!("conversation_kind:{cid}"))?
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"));
+        if !is_direct {
+            return Ok(false);
+        }
+
+        let mut verified_peer = false;
+
+        let pin = match tx.get_pair_coordinator_pin(cid, conversation.generation)? {
+            Some(pin) => Some(pin),
+            None if conversation.generation != 0 => tx.get_pair_coordinator_pin(cid, 0)?,
+            None => None,
+        };
+        if let Some(pin_peer) = pin.and_then(|p| p.peer_did) {
+            let pin_peer = super::normalize_account_did(&pin_peer)?;
+            if pin_peer != normalized_peer {
+                return Ok(false);
+            }
+            verified_peer = true;
+        }
+
+        if let Some((sender, recipient)) = tx
+            .conn()
+            .query_row(
+                "SELECT sender_did, recipient_did FROM requests WHERE conversation_id = ?1 LIMIT 1",
+                [cid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| map_rusqlite_err("read direct request peer", &e))?
+        {
+            let sender = super::normalize_account_did(&sender)?;
+            let recipient = super::normalize_account_did(&recipient)?;
+            let req_peer = if sender == self.normalized_did {
+                recipient
+            } else if recipient == self.normalized_did {
+                sender
+            } else {
+                return Ok(false);
+            };
+            if req_peer != normalized_peer {
+                return Ok(false);
+            }
+            verified_peer = true;
+        }
+
+        if !verified_peer {
+            let mut members = BTreeSet::new();
+            if let Some(roster) = super::live_sync::stored_roster(tx, cid)? {
+                if let Some(map) = roster.as_object() {
+                    for did in map.keys() {
+                        members.insert(super::normalize_account_did(did)?);
+                    }
+                }
+            }
+            if members.is_empty() {
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                if let Some(group) =
+                    MlsGroup::load(&storage, &GroupId::from_slice(&conversation.group_id))
+                        .map_err(|e| {
+                            MLSError::Internal(format!(
+                                "load direct group for existing conversation check: {e:?}"
+                            ))
+                        })?
+                        .filter(|g| g.is_active())
+                {
+                    for member in group.members() {
+                        if let Ok((did, _)) = crate::push::root_did_from_credential_bytes(
+                            member.credential.serialized_content(),
+                        ) {
+                            members.insert(super::normalize_account_did(&did)?);
+                        }
+                    }
+                }
+            }
+            if members.len() == 2
+                && members.contains(&self.normalized_did)
+                && members.contains(normalized_peer)
+            {
+                verified_peer = true;
+            }
+        }
+
+        Ok(verified_peer)
     }
 
     /// Explicit 1:1 direct-request creation (`C33`). The peer-keyed journal is created and
@@ -6434,25 +6546,37 @@ impl CatbirdMlsClient {
                 }
             }
             Some("blue.catbird.chat.defs#directRequestPublishedReceipt") => {
-                if let Some(publication) = pending.publish.as_ref() {
-                    if let Ok(verified_pub) = dr_transcript::verify_signed_request(
-                        DirectRequestKind::Publish,
-                        &publication.publish_wrapper,
-                        signer.public(),
-                    ) {
-                        let _ = self.commit_c33_published_receipt(
-                            &pending,
-                            &prepare,
-                            &verified_pub,
-                            &normalized_peer,
-                            &canonical_dev_id,
-                            &key_id,
-                            auth_generation,
-                            &authority_doc,
-                            &receipt,
-                        );
-                    }
-                }
+                let Some(publication) = pending.publish.as_ref() else {
+                    return Err(unproven(
+                        "DirectRequestAlreadyPublished: missing local publication state".into(),
+                    ));
+                };
+                let verified_pub = dr_transcript::verify_signed_request(
+                    DirectRequestKind::Publish,
+                    &publication.publish_wrapper,
+                    signer.public(),
+                )
+                .map_err(|e| {
+                    unproven(format!(
+                        "DirectRequestAlreadyPublished: verify self C33 publish failed: {e}"
+                    ))
+                })?;
+                self.commit_c33_published_receipt(
+                    &pending,
+                    &prepare,
+                    &verified_pub,
+                    &normalized_peer,
+                    &canonical_dev_id,
+                    &key_id,
+                    auth_generation,
+                    &authority_doc,
+                    &receipt,
+                )
+                .map_err(|e| {
+                    unproven(format!(
+                        "DirectRequestAlreadyPublished: failed to persist published receipt: {e}"
+                    ))
+                })?;
                 Err(unproven("DirectRequestAlreadyPublished".into()))
             }
             Some("blue.catbird.chat.defs#directRequestExistingDirectReceipt") => {
@@ -6466,14 +6590,19 @@ impl CatbirdMlsClient {
                 });
                 chat_wire::c33_terminal_receipt_code(&receipt, &prepare, verified_pub.as_ref())
                     .map_err(|e| unproven(e.to_string()))?;
-                let _ = self.handle_c33_existing_direct_tie(
+                self.handle_c33_existing_direct_tie(
                     &normalized_peer,
                     &raw,
                     &pending,
                     &receipt,
                     &canonical_dev_id,
                     &signer,
-                );
+                )
+                .map_err(|e| {
+                    unproven(format!(
+                        "ExistingDirect: failed to adopt winning conversation: {e}"
+                    ))
+                })?;
                 Err(unproven("ExistingDirect".into()))
             }
             other => Err(unproven(format!(

@@ -219,6 +219,14 @@ struct MockDsState {
     lose_next_dr_keys_response: bool,
     // Apply the next `createConversation`, then lose its response.
     lose_next_create_response: bool,
+    // Apply the next `publishDirectRequest`, then lose its response.
+    lose_next_publish_response: bool,
+    // Recorded `directRequestPublishedReceipt` outcomes by `requestId` so a subsequent
+    // `cancelDirectRequestPreparation` can report the raced publication.
+    published_direct_request_outcomes: BTreeMap<String, Value>,
+    // Tamper the next published outcome returned by `cancelDirectRequestPreparation` so
+    // `commit_c33_published_receipt` fails locally.
+    tamper_next_cancel_published_receipt: bool,
     // Completed create by conversation: exact request bytes and recorded byte-identical answer.
     creates: BTreeMap<String, (Vec<u8>, Value)>,
     // Signed `getConversationState.accountDeletions`: cid -> `#accountDeletedEntry`s.
@@ -373,6 +381,9 @@ impl SharedMockDs {
                 lose_next_enroll_response: false,
                 lose_next_dr_keys_response: false,
                 lose_next_create_response: false,
+                lose_next_publish_response: false,
+                published_direct_request_outcomes: BTreeMap::new(),
+                tamper_next_cancel_published_receipt: false,
                 creates: BTreeMap::new(),
                 account_deletions: BTreeMap::new(),
                 conversation_state_errors: BTreeMap::new(),
@@ -1747,10 +1758,34 @@ impl SharedMockDs {
         if url.contains("/xrpc/blue.catbird.chat.cancelDirectRequestPreparation") {
             let sr = body_json["signedRequest"].clone();
             let b = &sr["body"];
+            let req_id = b["requestId"].as_str().unwrap_or_default();
             let outcome_key = g
                 .rotated_outcome_sk
                 .clone()
                 .unwrap_or_else(|| g.receipt_sk.clone());
+            if let Some(published_outcome) =
+                g.published_direct_request_outcomes.get(req_id).cloned()
+            {
+                let outcome = if std::mem::take(&mut g.tamper_next_cancel_published_receipt) {
+                    let mut body = published_outcome["body"].clone();
+                    body["receipt"]["coordinates"]["stateVersion"] = json!(99);
+                    let transcript = dr_transcript::direct_request_signing_bytes(
+                        DirectRequestKind::Outcome,
+                        &serde_json::to_vec(&body).unwrap(),
+                    )
+                    .unwrap();
+                    let signature: p256::ecdsa::Signature = outcome_key.sign(&transcript);
+                    let signature = signature.normalize_s().unwrap_or(signature);
+                    json!({
+                        "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+                        "body": body,
+                        "signature": STANDARD.encode(signature.to_bytes()),
+                    })
+                } else {
+                    published_outcome
+                };
+                return ok_json(json!({ "outcome": outcome }));
+            }
             let cancel_transcript = dr_transcript::direct_request_signing_bytes(
                 DirectRequestKind::Cancel,
                 &serde_json::to_vec(b).unwrap(),
@@ -1903,8 +1938,17 @@ impl SharedMockDs {
                 "sequencerDid": DS_DID,
                 "signedRequest": sr,
             }));
+            if let Some(req_id) = b["requestId"].as_str() {
+                g.published_direct_request_outcomes
+                    .insert(req_id.to_string(), outcome.clone());
+            }
             if let Some(callback) = g.after_next_publish.take() {
                 callback();
+            }
+            if std::mem::take(&mut g.lose_next_publish_response) {
+                return Err(MLSError::Internal(
+                    "publishDirectRequest response lost after publication".into(),
+                ));
             }
             return ok_json(json!({ "outcome": outcome }));
         }
@@ -17532,4 +17576,175 @@ fn c33_explicit_direct_request_and_server_verified_cancellation() {
     let msgs = alice.list_messages(&dm_cid_2, None, 20).unwrap();
     assert!(msgs[0].plaintext_json.contains("Fresh intro after cancel"));
     assert!(!msgs[0].plaintext_json.contains("👋"));
+}
+
+#[test]
+fn c33_create_direct_request_rejects_mismatched_existing_id_and_allows_same_peer_retry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice-c33-existing", ALICE_DID, &new_id());
+    let _bob = enrolled(&tmp, &ds, "bob-c33-existing", BOB_DID, &new_id());
+    let _carol = enrolled(&tmp, &ds, "carol-c33-existing", CAROL_DID, &new_id());
+
+    // 1. Create a real group conversation and a real 1:1 direct conversation with Carol.
+    let grp_cid = new_id();
+    let grp = alice
+        .create_group(&grp_cid, DS_DID, vec![BOB_DID.to_string()], None, None)
+        .expect("create group");
+    assert_eq!(grp.conversation_id, grp_cid);
+
+    let carol_cid = new_id();
+    let carol_dm = alice
+        .create_direct_request(&carol_cid, CAROL_DID, "Hello Carol")
+        .expect("create direct request with Carol");
+    assert_eq!(carol_dm.conversation_id, carol_cid);
+
+    let log_len_before = ds.inner.lock().unwrap().http_log.len();
+
+    // 2. Reusing the group conversation ID for a direct request must be rejected locally.
+    let grp_err = alice
+        .create_direct_request(&grp_cid, BOB_DID, "Should fail on group ID")
+        .expect_err("reusing group ID must fail");
+    assert!(
+        matches!(grp_err, MLSError::InvalidInput { .. }),
+        "expected InvalidInput for group ID reuse, got {grp_err:?}"
+    );
+
+    // 3. Reusing Carol's direct conversation ID for Bob must be rejected locally.
+    let peer_err = alice
+        .create_direct_request(&carol_cid, BOB_DID, "Should fail on wrong peer")
+        .expect_err("reusing direct conversation ID for another peer must fail");
+    assert!(
+        matches!(peer_err, MLSError::InvalidInput { .. }),
+        "expected InvalidInput for wrong-peer direct ID reuse, got {peer_err:?}"
+    );
+
+    // 4. Same-peer idempotent retry (including unnormalized peer DID casing) succeeds locally.
+    let retry_exact = alice
+        .create_direct_request(&carol_cid, CAROL_DID, "Idempotent retry")
+        .expect("same-peer idempotent retry must succeed");
+    assert_eq!(retry_exact.conversation_id, carol_dm.conversation_id);
+    assert_eq!(retry_exact.group_id, carol_dm.group_id);
+
+    let retry_padded = alice
+        .create_direct_request(&carol_cid, &format!("  {CAROL_DID}  "), "Idempotent retry")
+        .expect("normalized same-peer idempotent retry must succeed");
+    assert_eq!(retry_padded.conversation_id, carol_dm.conversation_id);
+
+    // None of the existing-conversation checks should have made network calls or created journals.
+    assert_eq!(
+        ds.inner.lock().unwrap().http_log.len(),
+        log_len_before,
+        "existing-conversation validation and idempotent retry must make no network calls"
+    );
+    assert!(alice.pending_direct_requests().unwrap().is_empty());
+}
+
+#[test]
+fn c33_cancel_racing_publication_surfaces_persist_failure_and_adopts_on_retry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice-c33-race", ALICE_DID, &new_id());
+    let _bob = enrolled(&tmp, &ds, "bob-c33-race", BOB_DID, &new_id());
+
+    // 1. Publish succeeds on the DS, but the HTTP response is lost so Alice retains a
+    //    `PendingPublish` journal while the server already recorded the published receipt.
+    ds.inner.lock().unwrap().lose_next_publish_response = true;
+    let dm_cid = new_id();
+    let pub_err = alice
+        .create_direct_request(&dm_cid, BOB_DID, "Raced intro message")
+        .expect_err("lost publish response must fail locally");
+    assert!(
+        matches!(pub_err, MLSError::Internal(_)),
+        "expected transport error on lost publish response, got {pub_err:?}"
+    );
+    let status = alice
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .expect("PendingPublish journal must be retained");
+    assert_eq!(status.conversation_id, dm_cid);
+    assert_eq!(
+        status.state,
+        catbird_mls::client::PendingDirectRequestState::PendingPublish
+    );
+    assert!(alice
+        .list_conversations(None, 50)
+        .unwrap()
+        .iter()
+        .all(|c| c.conversation_id != dm_cid));
+
+    // 2. Cancellation races publication, and persisting the returned published receipt fails
+    //    (simulated via tampered receipt coordinates). The commit error must be surfaced in
+    //    `DirectRequestCancellationUnproven.reason` and the journal must stay pending for retry.
+    ds.inner
+        .lock()
+        .unwrap()
+        .tamper_next_cancel_published_receipt = true;
+    let fail_err = alice
+        .cancel_pending_direct_request(BOB_DID)
+        .expect_err("cancel racing publication with persist failure must error");
+    match fail_err {
+        MLSError::DirectRequestCancellationUnproven {
+            peer_did,
+            conversation_id,
+            reason,
+        } => {
+            assert_eq!(peer_did, BOB_DID);
+            assert_eq!(conversation_id, dm_cid);
+            assert!(
+                reason.contains("DirectRequestAlreadyPublished")
+                    && reason.contains("failed to persist published receipt"),
+                "reason must surface published-receipt persistence failure for retry, got: {reason}"
+            );
+        }
+        other => panic!("expected DirectRequestCancellationUnproven, got {other:?}"),
+    }
+    assert!(
+        alice
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_some(),
+        "journal must remain pending when persisting the published receipt fails"
+    );
+    assert!(alice
+        .list_conversations(None, 50)
+        .unwrap()
+        .iter()
+        .all(|c| c.conversation_id != dm_cid));
+
+    // 3. Retrying cancellation receives the genuine published receipt, persists the conversation
+    //    and opening message atomically, clears the pending journal, and reports
+    //    `DirectRequestAlreadyPublished`.
+    let adopt_err = alice
+        .cancel_pending_direct_request(BOB_DID)
+        .expect_err("cancel racing publication must still report cancellation unproven");
+    match adopt_err {
+        MLSError::DirectRequestCancellationUnproven {
+            peer_did,
+            conversation_id,
+            reason,
+        } => {
+            assert_eq!(peer_did, BOB_DID);
+            assert_eq!(conversation_id, dm_cid);
+            assert_eq!(reason, "DirectRequestAlreadyPublished");
+        }
+        other => panic!("expected DirectRequestCancellationUnproven, got {other:?}"),
+    }
+    assert!(
+        alice
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_none(),
+        "journal must be cleared once the published receipt is committed"
+    );
+    let convo = alice
+        .list_conversations(None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.conversation_id == dm_cid)
+        .expect("published conversation must be persisted locally");
+    assert_eq!(convo.conversation_id, dm_cid);
+    let msgs = alice.list_messages(&dm_cid, None, 20).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].plaintext_json.contains("Raced intro message"));
 }

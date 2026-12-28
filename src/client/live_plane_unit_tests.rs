@@ -9608,3 +9608,340 @@ fn cancel_pending_direct_request_requires_verified_cancelled_receipt() {
     assert_eq!(bodies.len(), 4);
     assert!(bodies.windows(2).all(|w| w[0] == w[1]));
 }
+
+#[test]
+fn create_direct_request_rejects_mismatched_existing_conversations_and_allows_same_peer_retry() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    let now_ms = client.hooks.now_ms();
+    let group_tagged_id = "11111111-1111-4111-8111-111111111111";
+    let group_untagged_id = "22222222-2222-4222-8222-222222222222";
+    let direct_carol_pin_id = "33333333-3333-4333-8333-333333333333";
+    let direct_carol_req_id = "44444444-4444-4444-8444-444444444444";
+    let direct_unattributed_id = "55555555-5555-4555-8555-555555555555";
+    let direct_bob_id = "66666666-6666-4666-8666-666666666666";
+
+    let make_row = |cid: &str, group_byte: u8, title: Option<&str>| ConversationRow {
+        conversation_id: cid.to_string(),
+        group_id: vec![group_byte; 16],
+        generation: 0,
+        epoch: 1,
+        last_seq: 1,
+        sequencer_did: SEQUENCER_DID.to_string(),
+        space_uri: None,
+        title: title.map(str::to_string),
+        unread_count: 0,
+        updated_at_ms: now_ms,
+    };
+
+    client
+        .db
+        .write_tx(|tx| {
+            // 1. Explicitly tagged group conversation.
+            tx.upsert_conversation(&make_row(group_tagged_id, 1, Some("Team")))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{group_tagged_id}"),
+                "group",
+                now_ms,
+            )?;
+
+            // 2. Untagged group conversation (no conversation_kind meta).
+            tx.upsert_conversation(&make_row(group_untagged_id, 2, None))?;
+
+            // 3. Direct conversation with CAROL_DID via pair_coordinator_pin.
+            tx.upsert_conversation(&make_row(direct_carol_pin_id, 3, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_carol_pin_id}"),
+                "direct",
+                now_ms,
+            )?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: direct_carol_pin_id.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(CAROL_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+
+            // 4. Direct conversation with CAROL_DID via requests table only.
+            tx.upsert_conversation(&make_row(direct_carol_req_id, 4, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_carol_req_id}"),
+                "direct",
+                now_ms,
+            )?;
+            tx.upsert_request(&RequestRow {
+                request_id: "77777777-7777-4777-8777-777777777777".to_string(),
+                conversation_id: direct_carol_req_id.to_string(),
+                sender_did: ALICE_DID.to_string(),
+                recipient_did: CAROL_DID.to_string(),
+                consent: "outgoingPending".to_string(),
+                first_message_id: None,
+                first_message_archived: false,
+                payload_json: "{}".to_string(),
+                expires_at_ms: now_ms + 60_000,
+                updated_at_ms: now_ms,
+            })?;
+
+            // 5. Direct conversation with no peer proof anywhere (must fail closed).
+            tx.upsert_conversation(&make_row(direct_unattributed_id, 5, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_unattributed_id}"),
+                "direct",
+                now_ms,
+            )?;
+
+            // 6. Direct conversation with BOB_DID (matches normalized peer).
+            tx.upsert_conversation(&make_row(direct_bob_id, 6, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_bob_id}"),
+                "direct",
+                now_ms,
+            )?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: direct_bob_id.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let requests_before = state.lock().unwrap().seen_urls.len();
+
+    for mismatched_id in [
+        group_tagged_id,
+        group_untagged_id,
+        direct_carol_pin_id,
+        direct_carol_req_id,
+        direct_unattributed_id,
+    ] {
+        let err = client
+            .create_direct_request(mismatched_id, BOB_DID, "hello bob")
+            .expect_err("mismatched existing conversation ID must be rejected");
+        assert!(
+            matches!(err, MLSError::InvalidInput { .. }),
+            "expected InvalidInput for {mismatched_id}, got {err:?}"
+        );
+        let ffi_err = client
+            .ffi_create_direct_request(
+                mismatched_id.to_string(),
+                BOB_DID.to_string(),
+                "hello bob".to_string(),
+            )
+            .expect_err("FFI wrapper must reject mismatched existing conversation ID");
+        assert!(matches!(
+            ffi_err,
+            crate::error::MlsFfiError::InvalidInput { .. }
+        ));
+    }
+
+    // Same-peer idempotent retry succeeds for both exact and unnormalized peer DIDs.
+    let retry_exact = client
+        .create_direct_request(direct_bob_id, BOB_DID, "hello again")
+        .expect("same-peer idempotent retry must succeed");
+    assert_eq!(retry_exact.conversation_id, direct_bob_id);
+    assert_eq!(retry_exact.group_id, vec![6u8; 16]);
+
+    let retry_padded = client
+        .ffi_create_direct_request(
+            direct_bob_id.to_string(),
+            format!("  {BOB_DID}  "),
+            "hello again".to_string(),
+        )
+        .expect("FFI same-peer idempotent retry with padded DID must succeed");
+    assert_eq!(retry_padded.conversation_id, direct_bob_id);
+
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "existing-conversation checks must make no network calls"
+    );
+    assert!(client.pending_direct_requests().unwrap().is_empty());
+}
+
+#[test]
+fn cancel_pending_direct_request_surfaces_missing_publish_state_when_racing_publication() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    let now_ms = client.hooks.now_ms();
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+    let prepare_body = json!({
+        "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+        "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+        "protocolVersion": "2",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "requestId": request_id,
+        "firstMessageId": "44444444-4444-4444-8444-444444444444",
+        "conversationId": CONVO_ID,
+        "recipientDid": BOB_DID,
+        "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+        "profile": "encryptedIntroduction1",
+        "idempotencyKey": request_id,
+        "signedAt": "2026-11-15T12:00:00.000Z",
+    });
+    let prepare_wrapper =
+        chat_wire::sign_direct_request_wrapper(DirectRequestKind::Prepare, prepare_body, &signer)
+            .unwrap();
+    let pending = PendingDirectRequestCreation {
+        version: DIRECT_REQUEST_CREATION_VERSION,
+        request_id: request_id.to_string(),
+        first_message_id: "44444444-4444-4444-8444-444444444444".to_string(),
+        conversation_id: CONVO_ID.to_string(),
+        intro_text: "hello bob".to_string(),
+        prepare_wrapper,
+        retry_at_ms: 0,
+        retry_code: None,
+        publish: None,
+        cancel_wrapper: None,
+    };
+    let raw = serde_json::to_string(&pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw, now_ms)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let dr_key = state
+        .lock()
+        .unwrap()
+        .authority_dr_keys
+        .get(SEQUENCER_DID)
+        .unwrap()
+        .clone();
+    let dr_sec1 = dr_key
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec();
+    let dr_kid =
+        dr_transcript::direct_request_receipt_key_id_for_authority(SEQUENCER_DID, &dr_sec1)
+            .unwrap();
+    state.lock().unwrap().route_handlers.push((
+        "/xrpc/blue.catbird.chat.cancelDirectRequestPreparation".to_string(),
+        Box::new(move |_req| {
+            let body = json!({
+                "$type": "blue.catbird.chat.defs#directRequestReceiptBody",
+                "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
+                "protocolVersion": "2",
+                "authorityDid": SEQUENCER_DID,
+                "keyId": dr_kid,
+                "receipt": {
+                    "$type": "blue.catbird.chat.defs#directRequestPublishedReceipt",
+                    "requestId": request_id,
+                    "conversationId": CONVO_ID,
+                    "firstMessageId": "44444444-4444-4444-8444-444444444444",
+                    "requestKind": "publish",
+                    "requestDigest": STANDARD.encode([0x11u8; 32]),
+                    "preparationRequestDigest": STANDARD.encode([0x22u8; 32]),
+                    "actorDid": ALICE_DID,
+                    "actorDeviceId": DEV_A1,
+                    "actorKeyId": key_id,
+                    "authGeneration": 1,
+                    "recordedAt": "2026-11-15T12:00:05.000Z",
+                    "coordinates": {
+                        "conversationId": CONVO_ID,
+                        "generation": 0,
+                        "epoch": 1,
+                        "stateVersion": 1,
+                        "groupId": STANDARD.encode([0x33u8; 32]),
+                        "groupContextHash": STANDARD.encode([0x66u8; 32]),
+                        "confirmationTag": STANDARD.encode([0x77u8; 32]),
+                        "lifecycle": "active",
+                    },
+                    "sequencerReceipt": {
+                        "sequencerDid": SEQUENCER_DID,
+                        "conversationId": CONVO_ID,
+                        "generation": 0,
+                        "groupId": STANDARD.encode([0x33u8; 32]),
+                        "epoch": 1,
+                        "senderDid": ALICE_DID,
+                        "senderDeviceId": DEV_A1,
+                        "entryId": "44444444-4444-4444-8444-444444444444",
+                        "archiveCommitment": STANDARD.encode([0x44u8; 32]),
+                        "seq": 1,
+                        "issuedAtMs": 1_763_208_005_000i64,
+                        "kid": format!("{SEQUENCER_DID}#mls-receipt-1"),
+                        "signature": STANDARD.encode([0x55u8; 64]),
+                    },
+                },
+            });
+            let signing_bytes = dr_transcript::direct_request_signing_bytes(
+                DirectRequestKind::Outcome,
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap();
+            let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
+            let sig = sig.normalize_s().unwrap_or(sig);
+            let outcome = json!({
+                "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+                "body": body,
+                "signature": STANDARD.encode(sig.to_bytes()),
+            });
+            Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({ "outcome": outcome })).unwrap(),
+            })
+        }),
+    ));
+
+    let err = client.cancel_pending_direct_request(BOB_DID).expect_err(
+        "published receipt without local publish state must report unproven with cause",
+    );
+    match err {
+        MLSError::DirectRequestCancellationUnproven {
+            peer_did,
+            conversation_id,
+            reason,
+        } => {
+            assert_eq!(peer_did, BOB_DID);
+            assert_eq!(conversation_id, CONVO_ID);
+            assert!(
+                reason.contains("DirectRequestAlreadyPublished")
+                    && reason.contains("missing local publication state"),
+                "expected missing local publication state reason, got: {reason}"
+            );
+        }
+        other => panic!("expected DirectRequestCancellationUnproven, got {other:?}"),
+    }
+    assert!(
+        client
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_some(),
+        "journal must remain intact when local publication state is missing"
+    );
+}
