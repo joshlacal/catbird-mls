@@ -1516,17 +1516,6 @@ impl MlsAccountDb {
         f(conn)
     }
 
-    /// Reconcile `PRAGMA data_version` under `BEGIN IMMEDIATE` (`I7`) before `MLSContext`
-    /// touches its in-memory `MlsGroup` cache. Returns `true` if external commits occurred.
-    pub(crate) fn reconcile_before_group_op(&self) -> Result<bool, MLSError> {
-        let mut evicted = false;
-        self.write_tx(|_tx| {
-            let _ = &mut evicted;
-            Ok(())
-        })?;
-        Ok(evicted)
-    }
-
     /// Non-blocking suspend path (`I9` — eliminates iOS `0xdead10cc` kills):
     /// 1. Stop new read and write admissions (`suspended = true`).
     /// 2. Wait for active writer and all pooled reader transactions to finish and close all reader handles.

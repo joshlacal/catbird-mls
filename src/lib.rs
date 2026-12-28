@@ -1,5 +1,4 @@
 #![allow(
-    dead_code,
     clippy::too_many_arguments,
     clippy::type_complexity,
     clippy::module_inception
@@ -38,17 +37,16 @@ pub mod logging;
 mod message_limits;
 pub mod messaging;
 pub mod metadata;
+#[allow(dead_code)]
 pub(crate) mod orchestrator;
 pub mod planted;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod platform_lifecycle;
 pub mod push;
-pub mod recovery;
 #[cfg(not(feature = "labyrinth"))]
 #[path = "labyrinth/repo_proof.rs"]
 pub mod repo_proof;
 pub mod requests;
-pub mod routing;
 pub mod sim_hooks;
 pub mod storage;
 pub mod sync;
