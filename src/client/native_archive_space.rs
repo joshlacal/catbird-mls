@@ -62,10 +62,13 @@ mod native_archive_space_auth {
         collection: &str,
         rkey: &str,
     ) -> Result<String, String> {
-        Did::parse(writer).map_err(|e| e.to_string())?;
-        Nsid::parse(collection).map_err(|e| e.to_string())?;
-        RecordKey::parse(rkey).map_err(|e| e.to_string())?;
-        Ok(format!("{}/{writer}/{collection}/{rkey}", space.as_str()))
+        let author = Did::parse(writer).map_err(|e| e.to_string())?;
+        let collection = Nsid::parse(collection).map_err(|e| e.to_string())?;
+        let key = RecordKey::parse(rkey).map_err(|e| e.to_string())?;
+        space
+            .record_uri(&author, &collection, &key)
+            .map(|uri| uri.as_str().to_owned())
+            .map_err(|e| e.to_string())
     }
 
     fn doc_kem_key(doc: &SpaceDidDocument) -> Option<String> {

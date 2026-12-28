@@ -43,10 +43,13 @@ fn space_record_uri(
     collection: &str,
     rkey: &str,
 ) -> Result<String, MLSError> {
-    Did::parse(writer).map_err(failure)?;
-    Nsid::parse(collection).map_err(failure)?;
-    PetrelRecordKey::parse(rkey).map_err(failure)?;
-    Ok(format!("{}/{writer}/{collection}/{rkey}", space.as_str()))
+    let author = Did::parse(writer).map_err(failure)?;
+    let collection = Nsid::parse(collection).map_err(failure)?;
+    let key = PetrelRecordKey::parse(rkey).map_err(failure)?;
+    space
+        .record_uri(&author, &collection, &key)
+        .map(|uri| uri.as_str().to_owned())
+        .map_err(failure)
 }
 
 fn lthash_add_inventory_entry(
@@ -1721,7 +1724,6 @@ fn key(did: &str, purpose: &[u8]) -> p256::SecretKey {
 /// exactly as mls-ds `space_host` mints it.
 fn signed_denial(space: &SpaceRef, requester: &str, kid: &str, group: &[u8], now: u64) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use p256::ecdsa::signature::Signer as _;
     let (conversation, generation) = space
         .skey()
         .as_str()
@@ -1738,10 +1740,10 @@ fn signed_denial(space: &SpaceRef, requester: &str, kid: &str, group: &[u8], now
             "groupId": hex::encode(group), "reason": "notActiveMember",
         })),
     );
-    let signature: p256::ecdsa::Signature =
-        p256::ecdsa::SigningKey::from(&key(space.space_did().as_str(), b"sign"))
-            .sign(input.as_bytes());
-    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+    let signature = signing_key_for(space.space_did().as_str())
+        .sign(input.as_bytes())
+        .expect("sign denial");
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
 }
 
 fn tid(sequence: u64) -> String {

@@ -1147,9 +1147,14 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Re-pinned 2026-12-25 (macOS and Linux agree): the control-marker flush first asks for this
     // account's member devices. That is the only added request; the others keep their order and
     // shape, and differ only in the clock ticks and nonces drawn after it.
+    // Re-pinned 2026-12-28 (two separate processes agree, with and without `--features sim`):
+    // migrating from `atproto-spaces` to `petrel-spaces` changes the minted Space delegation and
+    // credential JWT bytes (`aud` is the bare authority DID rather than `{authority}#atproto_pds`,
+    // and `JwtHeader` serializes `alg` before `typ`). The HTTP request count, order, URLs,
+    // canonical `at:space/...` URIs, and write/read-back parity are unchanged.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "8b3c779ef104d59c0430e6a53c3b7438838f4f81b7bcd392a00127090ff84c11",
+        "5b45461e50d9fdc5a07fe06523c079a7498fbc2c624c63ff1bec685fedf362cd",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
