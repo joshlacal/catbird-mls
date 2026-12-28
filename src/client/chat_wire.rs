@@ -1831,6 +1831,26 @@ pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms
     wire_recovery_coordinate_admissible(kind, &record["boundCoordinate"], &current, Some(cid))
 }
 
+/// Whether an open local recovery `record` has already been superseded on the server by this
+/// device's own leaf appearing in `state["leaves"]` (`holds_leaf == true`).
+///
+/// An `add` or `joinAdd` request asks to insert a leaf that does not yet exist; once the server
+/// lists this device's leaf in `state["leaves"]` while this device still has no local MLS group
+/// and no pending Welcome (for example, a burst of concurrent `joinAdd` fulfillments superseded
+/// the original Welcome before this device synced), the generation-scoped `joinAdd` record must
+/// NOT suppress submitting a `replace` recovery request at the current coordinate.
+/// A `replace` request explicitly expects `holds_leaf == true` and is never superseded by it.
+pub fn own_leaf_recovery_superseded_by_own_leaf(record: &Value, holds_leaf: bool) -> bool {
+    if !holds_leaf {
+        return false;
+    }
+    let kind = record["recoveryKind"]
+        .as_str()
+        .and_then(RecoveryKind::parse)
+        .unwrap_or(RecoveryKind::Add);
+    matches!(kind, RecoveryKind::JoinAdd | RecoveryKind::Add)
+}
+
 /// Whether a recovery Welcome whose signed fulfillment `body` names `prior` contradicts this
 /// device's own recorded request `own` (see [`own_leaf_recovery_open`] for the binding):
 /// - `add` / `replace`: the request binds the exact `prior` coordinate (failing closed on
@@ -5529,6 +5549,30 @@ mod tests {
             CONVERSATION,
             expires - 1
         ));
+    }
+
+    #[test]
+    fn own_leaf_recovery_superseded_by_own_leaf_handles_join_add_add_and_replace() {
+        let join_add = json!({ "recoveryKind": "joinAdd" });
+        let add = json!({ "recoveryKind": "add" });
+        let missing_kind = json!({});
+        let replace = json!({ "recoveryKind": "replace" });
+
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&join_add, false));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&add, false));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(
+            &missing_kind,
+            false
+        ));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&replace, false));
+
+        assert!(own_leaf_recovery_superseded_by_own_leaf(&join_add, true));
+        assert!(own_leaf_recovery_superseded_by_own_leaf(&add, true));
+        assert!(own_leaf_recovery_superseded_by_own_leaf(
+            &missing_kind,
+            true
+        ));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&replace, true));
     }
 
     #[test]

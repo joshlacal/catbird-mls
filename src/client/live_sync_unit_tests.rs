@@ -106,6 +106,8 @@ struct SyncMockState {
     conversation_state: Option<Value>,
     pending_leaf_recoveries: Vec<Value>,
     submitted_transitions: Vec<Value>,
+    submitted_leaf_recoveries: Vec<Value>,
+    return_leaf_recovery_already_open: bool,
     acked_welcomes: Vec<Value>,
     before_conversation_state_response: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -551,6 +553,39 @@ impl PlatformTransport for SyncMockTransport {
                 &json!({
                     "coordinates": body["next"],
                     "entry": entry,
+                }),
+            );
+        }
+        if request
+            .url
+            .contains("/xrpc/blue.catbird.chat.requestLeafRecovery")
+        {
+            let req_json: Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let body = req_json["signedRequest"]["body"].clone();
+            st.submitted_leaf_recoveries.push(body.clone());
+            if st.return_leaf_recovery_already_open {
+                return json_http(
+                    400,
+                    &json!({
+                        "error": "LeafRecoveryAlreadyOpen",
+                        "message": "leaf recovery already open"
+                    }),
+                );
+            }
+            return json_http(
+                200,
+                &json!({
+                    "recovery": {
+                        "recoveryRequestId": body["recoveryRequestId"],
+                        "conversationId": body["prior"]["conversationId"],
+                        "requesterDid": body["actorDid"],
+                        "requesterDeviceId": body["actorDeviceId"],
+                        "recoveryKind": body["recoveryKind"],
+                        "status": "open",
+                        "boundCoordinate": body["prior"],
+                        "expiresAt": "2099-01-01T00:00:00.000Z",
+                    }
                 }),
             );
         }
@@ -4254,5 +4289,139 @@ fn recovery_admitted_sibling_is_reported_once_and_marked_as_admitter_without_rec
                 PlatformChangeEvent::UnexpectedOwnLeafAdded { device_id, .. } if device_id == DEV_A1
             )),
         "the sibling that admitted this device is not an unexpected leaf"
+    );
+}
+
+#[test]
+fn ensure_own_leaf_recovery_falls_through_to_replace_when_superseded_join_add_holds_leaf() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (transport, state) = SyncMockTransport::new();
+    let (bob, _) = open_unit_client(
+        &tmp,
+        "bob_burst_join",
+        BOB_DID,
+        DEV_B1,
+        transport,
+        crate::sim_hooks::SimClientHooks::system_default(),
+    );
+    let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+    let now_ms = bob.hooks.now_ms();
+    let coord = |sv: i64, epoch: i64| {
+        json!({
+            "conversationId": CONVO_ID,
+            "generation": 0,
+            "stateVersion": sv,
+            "groupId": { "$bytes": STANDARD.encode([0x11u8; 32]) },
+            "epoch": epoch,
+            "groupContextHash": { "$bytes": STANDARD.encode([0x22u8; 32]) },
+            "confirmationTag": { "$bytes": STANDARD.encode([0x33u8; 32]) },
+            "lifecycle": "active",
+        })
+    };
+    let sv0 = chat_wire::canonicalize_wire_coordinate(&coord(0, 0), Some(CONVO_ID)).unwrap();
+    let sv2 = coord(2, 2);
+    let join_add_record = json!({
+        "recoveryRequestId": "99999999-9999-4999-8999-999999999901",
+        "recoveryKind": "joinAdd",
+        "boundCoordinate": sv0,
+        "boundGeneration": 0,
+        "expiresAtMs": now_ms + 3_600_000,
+    });
+    bob.db
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::own_leaf_recovery_key(CONVO_ID),
+                &join_add_record.to_string(),
+                now_ms,
+            )
+        })
+        .unwrap();
+
+    // 1. Before Bob's leaf is in `state["leaves"]` (`holds_leaf == false`), the generation-scoped
+    //    `joinAdd` record remains open at sv2 and must NOT submit a duplicate recovery request.
+    let state_without_bob_leaf = json!({
+        "coordinates": sv2,
+        "participants": [
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "member", "status": "active" },
+        ],
+        "leaves": [
+            { "userDid": ALICE_DID, "deviceId": DEV_A1 },
+            { "userDid": CAROL_DID, "deviceId": DEV_C1 },
+        ],
+    });
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_without_bob_leaf)
+        .expect("joinAdd still open when holds_leaf is false");
+    assert!(
+        state.lock().unwrap().submitted_leaf_recoveries.is_empty(),
+        "must not submit a duplicate request while holds_leaf == false"
+    );
+
+    // 2. Burst-join stranding scenario: Alice fulfilled Bob (sv0->sv1) then Charlie (sv1->sv2),
+    //    superseding Bob's Welcome. Now Bob holds a leaf in `state["leaves"]` (`holds_leaf == true`)
+    //    with no local group and no pending Welcome. `ensure_own_leaf_recovery` must NOT early-return
+    //    on the open `joinAdd` record and must submit `recoveryKind == "replace"` at sv2.
+    let state_with_bob_leaf = json!({
+        "coordinates": sv2,
+        "participants": [
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "member", "status": "active" },
+        ],
+        "leaves": [
+            { "userDid": ALICE_DID, "deviceId": DEV_A1 },
+            { "userDid": BOB_DID, "deviceId": DEV_B1 },
+            { "userDid": CAROL_DID, "deviceId": DEV_C1 },
+        ],
+    });
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_with_bob_leaf)
+        .expect("must fall through to replace when holds_leaf is true");
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.submitted_leaf_recoveries.len(), 1);
+        assert_eq!(
+            st.submitted_leaf_recoveries[0]["recoveryKind"].as_str(),
+            Some("replace")
+        );
+        assert_eq!(
+            st.submitted_leaf_recoveries[0]["prior"]["stateVersion"].as_i64(),
+            Some(2)
+        );
+    }
+
+    // 3. The newly recorded `replace` request at sv2 IS NOT superseded by `holds_leaf == true`,
+    //    so a subsequent sync at sv2 must NOT submit a second `replace` request.
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_with_bob_leaf)
+        .expect("open replace request remains open at same coordinate");
+    assert_eq!(
+        state.lock().unwrap().submitted_leaf_recoveries.len(),
+        1,
+        "open replace request must suppress duplicates at sv2"
+    );
+
+    // 4. If `requestLeafRecovery` returns `LeafRecoveryAlreadyOpen` on a `replace` request, the
+    //    synthetic backoff record preserves `"recoveryKind": "replace"`, so the next sync at sv3
+    //    with `holds_leaf == true` also suppresses duplicates instead of looping.
+    let sv3 = coord(3, 3);
+    let state_sv3_with_bob_leaf = json!({
+        "coordinates": sv3,
+        "participants": [
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "member", "status": "active" },
+        ],
+        "leaves": [
+            { "userDid": ALICE_DID, "deviceId": DEV_A1 },
+            { "userDid": BOB_DID, "deviceId": DEV_B1 },
+        ],
+    });
+    state.lock().unwrap().return_leaf_recovery_already_open = true;
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_sv3_with_bob_leaf)
+        .expect("LeafRecoveryAlreadyOpen backoff on replace");
+    assert_eq!(state.lock().unwrap().submitted_leaf_recoveries.len(), 2);
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_sv3_with_bob_leaf)
+        .expect("synthetic replace backoff must suppress duplicate requests");
+    assert_eq!(
+        state.lock().unwrap().submitted_leaf_recoveries.len(),
+        2,
+        "synthetic LeafRecoveryAlreadyOpen fallback for replace must preserve recoveryKind"
     );
 }

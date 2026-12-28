@@ -3592,6 +3592,11 @@ impl CatbirdMlsClient {
         if current["lifecycle"] != "active" || !active {
             return Ok(());
         }
+        let holds_leaf = state["leaves"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
         let key = chat_wire::own_leaf_recovery_key(cid);
         let now_ms = self.hooks.now_ms();
         let record = self
@@ -3599,16 +3604,12 @@ impl CatbirdMlsClient {
             .read_tx(|tx| tx.get_account_meta(&key))?
             .map(|raw| serde_json::from_str::<Value>(&raw))
             .transpose()?;
-        if record
-            .is_some_and(|record| chat_wire::own_leaf_recovery_open(&record, &current, cid, now_ms))
-        {
+        if record.is_some_and(|record| {
+            !chat_wire::own_leaf_recovery_superseded_by_own_leaf(&record, holds_leaf)
+                && chat_wire::own_leaf_recovery_open(&record, &current, cid, now_ms)
+        }) {
             return Ok(());
         }
-        let holds_leaf = state["leaves"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|leaf| is_own(leaf) && leaf["deviceId"] == canonical_dev_id);
         let recovery_kind = if holds_leaf { "replace" } else { "add" };
         let own_admission_proof: Option<Value> = if recovery_kind == "add" {
             self.db
@@ -3661,9 +3662,11 @@ impl CatbirdMlsClient {
                         self.replenish_key_packages_after_unavailable(epoch_before)?;
                     }
                     Err(MLSError::InvalidState(code)) if code == "LeafRecoveryAlreadyOpen" => {
-                        outcome = Some(
-                            json!({ "boundCoordinate": current, "expiresAtMs": now_ms + 300_000 }),
-                        );
+                        outcome = Some(json!({
+                            "boundCoordinate": current,
+                            "recoveryKind": recovery_kind,
+                            "expiresAtMs": now_ms + 300_000,
+                        }));
                         break;
                     }
                     Err(error) if error.is_stale_coordinates() => return Ok(()),
@@ -11385,20 +11388,39 @@ impl CatbirdMlsClient {
             }
             Some("active") => {
                 let now_ms = self.hooks.now_ms();
+                let holds_leaf = state["leaves"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|leaf| {
+                        leaf["userDid"].as_str() == Some(self.normalized_did.as_str())
+                            && leaf["deviceId"] == canonical_dev_id
+                    });
                 let own_request = self
                     .db
                     .read_tx(|tx| tx.get_account_meta(&chat_wire::own_leaf_recovery_key(cid)))?
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-                let own_request_open = own_request.as_ref().is_some_and(|record| {
-                    chat_wire::own_leaf_recovery_open(record, &state["coordinates"], cid, now_ms)
+                let own_request_superseded = own_request.as_ref().is_some_and(|record| {
+                    chat_wire::own_leaf_recovery_superseded_by_own_leaf(record, holds_leaf)
                 });
+                let own_request_open = !own_request_superseded
+                    && own_request.as_ref().is_some_and(|record| {
+                        chat_wire::own_leaf_recovery_open(
+                            record,
+                            &state["coordinates"],
+                            cid,
+                            now_ms,
+                        )
+                    });
                 if own_request_open {
                     Ok(0)
-                } else if own_request.is_some_and(|record| {
-                    record["expiresAtMs"]
-                        .as_i64()
-                        .is_some_and(|expires| now_ms < expires)
-                }) {
+                } else if !own_request_superseded
+                    && own_request.is_some_and(|record| {
+                        record["expiresAtMs"]
+                            .as_i64()
+                            .is_some_and(|expires| now_ms < expires)
+                    })
+                {
                     // The coordinate moved past this device's request: its Welcome is due.
                     self.sync_available_welcome(Some(cid), None, canonical_dev_id)
                 } else {
