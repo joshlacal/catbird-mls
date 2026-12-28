@@ -227,21 +227,13 @@ fn is_sqlite_busy(err: &MLSError) -> bool {
 }
 
 fn read_pragma_i64(db: &MlsAccountDb, sql: &str) -> Result<i64, String> {
-    db.read_tx(|rx| {
-        rx.conn()
-            .query_row(sql, [], |r| r.get::<_, i64>(0))
-            .map_err(|e| MLSError::invalid_input(format!("{sql}: {e}")))
-    })
-    .map_err(|e| format!("{sql} failed: {e:?}"))
+    db.writer_pragma_for_test(sql)
+        .map_err(|e| format!("{sql} failed: {e:?}"))
 }
 
 fn read_pragma_str(db: &MlsAccountDb, sql: &str) -> Result<String, String> {
-    db.read_tx(|rx| {
-        rx.conn()
-            .query_row(sql, [], |r| r.get::<_, String>(0))
-            .map_err(|e| MLSError::invalid_input(format!("{sql}: {e}")))
-    })
-    .map_err(|e| format!("{sql} failed: {e:?}"))
+    db.writer_pragma_for_test(sql)
+        .map_err(|e| format!("{sql} failed: {e:?}"))
 }
 
 fn verify_connection_pragmas(

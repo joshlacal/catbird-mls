@@ -265,7 +265,10 @@ fn otc_pairing_live_two_device_handshake_attempt_cap_ttl_and_zero_sqlcipher_plai
             .ffi_respond_otc_pairing(dummy_init.session_id_hex.clone(), Some(wrong_code.clone()))
             .expect_err("wrong OTC code must fail");
         assert!(
-            matches!(err, MLSError::InsufficientPermissions { .. }),
+            matches!(
+                err,
+                catbird_mls::MlsFfiError::InsufficientPermissions { .. }
+            ),
             "attempt {attempt} expected InsufficientPermissions, got {err:?}"
         );
     }
@@ -276,8 +279,11 @@ fn otc_pairing_live_two_device_handshake_attempt_cap_ttl_and_zero_sqlcipher_plai
         )
         .expect_err("4th attempt after 3 wrong guesses must fail closed");
     assert!(
-        matches!(fourth_err, MLSError::InsufficientPermissions { .. }),
-        "expected lockout error, got {fourth_err:?}"
+        matches!(
+            fourth_err,
+            catbird_mls::MlsFfiError::InsufficientPermissions { .. }
+        ),
+        "expected lockout InsufficientPermissions error, got {fourth_err:?}"
     );
     raw_db
         .read_tx(|tx| {
@@ -299,7 +305,7 @@ fn otc_pairing_live_two_device_handshake_attempt_cap_ttl_and_zero_sqlcipher_plai
         )
         .expect_err("expired OTC offer must fail closed");
     assert!(
-        matches!(expired_err, MLSError::InvalidState(ref msg) if msg.contains("expired")),
+        matches!(expired_err, catbird_mls::MlsFfiError::Internal { message: ref msg } if msg.contains("expired")),
         "expected expired error, got {expired_err:?}"
     );
 
@@ -398,18 +404,21 @@ fn passkey_prf_registration_and_second_device_restore_roundtrip() {
     let alice_d2 = world.client(ALICE, d2_dir.path());
     assert!(matches!(
         alice_d2.ffi_restore_with_passkey_prf(Vec::new(), prf_secret.clone()),
-        Err(MLSError::InvalidInput { .. })
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
     assert!(matches!(
         alice_d2.ffi_restore_with_passkey_prf(cred_id.clone(), vec![0x37_u8; 16]),
-        Err(MLSError::InvalidInput { .. })
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
 
     // Wrong 32-byte PRF output must fail closed on unwrap.
     let wrong_prf_err = alice_d2
         .ffi_restore_with_passkey_prf(cred_id.clone(), vec![0x99_u8; 32])
         .expect_err("wrong passkey PRF secret must fail");
-    assert!(!matches!(wrong_prf_err, MLSError::ContextClosed));
+    assert!(!matches!(
+        wrong_prf_err,
+        catbird_mls::MlsFfiError::ContextClosed
+    ));
 
     // Correct 32-byte PRF output restores the account mailbox and historical epoch roots.
     let restored = alice_d2
@@ -631,11 +640,11 @@ fn peer_repin_enforces_72h_hold_and_rejects_unproposed_or_early_confirmation() {
             b"hello".to_vec(),
             "text/plain".into()
         ),
-        Err(MLSError::InvalidInput { .. })
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
     assert!(matches!(
         alice.ffi_upload_conversation_attachment("conv-1".into(), Vec::new(), "text/plain".into()),
-        Err(MLSError::InvalidInput { .. })
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
 
     // Alice wraps a Circle key to Bob, pinning Bob's initial epoch-0 chain head.
@@ -698,7 +707,7 @@ fn peer_repin_enforces_72h_hold_and_rejects_unproposed_or_early_confirmation() {
         .ffi_repin_peer(BOB.to_owned(), vec![0xAB; 32])
         .expect_err("unproposed head must fail");
     assert!(
-        matches!(unproposed_err, MLSError::InvalidState(ref msg) if msg.contains("PeerRepinProposalRequired")),
+        matches!(unproposed_err, catbird_mls::MlsFfiError::Internal { message: ref msg } if msg.contains("PeerRepinProposalRequired")),
         "got {unproposed_err:?}"
     );
 
@@ -717,7 +726,7 @@ fn peer_repin_enforces_72h_hold_and_rejects_unproposed_or_early_confirmation() {
         .ffi_repin_peer(BOB.to_owned(), offered_head.clone())
         .expect_err("repin before 72h hold expires must fail");
     assert!(
-        matches!(hold_err, MLSError::InvalidState(ref msg) if msg.contains("PeerRepinHoldActive")),
+        matches!(hold_err, catbird_mls::MlsFfiError::Internal { message: ref msg } if msg.contains("PeerRepinHoldActive")),
         "got {hold_err:?}"
     );
 
@@ -754,7 +763,7 @@ fn ffi_voice_opus_prepare_and_decode_pcm_roundtrip_and_invalid_rejection() {
     std::fs::write(&empty_path, []).unwrap();
     assert!(matches!(
         ffi_prepare_voice_message(empty_path.display().to_string(), 48_000),
-        Err(MLSError::InvalidInput { .. })
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
 
     // Synthesize 500ms of a 440 Hz sine wave at 48 kHz 16-bit LE mono (`24_000` samples).
@@ -772,7 +781,7 @@ fn ffi_voice_opus_prepare_and_decode_pcm_roundtrip_and_invalid_rejection() {
     // Unsupported sample rate `0` fails closed.
     assert!(matches!(
         ffi_prepare_voice_message(pcm_path.display().to_string(), 0),
-        Err(MLSError::InvalidInput { .. })
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
 
     let prepared = ffi_prepare_voice_message(pcm_path.display().to_string(), sample_rate)
@@ -808,7 +817,9 @@ fn ffi_voice_opus_prepare_and_decode_pcm_roundtrip_and_invalid_rejection() {
         "unexpected decoded sample count: {decoded_samples}"
     );
     let max_abs = decoded_pcm
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
         .max()
         .unwrap_or(0);
@@ -820,7 +831,7 @@ fn ffi_voice_opus_prepare_and_decode_pcm_roundtrip_and_invalid_rejection() {
     // Corrupt OGG/Opus bytes fail closed.
     assert!(matches!(
         ffi_decode_opus_to_pcm(b"not-a-valid-ogg-opus-stream".to_vec()),
-        Err(MLSError::InvalidInput { .. })
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
 }
 

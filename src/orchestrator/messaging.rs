@@ -367,26 +367,6 @@ where
         Ok(())
     }
 
-    pub(crate) async fn project_conversation_recovery_state(
-        &self,
-        conversation_id: &str,
-    ) -> ConversationRecoveryState {
-        match self
-            .project_conversation_recovery_state_result(conversation_id)
-            .await
-        {
-            Ok(projected) => projected,
-            Err(error) => {
-                tracing::warn!(
-                    conversation_id,
-                    error = %error,
-                    "recovery-state projection failed closed"
-                );
-                ConversationRecoveryState::UnrecoverableLocal
-            }
-        }
-    }
-
     async fn project_conversation_recovery_state_result(
         &self,
         conversation_id: &str,
@@ -2567,8 +2547,8 @@ where
                 signature: self.mls_context().sign_with_identity_key(
                     identity,
                     labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
-                        &user_did,
-                        &actor_device_id,
+                        user_did,
+                        actor_device_id,
                         &sender_pk,
                         &canonical_convo_id,
                         &canonical_msg_id,

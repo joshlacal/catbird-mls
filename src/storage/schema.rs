@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS messages (
     archive_commitment BLOB,
     receipt_json TEXT,
     created_at_ms INTEGER NOT NULL,
-    is_own INTEGER NOT NULL DEFAULT 0
+    is_own INTEGER NOT NULL DEFAULT 0,
+    is_displayable INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_convo_seq
@@ -253,6 +254,7 @@ CREATE TABLE IF NOT EXISTS messages (
     receipt_json TEXT,
     created_at_ms INTEGER NOT NULL,
     is_own INTEGER NOT NULL DEFAULT 0,
+    is_displayable INTEGER,
     PRIMARY KEY (message_id, conversation_id)
 );
 
