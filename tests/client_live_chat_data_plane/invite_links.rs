@@ -998,3 +998,76 @@ fn missing_verified_roster_fails_closed_on_invite_link_entries() {
         "expected fail-closed roster error, got: {err}"
     );
 }
+
+#[test]
+fn redeem_invite_link_surfaces_conversation_closed_and_accepts_wrapped_urls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice", ALICE_DID, &new_id());
+    let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
+
+    let group = alice
+        .create_group(&new_id(), DS_DID, vec![], Some("Closing Soon".into()), None)
+        .unwrap();
+    let cid = group.conversation_id.clone();
+
+    let created = alice
+        .create_invite_link(CreateInviteLinkInput {
+            conversation_id: cid.clone(),
+            mode: InviteLinkModeDto::Open,
+            allowed_dids: None,
+            max_uses: Some(3),
+            expires_at: None,
+            replace_invite_link_id: None,
+            preview_title: Some("Closing Soon".into()),
+            preview_description: None,
+            inviter_handle: None,
+        })
+        .unwrap();
+    let canonical_url = created.invite_url.clone().expect("canonical invite url");
+    let frag = canonical_url
+        .strip_prefix(invite_link::CANONICAL_INVITE_URL_PREFIX)
+        .unwrap();
+    let wrapped_url = format!(" <HTTPS://WWW.CATBIRD.BLUE/join/?utm_source=test#{frag}> ");
+
+    // Wrapped URL previews cleanly while the link is active.
+    let active_preview = bob.preview_invite_link(&wrapped_url).unwrap();
+    assert!(active_preview.active);
+    assert_eq!(
+        active_preview.conversation_id.as_deref(),
+        Some(cid.as_str())
+    );
+
+    // When the server reports inactiveReason = "closed", redeem_invite_link surfaces
+    // MLSError::InvalidState("ConversationClosed").
+    {
+        let mut g = ds.inner.lock().unwrap();
+        let entry = g.invite_links.get_mut(&created.invite_link_id).unwrap();
+        entry["view"]["status"] = json!("closed");
+    }
+    let closed_preview = bob.preview_invite_link(&wrapped_url).unwrap();
+    assert!(!closed_preview.active);
+    assert_eq!(closed_preview.inactive_reason.as_deref(), Some("closed"));
+
+    let closed_err = bob
+        .redeem_invite_link(&wrapped_url)
+        .expect_err("closed preview must fail redemption with ConversationClosed");
+    assert!(
+        matches!(closed_err, MLSError::InvalidState(ref msg) if msg == "ConversationClosed"),
+        "expected MLSError::InvalidState(\"ConversationClosed\"), got {closed_err:?}"
+    );
+
+    // Backward compatibility: older servers returning "unavailable" still map to InviteLinkNotFound.
+    {
+        let mut g = ds.inner.lock().unwrap();
+        let entry = g.invite_links.get_mut(&created.invite_link_id).unwrap();
+        entry["view"]["status"] = json!("unavailable");
+    }
+    let unavailable_err = bob
+        .redeem_invite_link(&wrapped_url)
+        .expect_err("unavailable preview must fail redemption with InviteLinkNotFound");
+    assert!(
+        matches!(unavailable_err, MLSError::InvalidState(ref msg) if msg == "InviteLinkNotFound"),
+        "expected MLSError::InvalidState(\"InviteLinkNotFound\"), got {unavailable_err:?}"
+    );
+}

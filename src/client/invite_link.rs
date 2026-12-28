@@ -60,6 +60,11 @@ pub const INVITE_DENIED_DID_DOMAIN: &[u8] = b"CATBIRD-CHAT-INVITE-DENIED-DID\0";
 pub const CANONICAL_INVITE_URL_PREFIX: &str = "https://catbird.blue/join#";
 
 /// Accepted invite-link URL prefixes (closed allowlist per `Spec §5.1`).
+///
+/// [`decode_invite_link_url`] also normalizes surrounding whitespace, paired `<...>`
+/// angle-bracket wrappers, scheme/host casing, `www.catbird.blue`, optional trailing slash
+/// (`/join/` or `blue.catbird://join/`), and query parameters while failing closed on
+/// security-sensitive URL components and fragment validation.
 pub const ACCEPTED_INVITE_URL_PREFIXES: &[&str] = &[
     "https://catbird.blue/join#",
     "https://catmos.catbird.blue/join#",
@@ -342,27 +347,115 @@ pub fn decode_invite_link_fragment(raw_fragment: &str) -> Result<InviteLinkUrlPa
     })
 }
 
-/// Parse an invite link URL from the closed allowlist:
-/// - `https://catbird.blue/join#<payload>`
-/// - `https://catmos.catbird.blue/join#<payload>`
-/// - `blue.catbird://join#<payload>`
-///
-/// Fails closed on any other scheme, host, path, query string, or malformed fragment (`Spec §5.1`).
-pub fn decode_invite_link_url(raw_url: &str) -> Result<InviteLinkUrlPayload, MLSError> {
-    let trimmed = raw_url.trim();
-    for prefix in ACCEPTED_INVITE_URL_PREFIXES {
-        if let Some(fragment) = trimmed.strip_prefix(prefix) {
-            if fragment.starts_with('#') {
-                return Err(MLSError::invalid_input(
-                    "invite link URL has malformed double fragment",
-                ));
-            }
-            return decode_invite_link_fragment(fragment);
-        }
+/// Strip surrounding whitespace and a single pair of `<...>` angle brackets
+/// commonly added by messengers and email clients.
+pub(crate) fn strip_invite_url_wrapper(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        inner.trim()
+    } else {
+        trimmed
     }
-    Err(MLSError::invalid_input(
-        "invite link URL does not match accepted catbird.blue / catmos.catbird.blue / blue.catbird:// allowlist",
-    ))
+}
+
+/// Parse an invite link URL from the closed allowlist:
+/// - `https://catbird.blue/join#<payload>` (or `/join/`)
+/// - `https://www.catbird.blue/join#<payload>` (or `/join/`)
+/// - `https://catmos.catbird.blue/join#<payload>` (or `/join/`)
+/// - `blue.catbird://join#<payload>` (or `blue.catbird://join/#<payload>`)
+///
+/// Normalizes surrounding whitespace, paired `<...>` wrappers, scheme/host casing,
+/// optional trailing slash, and ignores query parameters. Fails closed on non-HTTPS web
+/// schemes, disallowed hosts, userinfo, non-default ports, unexpected path segments,
+/// double `#` fragments, and invalid DAG-CBOR or base64url payloads (`Spec §5.1`).
+pub fn decode_invite_link_url(raw_url: &str) -> Result<InviteLinkUrlPayload, MLSError> {
+    let cleaned = strip_invite_url_wrapper(raw_url);
+    if cleaned.is_empty()
+        || cleaned
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(MLSError::invalid_input(
+            "invite link URL must not be empty or contain control/whitespace characters",
+        ));
+    }
+
+    // Defense-in-depth before WHATWG URL parsing: reject raw `@` in authority (including
+    // empty userinfo like `https://@catbird.blue/join#...`) and raw dot-segments in path
+    // (such as `https://catbird.blue/foo/../join#...`) that `url::Url` would otherwise normalize.
+    let Some((_, after_scheme)) = cleaned.split_once("://") else {
+        return Err(MLSError::invalid_input(
+            "invite link URL must include a scheme separator",
+        ));
+    };
+    let before_query_or_frag = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let (raw_authority, raw_path) = match before_query_or_frag.find('/') {
+        Some(idx) => (&before_query_or_frag[..idx], &before_query_or_frag[idx..]),
+        None => (before_query_or_frag, ""),
+    };
+    if raw_authority.contains('@') {
+        return Err(MLSError::invalid_input(
+            "invite link URL must not contain userinfo",
+        ));
+    }
+    if raw_path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(MLSError::invalid_input(
+            "invite link URL must not contain dot-segment paths",
+        ));
+    }
+
+    let parsed = url::Url::parse(cleaned)
+        .map_err(|e| MLSError::invalid_input(format!("invalid invite link URL: {e}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(MLSError::invalid_input(
+            "invite link URL must not contain userinfo",
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err(MLSError::invalid_input(
+            "invite link URL must not specify a non-default port",
+        ));
+    }
+
+    let scheme = parsed.scheme();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| MLSError::invalid_input("invite link URL missing host"))?
+        .to_ascii_lowercase();
+    let path = parsed.path();
+
+    let allowed = match scheme {
+        "https" => {
+            matches!(
+                host.as_str(),
+                "catbird.blue" | "www.catbird.blue" | "catmos.catbird.blue"
+            ) && matches!(path, "/join" | "/join/")
+        }
+        "blue.catbird" => host == "join" && matches!(path, "" | "/"),
+        _ => false,
+    };
+    if !allowed {
+        return Err(MLSError::invalid_input(
+            "invite link URL does not match accepted catbird.blue / www.catbird.blue / catmos.catbird.blue / blue.catbird:// allowlist",
+        ));
+    }
+
+    let fragment = parsed
+        .fragment()
+        .ok_or_else(|| MLSError::invalid_input("invite link URL missing fragment"))?;
+    if fragment.is_empty() || fragment.contains('#') {
+        return Err(MLSError::invalid_input(
+            "invite link URL has missing or malformed double fragment",
+        ));
+    }
+    decode_invite_link_fragment(fragment)
 }
 
 /// Plaintext payload inside `encryptedPreview` (`Spec §5.2`, `I14` text-only).
@@ -1826,13 +1919,62 @@ mod tests {
             assert_eq!(parsed.sequencer_did, SEQ_DID);
         }
 
-        // Disallowed hosts / schemes / query strings fail closed.
-        assert!(decode_invite_link_url(&format!("https://evil.example/join#{frag}")).is_err());
-        assert!(decode_invite_link_url(&format!("http://catbird.blue/join#{frag}")).is_err());
-        assert!(
-            decode_invite_link_url(&format!("https://catbird.blue/join?foo=1#{frag}")).is_err()
-        );
-        assert!(decode_invite_link_url(&format!("https://catbird.blue/join##{frag}")).is_err());
+        // Normalized wrappers: uppercase scheme/host, www.catbird.blue, trailing slash,
+        // tracking query parameters, and paired `<...>` angle-bracket wrappers succeed.
+        let normalized_variants = [
+            format!("HTTPS://CATBIRD.BLUE/join#{frag}"),
+            format!("https://www.catbird.blue/join#{frag}"),
+            format!("HTTPS://WWW.CATBIRD.BLUE/join/#{frag}"),
+            format!("https://catbird.blue/join/#{frag}"),
+            format!("https://catmos.catbird.blue/join/#{frag}"),
+            format!("https://catbird.blue/join?utm_source=sms&foo=1#{frag}"),
+            format!("https://www.catbird.blue/join/?fbclid=abc123#{frag}"),
+            format!("BLUE.CATBIRD://JOIN#{frag}"),
+            format!("blue.catbird://join/#{frag}"),
+            format!("blue.catbird://join/?ref=share#{frag}"),
+            format!("<https://catbird.blue/join#{frag}>"),
+            format!("  < https://www.catbird.blue/join/?utm_medium=email#{frag} >  "),
+            format!("<BLUE.CATBIRD://JOIN/#{frag}>"),
+        ];
+        for variant in &normalized_variants {
+            let parsed = decode_invite_link_url(variant)
+                .unwrap_or_else(|e| panic!("expected variant `{variant}` to succeed, got {e}"));
+            assert_eq!(parsed.version, 1);
+            assert_eq!(parsed.invite_link_id, LINK_ID);
+            assert_eq!(*parsed.invite_secret, secret);
+            assert_eq!(parsed.sequencer_did, SEQ_DID);
+        }
+
+        // Disallowed hosts / schemes / userinfo / ports / extra paths / double `#` fail closed.
+        let rejected_variants = [
+            format!("https://evil.example/join#{frag}"),
+            format!("https://catbird.blue.evil.example/join#{frag}"),
+            format!("http://catbird.blue/join#{frag}"),
+            format!("http://www.catbird.blue/join#{frag}"),
+            format!("https://user@catbird.blue/join#{frag}"),
+            format!("https://user:pass@catbird.blue/join#{frag}"),
+            format!("https://@catbird.blue/join#{frag}"),
+            format!("https://catbird.blue:8443/join#{frag}"),
+            format!("blue.catbird://join:443#{frag}"),
+            format!("https://catbird.blue/join/extra#{frag}"),
+            format!("https://catbird.blue/foo/../join#{frag}"),
+            format!("https://catbird.blue/JOIN#{frag}"),
+            format!("blue.catbird://join/extra#{frag}"),
+            format!("blue.catbird://other#{frag}"),
+            format!("https://catbird.blue/join##{frag}"),
+            format!("https://catbird.blue/join#{frag}#extra"),
+            "https://catbird.blue/join".to_owned(),
+            "https://catbird.blue/join#".to_owned(),
+            format!("<https://catbird.blue/join#{frag}"),
+            format!("https://catbird.blue/join#{frag}>"),
+            format!("https://catbird.blue/join#{frag}="),
+        ];
+        for variant in &rejected_variants {
+            assert!(
+                decode_invite_link_url(variant).is_err(),
+                "expected variant `{variant}` to fail closed"
+            );
+        }
         assert!(decode_invite_link_fragment(&format!("{frag}=")).is_err());
 
         // Unknown key in DAG-CBOR map fails closed.

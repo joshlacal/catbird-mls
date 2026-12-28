@@ -142,14 +142,15 @@ pub struct ParsedInviteLinkDto {
 
 /// Parse and strictly validate a `#fragment` invite link URL or raw fragment (`Spec §5.1`).
 ///
-/// Accepts `https://catbird.blue/join#...`, `https://catmos.catbird.blue/join#...`,
-/// `blue.catbird://join#...`, or a bare canonical base64url fragment. Fails closed on any
-/// malformed input.
+/// Accepts `https://catbird.blue/join#...`, `https://www.catbird.blue/join#...`,
+/// `https://catmos.catbird.blue/join#...`, `blue.catbird://join#...` (with whitespace,
+/// paired `<...>` wrappers, scheme/host casing, optional trailing slash, and ignored query
+/// parameters), or a bare canonical base64url fragment. Fails closed on any malformed input.
 pub fn parse_invite_link_url(
     raw_url_or_fragment: &str,
 ) -> Result<ParsedInviteLinkDto, crate::error::MLSError> {
     let trimmed = raw_url_or_fragment.trim();
-    let payload = if trimmed.contains("://") {
+    let payload = if invite_link::strip_invite_url_wrapper(trimmed).contains("://") {
         invite_link::decode_invite_link_url(trimmed)?
     } else {
         invite_link::decode_invite_link_fragment(trimmed)?
