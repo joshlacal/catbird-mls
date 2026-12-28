@@ -66,6 +66,7 @@ pub(crate) struct DidDocObservation {
 
 impl DidDocObservation {
     /// The `#atproto` key differs from the one this resolver last fetched for the DID.
+    #[cfg(test)]
     pub fn atproto_key_changed(&self) -> bool {
         self.previous_atproto_key.is_some() && self.previous_atproto_key != self.current_atproto_key
     }
@@ -167,6 +168,7 @@ pub(crate) fn fresh_cached_did_document_in_tx_within(
 /// Only a 200 is a document. Any other answer (a 404 included) or transport failure falls back
 /// to a fresh cached document written by this resolver, and otherwise is an error: a missing
 /// document is never reported as "no keys".
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(crate) fn resolve_did_document_strict(
     db: &MlsAccountDb,
     transport: &dyn PlatformTransport,
