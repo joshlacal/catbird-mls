@@ -17,12 +17,13 @@ permissions:
 
 concurrency:
   group: rustdoc-pages-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-site:
     name: Build rustdoc site
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
@@ -91,6 +92,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: build-site
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
