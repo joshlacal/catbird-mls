@@ -41,6 +41,7 @@ pub mod spaces_gate;
 pub mod traits;
 pub mod witness;
 
+use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
@@ -664,6 +665,361 @@ pub struct UploadedConversationAttachment {
     pub mime_type: String,
 }
 
+/// Preview image in a shared public Bluesky post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct OutgoingPostImage {
+    pub thumb: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fullsize: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
+/// Public post reference and optional snapshot, matching Catbird MLSPostEmbed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct OutgoingPostAttachment {
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    pub author_did: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_avatar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repost_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<OutgoingPostImage>>,
+}
+
+/// Typed encrypted image attachment metadata for outgoing messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct OutgoingImageAttachment {
+    pub blob_id: String,
+    pub key: Vec<u8>,
+    pub iv: Vec<u8>,
+    pub sha256: String,
+    pub content_type: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub alt_text: Option<String>,
+    pub blurhash: Option<String>,
+}
+
+/// Typed encrypted voice message attachment metadata for outgoing messages.
+/// Field names and types match [`crate::voice::VoicePrepareResult`] (`key`, `iv`, `sha256`,
+/// `duration_ms`, `waveform`, `size`) plus upload metadata (`blob_id`, `content_type`, `transcript`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct OutgoingVoiceAttachment {
+    pub blob_id: String,
+    pub key: Vec<u8>,
+    pub iv: Vec<u8>,
+    pub sha256: String,
+    pub content_type: String,
+    pub size: u64,
+    pub duration_ms: u64,
+    pub waveform: Vec<f32>,
+    pub transcript: Option<String>,
+}
+
+/// Typed reply reference targeting an earlier message in the same conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+pub struct OutgoingReplyReference {
+    pub message_id: String,
+    pub sender_did: Option<String>,
+    pub preview_text: Option<String>,
+}
+
+/// Whether an outgoing reaction adds or removes an emoji on the target message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum OutgoingReactionAction {
+    Add,
+    Remove,
+}
+
+impl From<OutgoingReactionAction> for crate::orchestrator::ReactionAction {
+    fn from(action: OutgoingReactionAction) -> Self {
+        match action {
+            OutgoingReactionAction::Add => Self::Add,
+            OutgoingReactionAction::Remove => Self::Remove,
+        }
+    }
+}
+
+/// Typed outgoing chat message payload exported over UniFFI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum OutgoingMessagePayload {
+    Text {
+        text: String,
+    },
+    Image {
+        caption: Option<String>,
+        image: OutgoingImageAttachment,
+        reply_to: Option<OutgoingReplyReference>,
+    },
+    Voice {
+        caption: Option<String>,
+        voice: OutgoingVoiceAttachment,
+        reply_to: Option<OutgoingReplyReference>,
+    },
+    Reply {
+        text: String,
+        reply_to: OutgoingReplyReference,
+    },
+    Reaction {
+        target_message_id: String,
+        emoji: String,
+        action: OutgoingReactionAction,
+    },
+    Post {
+        caption: String,
+        post: OutgoingPostAttachment,
+    },
+}
+
+fn validate_attachment_crypto(
+    kind: &str,
+    blob_id: &str,
+    key: &[u8],
+    iv: &[u8],
+    sha256: &str,
+    content_type: &str,
+    size: u64,
+) -> Result<(), MLSError> {
+    if blob_id.trim().is_empty() {
+        return Err(MLSError::invalid_input(format!(
+            "{kind} attachment blob_id must not be empty"
+        )));
+    }
+    if key.len() != 32 {
+        return Err(MLSError::invalid_input(format!(
+            "{kind} attachment key must be 32 bytes (AES-256), got {}",
+            key.len()
+        )));
+    }
+    if iv.len() != 12 {
+        return Err(MLSError::invalid_input(format!(
+            "{kind} attachment iv must be 12 bytes (AES-GCM nonce), got {}",
+            iv.len()
+        )));
+    }
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(MLSError::invalid_input(format!(
+            "{kind} attachment sha256 must be a 64-character hex string"
+        )));
+    }
+    if content_type.trim().is_empty() {
+        return Err(MLSError::invalid_input(format!(
+            "{kind} attachment content_type must not be empty"
+        )));
+    }
+    if size == 0 {
+        return Err(MLSError::invalid_input(format!(
+            "{kind} attachment size must be greater than zero"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_reply_reference(
+    reply_to: &OutgoingReplyReference,
+) -> Result<crate::orchestrator::types::MLSReplyPayload, MLSError> {
+    if reply_to.message_id.trim().is_empty() {
+        return Err(MLSError::invalid_input(
+            "reply target message_id must not be empty",
+        ));
+    }
+    if reply_to
+        .sender_did
+        .as_ref()
+        .is_some_and(|did| did.trim().is_empty())
+    {
+        return Err(MLSError::invalid_input(
+            "reply sender_did must not be empty when provided",
+        ));
+    }
+    Ok(crate::orchestrator::types::MLSReplyPayload {
+        message_id: reply_to.message_id.clone(),
+        sender_did: reply_to.sender_did.clone(),
+        preview_text: reply_to.preview_text.clone(),
+    })
+}
+
+impl OutgoingMessagePayload {
+    /// Validate this typed payload and build the canonical [`crate::orchestrator::MLSMessagePayload`]
+    /// wire envelope before any MLS state or local database mutation occurs.
+    pub fn to_mls_payload(&self) -> Result<crate::orchestrator::MLSMessagePayload, MLSError> {
+        use crate::orchestrator::types::{
+            MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload,
+        };
+
+        match self {
+            Self::Text { text } => Ok(MLSMessagePayload::text(text)),
+            Self::Post { caption, post } => {
+                // Only public app.bsky.feed.post references belong in a shared post.
+                let uri = crate::chat_v2::content::RestrictedAtUri::parse(&post.uri)
+                    .map_err(|_| MLSError::invalid_input("invalid post URI"))?;
+                if !post.author_did.starts_with("did:")
+                    || uri.authority() != post.author_did
+                    || uri.collection() != "app.bsky.feed.post"
+                {
+                    return Err(MLSError::invalid_input("post must belong to its author"));
+                }
+                let embed = MLSEmbedData {
+                    kind: "post".into(),
+                    data: serde_json::to_value(post)
+                        .map_err(|e| MLSError::Internal(format!("serialize post embed: {e}")))?,
+                };
+                Ok(MLSMessagePayload::text_with_embed(caption, embed))
+            }
+            Self::Image {
+                caption,
+                image,
+                reply_to,
+            } => {
+                validate_attachment_crypto(
+                    "image",
+                    &image.blob_id,
+                    &image.key,
+                    &image.iv,
+                    &image.sha256,
+                    &image.content_type,
+                    image.size,
+                )?;
+                if image.width == 0 || image.height == 0 {
+                    return Err(MLSError::invalid_input(
+                        "image attachment width and height must be greater than zero",
+                    ));
+                }
+                let size = usize::try_from(image.size).map_err(|_| {
+                    MLSError::invalid_input("image attachment size exceeds platform limits")
+                })?;
+                let reply_payload = reply_to
+                    .as_ref()
+                    .map(validate_reply_reference)
+                    .transpose()?;
+                let embed = MLSEmbedData::image(MLSImageEmbed {
+                    blob_id: image.blob_id.clone(),
+                    key: image.key.clone(),
+                    iv: image.iv.clone(),
+                    sha256: image.sha256.clone(),
+                    content_type: image.content_type.clone(),
+                    size,
+                    width: image.width,
+                    height: image.height,
+                    alt_text: image.alt_text.clone(),
+                    blurhash: image.blurhash.clone(),
+                })
+                .map_err(|e| MLSError::Internal(format!("serialize image embed: {e}")))?;
+                Ok(MLSMessagePayload::text_with_embed_and_reply(
+                    caption.as_deref().unwrap_or(""),
+                    embed,
+                    reply_payload,
+                ))
+            }
+            Self::Voice {
+                caption,
+                voice,
+                reply_to,
+            } => {
+                validate_attachment_crypto(
+                    "voice",
+                    &voice.blob_id,
+                    &voice.key,
+                    &voice.iv,
+                    &voice.sha256,
+                    &voice.content_type,
+                    voice.size,
+                )?;
+                if voice.duration_ms == 0 {
+                    return Err(MLSError::invalid_input(
+                        "voice attachment duration_ms must be greater than zero",
+                    ));
+                }
+                if voice
+                    .waveform
+                    .iter()
+                    .any(|sample| !sample.is_finite() || *sample < 0.0 || *sample > 1.0)
+                {
+                    return Err(MLSError::invalid_input(
+                        "voice attachment waveform samples must be finite values in 0.0..=1.0",
+                    ));
+                }
+                let reply_payload = reply_to
+                    .as_ref()
+                    .map(validate_reply_reference)
+                    .transpose()?;
+                let embed = MLSEmbedData::audio(MLSAudioEmbed {
+                    blob_id: voice.blob_id.clone(),
+                    key: voice.key.clone(),
+                    iv: voice.iv.clone(),
+                    sha256: voice.sha256.clone(),
+                    content_type: voice.content_type.clone(),
+                    size: voice.size,
+                    duration_ms: voice.duration_ms,
+                    waveform: voice.waveform.clone(),
+                    transcript: voice.transcript.clone(),
+                })
+                .map_err(|e| MLSError::Internal(format!("serialize audio embed: {e}")))?;
+                Ok(MLSMessagePayload::text_with_embed_and_reply(
+                    caption.as_deref().unwrap_or(""),
+                    embed,
+                    reply_payload,
+                ))
+            }
+            Self::Reply { text, reply_to } => {
+                if text.trim().is_empty() {
+                    return Err(MLSError::invalid_input("reply text must not be empty"));
+                }
+                let reply_payload = validate_reply_reference(reply_to)?;
+                Ok(MLSMessagePayload::reply(text, reply_payload))
+            }
+            Self::Reaction {
+                target_message_id,
+                emoji,
+                action,
+            } => {
+                if target_message_id.trim().is_empty() {
+                    return Err(MLSError::invalid_input(
+                        "reaction target_message_id must not be empty",
+                    ));
+                }
+                if emoji.trim().is_empty() {
+                    return Err(MLSError::invalid_input("reaction emoji must not be empty"));
+                }
+                if emoji.len() > 64 {
+                    return Err(MLSError::invalid_input(
+                        "reaction emoji exceeds 64-byte maximum length",
+                    ));
+                }
+                Ok(MLSMessagePayload::reaction(
+                    target_message_id,
+                    emoji,
+                    (*action).into(),
+                ))
+            }
+        }
+    }
+}
+
 /// Decrypted `OwnerMailbox` `readState` record (`MAX` CRDT).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
@@ -903,11 +1259,12 @@ pub(crate) mod native_client {
         LabyrinthFlushReport, LabyrinthFlushState, LabyrinthRecoveryMethodInfo,
         LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, MailboxReadStateRecord,
         OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
-        OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
-        PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest, PlatformKeyStore,
-        PlatformTransport, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
-        RegisteredDeviceInfo, SignedPushGatewayRegistration, SpacesEligibilityStatus,
-        UploadedConversationAttachment,
+        OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload,
+        OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment,
+        PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
+        PlatformHttpHeader, PlatformHttpRequest, PlatformKeyStore, PlatformTransport,
+        PreCutoverWipeReport, QueuedLabyrinthArchivePayload, RegisteredDeviceInfo,
+        SignedPushGatewayRegistration, SpacesEligibilityStatus, UploadedConversationAttachment,
     };
     #[cfg(feature = "labyrinth")]
     use super::{
@@ -1971,6 +2328,25 @@ pub(crate) mod native_client {
             &self,
             granted_oauth_scopes: &[String],
         ) -> Result<EnrollmentReceipt, MLSError> {
+            // Keep the native Rust API compatible, but reserve the legacy marker
+            // for a decision made by our own enrollment checks.
+            self.enroll_device_checked(granted_oauth_scopes)
+                .map_err(|err| match err {
+                    MLSError::EnrollmentDeviceIdentityMismatch => {
+                        MLSError::InvalidState("EnrollmentDeviceIdentityMismatch".into())
+                    }
+                    MLSError::InvalidState(code) if code == "EnrollmentDeviceIdentityMismatch" => {
+                        MLSError::Internal("Unverified device enrollment refusal".into())
+                    }
+                    other => other,
+                })
+        }
+
+        /// Keep local identity checks distinct from untrusted protocol error strings.
+        pub(crate) fn enroll_device_checked(
+            &self,
+            granted_oauth_scopes: &[String],
+        ) -> Result<EnrollmentReceipt, MLSError> {
             let eligibility = self.check_spaces_eligibility(granted_oauth_scopes)?;
             if !eligibility.eligible {
                 return Err(MLSError::insufficient_permissions(eligibility.user_message));
@@ -1996,9 +2372,7 @@ pub(crate) mod native_client {
                         .get_account_meta("scoped_identity")?
                         .is_some_and(|identity| identity != scoped_identity)
                     {
-                        return Err(MLSError::InvalidState(
-                            "EnrollmentDeviceIdentityMismatch".into(),
-                        ));
+                        return Err(MLSError::EnrollmentDeviceIdentityMismatch);
                     }
                     let signer = match tx.get_account_meta("enrolled_signer_json")? {
                         Some(raw) => serde_json::from_str::<SignatureKeyPair>(&raw)
@@ -2651,17 +3025,130 @@ pub(crate) mod native_client {
 
         /// Rejects non-UUIDv4 conversation, message or device IDs with `InvalidInput` before any
         /// effect. Only the explicit test harness (`open_offline_archive_for_test`) sends offline.
+        /// Compatibility entry point for hosts that already encode application messages.
+        /// Only complete v1 text, reaction and edit envelopes retain their structured meaning.
+        /// Use `send_payload(OutgoingMessagePayload::Text { .. })` for unambiguous literal text,
+        /// including text that happens to be a valid application envelope.
         pub fn send_message(
             &self,
             conversation_id: &str,
             message_id: &str,
             text: &str,
         ) -> Result<MessageRow, MLSError> {
+            if super::live_plane::is_legacy_application_frame(text) {
+                return self.send_canonical_frame(conversation_id, message_id, text);
+            }
+            let (canonical_json, _) = super::live_plane::canonical_labyrinth_frame_for_text(text);
+            self.send_canonical_frame(conversation_id, message_id, &canonical_json)
+        }
+
+        /// Validate and send a typed outgoing message payload (plain text, image, voice,
+        /// reply, post or reaction) using one canonical envelope for local storage, MLS encryption,
+        /// and Labyrinth archival.
+        pub fn send_payload(
+            &self,
+            conversation_id: &str,
+            message_id: &str,
+            payload: OutgoingMessagePayload,
+        ) -> Result<MessageRow, MLSError> {
+            let mls_payload = payload.to_mls_payload()?;
+            let canonical_json = serde_json::to_string(&mls_payload)
+                .map_err(|e| MLSError::Internal(format!("serialize outgoing payload: {e}")))?;
+            self.send_canonical_frame(conversation_id, message_id, &canonical_json)
+        }
+
+        /// Send a typed encrypted image message with optional caption and reply target.
+        pub fn send_image_message(
+            &self,
+            conversation_id: &str,
+            message_id: &str,
+            caption: Option<String>,
+            image: OutgoingImageAttachment,
+            reply_to: Option<OutgoingReplyReference>,
+        ) -> Result<MessageRow, MLSError> {
+            self.send_payload(
+                conversation_id,
+                message_id,
+                OutgoingMessagePayload::Image {
+                    caption,
+                    image,
+                    reply_to,
+                },
+            )
+        }
+
+        /// Send a typed encrypted voice message with optional caption and reply target.
+        pub fn send_voice_message(
+            &self,
+            conversation_id: &str,
+            message_id: &str,
+            caption: Option<String>,
+            voice: OutgoingVoiceAttachment,
+            reply_to: Option<OutgoingReplyReference>,
+        ) -> Result<MessageRow, MLSError> {
+            self.send_payload(
+                conversation_id,
+                message_id,
+                OutgoingMessagePayload::Voice {
+                    caption,
+                    voice,
+                    reply_to,
+                },
+            )
+        }
+
+        /// Send a typed text reply referencing an earlier message.
+        pub fn send_reply_message(
+            &self,
+            conversation_id: &str,
+            message_id: &str,
+            text: String,
+            reply_to: OutgoingReplyReference,
+        ) -> Result<MessageRow, MLSError> {
+            self.send_payload(
+                conversation_id,
+                message_id,
+                OutgoingMessagePayload::Reply { text, reply_to },
+            )
+        }
+
+        /// Send a typed emoji reaction (add or remove) targeting an earlier message.
+        pub fn send_reaction(
+            &self,
+            conversation_id: &str,
+            message_id: &str,
+            target_message_id: String,
+            emoji: String,
+            action: OutgoingReactionAction,
+        ) -> Result<MessageRow, MLSError> {
+            self.send_payload(
+                conversation_id,
+                message_id,
+                OutgoingMessagePayload::Reaction {
+                    target_message_id,
+                    emoji,
+                    action,
+                },
+            )
+        }
+
+        /// Internal canonical frame send path used by user-facing typed sends and internal
+        /// system control frames (e.g. history backup toggles).
+        pub(crate) fn send_canonical_frame(
+            &self,
+            conversation_id: &str,
+            message_id: &str,
+            canonical_frame_json: &str,
+        ) -> Result<MessageRow, MLSError> {
             #[cfg(any(test, feature = "test-utils", feature = "sim"))]
             if self.offline_archive_for_test {
-                return self.send_message_local_offline(conversation_id, message_id, text);
+                return self.send_canonical_frame_local_offline(
+                    conversation_id,
+                    message_id,
+                    canonical_frame_json,
+                );
             }
-            self.send_message_live(conversation_id, message_id, text)
+            self.send_canonical_frame_live(conversation_id, message_id, canonical_frame_json)
         }
 
         /// Publish an MLS-authenticated, sequenced policy change visible to every member.
@@ -2684,7 +3171,7 @@ pub(crate) mod native_client {
                 "backupPolicy": 1,
                 "noBackup": true,
             });
-            self.send_message(
+            self.send_canonical_frame(
                 conversation_id,
                 &self.hooks.uuid_v4().to_string(),
                 &frame.to_string(),
@@ -2694,16 +3181,14 @@ pub(crate) mod native_client {
         /// Test-harness send: a local MLS message and a receiptless queue row that only
         /// `offline_flush_labyrinth_queue` can archive.
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
-        fn send_message_local_offline(
+        fn send_canonical_frame_local_offline(
             &self,
             conversation_id: &str,
             message_id: &str,
-            text: &str,
+            canonical_frame_json: &str,
         ) -> Result<MessageRow, MLSError> {
-            let (display_json, frame_json) =
-                super::live_plane::canonical_labyrinth_frame_for_text(text);
             let frame_json = self.db.read_tx(|tx| {
-                super::archive_policy::stamp_outgoing(tx, conversation_id, &frame_json)
+                super::archive_policy::stamp_outgoing(tx, conversation_id, canonical_frame_json)
             })?;
             let frame_nonce = self.hooks.random_array::<32>();
             let now_ms = self.hooks.now_ms();
@@ -2768,7 +3253,7 @@ pub(crate) mod native_client {
                     seq: next_seq,
                     sender_did: self.normalized_did.clone(),
                     sender_device_id: self.config.device_id.clone(),
-                    plaintext_json: display_json.to_string(),
+                    plaintext_json: frame_json.clone(),
                     created_at_ms: now_ms,
                     is_own: true,
                 };
@@ -2799,8 +3284,8 @@ pub(crate) mod native_client {
                     sender_device_id: self.config.device_id.clone(),
                     sequencer_did: convo.sequencer_did.clone(),
                     space_uri: convo.space_uri.clone(),
-                    plaintext_json: display_json.to_string(),
-                    labyrinth_frame_json: frame_json.to_string(),
+                    plaintext_json: frame_json.clone(),
+                    labyrinth_frame_json: frame_json.clone(),
                     mls_ciphertext_b64: BASE64_STANDARD.encode(&ciphertext_bytes),
                     frame_nonce_b64: Some(BASE64_STANDARD.encode(frame_nonce)),
                     sequencer_receipt_json: None,
@@ -3083,14 +3568,45 @@ pub(crate) mod native_client {
             if unread <= 0 {
                 return Ok(Some((0, false)));
             }
+            // Existing databases and older writers have no classification. Only inspect
+            // those rows above the read point, never the entire archive on extension open.
+            let legacy_visible = tx
+                .conn()
+                .prepare_cached(
+                    "SELECT plaintext_json FROM messages WHERE conversation_id = ?1 \
+                     AND is_own = 0 AND seq > ?2 AND is_displayable IS NULL;",
+                )
+                .and_then(|mut stmt| {
+                    let mut rows = stmt.query(rusqlite::params![&conv_id_db, read_through_seq])?;
+                    let mut visible = 0i64;
+                    while let Some(row) = rows.next()? {
+                        let body: String = row.get(0)?;
+                        if crate::messaging::receive::classify_canonical_message_body(
+                            body.as_bytes(),
+                        )
+                        .is_ok_and(|parsed| parsed.is_displayable)
+                        {
+                            visible += 1;
+                        }
+                    }
+                    Ok(visible)
+                })
+                .map_err(|e| MLSError::Internal(format!("classify legacy unread rows: {e}")))?;
             tx.conn()
                 .prepare_cached(
-                    "UPDATE conversations SET unread_count = MIN(unread_count, ( \
+                    "UPDATE conversations SET unread_count = MIN(unread_count, ?3 + ( \
                         SELECT COUNT(*) FROM messages \
-                        WHERE messages.conversation_id = ?1 AND messages.is_own = 0 AND messages.seq > ?2 \
+                        WHERE messages.conversation_id = ?1 AND messages.is_own = 0 \
+                          AND messages.is_displayable = 1 AND messages.seq > ?2 \
                      )) WHERE conversation_id = ?1;",
                 )
-                .and_then(|mut s| s.execute(rusqlite::params![&conv_id_db, read_through_seq]))
+                .and_then(|mut s| {
+                    s.execute(rusqlite::params![
+                        &conv_id_db,
+                        read_through_seq,
+                        legacy_visible
+                    ])
+                })
                 .map_err(|e| MLSError::Internal(format!("mark conversation read: {e}")))?;
             let remaining: Option<i64> = tx
                 .conn()

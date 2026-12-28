@@ -103,7 +103,6 @@ pub enum PlatformChangeEvent {
 }
 
 /// Platform key custody trait (`Spec §6.3`, `Gate 9`, `I8`).
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PlatformKeyStore: Send + Sync {
     /// Load or generate the 32-byte raw SQLCipher key for `<account_did_hash>.db`.
     fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError>;
@@ -137,7 +136,6 @@ pub trait PlatformKeyStore: Send + Sync {
 }
 
 /// Platform network transport trait (`Spec §6.3`, `D1`, `Gate 7`).
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PlatformTransport: Send + Sync + std::any::Any {
     /// Execute an HTTP request against the user's home `mls-ds` or ATProto PDS,
     /// preserving `Atproto-Space-Mac` and `Atproto-Space-Credential` headers.

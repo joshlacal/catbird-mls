@@ -163,10 +163,18 @@ pub struct NotificationPreview {
     pub darwin_notification_name: String,
     pub receipt_verified: bool,
     pub is_own_sibling_sender: bool,
+    /// A decrypted control frame is silent even when its body is empty. The default
+    /// keeps existing host-created fallback and device-added previews visible.
+    #[cfg_attr(not(target_arch = "wasm32"), uniffi(default = true))]
+    #[serde(default = "legacy_preview_is_displayable")]
+    pub is_displayable: bool,
+}
+
+fn legacy_preview_is_displayable() -> bool {
+    true
 }
 
 /// Synchronous keystore interface for NSE / FCM (`sha256(normalized_did)`-keyed, zero OAuth refresh).
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PushKeystore: Send + Sync {
     /// Load the 32-byte raw SQLCipher DB key for `<account_did_hash>.db`.
     fn load_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError>;
@@ -182,7 +190,6 @@ pub trait PushKeystore: Send + Sync {
 }
 
 /// Synchronous blocking HTTP transport for NSE / FCM catch-up (`G1` — zero Tokio runtime).
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export(with_foreign))]
 pub trait PushFetchTransport: Send + Sync {
     /// Fetch getEntries at the configured service with this exact query, signed headers, and cached authorization.
     fn fetch_missing_entries(
@@ -270,25 +277,24 @@ pub(crate) fn root_did_from_credential_bytes(
     Ok((root_did, device_id))
 }
 
-pub(crate) fn extract_plaintext_body_and_verify_aad(
+pub(crate) fn extract_classified_body_and_verify_aad(
     decrypted_bytes: &[u8],
     aad_bytes: &[u8],
 ) -> Result<
     (
-        String,
-        String,
+        crate::messaging::receive::ParsedMessageBody,
         Option<[u8; 32]>,
         Option<crate::messaging::receive::OriginalSenderArchiveAttestationEnvelope>,
     ),
     MLSError,
 > {
-    crate::messaging::receive::extract_plaintext_body_and_verify_aad(decrypted_bytes, aad_bytes)
+    crate::messaging::receive::extract_classified_body_and_verify_aad(decrypted_bytes, aad_bytes)
 }
 
-pub(crate) fn parse_canonical_message_body(
+pub(crate) fn classify_canonical_message_body(
     payload_bytes: &[u8],
-) -> Result<(String, String), MLSError> {
-    crate::messaging::receive::parse_canonical_message_body(payload_bytes)
+) -> Result<crate::messaging::receive::ParsedMessageBody, MLSError> {
+    crate::messaging::receive::classify_canonical_message_body(payload_bytes)
 }
 
 fn deserialize_cbor_bytes<'de, D: serde::Deserializer<'de>>(
@@ -1030,7 +1036,12 @@ fn cached_push_preview(
             )));
         }
     }
-    let (body, _) = parse_canonical_message_body(plaintext.as_bytes())?;
+    let parsed = classify_canonical_message_body(plaintext.as_bytes())?;
+    let body = if parsed.is_displayable {
+        parsed.display_body.unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(Some(NotificationPreview {
         receipt_verified: has_persisted_verified_receipt(
             tx.conn(),
@@ -1059,6 +1070,7 @@ fn cached_push_preview(
         from_cache: true,
         fallback_generic: false,
         darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
+        is_displayable: parsed.is_displayable,
     }))
 }
 
@@ -1084,6 +1096,7 @@ fn build_device_added_preview(wake: &PushWakePayload) -> NotificationPreview {
         receipt_verified: false,
         darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
         is_own_sibling_sender: false,
+        is_displayable: true,
     }
 }
 
@@ -1105,6 +1118,7 @@ fn build_generic_fallback_preview(
         receipt_verified: false,
         darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
         is_own_sibling_sender: false,
+        is_displayable: true,
     }
 }
 
@@ -1404,7 +1418,7 @@ pub fn process_push_notification_with_hooks(
         entries_to_apply.sort_by_key(|entry| entry.seq);
         let fetched_metadata_snapshot = fetch_bundle.metadata_snapshot;
 
-        let mut target_decrypted: Option<(String, String, String, String, i64, i64)> = None;
+        let mut target_decrypted: Option<(String, String, String, String, bool, i64, i64)> = None;
 
         for entry in entries_to_apply {
             if entry.seq <= current_convo.last_seq {
@@ -1538,8 +1552,15 @@ pub fn process_push_notification_with_hooks(
                     }
 
                     let decrypted_bytes = app_msg.into_bytes();
-                    let (body, plaintext_json, commitment_opt, original_sender_attestation) =
-                        extract_plaintext_body_and_verify_aad(&decrypted_bytes, &aad_bytes)?;
+                    let (parsed, commitment_opt, original_sender_attestation) =
+                        extract_classified_body_and_verify_aad(&decrypted_bytes, &aad_bytes)?;
+                    let is_displayable = parsed.is_displayable;
+                    let body = if is_displayable {
+                        parsed.display_body.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let plaintext_json = parsed.canonical_json;
                     let message_id = authenticated_application_message_id(
                         &aad_bytes, &wake.conversation_id, &entry.entry_id,
                     )?;
@@ -1605,6 +1626,7 @@ pub fn process_push_notification_with_hooks(
                             verified_sender_did,
                             verified_device_id,
                             body,
+                            is_displayable,
                             msg_epoch,
                             entry.seq,
                         ));
@@ -1783,7 +1805,7 @@ pub fn process_push_notification_with_hooks(
                         })?;
 
                     current_convo.last_seq = current_convo.last_seq.max(entry.seq);
-                    if !is_own {
+                    if !is_own && is_displayable {
                         current_convo.unread_count = current_convo.unread_count.saturating_add(1);
                     }
 
@@ -1796,6 +1818,7 @@ pub fn process_push_notification_with_hooks(
                             verified_sender_did,
                             verified_device_id,
                             body,
+                            is_displayable,
                             msg_epoch,
                             entry.seq,
                         ));
@@ -1923,8 +1946,15 @@ pub fn process_push_notification_with_hooks(
         current_convo.updated_at_ms = now_ms;
         tx.upsert_conversation(&current_convo)?;
 
-        let Some((message_id, sender_did, sender_device_id, body, msg_epoch, msg_seq)) =
-            target_decrypted
+        let Some((
+            message_id,
+            sender_did,
+            sender_device_id,
+            body,
+            is_displayable,
+            msg_epoch,
+            msg_seq,
+        )) = target_decrypted
         else {
             return Ok(build_generic_fallback_preview(wake, resolved_title));
         };
@@ -1950,6 +1980,7 @@ pub fn process_push_notification_with_hooks(
             receipt_verified: !preview_only,
             darwin_notification_name: DARWIN_NSE_DID_COMMIT_NOTIFICATION.to_string(),
             is_own_sibling_sender,
+            is_displayable,
         })
         })();
         match (preview_only, result) {
