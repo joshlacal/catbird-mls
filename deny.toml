@@ -11,8 +11,6 @@ ignore = [
     # Tracked in docs/DECISIONS.md.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13 / p256 0.13; no fixed 0.5.x release exists (0.7.x is already used on the 0.14 curve line)." },
     # Tracked in docs/DECISIONS.md.
-    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.30.1 is pulled only by the test-only tests/support/labyrinth-services workspace via rusqlite 0.32.1 in the pinned CATBIRD_ATPROTO_REV/LABYRINTH_REV sibling checkouts; production catbird-mls uses sqlcipher-src 420.0.0. Remove once sibling pins advance to rusqlite 0.41 / libsqlite3-sys 0.39.x." },
-    # Tracked in docs/DECISIONS.md.
     { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream; no fixed release exists." },
     # Tracked in docs/DECISIONS.md.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pulled transitively by ed25519-dalek 2.2 / x25519-dalek 2.0 / openmls_rust_crypto (5.x copy upgraded to 5.1.1); no fixed 4.x release exists and the opt-in AVX-512 IFMA backend is not enabled." },

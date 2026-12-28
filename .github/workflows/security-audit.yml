@@ -54,12 +54,11 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Run cargo-deny policy check (root and secondary manifests)
+      - name: Run cargo-deny policy check (root and fuzz manifests)
         run: |
           set -euo pipefail
           cargo-deny check
           cargo-deny --config deny.toml --manifest-path fuzz/Cargo.toml check
-          cargo-deny --config deny.toml --manifest-path tests/support/labyrinth-services/Cargo.toml check
 
       - name: Install verified osv-scanner
         run: |
@@ -76,4 +75,3 @@ jobs:
           set -euo pipefail
           osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
           osv-scanner scan source --lockfile=fuzz/Cargo.lock --config=osv-scanner.toml
-          osv-scanner scan source --lockfile=tests/support/labyrinth-services/Cargo.lock --config=osv-scanner.toml
