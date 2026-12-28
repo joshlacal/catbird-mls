@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -320,7 +320,7 @@ where
         next["confirmationTag"] = json!(STANDARD.encode(&tag));
         next["groupContextHash"] = json!(STANDARD.encode(&context_hash));
         let mut nonce = [0; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let ciphertext = self.reseal_metadata_from_pending(
             &opened,
             &group,

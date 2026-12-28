@@ -3805,7 +3805,7 @@ where
             })?;
 
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        use rand::RngCore;
+        use rand::Rng;
         use sha2::{Digest, Sha256};
 
         let conversation_id = uuid::Uuid::new_v4().to_string();
@@ -3840,7 +3840,7 @@ where
             space_avatar: None,
         };
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let metadata_key = self
             .mls_context()
             .export_metadata_key(group_id_bytes.clone(), 0)?;
@@ -5089,9 +5089,9 @@ where
             "lifecycle": "active"
         });
 
-        use rand::RngCore;
+        use rand::Rng;
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let ciphertext = self.reseal_metadata_from_pending(
             &opened_metadata,
             &group_id_bytes,
@@ -6012,9 +6012,9 @@ where
             ))
         })?;
 
-        use rand::RngCore;
+        use rand::Rng;
         let mut next_nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut next_nonce);
+        rand::rng().fill_bytes(&mut next_nonce);
         let next_ciphertext = match self.reseal_metadata_from_pending(
             &opened_metadata,
             &group_id_bytes,
@@ -6592,9 +6592,9 @@ where
         payload.avatar_blob_locator = avatar_blob_locator.map(|s| s.to_string());
         payload.avatar_content_type = avatar_content_type.map(|s| s.to_string());
 
-        use rand::RngCore;
+        use rand::Rng;
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
 
         let ciphertext = crate::metadata::encrypt_metadata_snapshot_with_nonce(
             &metadata_key_arr,
@@ -7560,9 +7560,9 @@ where
             ))));
         }
 
-        use rand::RngCore;
+        use rand::Rng;
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let (ciphertext, target_metadata_version) =
             if let (Some(ct), Some(mv)) = (custom_metadata_ciphertext, custom_metadata_version) {
                 (ct, mv)
