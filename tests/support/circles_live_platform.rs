@@ -54,6 +54,9 @@ pub struct LiveState {
     pub fail_read_state_write_after: Option<usize>,
     /// Number of `blue.catbird.partridge.readState` writes sent to Space storage.
     pub read_state_writes: usize,
+    /// Optional callback invoked on each HTTP request (outside the `LiveState` lock).
+    #[allow(clippy::type_complexity)]
+    pub on_http_request: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -684,12 +687,16 @@ impl LiveTransport {
 
 impl PlatformTransport for LiveTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
-        {
+        let on_http_request = {
             let mut st = self.state.lock().unwrap();
             st.log.push(format!("{} {}", request.method, request.url));
             if st.offline {
                 return Err(MLSError::Internal("simulated offline".into()));
             }
+            st.on_http_request.clone()
+        };
+        if let Some(hook) = on_http_request {
+            hook(&request.url);
         }
         if let Some(did) = request.url.strip_prefix(PLC_URL) {
             return ok(self.archive_auth.did_document(did, PDS_URL)?);

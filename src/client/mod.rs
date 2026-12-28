@@ -2257,6 +2257,18 @@ pub(crate) mod native_client {
             self.verified_device_directories.clear();
         }
 
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_parked_native_session(&self) -> bool {
+            self.cached_native_session.has_parked_session()
+        }
+
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_native_epoch_sync_mark(&self) -> bool {
+            self.cached_native_session.has_epoch_sync_mark()
+        }
+
         pub fn sim_hooks(&self) -> &crate::sim_hooks::SimClientHooks {
             &self.hooks
         }

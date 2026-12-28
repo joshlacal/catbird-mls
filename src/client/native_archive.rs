@@ -4152,7 +4152,7 @@ impl CatbirdMlsClient {
                 // A pending device removal requires full epoch reconciliation and removal
                 // completion; drop the checked-out session and fall through to the full path.
             }
-            let _ = self
+            let (_, checkout_gen, epoch_sync_mark) = self
                 .cached_native_session
                 .take_for_checkout()
                 .map_err(|_| MLSError::lock_poisoned("native session cache"))?;
@@ -4531,10 +4531,6 @@ impl CatbirdMlsClient {
             match first_error {
                 Some(error) => Err(error),
                 None => {
-                    let (_, checkout_gen, epoch_sync_mark) = self
-                        .cached_native_session
-                        .take_for_checkout()
-                        .map_err(|_| MLSError::lock_poisoned("native session cache"))?;
                     session.attach_epoch_sync_mark(epoch_sync_mark, true);
                     self.park_native_session(session, gateway, checkout_gen, true);
                     Ok(FlushOutcome::FullFlushed(count))

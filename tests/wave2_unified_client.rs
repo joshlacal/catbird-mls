@@ -1258,14 +1258,7 @@ impl catbird_mls::client::PlatformChangeObserver for CountingConversationsObserv
     }
 }
 
-fn seed_unread_conversation(
-    storage_root: &std::path::Path,
-    account_did: &str,
-    conversation_id: &str,
-    peer_seqs: &[i64],
-) {
-    let db_path = account_db_path(storage_root, account_did).unwrap();
-    let db = MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+fn seed_unread_conversation_on_db(db: &MlsAccountDb, conversation_id: &str, peer_seqs: &[i64]) {
     let group_id = conversation_id.as_bytes();
     let last_seq = peer_seqs.iter().copied().max().unwrap_or(0);
     let unread_count = peer_seqs.len() as i64;
@@ -1293,6 +1286,17 @@ fn seed_unread_conversation(
         Ok(())
     })
     .expect("seed unread conversation");
+}
+
+fn seed_unread_conversation(
+    storage_root: &std::path::Path,
+    account_did: &str,
+    conversation_id: &str,
+    peer_seqs: &[i64],
+) {
+    let db_path = account_db_path(storage_root, account_did).unwrap();
+    let db = MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+    seed_unread_conversation_on_db(&db, conversation_id, peer_seqs);
 }
 
 fn read_unread_count(
@@ -1592,9 +1596,9 @@ fn read_state_only_flush_reuses_warm_session_skips_recovery_listing_and_batches_
     let cid_a = "44444444-4444-4444-8444-444444444441";
     let cid_b = "44444444-4444-4444-8444-444444444442";
     let cid_c = "44444444-4444-4444-8444-444444444443";
-    seed_unread_conversation(dir.path(), ALICE, cid_a, &[1, 2, 3, 4, 5]);
-    seed_unread_conversation(dir.path(), ALICE, cid_b, &[1, 2, 3, 4, 5]);
-    seed_unread_conversation(dir.path(), ALICE, cid_c, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation_on_db(alice.db(), cid_a, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation_on_db(alice.db(), cid_b, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation_on_db(alice.db(), cid_c, &[1, 2, 3, 4, 5]);
 
     // Warm the session via a full idle flush (which reconciles epochs and parks the session).
     let warm_report = alice.flush_labyrinth_queue_report().unwrap();
@@ -1602,6 +1606,8 @@ fn read_state_only_flush_reuses_warm_session_skips_recovery_listing_and_batches_
         warm_report.state,
         catbird_mls::client::LabyrinthFlushState::Flushed
     );
+    assert!(alice.has_parked_native_session());
+    assert!(alice.has_native_epoch_sync_mark());
 
     // Queue three read-state advances (and no conversations, deletes, or control markers).
     assert_eq!(alice.mark_conversation_read(cid_a, 5).unwrap(), 0);
@@ -1741,9 +1747,9 @@ fn read_state_flush_commits_partial_progress_on_mid_batch_network_error() {
     let cid_a = "55555555-5555-4555-8555-555555555551";
     let cid_b = "55555555-5555-4555-8555-555555555552";
     let cid_c = "55555555-5555-4555-8555-555555555553";
-    seed_unread_conversation(dir.path(), ALICE, cid_a, &[1, 2, 3, 4, 5]);
-    seed_unread_conversation(dir.path(), ALICE, cid_b, &[1, 2, 3, 4, 5]);
-    seed_unread_conversation(dir.path(), ALICE, cid_c, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation_on_db(alice.db(), cid_a, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation_on_db(alice.db(), cid_b, &[1, 2, 3, 4, 5]);
+    seed_unread_conversation_on_db(alice.db(), cid_c, &[1, 2, 3, 4, 5]);
 
     // Warm the session first.
     alice.flush_labyrinth_queue_report().unwrap();
@@ -1792,4 +1798,94 @@ fn read_state_flush_commits_partial_progress_on_mid_batch_network_error() {
     assert_eq!(read_stored_watermark(dir.path(), ALICE, cid_a), Some(5));
     assert_eq!(read_stored_watermark(dir.path(), ALICE, cid_b), Some(4));
     assert_eq!(read_stored_watermark(dir.path(), ALICE, cid_c), Some(3));
+}
+
+#[test]
+fn full_flush_does_not_park_or_mark_fresh_after_db_eviction_hook() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let world = LiveWorld::default();
+    let dir = tempfile::tempdir().unwrap();
+    let alice = world.client(ALICE, dir.path());
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice
+        .register_passkey_prf(b"cred-full-flush-evict".to_vec(), vec![0x64_u8; 32])
+        .unwrap();
+
+    let evictions = Arc::new(AtomicUsize::new(0));
+    {
+        let evictions_ref = Arc::clone(&evictions);
+        alice.db().register_cache_eviction_hook(Arc::new(move || {
+            evictions_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+
+    // During the full flush's network phase (after `take_for_checkout()` at the start of the
+    // full-flush path and before `save_native_archive_status` + parking), simulate an external
+    // process (e.g. NSE) committing to SQLite so `PRAGMA data_version` advances and fires the
+    // real `I7` database eviction hook on the next `write_tx` inside the full flush.
+    let external_write_done = Arc::new(AtomicBool::new(false));
+    let db_path = account_db_path(dir.path(), ALICE).unwrap();
+    world.state.lock().unwrap().on_http_request = Some(Arc::new(move |_url| {
+        if external_write_done
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let external_db =
+                MlsAccountDb::open_native(&db_path, &[0x5a; 32], OpenMode::App).unwrap();
+            external_db
+                .write_tx(|tx| tx.put_labyrinth_state("test.external_eviction_probe", b"1", 1000))
+                .unwrap();
+        }
+    }));
+
+    let evictions_before = evictions.load(Ordering::SeqCst);
+    let report = alice.flush_labyrinth_queue_report().unwrap();
+    world.state.lock().unwrap().on_http_request = None;
+
+    assert_eq!(
+        report.state,
+        catbird_mls::client::LabyrinthFlushState::Flushed
+    );
+    assert!(
+        evictions.load(Ordering::SeqCst) > evictions_before,
+        "I7 database eviction hook must have fired during the full flush"
+    );
+    assert!(
+        !alice.has_parked_native_session(),
+        "stale pre-eviction session must not be parked after an intervening DB eviction"
+    );
+    assert!(
+        !alice.has_native_epoch_sync_mark(),
+        "stale pre-eviction session must not mark the replacement generation fresh"
+    );
+
+    // Confirm behavioral consequence: a subsequent read-state-only flush cannot reuse a parked
+    // session or fresh epoch-sync mark, so it cold-opens and reconciles epochs before writing,
+    // and then parks the new generation's healthy session.
+    let cid = "66666666-6666-4666-8666-666666666661";
+    seed_unread_conversation(dir.path(), ALICE, cid, &[1, 2, 3]);
+    assert_eq!(alice.mark_conversation_read(cid, 3).unwrap(), 0);
+    world.state.lock().unwrap().log.clear();
+
+    let follow_up = alice.flush_labyrinth_queue_report().unwrap();
+    let http_log = world.state.lock().unwrap().log.clone();
+    assert_eq!(
+        follow_up.state,
+        catbird_mls::client::LabyrinthFlushState::Flushed
+    );
+    assert_eq!(follow_up.flushed_count, 1);
+    assert!(
+        http_log.iter().any(|entry| entry.contains("getEpochHead")
+            || entry.contains("blue.catbird.partridge.mailboxKeys")),
+        "follow-up flush after eviction must cold-open and reconcile epochs; log={http_log:#?}"
+    );
+    assert!(
+        alice.has_parked_native_session(),
+        "post-eviction generation session should be parked after succeeding"
+    );
+    assert!(
+        alice.has_native_epoch_sync_mark(),
+        "post-eviction generation should be marked fresh after succeeding"
+    );
 }
