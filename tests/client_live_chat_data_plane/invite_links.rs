@@ -1028,7 +1028,7 @@ fn redeem_invite_link_surfaces_conversation_closed_and_accepts_wrapped_urls() {
     let frag = canonical_url
         .strip_prefix(invite_link::CANONICAL_INVITE_URL_PREFIX)
         .unwrap();
-    let wrapped_url = format!(" <HTTPS://WWW.CATBIRD.BLUE/join/?utm_source=test#{frag}> ");
+    let wrapped_url = format!(" <HTTPS://CATBIRD.BLUE/join/#{frag}> ");
 
     // Wrapped URL previews cleanly while the link is active.
     let active_preview = bob.preview_invite_link(&wrapped_url).unwrap();

@@ -62,9 +62,10 @@ pub const CANONICAL_INVITE_URL_PREFIX: &str = "https://catbird.blue/join#";
 /// Accepted invite-link URL prefixes (closed allowlist per `Spec §5.1`).
 ///
 /// [`decode_invite_link_url`] also normalizes surrounding whitespace, paired `<...>`
-/// angle-bracket wrappers, scheme/host casing, `www.catbird.blue`, optional trailing slash
-/// (`/join/` or `blue.catbird://join/`), and query parameters while failing closed on
-/// security-sensitive URL components and fragment validation.
+/// angle-bracket wrappers, scheme/host casing, and optional trailing slash (`/join/`
+/// or `blue.catbird://join/`) for these accepted prefixes while failing closed on
+/// disallowed origins, query strings, security-sensitive URL components, and fragment
+/// validation.
 pub const ACCEPTED_INVITE_URL_PREFIXES: &[&str] = &[
     "https://catbird.blue/join#",
     "https://catmos.catbird.blue/join#",
@@ -363,14 +364,13 @@ pub(crate) fn strip_invite_url_wrapper(raw: &str) -> &str {
 
 /// Parse an invite link URL from the closed allowlist:
 /// - `https://catbird.blue/join#<payload>` (or `/join/`)
-/// - `https://www.catbird.blue/join#<payload>` (or `/join/`)
 /// - `https://catmos.catbird.blue/join#<payload>` (or `/join/`)
 /// - `blue.catbird://join#<payload>` (or `blue.catbird://join/#<payload>`)
 ///
-/// Normalizes surrounding whitespace, paired `<...>` wrappers, scheme/host casing,
-/// optional trailing slash, and ignores query parameters. Fails closed on non-HTTPS web
-/// schemes, disallowed hosts, userinfo, non-default ports, unexpected path segments,
-/// double `#` fragments, and invalid DAG-CBOR or base64url payloads (`Spec §5.1`).
+/// Normalizes surrounding whitespace, paired `<...>` wrappers, scheme/host casing, and
+/// optional trailing slash. Fails closed on any other scheme, host, path, query string,
+/// userinfo, non-default port, double `#` fragment, or malformed DAG-CBOR/base64url
+/// payload (`Spec §5.1`).
 pub fn decode_invite_link_url(raw_url: &str) -> Result<InviteLinkUrlPayload, MLSError> {
     let cleaned = strip_invite_url_wrapper(raw_url);
     if cleaned.is_empty()
@@ -423,6 +423,11 @@ pub fn decode_invite_link_url(raw_url: &str) -> Result<InviteLinkUrlPayload, MLS
             "invite link URL must not specify a non-default port",
         ));
     }
+    if parsed.query().is_some() {
+        return Err(MLSError::invalid_input(
+            "invite link URL must not contain query parameters",
+        ));
+    }
 
     let scheme = parsed.scheme();
     let host = parsed
@@ -433,17 +438,15 @@ pub fn decode_invite_link_url(raw_url: &str) -> Result<InviteLinkUrlPayload, MLS
 
     let allowed = match scheme {
         "https" => {
-            matches!(
-                host.as_str(),
-                "catbird.blue" | "www.catbird.blue" | "catmos.catbird.blue"
-            ) && matches!(path, "/join" | "/join/")
+            matches!(host.as_str(), "catbird.blue" | "catmos.catbird.blue")
+                && matches!(path, "/join" | "/join/")
         }
         "blue.catbird" => host == "join" && matches!(path, "" | "/"),
         _ => false,
     };
     if !allowed {
         return Err(MLSError::invalid_input(
-            "invite link URL does not match accepted catbird.blue / www.catbird.blue / catmos.catbird.blue / blue.catbird:// allowlist",
+            "invite link URL does not match accepted catbird.blue / catmos.catbird.blue / blue.catbird:// allowlist",
         ));
     }
 
@@ -1919,21 +1922,17 @@ mod tests {
             assert_eq!(parsed.sequencer_did, SEQ_DID);
         }
 
-        // Normalized wrappers: uppercase scheme/host, www.catbird.blue, trailing slash,
-        // tracking query parameters, and paired `<...>` angle-bracket wrappers succeed.
+        // Normalized wrappers: uppercase scheme/host, optional trailing slash,
+        // and paired `<...>` angle-bracket wrappers succeed for the closed allowlist.
         let normalized_variants = [
             format!("HTTPS://CATBIRD.BLUE/join#{frag}"),
-            format!("https://www.catbird.blue/join#{frag}"),
-            format!("HTTPS://WWW.CATBIRD.BLUE/join/#{frag}"),
+            format!("HTTPS://CATMOS.CATBIRD.BLUE/join/#{frag}"),
             format!("https://catbird.blue/join/#{frag}"),
             format!("https://catmos.catbird.blue/join/#{frag}"),
-            format!("https://catbird.blue/join?utm_source=sms&foo=1#{frag}"),
-            format!("https://www.catbird.blue/join/?fbclid=abc123#{frag}"),
             format!("BLUE.CATBIRD://JOIN#{frag}"),
             format!("blue.catbird://join/#{frag}"),
-            format!("blue.catbird://join/?ref=share#{frag}"),
             format!("<https://catbird.blue/join#{frag}>"),
-            format!("  < https://www.catbird.blue/join/?utm_medium=email#{frag} >  "),
+            format!("  < https://catbird.blue/join/#{frag} >  "),
             format!("<BLUE.CATBIRD://JOIN/#{frag}>"),
         ];
         for variant in &normalized_variants {
@@ -1945,12 +1944,18 @@ mod tests {
             assert_eq!(parsed.sequencer_did, SEQ_DID);
         }
 
-        // Disallowed hosts / schemes / userinfo / ports / extra paths / double `#` fail closed.
+        // Disallowed hosts / schemes / query strings / userinfo / ports / extra paths / double `#` fail closed.
         let rejected_variants = [
             format!("https://evil.example/join#{frag}"),
             format!("https://catbird.blue.evil.example/join#{frag}"),
+            format!("https://www.catbird.blue/join#{frag}"),
+            format!("https://www.catbird.blue/join/#{frag}"),
             format!("http://catbird.blue/join#{frag}"),
             format!("http://www.catbird.blue/join#{frag}"),
+            format!("https://catbird.blue/join?foo=1#{frag}"),
+            format!("https://catbird.blue/join?#{frag}"),
+            format!("https://catbird.blue/join/?utm_source=sms#{frag}"),
+            format!("blue.catbird://join/?ref=share#{frag}"),
             format!("https://user@catbird.blue/join#{frag}"),
             format!("https://user:pass@catbird.blue/join#{frag}"),
             format!("https://@catbird.blue/join#{frag}"),
