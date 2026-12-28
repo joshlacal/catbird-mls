@@ -7,20 +7,52 @@ updates:
       day: "monday"
     open-pull-requests-limit: 5
     groups:
-      cargo-security-and-patch:
+      cargo-security-updates:
         applies-to: security-updates
         patterns:
           - "*"
-      cargo-patch-updates:
+      cargo-minor-and-patch:
         applies-to: version-updates
         update-types:
+          - "minor"
           - "patch"
         patterns:
           - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      cargo-fuzz-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/tests/support/labyrinth-services"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      cargo-labyrinth-services-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+        patterns:
+          - "*"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
     groups:
       github-actions-minor-and-patch:
         applies-to: version-updates

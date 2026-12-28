@@ -5035,7 +5035,9 @@ pub(crate) mod native_client {
 
         #[cfg(not(feature = "labyrinth"))]
         pub fn retire_current_device(&self) -> Result<(), MLSError> {
-            self.sign_out_and_wipe()
+            Err(MLSError::InvalidState(
+                "Device retirement requires the Labyrinth feature".into(),
+            ))
         }
 
         #[cfg(not(feature = "labyrinth"))]
