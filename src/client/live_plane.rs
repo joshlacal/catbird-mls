@@ -156,14 +156,29 @@ enum ApplicationSendReservation {
     CatchUpControls,
 }
 
-// Hosts can reserialize the same structured message on retry (for example, with reordered keys).
-// Only the comparison uses parsed JSON. The signed bytes in the pending journal are immutable.
+// Hosts can reserialize the same structured message on retry (for example, with reordered keys),
+// and `archive_policy::stamp_outgoing` stamps `"backupPolicy": 1` (plus `"noBackup": true` when
+// opted out) onto the stored frame. Only the comparison uses parsed JSON. The signed bytes in the
+// pending journal are immutable.
 fn same_display_payload(original: &str, retry: &str) -> bool {
-    original == retry
-        || matches!(
-            (serde_json::from_str::<Value>(original), serde_json::from_str::<Value>(retry)),
-            (Ok(left), Ok(right)) if left == right
-        )
+    if original == retry {
+        return true;
+    }
+    let (Ok(mut left), Ok(mut right)) = (
+        serde_json::from_str::<Value>(original),
+        serde_json::from_str::<Value>(retry),
+    ) else {
+        return false;
+    };
+    if let (Some(l_obj), Some(r_obj)) = (left.as_object_mut(), right.as_object_mut()) {
+        if l_obj.get("backupPolicy") == Some(&json!(1)) && !r_obj.contains_key("backupPolicy") {
+            l_obj.remove("backupPolicy");
+        }
+        if l_obj.get("noBackup") == Some(&json!(true)) && !r_obj.contains_key("noBackup") {
+            l_obj.remove("noBackup");
+        }
+    }
+    left == right
 }
 
 /// The AEAD/exporter construction of an authenticated metadata snapshot.
@@ -515,15 +530,44 @@ pub(super) fn chat_response_error(
     resp: &PlatformHttpResponse,
 ) -> MLSError {
     match serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body) {
-        Ok(failure) if failure.error == "DevicePendingApproval" => MLSError::PendingDeviceAccess {
-            reason: failure.error.into_owned(),
+        Ok(failure) => match failure.error.as_ref() {
+            "DevicePendingApproval" => MLSError::PendingDeviceAccess {
+                reason: failure.error.into_owned(),
+            },
+            "NotAuthorized" => MLSError::NotAuthorized {
+                reason: failure.error.into_owned(),
+            },
+            "AuthRequired" => MLSError::AuthRequired {
+                reason: failure.error.into_owned(),
+            },
+            "InsufficientPermissions" => MLSError::InsufficientPermissions {
+                operation: failure.error.into_owned(),
+            },
+            "InvalidSignature" => MLSError::InvalidSignature {
+                reason: failure.error.into_owned(),
+            },
+            "DeviceKeyMismatch" => MLSError::DeviceKeyMismatch {
+                reason: failure.error.into_owned(),
+            },
+            "DeviceNotRegistered" => MLSError::DeviceNotRegistered {
+                reason: failure.error.into_owned(),
+            },
+            "DeviceRevoked" => MLSError::DeviceRevoked {
+                reason: failure.error.into_owned(),
+            },
+            _ => MLSError::InvalidState(failure.error.into_owned()),
         },
-        Ok(failure) => MLSError::InvalidState(failure.error.into_owned()),
-        Err(_) => MLSError::Internal(format!(
-            "{context} failed with HTTP {}: {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body),
-        )),
+        Err(_) => {
+            let status = resp.status;
+            let body_preview = String::from_utf8_lossy(&resp.body);
+            let bounded_preview: String = body_preview.chars().take(256).collect();
+            let retryable = matches!(status, 408 | 425 | 429 | 500..=599);
+            MLSError::Transport {
+                status: Some(status),
+                retryable,
+                message: format!("{context} failed with HTTP {status}: {bounded_preview}"),
+            }
+        }
     }
 }
 
@@ -537,8 +581,9 @@ pub(super) fn chat_response_error(
 pub(super) fn is_device_key_rejection(error: &MLSError) -> bool {
     matches!(
         error,
-        MLSError::InvalidState(code)
-            if matches!(code.as_str(), "NotAuthorized" | "InvalidSignature" | "DeviceKeyMismatch")
+        MLSError::NotAuthorized { .. }
+            | MLSError::InvalidSignature { .. }
+            | MLSError::DeviceKeyMismatch { .. }
     )
 }
 
@@ -546,21 +591,20 @@ pub(super) fn is_device_key_rejection(error: &MLSError) -> bool {
 /// (device key, account session, scope or gateway). Callers surface it instead of falling
 /// back to unsigned data; it is not evidence that the device key is wrong.
 pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
-    match error {
-        MLSError::InsufficientPermissions { .. } => true,
-        MLSError::InvalidState(code) => matches!(
-            code.as_str(),
-            "NotAuthorized"
-                | "InsufficientPermissions"
-                | "AuthRequired"
-                | "InvalidSignature"
-                | "DeviceKeyMismatch"
-                | "DeviceNotRegistered"
-                | "DeviceRevoked"
-        ),
-        MLSError::Internal(msg) => msg.contains("HTTP 401"),
-        _ => false,
-    }
+    matches!(
+        error,
+        MLSError::InsufficientPermissions { .. }
+            | MLSError::AuthRequired { .. }
+            | MLSError::NotAuthorized { .. }
+            | MLSError::InvalidSignature { .. }
+            | MLSError::DeviceKeyMismatch { .. }
+            | MLSError::DeviceNotRegistered { .. }
+            | MLSError::DeviceRevoked { .. }
+            | MLSError::Transport {
+                status: Some(401),
+                ..
+            }
+    )
 }
 
 /// Terminal caller-device auth refusal codes returned by `mls-ds` when this device itself is
@@ -568,12 +612,8 @@ pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
 fn device_auth_refusal_code(error: &MLSError) -> Option<&'static str> {
     match error {
         MLSError::PendingDeviceAccess { .. } => Some("DevicePendingApproval"),
-        MLSError::InvalidState(code) => match code.as_str() {
-            "DeviceNotRegistered" => Some("DeviceNotRegistered"),
-            "DeviceRevoked" => Some("DeviceRevoked"),
-            "DevicePendingApproval" => Some("DevicePendingApproval"),
-            _ => None,
-        },
+        MLSError::DeviceNotRegistered { .. } => Some("DeviceNotRegistered"),
+        MLSError::DeviceRevoked { .. } => Some("DeviceRevoked"),
         _ => None,
     }
 }
@@ -662,23 +702,74 @@ pub(super) fn enqueue_labyrinth_archive(
     super::archive_policy::enqueue(tx, payload).map(drop)
 }
 
-pub(super) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
-    if serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(input).is_ok() {
-        return (input.to_string(), input.to_string());
+/// Older Swift, Kotlin and Rust hosts pass pre-encoded application messages to
+/// send_message. Keep their original fields intact (including edit and reply metadata),
+/// but never treat a control frame or archive-policy setting as an application message.
+/// New callers can always send a JSON-looking string literally via the typed Text case.
+pub(super) fn is_legacy_application_frame(input: &str) -> bool {
+    if !input.trim_start().starts_with('{') {
+        return false;
     }
-    if let Ok(val) = serde_json::from_str::<Value>(input) {
-        if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
-            if let Ok(frame) =
-                serde_json::to_string(&crate::orchestrator::MLSMessagePayload::text(txt))
-            {
-                return (input.to_string(), frame);
+    let Ok(payload) = crate::orchestrator::MLSMessagePayload::decode(input.as_bytes()) else {
+        return false;
+    };
+    if payload.version != 1 {
+        return false;
+    }
+    let Ok(Value::Object(fields)) = serde_json::from_str(input) else {
+        return false;
+    };
+    let only = |allowed: &[&str]| {
+        fields.keys().all(|key| {
+            matches!(key.as_str(), "version" | "messageType") || allowed.contains(&key.as_str())
+        })
+    };
+    let nonempty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    match fields.get("messageType").and_then(Value::as_str) {
+        Some("text") => {
+            only(&["text", "embed", "replyTo"])
+                && (payload.text.is_some() || payload.embed.is_some())
+        }
+        Some("reaction") => {
+            if let Some(reaction) = payload.reaction {
+                only(&["reaction"])
+                    && !reaction.message_id.trim().is_empty()
+                    && !reaction.emoji.trim().is_empty()
+                    && reaction.emoji.len() <= 64
+            } else {
+                // Android v1 encoded these fields at the top level.
+                only(&["messageId", "emoji", "action", "text"])
+                    && nonempty(fields.get("messageId"))
+                    && nonempty(fields.get("emoji"))
+                    && fields["emoji"].as_str().is_some_and(|s| s.len() <= 64)
+                    && matches!(
+                        fields.get("action").and_then(Value::as_str),
+                        Some("add" | "remove")
+                    )
             }
         }
+        Some("edit") => {
+            only(&["edit"])
+                && fields
+                    .get("edit")
+                    .and_then(Value::as_object)
+                    .is_some_and(|edit| {
+                        nonempty(edit.get("targetMessageId")) && nonempty(edit.get("newText"))
+                    })
+        }
+        _ => false,
     }
-    let display_json = json!({ "text": input }).to_string();
-    let frame_json = serde_json::to_string(&crate::orchestrator::MLSMessagePayload::text(input))
-        .unwrap_or_else(|_| display_json.clone());
-    (display_json, frame_json)
+}
+
+/// Wrap arbitrary user plain text into one canonical `MLSMessagePayload` JSON envelope.
+/// Never inspects or parses `input` as JSON, and always returns identical local and wire frames.
+pub(super) fn canonical_labyrinth_frame_for_text(input: &str) -> (String, String) {
+    let canonical = serde_json::to_string(&crate::orchestrator::MLSMessagePayload::text(input))
+        .expect("MLSMessagePayload::text serialization is infallible");
+    (canonical.clone(), canonical)
 }
 
 /// Parses a client-generated ID that must be a UUIDv4 (`InvalidInput` otherwise).
@@ -2135,9 +2226,7 @@ impl CatbirdMlsClient {
                     .as_deref()
                     .is_some_and(|bound| bound != key_id.as_str())
             {
-                return Err(MLSError::InvalidState(
-                    "EnrollmentDeviceIdentityMismatch".into(),
-                ));
+                return Err(MLSError::EnrollmentDeviceIdentityMismatch);
             }
             if bound_key.as_deref() == Some(key_id.as_str())
                 && !matches!(
@@ -2168,9 +2257,7 @@ impl CatbirdMlsClient {
                     .and_then(Value::as_i64)
                     != auth_generation.parse::<i64>().ok()
                 {
-                    return Err(MLSError::InvalidState(
-                        "EnrollmentDeviceIdentityMismatch".into(),
-                    ));
+                    return Err(MLSError::EnrollmentDeviceIdentityMismatch);
                 }
                 self.db.write_tx(|tx| {
                     tx.put_account_meta(
@@ -2305,11 +2392,7 @@ impl CatbirdMlsClient {
             let gen_opt = dev_view["authGeneration"].as_i64().filter(|g| *g >= 1);
             match (matches_identity, gen_opt) {
                 (true, Some(g)) => (g, status_str.to_owned()),
-                _ => {
-                    return Err(MLSError::InvalidState(
-                        "EnrollmentDeviceIdentityMismatch".into(),
-                    ))
-                }
+                _ => return Err(MLSError::EnrollmentDeviceIdentityMismatch),
             }
         };
         let is_pending_approval = enrolled_status == "pending_approval";
@@ -2391,7 +2474,7 @@ impl CatbirdMlsClient {
     /// Record that `mls-ds` explicitly reported `DeviceNotRegistered` for this locally enrolled
     /// device so the next `enroll_device` call re-registers it instead of taking the local no-op.
     pub(super) fn mark_device_unregistered_if_applicable(&self, error: &MLSError) {
-        if !matches!(error, MLSError::InvalidState(code) if code == "DeviceNotRegistered") {
+        if !matches!(error, MLSError::DeviceNotRegistered { .. }) {
             return;
         }
         let now_ms = self.hooks.now_ms();
@@ -2421,7 +2504,9 @@ impl CatbirdMlsClient {
             .read_tx(|tx| tx.get_account_meta(&revoked_key))?
             .is_some()
         {
-            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+            return Err(MLSError::DeviceRevoked {
+                reason: "DeviceRevoked".into(),
+            });
         }
         let get_url = format!(
             "{}/xrpc/com.atproto.repo.getRecord?repo={}&collection={}&rkey={}",
@@ -2449,7 +2534,9 @@ impl CatbirdMlsClient {
                         )
                         .is_ok()
                         {
-                            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+                            return Err(MLSError::DeviceRevoked {
+                                reason: "DeviceRevoked".into(),
+                            });
                         }
                         if self
                             .fetch_and_cache_authorized_pds_device_keys(&self.normalized_did)
@@ -2459,7 +2546,9 @@ impl CatbirdMlsClient {
                                 .read_tx(|tx| tx.get_account_meta(&revoked_key))?
                                 .is_some()
                         {
-                            return Err(MLSError::InvalidState("DeviceRevoked".into()));
+                            return Err(MLSError::DeviceRevoked {
+                                reason: "DeviceRevoked".into(),
+                            });
                         }
                     }
                 }
@@ -2840,9 +2929,7 @@ impl CatbirdMlsClient {
             Ok(true) | Err(_) => return Err(first),
         }
         self.rollback_uncommitted_enrollment_meta()?;
-        Err(MLSError::InvalidState(
-            "EnrollmentDeviceIdentityMismatch".into(),
-        ))
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     }
 
     /// Whether this account's PDS lists a `blue.catbird.chat.device` record for `device_id`
@@ -4517,6 +4604,14 @@ impl CatbirdMlsClient {
         pending.retry_at_ms = self.hooks.now_ms().saturating_add(delay_ms as i64);
         pending.retry_code = match &error {
             MLSError::InvalidState(code) => Some(code.clone()),
+            MLSError::AuthRequired { reason }
+            | MLSError::NotAuthorized { reason }
+            | MLSError::InvalidSignature { reason }
+            | MLSError::DeviceKeyMismatch { reason }
+            | MLSError::DeviceNotRegistered { reason }
+            | MLSError::DeviceRevoked { reason }
+            | MLSError::PendingDeviceAccess { reason } => Some(reason.clone()),
+            MLSError::InsufficientPermissions { operation } => Some(operation.clone()),
             _ => None,
         };
         match self.save_direct_request_creation(peer_did, pending, expected_raw) {
@@ -6280,7 +6375,18 @@ impl CatbirdMlsClient {
         message_id: &str,
         text: &str,
     ) -> Result<MessageRow, MLSError> {
-        let (display_json, frame_json) = canonical_labyrinth_frame_for_text(text);
+        let (canonical_json, _) = canonical_labyrinth_frame_for_text(text);
+        self.send_canonical_frame_live(conversation_id, message_id, &canonical_json)
+    }
+
+    pub(crate) fn send_canonical_frame_live(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        canonical_frame_json: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let display_json = canonical_frame_json;
+        let frame_json = canonical_frame_json;
         // Validate before any MLS, DB or archive effect: a non-UUIDv4 send has no live path.
         let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
         let msg_uuid = uuid_v4(message_id, "message_id")?;
@@ -6320,8 +6426,8 @@ impl CatbirdMlsClient {
                 convo_uuid,
                 active_msg_uuid,
                 &canonical_dev_id,
-                &display_json,
-                &frame_json,
+                display_json,
+                frame_json,
                 check_deferred_control,
             )
         };
@@ -6466,7 +6572,7 @@ impl CatbirdMlsClient {
                                     &canonical_convo_id,
                                     &active_msg_id,
                                     &canonical_dev_id,
-                                    &display_json,
+                                    display_json,
                                 )?
                                 .ok_or_else(|| {
                                     MLSError::InvalidState(
@@ -6575,7 +6681,7 @@ impl CatbirdMlsClient {
                     &canonical_convo_id,
                     &active_msg_id,
                     &self.normalized_did,
-                    &display_json,
+                    display_json,
                 )
             })?
         {
@@ -6921,7 +7027,7 @@ impl CatbirdMlsClient {
                     sender_device_id: canonical_dev_id.to_owned(),
                     sequencer_did: pinned_sequencer_did,
                     space_uri: convo.space_uri,
-                    plaintext_json: display_json.to_owned(),
+                    plaintext_json: frame_json.clone(),
                     labyrinth_frame_json: frame_json,
                     mls_ciphertext_b64: STANDARD.encode(&ciphertext.0),
                     frame_nonce_b64: Some(STANDARD.encode(frame_nonce)),

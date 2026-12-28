@@ -291,7 +291,10 @@ fn non_admin_reset_activation_is_refused_before_any_effect() {
         .ffi_reset_conversation(cid.to_owned())
         .expect_err("a member never resets");
     assert!(
-        matches!(error, MLSError::InsufficientPermissions { .. }),
+        matches!(
+            error,
+            catbird_mls::MlsFfiError::InsufficientPermissions { .. }
+        ),
         "{error:?}"
     );
     bob.db()
