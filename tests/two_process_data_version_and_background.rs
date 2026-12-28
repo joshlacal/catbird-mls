@@ -13,7 +13,7 @@ use openmls_basic_credential::SignatureKeyPair;
 const CIPHERSUITE: Ciphersuite = catbird_mls::CLEAN_CHAT_CIPHERSUITE;
 
 #[cfg(target_os = "macos")]
-fn count_open_fds_matching_prefix(prefix: &Path) -> usize {
+fn count_open_fds_matching_prefix(prefix: &std::path::Path) -> usize {
     let prefix_str = prefix.to_string_lossy();
     let canonical_prefix = std::fs::canonicalize(prefix.parent().unwrap_or(prefix))
         .ok()
