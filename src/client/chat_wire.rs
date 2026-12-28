@@ -438,6 +438,28 @@ pub struct PendingGroupCreationStatus {
     pub last_server_refusal: Option<String>,
 }
 
+/// App-visible stage of a durable 1:1 direct-request creation journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum PendingDirectRequestState {
+    PendingPrepare,
+    PendingPublish,
+}
+
+/// Current state of one durable 1:1 direct-request creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDirectRequestStatus {
+    pub peer_did: String,
+    pub conversation_id: String,
+    pub request_id: String,
+    pub state: PendingDirectRequestState,
+    pub retry_at_ms: Option<i64>,
+    pub last_error_code: Option<String>,
+}
+
 /// The DID a sequencer DID URL names: everything before its `#fragment`. Sequencer receipts,
 /// receipt key ids and DID documents all bind this bare form.
 pub fn bare_sequencer_did(sequencer_did: &str) -> &str {
@@ -4401,6 +4423,32 @@ pub fn c33_terminal_receipt_code(
     }
 }
 
+/// Verify that a signed outcome receipt is a `directRequestCancelledReceipt` bound to the
+/// journaled prepare and cancel requests. Fails closed on any kind or field mismatch.
+pub fn verify_c33_cancelled_receipt(
+    receipt: &Value,
+    prepare: &dr_transcript::VerifiedDirectRequest,
+    cancel: &dr_transcript::VerifiedDirectRequest,
+) -> Result<(), MLSError> {
+    let p = prepare.body();
+    let bound = receipt["$type"] == "blue.catbird.chat.defs#directRequestCancelledReceipt"
+        && receipt["requestKind"] == "cancel"
+        && receipt["requestDigest"] == STANDARD.encode(cancel.request_digest())
+        && receipt["requestId"] == p["requestId"]
+        && receipt["preparationRequestDigest"] == STANDARD.encode(prepare.request_digest())
+        && receipt["actorDid"] == p["actorDid"]
+        && receipt["actorDeviceId"] == p["actorDeviceId"]
+        && receipt["actorKeyId"] == p["keyId"]
+        && receipt["authGeneration"] == p["authGeneration"];
+    if bound {
+        Ok(())
+    } else {
+        Err(MLSError::Cryptography(
+            "C33 cancellation outcome binding mismatch".into(),
+        ))
+    }
+}
+
 /// Normalize a JSON coordinate object so `$bytes` fields are consistently formatted for canonical
 /// mutations (`prior` / `next` in `submitTransition` and `sendMessage`).
 pub fn canonicalize_wire_coordinate(
@@ -6097,6 +6145,108 @@ mod tests {
         assert!(
             verify_pds_device_revocation_record(repo_did, dev2, &tampered_ts, &enrolled).is_err()
         );
+    }
+
+    #[test]
+    fn verify_c33_cancelled_receipt_checks_all_binding_fields() {
+        let signer =
+            SignatureKeyPair::new(crate::CLEAN_CHAT_CIPHERSUITE.signature_algorithm()).unwrap();
+        let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+        let request_id = "33333333-3333-4333-8333-333333333333";
+        let first_message_id = "44444444-4444-4444-8444-444444444444";
+        let convo_id = "11111111-1111-4111-8111-111111111111";
+        let actor_did = "did:plc:aliceaaaaaaaaaaaaaaaaaaa";
+        let recipient_did = "did:plc:bobbbbbbbbbbbbbbbbbbbbbb";
+        let device_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let prepare_body = json!({
+            "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+            "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+            "protocolVersion": "2",
+            "actorDid": actor_did,
+            "actorDeviceId": device_id,
+            "keyId": key_id,
+            "authGeneration": 1,
+            "requestId": request_id,
+            "firstMessageId": first_message_id,
+            "conversationId": convo_id,
+            "recipientDid": recipient_did,
+            "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+            "profile": "encryptedIntroduction1",
+            "idempotencyKey": request_id,
+            "signedAt": "2026-11-15T12:00:00.000Z",
+        });
+        let prepare_wrapper =
+            sign_direct_request_wrapper(DirectRequestKind::Prepare, prepare_body, &signer).unwrap();
+        let prepare = dr_transcript::verify_signed_request(
+            DirectRequestKind::Prepare,
+            &prepare_wrapper,
+            signer.public(),
+        )
+        .unwrap();
+        let cancel_body = json!({
+            "$type": "blue.catbird.chat.defs#directRequestCancellationBody",
+            "signatureDomain": "CATBIRD-DIRECT-REQUEST-CANCEL\0",
+            "protocolVersion": "2",
+            "actorDid": actor_did,
+            "actorDeviceId": device_id,
+            "keyId": key_id,
+            "authGeneration": 1,
+            "requestId": request_id,
+            "idempotencyKey": "55555555-5555-4555-8555-555555555555",
+            "recipientDid": recipient_did,
+            "preparationRequestDigest": STANDARD.encode(prepare.request_digest()),
+            "signedAt": "2026-11-15T12:00:01.000Z",
+        });
+        let cancel_wrapper =
+            sign_direct_request_wrapper(DirectRequestKind::Cancel, cancel_body, &signer).unwrap();
+        let cancel = dr_transcript::verify_signed_request(
+            DirectRequestKind::Cancel,
+            &cancel_wrapper,
+            signer.public(),
+        )
+        .unwrap();
+
+        let valid_receipt = json!({
+            "$type": "blue.catbird.chat.defs#directRequestCancelledReceipt",
+            "requestId": request_id,
+            "requestDigest": STANDARD.encode(cancel.request_digest()),
+            "preparationRequestDigest": STANDARD.encode(prepare.request_digest()),
+            "actorDid": actor_did,
+            "actorDeviceId": device_id,
+            "actorKeyId": key_id,
+            "authGeneration": 1,
+            "requestKind": "cancel",
+            "recordedAt": "2026-11-15T12:00:02.000Z",
+        });
+        assert!(verify_c33_cancelled_receipt(&valid_receipt, &prepare, &cancel).is_ok());
+
+        for (field, bad_value) in [
+            (
+                "$type",
+                json!("blue.catbird.chat.defs#directRequestExpiredReceipt"),
+            ),
+            ("requestKind", json!("prepare")),
+            ("requestDigest", json!(STANDARD.encode([0xAAu8; 32]))),
+            ("requestId", json!("99999999-9999-4999-8999-999999999999")),
+            (
+                "preparationRequestDigest",
+                json!(STANDARD.encode([0xBBu8; 32])),
+            ),
+            ("actorDid", json!("did:plc:eveeeeeeeeeeeeeeeeeeeeee")),
+            (
+                "actorDeviceId",
+                json!("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+            ),
+            ("actorKeyId", json!("wrong-key-id")),
+            ("authGeneration", json!(2)),
+        ] {
+            let mut mutated = valid_receipt.clone();
+            mutated[field] = bad_value;
+            assert!(
+                verify_c33_cancelled_receipt(&mutated, &prepare, &cancel).is_err(),
+                "expected mismatch on field {field}"
+            );
+        }
     }
 }
 

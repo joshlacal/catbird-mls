@@ -1057,6 +1057,7 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
         retry_at_ms: now_ms + 5_000,
         retry_code: Some("DeferredRateLimit".to_string()),
         publish: None,
+        cancel_wrapper: None,
     };
     let deferred_raw = serde_json::to_string(&deferred_journal).unwrap();
     client
@@ -1066,8 +1067,16 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
         })
         .unwrap();
     assert!(matches!(
-        client.create_c33_direct_request_live(CONVO_ID, DEV_A1, BOB_DID, None),
-        Err(MLSError::InvalidState(code)) if code == "DeferredRateLimit"
+        client.create_c33_direct_request_live(DEV_A1, BOB_DID, None),
+        Err(MLSError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            retry_at_ms,
+            last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == CONVO_ID
+            && retry_at_ms == now_ms + 5_000
+            && last_error_code == "DeferredRateLimit"
     ));
 
     // 16-25. publish_c33_direct_request outcome binding disjunctions.
@@ -1266,6 +1275,7 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
             kv_batch,
             publish_wrapper,
         }),
+        cancel_wrapper: None,
     };
     let pending_raw = serde_json::to_string(&pending_pub).unwrap();
 
@@ -6205,6 +6215,7 @@ fn p1_4c_existing_direct_tie_preserves_and_delivers_intro_text() {
                 kv_batch,
                 publish_wrapper,
             }),
+            cancel_wrapper: None,
         };
         (pending, prepare, verified_pub)
     };
@@ -9142,4 +9153,458 @@ fn existing_v3_db_upgrade_adds_new_native_indexes_and_subsequent_opens_are_read_
         version_before, version_after,
         "steady-state open_native must not commit a write transaction"
     );
+}
+
+#[test]
+fn create_direct_request_validates_intro_text_and_rejects_conflicting_pending_text() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    let requests_before = state.lock().unwrap().seen_urls.len();
+    for bad_intro in ["", "   \t\n  ", &"x".repeat(16_385)] {
+        let err = client
+            .create_direct_request(CONVO_ID, BOB_DID, bad_intro)
+            .expect_err("blank or oversized intro_text must fail");
+        assert!(
+            matches!(err, MLSError::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let ffi_err = client
+            .ffi_create_direct_request(
+                CONVO_ID.to_string(),
+                BOB_DID.to_string(),
+                bad_intro.to_string(),
+            )
+            .expect_err("FFI wrapper must preserve InvalidInput");
+        assert!(matches!(
+            ffi_err,
+            crate::error::MlsFfiError::InvalidInput { .. }
+        ));
+    }
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "validation failure must make no network calls"
+    );
+    assert!(
+        client
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_none(),
+        "validation failure must write no DIRECT_REQUEST_CREATION_OP row"
+    );
+    assert!(client.pending_direct_requests().unwrap().is_empty());
+
+    // Seed a pending direct request journal for BOB_DID with Retry-After in the future.
+    let now_ms = client.hooks.now_ms();
+    let retry_at = now_ms + 10_000;
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+    let prepare_body = json!({
+        "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+        "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+        "protocolVersion": "2",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "requestId": request_id,
+        "firstMessageId": "44444444-4444-4444-8444-444444444444",
+        "conversationId": CONVO_ID,
+        "recipientDid": BOB_DID,
+        "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+        "profile": "encryptedIntroduction1",
+        "idempotencyKey": request_id,
+        "signedAt": "2026-11-15T12:00:00.000Z",
+    });
+    let prepare_wrapper =
+        chat_wire::sign_direct_request_wrapper(DirectRequestKind::Prepare, prepare_body, &signer)
+            .unwrap();
+    let pending = PendingDirectRequestCreation {
+        version: DIRECT_REQUEST_CREATION_VERSION,
+        request_id: request_id.to_string(),
+        first_message_id: "44444444-4444-4444-8444-444444444444".to_string(),
+        conversation_id: CONVO_ID.to_string(),
+        intro_text: "original intro".to_string(),
+        prepare_wrapper,
+        retry_at_ms: retry_at,
+        retry_code: Some("RateLimited".to_string()),
+        publish: None,
+        cancel_wrapper: None,
+    };
+    let raw = serde_json::to_string(&pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw, now_ms))
+        .unwrap();
+
+    // Inspection APIs read only local DB and return exact status.
+    let status = client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .expect("pending direct request status");
+    assert_eq!(status.peer_did, BOB_DID);
+    assert_eq!(status.conversation_id, CONVO_ID);
+    assert_eq!(status.request_id, request_id);
+    assert_eq!(
+        status.state,
+        chat_wire::PendingDirectRequestState::PendingPrepare
+    );
+    assert_eq!(status.retry_at_ms, Some(retry_at));
+    assert_eq!(status.last_error_code.as_deref(), Some("RateLimited"));
+    assert_eq!(
+        client.pending_direct_requests().unwrap(),
+        vec![status.clone()]
+    );
+    assert_eq!(
+        client
+            .ffi_pending_direct_request_status(BOB_DID.to_string())
+            .unwrap(),
+        Some(status.clone())
+    );
+    assert_eq!(client.ffi_pending_direct_requests().unwrap(), vec![status]);
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "pending inspection must make no network calls"
+    );
+
+    // Inside Retry-After: both create_direct_request (same text) and retry_pending_direct_request
+    // return structured MLSError::DirectRequestPending with exact retry_at_ms and last_error_code.
+    assert!(matches!(
+        client.create_direct_request(CONVO_ID_2, BOB_DID, "original intro"),
+        Err(MLSError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            retry_at_ms,
+            last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == CONVO_ID
+            && retry_at_ms == retry_at
+            && last_error_code == "RateLimited"
+    ));
+    assert!(matches!(
+        client.ffi_retry_pending_direct_request(BOB_DID.to_string()),
+        Err(crate::error::MlsFfiError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            retry_at_ms,
+            last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == CONVO_ID
+            && retry_at_ms == retry_at
+            && last_error_code == "RateLimited"
+    ));
+
+    // Even when retry_at_ms is 0 (not deferred), calling create_direct_request with DIFFERENT
+    // intro_text must return MLSError::DirectRequestPending instead of silently reusing old text.
+    let mut ready_pending: PendingDirectRequestCreation = serde_json::from_str(&raw).unwrap();
+    ready_pending.retry_at_ms = 0;
+    ready_pending.retry_code = None;
+    let ready_raw = serde_json::to_string(&ready_pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &ready_raw, now_ms))
+        .unwrap();
+    assert!(matches!(
+        client.create_direct_request(CONVO_ID_2, BOB_DID, "different intro"),
+        Err(MLSError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            ..
+        }) if peer_did == BOB_DID && conversation_id == CONVO_ID
+    ));
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "conflicting intro_text must fail locally without network calls"
+    );
+}
+
+#[test]
+fn create_group_with_one_peer_and_no_title_does_not_branch_to_direct_request() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+        // Reject createConversation with 503 so we can inspect which endpoint was hit without
+        // having to mock the entire group creation receipt flow.
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.createConversation".to_string(),
+            Box::new(|_req| {
+                Ok(PlatformHttpResponse {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: br#"{"error":"CapacityUnavailable"}"#.to_vec(),
+                })
+            }),
+        ));
+    }
+
+    let _ = client.create_group(
+        CONVO_ID,
+        SEQUENCER_DID,
+        vec![BOB_DID.to_string()],
+        None,
+        None,
+    );
+
+    let urls = state.lock().unwrap().seen_urls.clone();
+    assert!(
+        urls.iter()
+            .any(|u| u.contains("/xrpc/blue.catbird.chat.createConversation")),
+        "untitled 1-peer create_group must call createConversation, saw: {urls:?}"
+    );
+    assert!(
+        urls.iter()
+            .all(|u| !u.contains("/xrpc/blue.catbird.chat.prepareDirectRequest")),
+        "untitled 1-peer create_group must never call prepareDirectRequest, saw: {urls:?}"
+    );
+    assert!(
+        client
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_none(),
+        "untitled 1-peer create_group must not create a DIRECT_REQUEST_CREATION_OP journal"
+    );
+    assert!(
+        client
+            .pending_group_creation_status(CONVO_ID)
+            .unwrap()
+            .is_some(),
+        "untitled 1-peer create_group must journal under GROUP_CREATION_OP"
+    );
+}
+
+#[test]
+fn cancel_pending_direct_request_requires_verified_cancelled_receipt() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    // Missing journal -> Ok(false) and Ok(None) for retry.
+    assert!(!client.cancel_pending_direct_request(BOB_DID).unwrap());
+    assert!(client
+        .retry_pending_direct_request(BOB_DID)
+        .unwrap()
+        .is_none());
+
+    let now_ms = client.hooks.now_ms();
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+    let prepare_body = json!({
+        "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+        "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+        "protocolVersion": "2",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "requestId": request_id,
+        "firstMessageId": "44444444-4444-4444-8444-444444444444",
+        "conversationId": CONVO_ID,
+        "recipientDid": BOB_DID,
+        "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+        "profile": "encryptedIntroduction1",
+        "idempotencyKey": request_id,
+        "signedAt": "2026-11-15T12:00:00.000Z",
+    });
+    let prepare_wrapper =
+        chat_wire::sign_direct_request_wrapper(DirectRequestKind::Prepare, prepare_body, &signer)
+            .unwrap();
+    let prepare = dr_transcript::verify_signed_request(
+        DirectRequestKind::Prepare,
+        &prepare_wrapper,
+        signer.public(),
+    )
+    .unwrap();
+    let pending = PendingDirectRequestCreation {
+        version: DIRECT_REQUEST_CREATION_VERSION,
+        request_id: request_id.to_string(),
+        first_message_id: "44444444-4444-4444-8444-444444444444".to_string(),
+        conversation_id: CONVO_ID.to_string(),
+        intro_text: "hello bob".to_string(),
+        prepare_wrapper,
+        retry_at_ms: now_ms + 5_000,
+        retry_code: Some("CapacityUnavailable".to_string()),
+        publish: None,
+        cancel_wrapper: None,
+    };
+    let raw = serde_json::to_string(&pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw, now_ms)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let dr_key = state
+        .lock()
+        .unwrap()
+        .authority_dr_keys
+        .get(SEQUENCER_DID)
+        .unwrap()
+        .clone();
+    let dr_sec1 = dr_key
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec();
+    let dr_kid =
+        dr_transcript::direct_request_receipt_key_id_for_authority(SEQUENCER_DID, &dr_sec1)
+            .unwrap();
+    let rogue_key = P256SigningKey::from_slice(&[91u8; 32]).unwrap();
+    let mode = Arc::new(Mutex::new("http_500"));
+    let mode_h = mode.clone();
+    let signer_pub = signer.public().to_vec();
+    let prep_digest_b64 = STANDARD.encode(prepare.request_digest());
+    let dr_key_h = dr_key.clone();
+    let dr_kid_h = dr_kid.clone();
+    let seen_cancel_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_h = seen_cancel_bodies.clone();
+    state.lock().unwrap().route_handlers.push((
+        "/xrpc/blue.catbird.chat.cancelDirectRequestPreparation".to_string(),
+        Box::new(move |req| {
+            let body_bytes = req.body.clone().expect("cancel request body");
+            seen_h.lock().unwrap().push(body_bytes.clone());
+            let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+            let cancel_wrapper = serde_json::to_vec(&parsed["signedRequest"]).unwrap();
+            let verified_cancel = dr_transcript::verify_signed_request(
+                DirectRequestKind::Cancel,
+                &cancel_wrapper,
+                &signer_pub,
+            )
+            .expect("cancel request must be a valid signed DirectRequestKind::Cancel");
+            assert_eq!(
+                verified_cancel.body()["$type"],
+                "blue.catbird.chat.defs#directRequestCancellationBody"
+            );
+            assert_eq!(
+                verified_cancel.body()["preparationRequestDigest"],
+                prep_digest_b64
+            );
+            let cur_mode = *mode_h.lock().unwrap();
+            if cur_mode == "http_500" {
+                return Ok(PlatformHttpResponse {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: br#"{"error":"InternalError"}"#.to_vec(),
+                });
+            }
+            let receipt = json!({
+                "$type": "blue.catbird.chat.defs#directRequestCancelledReceipt",
+                "requestId": if cur_mode == "wrong_req" { "99999999-9999-4999-8999-999999999999" } else { request_id },
+                "requestDigest": STANDARD.encode(verified_cancel.request_digest()),
+                "preparationRequestDigest": prep_digest_b64,
+                "actorDid": ALICE_DID,
+                "actorDeviceId": DEV_A1,
+                "actorKeyId": verified_cancel.body()["keyId"],
+                "authGeneration": 1,
+                "requestKind": "cancel",
+                "recordedAt": "2026-11-15T12:00:05.000Z",
+            });
+            let sign_key = if cur_mode == "forged_sig" {
+                &rogue_key
+            } else {
+                &dr_key_h
+            };
+            let body = json!({
+                "$type": "blue.catbird.chat.defs#directRequestReceiptBody",
+                "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
+                "protocolVersion": "2",
+                "authorityDid": SEQUENCER_DID,
+                "keyId": dr_kid_h,
+                "receipt": receipt,
+            });
+            let signing_bytes = dr_transcript::direct_request_signing_bytes(
+                DirectRequestKind::Outcome,
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap();
+            let sig: p256::ecdsa::Signature = sign_key.sign(&signing_bytes);
+            let sig = sig.normalize_s().unwrap_or(sig);
+            let outcome = json!({
+                "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+                "body": body,
+                "signature": STANDARD.encode(sig.to_bytes()),
+            });
+            Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({ "outcome": outcome })).unwrap(),
+            })
+        }),
+    ));
+
+    // 1. HTTP 500 -> unproven, journal stays intact.
+    assert!(matches!(
+        client.cancel_pending_direct_request(BOB_DID),
+        Err(MLSError::DirectRequestCancellationUnproven { peer_did, conversation_id, .. })
+            if peer_did == BOB_DID && conversation_id == CONVO_ID
+    ));
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_some());
+
+    // 2. Forged signature -> unproven, journal stays intact.
+    *mode.lock().unwrap() = "forged_sig";
+    assert!(matches!(
+        client.ffi_cancel_pending_direct_request(BOB_DID.to_string()),
+        Err(crate::error::MlsFfiError::DirectRequestCancellationUnproven { .. })
+    ));
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_some());
+
+    // 3. Mismatched requestId -> unproven, journal stays intact.
+    *mode.lock().unwrap() = "wrong_req";
+    assert!(matches!(
+        client.cancel_pending_direct_request(BOB_DID),
+        Err(MLSError::DirectRequestCancellationUnproven { .. })
+    ));
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_some());
+
+    // 4. Verified directRequestCancelledReceipt -> deletes local journal and returns Ok(true).
+    *mode.lock().unwrap() = "valid";
+    assert!(client
+        .ffi_cancel_pending_direct_request(BOB_DID.to_string())
+        .unwrap());
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_none());
+    assert!(client.pending_direct_requests().unwrap().is_empty());
+
+    // All 4 attempts replayed the exact same persisted cancel_wrapper bytes.
+    let bodies = seen_cancel_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies.windows(2).all(|w| w[0] == w[1]));
 }

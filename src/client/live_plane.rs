@@ -461,6 +461,26 @@ struct PendingDirectRequestCreation {
     retry_code: Option<String>,
     /// Present once the verified preparation is built into a signed publication.
     publish: Option<PendingDirectRequestPublication>,
+    /// Present once cancellation has been signed so cancel retries replay the exact same request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancel_wrapper: Option<Vec<u8>>,
+}
+
+impl PendingDirectRequestCreation {
+    fn status(&self, peer_did: &str) -> chat_wire::PendingDirectRequestStatus {
+        chat_wire::PendingDirectRequestStatus {
+            peer_did: peer_did.to_string(),
+            conversation_id: self.conversation_id.clone(),
+            request_id: self.request_id.clone(),
+            state: if self.publish.is_some() {
+                chat_wire::PendingDirectRequestState::PendingPublish
+            } else {
+                chat_wire::PendingDirectRequestState::PendingPrepare
+            },
+            retry_at_ms: (self.retry_at_ms > 0).then_some(self.retry_at_ms),
+            last_error_code: self.retry_code.clone(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3527,18 +3547,6 @@ impl CatbirdMlsClient {
             return Ok(conversation);
         }
 
-        let is_untitle_one_to_one =
-            peers.len() == 1 && title.as_deref().unwrap_or("").trim().is_empty();
-        if is_untitle_one_to_one {
-            // Before any network effect: a journaled attempt may still be inside `Retry-After`.
-            return self.create_c33_direct_request_live(
-                &canonical_convo_id,
-                &canonical_dev_id,
-                &peers[0],
-                description,
-            );
-        }
-
         // Verify PDS `blue.catbird.chat.device` keys (`I4`) for all peers up front.
         let mut accounts = vec![self.normalized_did.as_str()];
         accounts.extend(peers.iter().map(String::as_str));
@@ -3555,18 +3563,71 @@ impl CatbirdMlsClient {
         )
     }
 
-    /// Untitled 1:1 creation (`C33`). The peer-keyed journal is created and advanced with CAS,
-    /// so concurrent callers can only publish the one immutable bootstrap that won ownership.
+    pub(crate) fn create_direct_request_live(
+        &self,
+        conversation_id: &str,
+        peer_did: &str,
+        intro_text: &str,
+    ) -> Result<ConversationRow, MLSError> {
+        const MAX_DIRECT_REQUEST_INTRO_BYTES: usize = 16_384;
+        if intro_text.trim().is_empty() {
+            return Err(MLSError::invalid_input(
+                "Direct request intro_text must not be empty",
+            ));
+        }
+        if intro_text.len() > MAX_DIRECT_REQUEST_INTRO_BYTES {
+            return Err(MLSError::invalid_input(format!(
+                "Direct request intro_text exceeds {MAX_DIRECT_REQUEST_INTRO_BYTES}-byte limit"
+            )));
+        }
+
+        let canonical_dev_id = self.live_device_id()?;
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        let canonical_convo_id = convo_uuid.hyphenated().to_string();
+        let trimmed_peer = peer_did.trim();
+        if trimmed_peer.is_empty() {
+            return Err(MLSError::invalid_input("peer_did must not be empty"));
+        }
+        let normalized_peer = super::normalize_account_did(trimmed_peer)?;
+        if let Err(e) = crate::chat_v2::ids::BareDid::parse(&normalized_peer) {
+            return Err(MLSError::invalid_input(format!(
+                "peer DID '{normalized_peer}' is not a valid bare DID: {e}"
+            )));
+        }
+        if normalized_peer == self.normalized_did {
+            return Err(MLSError::invalid_input(
+                "cannot create direct request with self",
+            ));
+        }
+
+        if let Some(conversation) = self
+            .db
+            .read_tx(|tx| tx.get_conversation(&canonical_convo_id))?
+        {
+            return Ok(conversation);
+        }
+
+        self.create_c33_direct_request_live(
+            &canonical_dev_id,
+            &normalized_peer,
+            Some((&canonical_convo_id, intro_text)),
+        )?
+        .ok_or_else(|| {
+            MLSError::Internal("direct request creation returned no conversation".into())
+        })
+    }
+
+    /// Explicit 1:1 direct-request creation (`C33`). The peer-keyed journal is created and
+    /// advanced with CAS, so concurrent callers can only publish the one immutable bootstrap that
+    /// won ownership. When `new_request` is `None`, only an existing pending journal is resumed.
     fn create_c33_direct_request_live(
         &self,
-        canonical_convo_id: &str,
         canonical_dev_id: &str,
         peer_did: &str,
-        description: Option<String>,
-    ) -> Result<ConversationRow, MLSError> {
+        new_request: Option<(&str, &str)>,
+    ) -> Result<Option<ConversationRow>, MLSError> {
         let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
         let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
-        let mut caller_description = description;
         const MAX_DIRECT_REQUEST_JOURNAL_ATTEMPTS: usize = 4;
         for _ in 0..MAX_DIRECT_REQUEST_JOURNAL_ATTEMPTS {
             let journaled = self
@@ -3575,6 +3636,9 @@ impl CatbirdMlsClient {
             let mut raw = if let Some(raw) = journaled {
                 raw
             } else {
+                let Some((canonical_convo_id, intro_text)) = new_request else {
+                    return Ok(None);
+                };
                 let request_id = self.hooks.uuid_v4().to_string();
                 let first_message_id = self.hooks.uuid_v4().to_string();
                 let prepare_body = json!({
@@ -3604,13 +3668,11 @@ impl CatbirdMlsClient {
                     request_id,
                     first_message_id,
                     conversation_id: canonical_convo_id.to_string(),
-                    intro_text: caller_description
-                        .take()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "👋".to_string()),
+                    intro_text: intro_text.to_string(),
                     retry_at_ms: 0,
                     retry_code: None,
                     publish: None,
+                    cancel_wrapper: None,
                 };
                 let candidate_raw = serde_json::to_string(&candidate).map_err(|e| {
                     MLSError::Internal(format!("serialize pending direct request: {e}"))
@@ -3641,11 +3703,29 @@ impl CatbirdMlsClient {
                     pending.version
                 )));
             }
+            if let Some((_, caller_intro)) = new_request {
+                if pending.intro_text != caller_intro {
+                    return Err(MLSError::DirectRequestPending {
+                        peer_did: peer_did.to_string(),
+                        conversation_id: pending.conversation_id.clone(),
+                        retry_at_ms: pending.retry_at_ms,
+                        last_error_code: pending
+                            .retry_code
+                            .clone()
+                            .unwrap_or_else(|| "DirectRequestAlreadyPending".to_string()),
+                    });
+                }
+            }
             let wait_ms = pending.retry_at_ms.saturating_sub(self.hooks.now_ms());
             if wait_ms > 0 && wait_ms <= MAX_RETRY_AFTER_SECS as i64 * 1_000 {
-                return Err(match pending.retry_code {
-                    Some(code) => MLSError::InvalidState(code),
-                    None => MLSError::Internal("C33 direct request deferred by Retry-After".into()),
+                return Err(MLSError::DirectRequestPending {
+                    peer_did: peer_did.to_string(),
+                    conversation_id: pending.conversation_id.clone(),
+                    retry_at_ms: pending.retry_at_ms,
+                    last_error_code: pending
+                        .retry_code
+                        .clone()
+                        .unwrap_or_else(|| "RetryAfter".to_string()),
                 });
             }
             let prepare = dr_transcript::verify_signed_request(
@@ -3667,19 +3747,21 @@ impl CatbirdMlsClient {
                 )? {
                     PrepareC33Outcome::ReadyToPublish => {}
                     PrepareC33Outcome::ReloadJournal => continue,
-                    PrepareC33Outcome::AdoptedExisting(row) => return Ok(row),
+                    PrepareC33Outcome::AdoptedExisting(row) => return Ok(Some(row)),
                 }
             }
-            return self.publish_c33_direct_request(
-                pending,
-                raw,
-                &prepare,
-                peer_did,
-                canonical_dev_id,
-                &signer,
-                &key_id,
-                auth_generation,
-            );
+            return self
+                .publish_c33_direct_request(
+                    pending,
+                    raw,
+                    &prepare,
+                    peer_did,
+                    canonical_dev_id,
+                    &signer,
+                    &key_id,
+                    auth_generation,
+                )
+                .map(Some);
         }
         Err(MLSError::InvalidState(
             "DirectRequestJournalContention".into(),
@@ -4080,21 +4162,7 @@ impl CatbirdMlsClient {
                 &published_http,
             ));
         }
-        let PendingDirectRequestCreation {
-            request_id,
-            first_message_id,
-            conversation_id: effective_convo_id,
-            intro_text,
-            ..
-        } = &pending;
-        let PendingDirectRequestPublication {
-            group_id: group_id_bytes,
-            sequencer_did: effective_sequencer,
-            peer_home_ds_did,
-            bootstrap,
-            kv_batch,
-            ..
-        } = publication;
+        let effective_sequencer = &publication.sequencer_did;
 
         let published: Value = serde_json::from_slice(&published_http.body)?;
         let outcome = published.get("outcome").ok_or_else(|| {
@@ -4136,6 +4204,51 @@ impl CatbirdMlsClient {
             }
             return Err(self.forget_c33_creation(peer_did, &raw, MLSError::InvalidState(code)));
         }
+        self.commit_c33_published_receipt(
+            &pending,
+            prepare,
+            &verified_publication,
+            peer_did,
+            canonical_dev_id,
+            key_id,
+            auth_generation,
+            &authority_doc,
+            &publication_receipt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_c33_published_receipt(
+        &self,
+        pending: &PendingDirectRequestCreation,
+        prepare: &dr_transcript::VerifiedDirectRequest,
+        verified_publication: &dr_transcript::VerifiedDirectRequest,
+        peer_did: &str,
+        canonical_dev_id: &str,
+        key_id: &str,
+        auth_generation: i64,
+        authority_doc: &[u8],
+        publication_receipt: &Value,
+    ) -> Result<ConversationRow, MLSError> {
+        let publication = pending
+            .publish
+            .as_ref()
+            .ok_or_else(|| MLSError::Internal("C33 creation journal has no publication".into()))?;
+        let PendingDirectRequestCreation {
+            request_id,
+            first_message_id,
+            conversation_id: effective_convo_id,
+            intro_text,
+            ..
+        } = pending;
+        let PendingDirectRequestPublication {
+            group_id: group_id_bytes,
+            sequencer_did: effective_sequencer,
+            peer_home_ds_did,
+            bootstrap,
+            kv_batch,
+            ..
+        } = publication;
         if publication_receipt["$type"] != "blue.catbird.chat.defs#directRequestPublishedReceipt"
             || publication_receipt["requestId"] != *request_id
             || publication_receipt["conversationId"] != *effective_convo_id
@@ -4161,7 +4274,7 @@ impl CatbirdMlsClient {
         }
         let opening_receipt = &publication_receipt["sequencerReceipt"];
         let sequencer_receipt_key = chat_wire::decode_p256_sec1_from_did_doc(
-            &authority_doc,
+            authority_doc,
             effective_sequencer,
             chat_wire::sequencer_receipt_kid(effective_sequencer, opening_receipt)?,
         )?;
@@ -4211,7 +4324,7 @@ impl CatbirdMlsClient {
             };
             let current: PendingDirectRequestCreation = serde_json::from_str(&current_raw)
                 .map_err(|e| MLSError::Internal(format!("parse current C33 journal: {e}")))?;
-            if !same_direct_request_attempt(&pending, &current)? {
+            if !same_direct_request_attempt(pending, &current)? {
                 return Err(MLSError::InvalidState(
                     "DirectRequestOwnershipChanged".into(),
                 ));
@@ -6074,6 +6187,299 @@ impl CatbirdMlsClient {
                     reason: "ConversationExists".into(),
                 })
             }
+        }
+    }
+
+    fn normalize_direct_request_peer_did(peer_did: &str) -> Result<String, MLSError> {
+        let trimmed = peer_did.trim();
+        if trimmed.is_empty() {
+            return Err(MLSError::invalid_input("peer_did must not be empty"));
+        }
+        let normalized = super::normalize_account_did(trimmed)?;
+        if let Err(e) = crate::chat_v2::ids::BareDid::parse(&normalized) {
+            return Err(MLSError::invalid_input(format!(
+                "peer DID '{normalized}' is not a valid bare DID: {e}"
+            )));
+        }
+        Ok(normalized)
+    }
+
+    fn resolve_c33_authority_did(
+        &self,
+        peer_did: &str,
+        pending: &PendingDirectRequestCreation,
+    ) -> Result<String, MLSError> {
+        if let Some(publication) = &pending.publish {
+            return Ok(publication.sequencer_did.clone());
+        }
+        if let Some(pin) = self
+            .db
+            .read_tx(|tx| tx.get_pair_coordinator_pin(&pending.conversation_id, 0))?
+        {
+            return Ok(pin.coordinator_did);
+        }
+        let peer_ds = self.resolve_peer_home_ds_did(peer_did)?.ok_or_else(|| {
+            MLSError::Cryptography("C33 peer home DS authority unavailable".into())
+        })?;
+        dr_transcript::derive_deterministic_coordinator(self.config.home_ds_did.trim(), &peer_ds)
+            .map_err(|e| MLSError::Cryptography(format!("C33 coordinator: {e}")))
+    }
+
+    /// Inspect the local pending 1:1 direct-request journal for `peer_did` without network calls.
+    pub fn pending_direct_request_status(
+        &self,
+        peer_did: &str,
+    ) -> Result<Option<chat_wire::PendingDirectRequestStatus>, MLSError> {
+        let normalized_peer = Self::normalize_direct_request_peer_did(peer_did)?;
+        let Some(raw) = self
+            .db
+            .read_tx(|tx| tx.get_pending_op(DIRECT_REQUEST_CREATION_OP, &normalized_peer))?
+        else {
+            return Ok(None);
+        };
+        let pending: PendingDirectRequestCreation = serde_json::from_str(&raw)
+            .map_err(|e| MLSError::Internal(format!("parse pending direct request: {e}")))?;
+        if pending.version != DIRECT_REQUEST_CREATION_VERSION {
+            return Err(MLSError::InvalidState(format!(
+                "unsupported pending direct request version {}",
+                pending.version
+            )));
+        }
+        Ok(Some(pending.status(&normalized_peer)))
+    }
+
+    /// List every active `DIRECT_REQUEST_CREATION_OP` journal for this account, oldest first.
+    /// Reads only local state; makes no network calls.
+    pub fn pending_direct_requests(
+        &self,
+    ) -> Result<Vec<chat_wire::PendingDirectRequestStatus>, MLSError> {
+        let rows = self.db.read_tx(|tx| {
+            let mut statement = tx
+                .conn()
+                .prepare(
+                    "SELECT op_key, payload_json FROM pending_ops \
+                     WHERE op_kind = ?1 ORDER BY created_at_ms, op_key",
+                )
+                .map_err(|e| map_rusqlite_err("prepare list pending direct requests", &e))?;
+            let mapped = statement
+                .query_map([DIRECT_REQUEST_CREATION_OP], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| map_rusqlite_err("query pending direct requests", &e))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_rusqlite_err("read pending direct requests", &e))
+        })?;
+        let mut statuses = Vec::with_capacity(rows.len());
+        for (peer_did, payload) in rows {
+            let pending: PendingDirectRequestCreation = serde_json::from_str(&payload)
+                .map_err(|e| MLSError::Internal(format!("parse pending direct request: {e}")))?;
+            if pending.version != DIRECT_REQUEST_CREATION_VERSION {
+                return Err(MLSError::InvalidState(format!(
+                    "unsupported pending direct request version {}",
+                    pending.version
+                )));
+            }
+            statuses.push(pending.status(&peer_did));
+        }
+        Ok(statuses)
+    }
+
+    /// Explicitly retry a pending 1:1 direct request for `peer_did`. Returns `Ok(None)` if no
+    /// pending journal exists, `Ok(Some(row))` once published or adopted, or
+    /// `Err(MLSError::DirectRequestPending { .. })` if still inside its `Retry-After` window.
+    pub fn retry_pending_direct_request(
+        &self,
+        peer_did: &str,
+    ) -> Result<Option<ConversationRow>, MLSError> {
+        let normalized_peer = Self::normalize_direct_request_peer_did(peer_did)?;
+        if self
+            .db
+            .read_tx(|tx| tx.get_pending_op(DIRECT_REQUEST_CREATION_OP, &normalized_peer))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let canonical_dev_id = self.live_device_id()?;
+        self.create_c33_direct_request_live(&canonical_dev_id, &normalized_peer, None)
+    }
+
+    /// Cancel a pending 1:1 direct request for `peer_did` by posting a signed
+    /// `DirectRequestKind::Cancel` request to `blue.catbird.chat.cancelDirectRequestPreparation`.
+    /// Deletes the local journal only after verifying a signed `directRequestCancelledReceipt`.
+    pub fn cancel_pending_direct_request(&self, peer_did: &str) -> Result<bool, MLSError> {
+        let normalized_peer = Self::normalize_direct_request_peer_did(peer_did)?;
+        let Some(mut raw) = self
+            .db
+            .read_tx(|tx| tx.get_pending_op(DIRECT_REQUEST_CREATION_OP, &normalized_peer))?
+        else {
+            return Ok(false);
+        };
+        let mut pending: PendingDirectRequestCreation = serde_json::from_str(&raw)
+            .map_err(|e| MLSError::Internal(format!("parse pending direct request: {e}")))?;
+        if pending.version != DIRECT_REQUEST_CREATION_VERSION {
+            return Err(MLSError::InvalidState(format!(
+                "unsupported pending direct request version {}",
+                pending.version
+            )));
+        }
+        let convo_id = pending.conversation_id.clone();
+        let unproven = |reason: String| MLSError::DirectRequestCancellationUnproven {
+            peer_did: normalized_peer.clone(),
+            conversation_id: convo_id.clone(),
+            reason,
+        };
+        let canonical_dev_id = self.live_device_id()?;
+        let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
+        let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+        let prepare = dr_transcript::verify_signed_request(
+            DirectRequestKind::Prepare,
+            &pending.prepare_wrapper,
+            signer.public(),
+        )
+        .map_err(|e| unproven(format!("verify self C33 prepare: {e}")))?;
+
+        if pending.cancel_wrapper.is_none() {
+            let p = prepare.body();
+            let cancel_body = json!({
+                "$type": "blue.catbird.chat.defs#directRequestCancellationBody",
+                "signatureDomain": "CATBIRD-DIRECT-REQUEST-CANCEL\0",
+                "protocolVersion": "2",
+                "actorDid": self.normalized_did,
+                "actorDeviceId": p["actorDeviceId"],
+                "keyId": p["keyId"],
+                "authGeneration": p["authGeneration"],
+                "requestId": p["requestId"],
+                "idempotencyKey": self.hooks.uuid_v4().to_string(),
+                "recipientDid": p["recipientDid"],
+                "preparationRequestDigest": STANDARD.encode(prepare.request_digest()),
+                "signedAt": self.hooks.now_rfc3339_millis(),
+            });
+            pending.cancel_wrapper = Some(chat_wire::sign_direct_request_wrapper(
+                DirectRequestKind::Cancel,
+                cancel_body,
+                &signer,
+            )?);
+            if !self.save_direct_request_creation(&normalized_peer, &pending, &mut raw)? {
+                return Err(unproven("DirectRequestOwnershipChanged".into()));
+            }
+        }
+        let cancel_wrapper = pending
+            .cancel_wrapper
+            .as_ref()
+            .ok_or_else(|| unproven("missing cancel wrapper".into()))?;
+        let verified_cancel = dr_transcript::verify_signed_request(
+            DirectRequestKind::Cancel,
+            cancel_wrapper,
+            signer.public(),
+        )
+        .map_err(|e| unproven(format!("verify self C33 cancel: {e}")))?;
+
+        let cancel_url = format!(
+            "{}/xrpc/blue.catbird.chat.cancelDirectRequestPreparation",
+            self.ds_base()
+        );
+        let cancel_http = self
+            .post_json_raw(&cancel_url, signed_request_body(cancel_wrapper))
+            .map_err(|e| unproven(e.to_string()))?;
+        if cancel_http.status >= 400 {
+            let err = chat_response_error(format_args!("POST {cancel_url}"), &cancel_http);
+            return Err(unproven(err.to_string()));
+        }
+
+        let resp_json: Value = serde_json::from_slice(&cancel_http.body)
+            .map_err(|e| unproven(format!("parse cancelDirectRequestPreparation: {e}")))?;
+        let outcome = resp_json.get("outcome").ok_or_else(|| {
+            unproven("cancelDirectRequestPreparation response missing signed outcome".into())
+        })?;
+        let authority_did = self
+            .resolve_c33_authority_did(&normalized_peer, &pending)
+            .map_err(|e| unproven(e.to_string()))?;
+        let authority_doc = self
+            .resolve_did_document(&authority_did)
+            .map_err(|e| unproven(e.to_string()))?
+            .ok_or_else(|| {
+                unproven(format!(
+                    "missing receipt authority DID document {authority_did}"
+                ))
+            })?;
+        let receipt_method = outcome
+            .pointer("/body/keyId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unproven("C33 cancel outcome missing receipt keyId".into()))?;
+        let authority_key = dr_transcript::resolve_direct_request_receipt_key_for_authority(
+            &authority_did,
+            &authority_doc,
+            receipt_method,
+        )
+        .map_err(|e| unproven(format!("C33 cancel receipt key: {e}")))?;
+        let receipt = chat_wire::verify_c33_outcome(outcome, &authority_did, &authority_key)
+            .map_err(|e| unproven(e.to_string()))?;
+
+        match receipt["$type"].as_str() {
+            Some("blue.catbird.chat.defs#directRequestCancelledReceipt") => {
+                chat_wire::verify_c33_cancelled_receipt(&receipt, &prepare, &verified_cancel)
+                    .map_err(|e| unproven(e.to_string()))?;
+                let deleted = self.db.write_tx(|tx| {
+                    tx.delete_pending_op_if_payload(
+                        DIRECT_REQUEST_CREATION_OP,
+                        &normalized_peer,
+                        &raw,
+                    )
+                })?;
+                if deleted {
+                    Ok(true)
+                } else {
+                    Err(unproven("DirectRequestOwnershipChanged".into()))
+                }
+            }
+            Some("blue.catbird.chat.defs#directRequestPublishedReceipt") => {
+                if let Some(publication) = pending.publish.as_ref() {
+                    if let Ok(verified_pub) = dr_transcript::verify_signed_request(
+                        DirectRequestKind::Publish,
+                        &publication.publish_wrapper,
+                        signer.public(),
+                    ) {
+                        let _ = self.commit_c33_published_receipt(
+                            &pending,
+                            &prepare,
+                            &verified_pub,
+                            &normalized_peer,
+                            &canonical_dev_id,
+                            &key_id,
+                            auth_generation,
+                            &authority_doc,
+                            &receipt,
+                        );
+                    }
+                }
+                Err(unproven("DirectRequestAlreadyPublished".into()))
+            }
+            Some("blue.catbird.chat.defs#directRequestExistingDirectReceipt") => {
+                let verified_pub = pending.publish.as_ref().and_then(|p| {
+                    dr_transcript::verify_signed_request(
+                        DirectRequestKind::Publish,
+                        &p.publish_wrapper,
+                        signer.public(),
+                    )
+                    .ok()
+                });
+                chat_wire::c33_terminal_receipt_code(&receipt, &prepare, verified_pub.as_ref())
+                    .map_err(|e| unproven(e.to_string()))?;
+                let _ = self.handle_c33_existing_direct_tie(
+                    &normalized_peer,
+                    &raw,
+                    &pending,
+                    &receipt,
+                    &canonical_dev_id,
+                    &signer,
+                );
+                Err(unproven("ExistingDirect".into()))
+            }
+            other => Err(unproven(format!(
+                "unexpected direct request cancellation receipt: {}",
+                other.unwrap_or("<missing>")
+            ))),
         }
     }
 

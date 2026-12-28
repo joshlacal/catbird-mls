@@ -35,11 +35,11 @@ use crate::client::{
     OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
     OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload, OutgoingReactionAction,
     OutgoingReplyReference, OutgoingVoiceAttachment, OwnJoinRequestInfo, ParsedInviteLinkDto,
-    PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
-    PlatformChangeObserver, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
-    RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
-    SignedPushGatewayRegistration, SpacesEligibilityInput, SpacesEligibilityStatus,
-    UploadedConversationAttachment,
+    PeerRepinProposalInfo, PendingDirectRequestStatus, PendingGroupCreationStatus,
+    PendingOtcSessionInfo, PlatformChangeObserver, PreCutoverWipeReport,
+    QueuedLabyrinthArchivePayload, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    ResolveJoinRequestResult, SignedPushGatewayRegistration, SpacesEligibilityInput,
+    SpacesEligibilityStatus, UploadedConversationAttachment,
 };
 use crate::error::{MLSError, MlsFfiError};
 use crate::groups::lifecycle::MemberRole;
@@ -457,6 +457,48 @@ impl CatbirdMlsClient {
         space_avatar: Option<SpaceAvatarPointer>,
     ) -> Result<GroupMetadataRow, MlsFfiError> {
         self.update_group_metadata(&conversation_id, title, description, space_avatar)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "create_direct_request")]
+    pub fn ffi_create_direct_request(
+        &self,
+        conversation_id: String,
+        peer_did: String,
+        intro_text: String,
+    ) -> Result<ConversationRow, MlsFfiError> {
+        self.create_direct_request(&conversation_id, &peer_did, &intro_text)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "pending_direct_request_status")]
+    pub fn ffi_pending_direct_request_status(
+        &self,
+        peer_did: String,
+    ) -> Result<Option<PendingDirectRequestStatus>, MlsFfiError> {
+        self.pending_direct_request_status(&peer_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "pending_direct_requests")]
+    pub fn ffi_pending_direct_requests(
+        &self,
+    ) -> Result<Vec<PendingDirectRequestStatus>, MlsFfiError> {
+        self.pending_direct_requests().map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "retry_pending_direct_request")]
+    pub fn ffi_retry_pending_direct_request(
+        &self,
+        peer_did: String,
+    ) -> Result<Option<ConversationRow>, MlsFfiError> {
+        self.retry_pending_direct_request(&peer_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "cancel_pending_direct_request")]
+    pub fn ffi_cancel_pending_direct_request(&self, peer_did: String) -> Result<bool, MlsFfiError> {
+        self.cancel_pending_direct_request(&peer_did)
             .map_err(MlsFfiError::from)
     }
 

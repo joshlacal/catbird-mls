@@ -45,7 +45,10 @@ use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
-pub use chat_wire::{PendingGroupCreationState, PendingGroupCreationStatus};
+pub use chat_wire::{
+    PendingDirectRequestState, PendingDirectRequestStatus, PendingGroupCreationState,
+    PendingGroupCreationStatus,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use live_plane::{verified_device_directory_digest, verified_device_directory_key};
 
@@ -3368,6 +3371,15 @@ pub(crate) mod native_client {
                 description,
                 space_avatar,
             )
+        }
+
+        pub fn create_direct_request(
+            &self,
+            conversation_id: &str,
+            peer_did: &str,
+            intro_text: &str,
+        ) -> Result<ConversationRow, MLSError> {
+            self.create_direct_request_live(conversation_id, peer_did, intro_text)
         }
 
         pub fn accept_direct_request(&self, request_id: &str) -> Result<(), MLSError> {
