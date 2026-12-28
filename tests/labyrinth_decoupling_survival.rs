@@ -831,7 +831,7 @@ fn build_decoupled_backends(
             did,
             &witness.service_did,
             &witness.base_url,
-            Some(witness.verifying_key),
+            witness.verifying_key,
             Arc::clone(&http),
             service_auth(did),
         )
@@ -846,7 +846,7 @@ fn build_decoupled_backends(
         did,
         &witness.service_did,
         &witness.base_url,
-        Some(witness.verifying_key),
+        witness.verifying_key,
         http,
         service_auth(did),
     ));
@@ -1161,7 +1161,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
             &alice_did,
             &witness.service_did,
             &witness.base_url,
-            Some(witness.verifying_key),
+            witness.verifying_key,
             Arc::clone(&http),
             service_auth(&alice_did),
         )),
@@ -1176,7 +1176,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
             &bob_did,
             &witness.service_did,
             &witness.base_url,
-            Some(witness.verifying_key),
+            witness.verifying_key,
             Arc::clone(&http),
             service_auth(&bob_did),
         )),
@@ -1336,7 +1336,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         &alice_did,
         &witness.service_did,
         &witness.base_url,
-        Some(witness.verifying_key),
+        witness.verifying_key,
         Arc::clone(&http),
         service_auth(&alice_did),
     );
@@ -1450,7 +1450,7 @@ async fn dead_ds_cold_restore_survives_and_verifies_i13_offline() {
         &alice_did,
         &witness.service_did,
         &witness.base_url,
-        Some(witness.verifying_key),
+        witness.verifying_key,
         Arc::clone(&http),
         service_auth(&alice_did),
     );
@@ -1930,7 +1930,7 @@ async fn live_multi_ds_migration_verifies_continuous_history_after_old_ds_shutdo
         &alice_did,
         &witness.service_did,
         &witness.base_url,
-        Some(witness.verifying_key),
+        witness.verifying_key,
         Arc::clone(&http),
         service_auth(&alice_did),
     );
@@ -2146,7 +2146,7 @@ async fn home_ds_switch_preserves_v3_recovery_and_custodian_rotation_tombstones_
         &alice_did,
         &witness.service_did,
         &witness.base_url,
-        Some(witness.verifying_key),
+        witness.verifying_key,
         Arc::clone(&http),
         service_auth(&alice_did),
     );
@@ -2494,7 +2494,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
             &alice_did,
             &witness.service_did,
             &witness.base_url,
-            Some(witness.verifying_key),
+            witness.verifying_key,
             Arc::clone(&http),
             service_auth(&alice_did),
         )),
@@ -2522,7 +2522,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
             &alice_did,
             &witness.service_did,
             "http://127.0.0.1:9",
-            Some(witness.verifying_key),
+            witness.verifying_key,
             Arc::clone(&http),
             service_auth(&alice_did),
         )),
@@ -2545,7 +2545,7 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
         &alice_did,
         &witness.service_did,
         &witness.base_url,
-        Some(witness.verifying_key),
+        witness.verifying_key,
         Arc::clone(&http),
         service_auth(&alice_did),
     );
@@ -2660,6 +2660,57 @@ async fn rogue_pds_split_view_mailbox_keys_and_custodian_did_rejected() {
         .await
         .is_err());
     assert_eq!(evil_custodian.requests_received(), 0);
+    // Attack 6: Forged witness signature, missing verifying key, wrong witness key, and invalid
+    // witness endpoints in production builds must all fail closed.
+    let mut forged_w = w_legit.clone();
+    forged_w.witness_signature = vec![0xDE; 64];
+    assert!(
+        catbird_mls::labyrinth::recovery_shares::verify_witnessed_custodian_binding(
+            &legit_binding,
+            &forged_w,
+        )
+        .is_err(),
+        "forged 64-byte witness signature must fail closed"
+    );
+    let mut missing_key_w = w_legit.clone();
+    missing_key_w.witness_verifying_key = None;
+    assert!(
+        catbird_mls::labyrinth::recovery_shares::verify_witnessed_custodian_binding(
+            &legit_binding,
+            &missing_key_w,
+        )
+        .is_err(),
+        "missing witness verifying key must fail closed"
+    );
+    let wrong_key_witness = WitnessDirectoryClient::with_transport(
+        &alice_did,
+        &witness.service_did,
+        &witness.base_url,
+        rogue_signer_key.verifying_key().to_bytes(),
+        Arc::clone(&http),
+        service_auth(&alice_did),
+    );
+    assert!(
+        wrong_key_witness
+            .get_custodian_binding(&alice_did)
+            .await
+            .is_err(),
+        "WitnessDirectoryClient must reject custodian binding signed by an untrusted witness key"
+    );
+    for bad_ep in [
+        "http://witness.example.com",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "https://127.0.0.1",
+        "https://singlelabel",
+        "https://witness.local",
+    ] {
+        assert!(
+            catbird_mls::client::witness::validate_witness_endpoint(bad_ep).is_err(),
+            "production build must reject invalid witness endpoint {bad_ep}"
+        );
+    }
+
     // Keep `CustodianRecoveryShareStore` compiled & asserted too.
     let _ = CustodianRecoveryShareStore::new;
 

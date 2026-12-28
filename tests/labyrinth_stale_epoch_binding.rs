@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::Engine as _;
 use catbird_mls::client::traits::{PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
 use catbird_mls::labyrinth::decoupled::{
     is_stale_epoch, rotate_recovery_custodian, HttpRecoveryShareStore, HttpRequest, HttpResponse,
@@ -15,6 +17,7 @@ use catbird_mls::labyrinth::decoupled::{
 };
 use catbird_mls::labyrinth::recovery_shares::{
     load_pinned_custodian_binding, sign_custodian_binding, verify_and_pin_custodian_binding,
+    witness_custodian_signing_bytes,
 };
 use catbird_mls::labyrinth::service_auth::PdsServiceAuth;
 use catbird_mls::labyrinth::state::StateVault;
@@ -140,19 +143,27 @@ impl HttpTransport for FakeServices {
                 );
                 let sent: Value = serde_json::from_slice(&req.body.unwrap_or_default())
                     .map_err(|e| e.to_string())?;
+                let binding: RecoveryCustodianBinding =
+                    serde_json::from_value(sent["binding"].clone()).map_err(|e| e.to_string())?;
                 let mut published = self.published.lock().unwrap();
-                published.push(
-                    serde_json::from_value(sent["binding"].clone()).map_err(|e| e.to_string())?,
-                );
+                published.push(binding.clone());
                 if published.len() <= self.stale_answers {
                     (
                         409,
                         json!({"error": "StaleEpoch", "message": "binding epoch is stale"}),
                     )
                 } else {
+                    let witness_sk = witness_signing_key();
+                    let msg = witness_custodian_signing_bytes(WITNESS, &binding);
+                    let sig = ed25519_dalek::Signer::sign(&witness_sk, &msg).to_bytes();
                     (
                         200,
-                        json!({"binding": sent["binding"], "witnessDid": WITNESS, "witnessSignature": ""}),
+                        json!({
+                            "binding": sent["binding"],
+                            "witnessDid": WITNESS,
+                            "witnessKeyId": format!("{WITNESS}#labyrinth-witness-1"),
+                            "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                        }),
                     )
                 }
             }
@@ -240,12 +251,16 @@ async fn advance_epoch_elsewhere(net: &MemoryBackend, phone: &mut Labyrinth) -> 
     second
 }
 
+fn witness_signing_key() -> EdSigningKey {
+    EdSigningKey::from_bytes(&[0x42; 32])
+}
+
 fn witness_client(services: &Arc<FakeServices>) -> WitnessDirectoryClient {
     WitnessDirectoryClient::with_transport(
         DID,
         WITNESS,
         "https://witness.test",
-        None,
+        witness_signing_key().verifying_key().to_bytes(),
         services.clone(),
         Arc::new(PdsServiceAuth::new(services.clone(), "https://pds.test")),
     )
@@ -495,4 +510,163 @@ async fn queued_writes_refuse_the_catch_up_rotation_until_flushed() {
     assert!(rotation.phone_attested_latest());
     assert_eq!(rotation.services.calls_to("putRecoveryShare"), 1);
     assert_eq!(rotation.services.calls_to("deleteRecoveryShare"), 1);
+}
+
+#[tokio::test]
+async fn existing_store_consumer_compatibility_single_and_multi_key_witness_rotation() {
+    use ed25519_dalek::VerifyingKey;
+
+    fn encode_ed25519_multikey(vk: &VerifyingKey) -> String {
+        let mut raw = Vec::with_capacity(34);
+        raw.extend_from_slice(&[0xed, 0x01]);
+        raw.extend_from_slice(vk.as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, raw)
+    }
+
+    struct MultiKeyWitnessServices {
+        inner: Arc<FakeServices>,
+        signing_key: EdSigningKey,
+        key_fragment: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for MultiKeyWitnessServices {
+        async fn send(&self, req: HttpRequest) -> std::result::Result<HttpResponse, String> {
+            let method = req.url.rsplit('.').next().unwrap_or("");
+            if method == "publishCustodianBinding" {
+                let sent: Value = serde_json::from_slice(&req.body.unwrap_or_default())
+                    .map_err(|e| e.to_string())?;
+                let binding: RecoveryCustodianBinding =
+                    serde_json::from_value(sent["binding"].clone()).map_err(|e| e.to_string())?;
+                let msg = witness_custodian_signing_bytes(WITNESS, &binding);
+                let sig = ed25519_dalek::Signer::sign(&self.signing_key, &msg).to_bytes();
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&json!({
+                        "binding": sent["binding"],
+                        "witnessDid": WITNESS,
+                        "witnessKeyId": format!("{WITNESS}{}", self.key_fragment),
+                        "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                    }))
+                    .map_err(|e| e.to_string())?,
+                });
+            }
+            self.inner.send(req).await
+        }
+    }
+
+    let witness_sk_1 = witness_signing_key();
+    let witness_sk_2 = EdSigningKey::from_bytes(&[0x43; 32]);
+    let witness_did_doc = serde_json::to_vec(&json!({
+        "id": WITNESS,
+        "verificationMethod": [
+            {
+                "id": format!("{WITNESS}#labyrinth-witness-1"),
+                "type": "Multikey",
+                "controller": WITNESS,
+                "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_1.verifying_key()),
+            },
+            {
+                "id": format!("{WITNESS}#labyrinth-witness-2"),
+                "type": "Multikey",
+                "controller": WITNESS,
+                "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_2.verifying_key()),
+            }
+        ]
+    }))
+    .unwrap();
+
+    // Start from an existing store that already has a gen-1 custodian pin.
+    let mut rotation = Rotation::new(0).await;
+    let rotated_http = Arc::new(MultiKeyWitnessServices {
+        inner: rotation.services.clone(),
+        signing_key: witness_sk_2.clone(),
+        key_fragment: "#labyrinth-witness-2",
+    });
+    let auth = Arc::new(PdsServiceAuth::new(
+        rotation.services.clone(),
+        "https://pds.test",
+    ));
+    let old_store = HttpRecoveryShareStore::with_transport(
+        DID,
+        OLD_CUSTODIAN,
+        "https://old-custodian.test",
+        rotation.vault.clone(),
+        rotation.services.clone(),
+        auth.clone(),
+    );
+    let new_store = HttpRecoveryShareStore::with_transport(
+        DID,
+        NEW_CUSTODIAN,
+        "https://new-custodian.test",
+        rotation.vault.clone(),
+        rotation.services.clone(),
+        auth.clone(),
+    );
+    let mailbox = rotation.net.mailbox(DID);
+
+    // 1. Without `.with_witness_did_document(...)`, a response signed by rotated key
+    // `#labyrinth-witness-2` fails closed and leaves the existing gen-1 pin intact.
+    let single_key_witness = WitnessDirectoryClient::with_transport(
+        DID,
+        WITNESS,
+        "https://witness.test",
+        witness_sk_1.verifying_key().to_bytes(),
+        rotated_http.clone(),
+        auth.clone(),
+    );
+    let err = rotate_recovery_custodian(
+        &mut rotation.phone,
+        &mailbox,
+        &old_store,
+        &new_store,
+        &single_key_witness,
+        rotation.vault.as_ref(),
+        &rotation.device_key,
+        "phone",
+        &[0xAA; 16],
+        1_800_000_000_000,
+    )
+    .await
+    .map(|_| ())
+    .expect_err("rotated witness key must fail closed without witness DID document");
+    assert!(matches!(err, Error::BadSignature), "got {err:?}");
+    rotation.assert_nothing_changed();
+
+    // 2. With `.with_witness_did_document(witness_did_doc)`, the same consumer rotates the
+    // existing pinned store cleanly from gen-1 -> gen-2 using `#labyrinth-witness-2`.
+    let multi_key_witness = WitnessDirectoryClient::with_transport(
+        DID,
+        WITNESS,
+        "https://witness.test",
+        witness_sk_1.verifying_key().to_bytes(),
+        rotated_http,
+        auth,
+    )
+    .with_witness_did_document(witness_did_doc);
+    let outcome = rotate_recovery_custodian(
+        &mut rotation.phone,
+        &mailbox,
+        &old_store,
+        &new_store,
+        &multi_key_witness,
+        rotation.vault.as_ref(),
+        &rotation.device_key,
+        "phone",
+        &[0xAA; 16],
+        1_800_000_000_000,
+    )
+    .await
+    .expect("multi-key witness rotation must succeed when witness DID document is supplied");
+    assert_eq!(outcome.binding.custodian_did, NEW_CUSTODIAN);
+    assert_eq!(outcome.binding.share_generation, 2);
+    assert_eq!(
+        outcome.binding.prev_custodian_did.as_deref(),
+        Some(OLD_CUSTODIAN)
+    );
+    let pinned = load_pinned_custodian_binding(rotation.vault.as_ref(), DID)
+        .unwrap()
+        .expect("updated gen-2 pin");
+    assert_eq!(pinned, outcome.binding);
 }
