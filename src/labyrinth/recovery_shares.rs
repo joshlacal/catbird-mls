@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
-use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
+use ed25519_dalek::{
+    Signature as EdSignature, Signer as _, SigningKey as EdSigningKey,
+    VerifyingKey as EdVerifyingKey,
+};
 use labyrinth::protocol::bindings::RecoveryCustodianBinding;
 use labyrinth::protocol::transcripts::push_len_prefixed;
 use labyrinth::protocol::ProtocolError;
@@ -145,6 +148,21 @@ pub fn load_pinned_custodian_binding(
     Ok(Some(binding))
 }
 
+/// Sign a [`RecoveryCustodianBinding`] using the crate's `ed25519_dalek` `SigningKey`,
+/// populating `binding.signature` over its canonical signable bytes.
+pub fn sign_custodian_binding(
+    binding: &mut RecoveryCustodianBinding,
+    signing_key: &EdSigningKey,
+) -> Result<()> {
+    binding
+        .validate_structure()
+        .map_err(|_| Error::Malformed("invalid recovery custodian binding"))?;
+    let msg = binding.canonical_signable_bytes();
+    let sig = signing_key.sign(&msg);
+    binding.signature = sig.to_bytes().to_vec();
+    Ok(())
+}
+
 /// Verify an enrolled-device-signed [`RecoveryCustodianBinding`] (and optional `#labyrinth_witness`
 /// co-signed [`WitnessedCustodianBinding`]), enforce monotonic `share_generation` +
 /// `prev_custodian_did` chaining, and atomically pin it in `placements` (`CB-48`).
@@ -158,7 +176,7 @@ pub fn verify_and_pin_custodian_binding(
         .validate_structure()
         .map_err(|_| Error::Malformed("invalid recovery custodian binding"))?;
     binding
-        .verify(signer_verifying_key)
+        .verify_bytes(&signer_verifying_key.to_bytes())
         .map_err(|_| Error::BadSignature)?;
     if let Some(witnessed) = witnessed_binding {
         verify_witnessed_custodian_binding(binding, witnessed)?;
@@ -732,7 +750,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use ed25519_dalek::{Signer as _, SigningKey};
+    use ed25519_dalek::SigningKey;
 
     use crate::labyrinth::signer::ChatKeySigner;
     use crate::labyrinth::LabyrinthRequest;
@@ -846,7 +864,7 @@ mod tests {
             signer_device_id: "device-a".to_owned(),
             signature: Vec::new(),
         };
-        b.sign(sk).unwrap();
+        sign_custodian_binding(&mut b, sk).unwrap();
         b
     }
 

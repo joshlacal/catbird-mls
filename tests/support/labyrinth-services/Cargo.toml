@@ -21,3 +21,4 @@ petrel-crypto = { path = "../../../../Petrel/rust/petrel-crypto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread"] }
+zeroize = "1"

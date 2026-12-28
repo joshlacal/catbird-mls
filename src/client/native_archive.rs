@@ -4207,9 +4207,14 @@ impl CatbirdMlsClient {
                 && pending_read_states.is_empty()
                 && pending_control_markers.is_empty()
             {
-                // Only on idle passes: it costs a mailbox listing.
-                if let Err(error) = session.finish_revoked_recovery_deletions().await {
-                    tracing::warn!(%error, "could not delete a replaced recovery share");
+                // Only on idle passes: it costs a mailbox listing, and another
+                // process may be staging a recovery share before its epoch write
+                // commits. Leave cleanup for the next idle pass while enrollment
+                // owns the account's recovery lock.
+                if let Ok(_receipt_guard) = self.lock_recovery_receipts() {
+                    if let Err(error) = session.finish_revoked_recovery_deletions().await {
+                        tracing::warn!(%error, "could not finish recovery share cleanup");
+                    }
                 }
             }
             for cid in conversations {
@@ -6257,8 +6262,8 @@ impl CatbirdMlsClient {
                 tracing::debug!(conversation_id, skipped = history.not_recipient,
                     "labyrinth restore: skipped authenticated records outside this account's recipient interval");
             }
-            if history.shredded != 0 {
-                tracing::debug!(conversation_id, skipped = history.shredded,
+            if !history.shredded.is_empty() {
+                tracing::debug!(conversation_id, skipped = history.shredded.len(),
                     "labyrinth restore: skipped records whose key material was intentionally shredded");
             }
             if !history.missing_receipt_seqs.is_empty() {

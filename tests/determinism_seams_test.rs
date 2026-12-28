@@ -1150,14 +1150,9 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Re-pinned 2026-12-28 (two separate processes agree, with and without `--features sim`):
     // migrating from `atproto-spaces` to `petrel-spaces` changes the minted Space delegation and
     // credential JWT bytes (`aud` is the bare authority DID rather than `{authority}#atproto_pds`,
-    // and `JwtHeader` serializes `alg` before `typ`). The HTTP request count, order, URLs,
-    // canonical `at:space/...` URIs, and write/read-back parity are unchanged.
-    // Re-pinned 2026-12-28 (two separate processes agree, with and without `--features sim`):
-    // merging `catbird-mls` `main` (`df3bd43` cached-session read-state flushes) and aligning with
-    // `labyrinth@40365ae` (`labyrinth#90` single-fetch CAS compaction and `labyrinth#91` bounded
-    // `epochMember` pagination / audit snapshot reuse) reduces Space reads and shifts subsequent
-    // seeded entropy draws and clock ticks. Pre-flush MLS enrollment + X-Wing ciphertext digest
-    // and cross-process equality (`t1 == t2`) remain unchanged.
+    // and `JwtHeader` serializes `alg` before `typ`) on top of `labyrinth@8c92039b`
+    // (#55/#73/#76/#78/#89/#90/#91/#93/#94) + `catbird-atproto@a194bd48`. The HTTP request count,
+    // order, URLs, canonical `at:space/...` URIs, and write/read-back parity are unchanged.
     assert_eq!(
         hash_recorded_calls(&t1),
         "90b8161077a67574cce5043a8d21b12837aae2048f77363853d84467e034346e",
@@ -1267,14 +1262,12 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 46 and the
     // signed Circle member list, which owner-key rotation now reads and carries forward. Every other
     // change merged with it reproduces the previous digest on the previous labyrinth.
-    // Re-pinned 2026-12-28 (two separate processes agree, with and without `--features sim`):
-    // merging `catbird-mls` `main` (`df3bd43`) and aligning with `labyrinth@40365ae` (`labyrinth#90`
-    // single-fetch CAS compaction and `labyrinth#91` bounded `epochMember` pagination / audit
-    // snapshot reuse) changes the Space reads before these writes, shifting subsequent seeded
-    // entropy draws. Cross-process equality (`m1 == m2`, `m1 != m3`) remains unchanged.
+    // Re-pinned 2026-12-28 (macOS and Linux agree, with and without `--features sim`): labyrinth#55
+    // (`ca42a73394bf`) commits share-backed `setup_recovery_code` inside an epoch rotation (#922)
+    // with post-commit verification (#924), alongside #76/#90/#91 and `catbird-atproto@0bb157717dec`.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "a97b6cb2705509e3a5a876bee42bd5a9c8509d4f67ab6162f652009755dbd3aa",
+        "d03bb7c904ca869a5b321d41d5b07e01a4e78b80f2257e7d2573b9c20d096bf8",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }

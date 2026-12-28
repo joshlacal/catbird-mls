@@ -19,6 +19,7 @@ struct Faults {
     fail_at: Mutex<Option<usize>>,
     fail_nsid: Mutex<Option<String>>,
     hang: AtomicBool,
+    hanging_call: tokio::sync::Notify,
     /// Answer this many writes with this name with 409 `ConcurrentWrite`.
     conflicts: Mutex<(String, usize)>,
 }
@@ -32,6 +33,7 @@ impl Faults {
                 || self.fail_nsid.lock().unwrap().as_ref() == Some(&name)
         };
         if fail && self.hang.load(Ordering::SeqCst) {
+            self.hanging_call.notify_one();
             std::future::pending::<()>().await;
         }
         fail
@@ -409,9 +411,16 @@ async fn a_removal_killed_during_the_epoch_write_is_finished() {
     let world = World::new().await;
     world.faults.hang.store(true, Ordering::SeqCst);
     world.faults.arm(None, Some(EPOCH_WRITE));
-    assert!(tokio::time::timeout(Duration::from_secs(5), world.remove())
-        .await
-        .is_err());
+    // Cancel at the interrupted write itself. A fixed delay can expire
+    // before the upload on a busy runner and exercise another failure path.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            result = world.remove() => panic!("removal returned before interruption: {result:?}"),
+            _ = world.faults.hanging_call.notified() => {}
+        }
+    })
+    .await
+    .expect("the removal reached the epoch write");
     world.faults.arm(None, None);
     let mut s = world.actor.clone().enable().await.unwrap();
     assert!(s.has_pending_removals());
@@ -419,7 +428,24 @@ async fn a_removal_killed_during_the_epoch_write_is_finished() {
     assert!(report.rekeyed_recovery_code.is_some());
     assert!(s.finish_pending_removals().await.unwrap().is_none());
     drop(s);
+    // The killed attempt uploaded a different share. Once the retry
+    // commits, a reopened session can discard only that abandoned upload.
+    let mut reopened = world.actor.clone().enable().await.unwrap();
+    assert_eq!(
+        reopened.finish_revoked_recovery_deletions().await.unwrap(),
+        1
+    );
+    assert_eq!(
+        reopened.finish_revoked_recovery_deletions().await.unwrap(),
+        0
+    );
+    drop(reopened);
     assert!(world.lost_device_is_out().await);
+    world
+        .device("dev-retry", 49)
+        .restore_with_recovery_code(&report.rekeyed_recovery_code.unwrap())
+        .await
+        .unwrap();
 }
 
 /// A failed attempt to finish keeps the decision for the next one.

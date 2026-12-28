@@ -17303,13 +17303,18 @@ fn archive_reaches_a_contact_whose_new_epoch_was_opened_by_a_device_linked_momen
     let f = send_order_fixture(false);
     let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
     let code = bob.setup_recovery_code().expect("recovery code");
+    let epoch_before_link = bob.labyrinth_status().expect("bob status").epoch_seq;
     let first = new_id();
     alice.send_message(cid, &first, "one").expect("send");
     assert_eq!(alice.flush_labyrinth_queue().expect("first flush"), 1);
 
     let bob2 = enrolled(&f.tmp, &f.ds, "bob-two", BOB_DID, &new_id());
     let restored = bob2.restore_with_recovery_code(&code).expect("restore");
-    assert_eq!(restored.epoch_seq, 1, "the new device opened an epoch");
+    assert_eq!(
+        restored.epoch_seq,
+        epoch_before_link + 1,
+        "the new device opened an epoch"
+    );
 
     let second = new_id();
     alice.send_message(cid, &second, "two").expect("send");
