@@ -270,9 +270,12 @@ pub(super) fn mark_restored(vault: &dyn StateVault, did: &str) -> Result<(), Orc
     })
 }
 
-/// Space URIs are canonical `at:space/...` strings and compare directly.
+/// Old-form and current Space URIs of the same Space compare equal.
 fn same_space(a: &str, b: &str) -> bool {
-    a == b
+    let normal = |uri: &str| {
+        labyrinth::client::owner_state::from_legacy_space_uri(uri).unwrap_or(uri.into())
+    };
+    normal(a) == normal(b)
 }
 
 fn confirmation_reason(standing: RosterStanding) -> Option<ConfirmationReason> {
@@ -917,12 +920,8 @@ mod tests {
     }
 
     #[test]
-    fn canonical_space_uris_match_and_legacy_form_is_rejected() {
+    fn both_forms_of_a_space_uri_name_the_same_space() {
         assert!(same_space(
-            "at:space/did:plc:owner/t/1",
-            "at:space/did:plc:owner/t/1"
-        ));
-        assert!(!same_space(
             "at://did:plc:owner/space/t/1",
             "at:space/did:plc:owner/t/1"
         ));
