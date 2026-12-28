@@ -3426,7 +3426,7 @@ mod native_archive_space_auth {
                         .did_key()
                         .unwrap();
                     let subject = if fault == "wrong_space" {
-                        SpaceRef::parse(&format!(
+                        SpaceRef::parse(format!(
                             "at:space/{}/{}/other",
                             space.space_did().as_str(),
                             space.space_type().as_str()
@@ -3983,12 +3983,12 @@ mod native_archive_space_auth {
 
         fn space(personal: bool) -> SpaceRef {
             if personal {
-                SpaceRef::parse(&format!(
+                SpaceRef::parse(format!(
                     "at:space/{ACCOUNT}/blue.catbird.partridge.mailbox/self"
                 ))
                 .unwrap()
             } else {
-                SpaceRef::parse(&format!(
+                SpaceRef::parse(format!(
                     "at:space/{AUTHORITY}/blue.catbird.partridge.conversation/conversation-0"
                 ))
                 .unwrap()
@@ -4538,7 +4538,7 @@ mod native_archive_space_auth {
                     *host.fault.lock().unwrap() = fault;
                     let error = restore_outcome(refused).expect_err(fault);
                     assert!(
-                        matches!(&error, crate::MLSError::InvalidState(code) if code == "ArchiveRestorePending"),
+                        matches!(&error, crate::MLSError::ArchiveRestorePending),
                         "{home_ds_did} {fault}: {error}"
                     );
                 }
@@ -4584,7 +4584,7 @@ mod native_archive_space_auth {
                     "{home_ds_did}: the read followed a granted credential"
                 );
                 assert!(
-                    matches!(&error, crate::MLSError::InvalidState(code) if code == "ArchiveRestorePending"),
+                    matches!(&error, crate::MLSError::ArchiveRestorePending),
                     "{home_ds_did}: {error}"
                 );
             }

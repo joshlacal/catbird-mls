@@ -345,22 +345,141 @@ pub fn verify_archive_commitment(
     }
 }
 
-/// Parse a canonical message body (`{"text":...}` / `{"content":...}` or raw UTF-8) into
-/// `(display_body, canonical_json_string)`.
+/// Parsed and classified canonical message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMessageBody {
+    /// Human-readable preview text for displayable payloads, or `None` for non-displayable
+    /// control / `Unknown` payloads.
+    pub display_body: Option<String>,
+    /// Canonical JSON representation persisted to `messages.plaintext_json`. Valid JSON payloads
+    /// are preserved verbatim without synthetic `{"text": ...}` wrapping.
+    pub canonical_json: String,
+    /// Whether this payload should be rendered as a user-visible message, shown in lock-screen
+    /// previews, and counted toward `unread_count`.
+    pub is_displayable: bool,
+}
+
+fn classify_mls_payload(
+    payload: &crate::orchestrator::MLSMessagePayload,
+) -> (Option<String>, bool) {
+    // A shared post is still content when its optional caption is whitespace.
+    let has_attachment = payload.message_type == crate::orchestrator::MLSMessageType::Text
+        && payload.embed.is_some();
+    if !has_attachment && !payload.is_displayable() {
+        return (None, false);
+    }
+    let display_text = payload.display_text();
+    let display_body = if !display_text.trim().is_empty() {
+        Some(display_text)
+    } else if payload.audio_embed().is_some() {
+        Some("🎤 Voice message".to_string())
+    } else if payload.embed.is_some() {
+        Some("[Attachment]".to_string())
+    } else {
+        None
+    };
+    // Stored history markers may have no text. A silent marker must not
+    // leave a blank alert or a phantom unread count.
+    let is_displayable = display_body.is_some();
+    (display_body, is_displayable)
+}
+
+/// Compatibility view for callers that consume the display string and stored JSON.
+/// Hidden control frames have no display string. Use [`classify_canonical_message_body`]
+/// for explicit unread and preview eligibility.
 pub fn parse_canonical_message_body(payload_bytes: &[u8]) -> Result<(String, String), MLSError> {
+    let parsed = classify_canonical_message_body(payload_bytes)?;
+    Ok((
+        parsed.display_body.unwrap_or_default(),
+        parsed.canonical_json,
+    ))
+}
+
+/// Parse and classify a canonical message body (`MLSMessagePayload` JSON, legacy `{"text":...}` /
+/// `{"content":...}` JSON, or raw UTF-8) into [`ParsedMessageBody`].
+pub fn classify_canonical_message_body(
+    payload_bytes: &[u8],
+) -> Result<ParsedMessageBody, MLSError> {
     let raw_str = std::str::from_utf8(payload_bytes)
         .map_err(|e| MLSError::invalid_input(format!("message payload is not UTF-8: {e}")))?;
+
+    if let Ok(payload) = crate::orchestrator::MLSMessagePayload::decode(payload_bytes) {
+        let (display_body, is_displayable) = classify_mls_payload(&payload);
+        return Ok(ParsedMessageBody {
+            display_body,
+            canonical_json: raw_str.to_string(),
+            is_displayable,
+        });
+    }
+
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_str) {
+        // A malformed typed envelope must never fall through to the legacy
+        // text/content shortcut and expose a control frame on the lock screen.
+        if val.get("messageType").is_some() {
+            return Ok(ParsedMessageBody {
+                display_body: None,
+                canonical_json: raw_str.to_string(),
+                is_displayable: false,
+            });
+        }
+        // Backward compatibility for legacy double-wrapped SQLite rows (`{"text": "<frame>"}`):
+        // if a single-key `{"text": s}` wraps a valid `MLSMessagePayload`, classify the inner
+        // payload so cached previews never echo raw control JSON.
+        if val.as_object().is_some_and(|map| map.len() == 1) {
+            if let Some(inner_str) = val.get("text").and_then(|v| v.as_str()) {
+                if let Ok(inner_payload) =
+                    crate::orchestrator::MLSMessagePayload::decode(inner_str.as_bytes())
+                {
+                    let (display_body, is_displayable) = classify_mls_payload(&inner_payload);
+                    return Ok(ParsedMessageBody {
+                        display_body,
+                        canonical_json: raw_str.to_string(),
+                        is_displayable,
+                    });
+                }
+                if inner_str.trim_start().starts_with('{')
+                    && serde_json::from_str::<serde_json::Value>(inner_str)
+                        .is_ok_and(|inner| inner.get("messageType").is_some())
+                {
+                    return Ok(ParsedMessageBody {
+                        display_body: None,
+                        canonical_json: raw_str.to_string(),
+                        is_displayable: false,
+                    });
+                }
+            }
+        }
+
         if let Some(text) = val
             .get("text")
             .and_then(|v| v.as_str())
             .or_else(|| val.get("content").and_then(|v| v.as_str()))
         {
-            return Ok((text.to_string(), raw_str.to_string()));
+            let is_displayable = !text.trim().is_empty();
+            return Ok(ParsedMessageBody {
+                display_body: is_displayable.then(|| text.to_string()),
+                canonical_json: raw_str.to_string(),
+                is_displayable,
+            });
         }
+
+        // Valid JSON without an `MLSMessagePayload` envelope and without `text`/`content`:
+        // preserve canonical JSON unmodified and classify as non-displayable.
+        return Ok(ParsedMessageBody {
+            display_body: None,
+            canonical_json: raw_str.to_string(),
+            is_displayable: false,
+        });
     }
+
+    // Legacy plain non-JSON UTF-8 text.
     let wrapped_json = serde_json::json!({ "text": raw_str }).to_string();
-    Ok((raw_str.to_string(), wrapped_json))
+    let is_displayable = !raw_str.trim().is_empty();
+    Ok(ParsedMessageBody {
+        display_body: is_displayable.then(|| raw_str.to_string()),
+        canonical_json: wrapped_json,
+        is_displayable,
+    })
 }
 
 struct CborBytesVisitor;
@@ -529,10 +648,8 @@ pub fn verify_application_aad_archive_evidence(
     Ok((commitment, attestation))
 }
 
-/// Extract `(body, canonical_json, verified_archive_commitment,
-/// original_sender_attestation)` from an OpenMLS `ApplicationMessage`
-/// plaintext and its `PrivateMessage` AAD (`Spec §5 I13`, `C33`). A canonical application
-/// AAD always carries a verified commitment and attestation, matched by the encrypted frame.
+/// Preserve the original tuple contract for downstream SDKs. The classified
+/// entry point performs the same archive verification before any data is returned.
 pub fn extract_plaintext_body_and_verify_aad(
     decrypted_bytes: &[u8],
     aad_bytes: &[u8],
@@ -540,6 +657,31 @@ pub fn extract_plaintext_body_and_verify_aad(
     (
         String,
         String,
+        Option<[u8; 32]>,
+        Option<OriginalSenderArchiveAttestationEnvelope>,
+    ),
+    MLSError,
+> {
+    let (parsed, commitment, attestation) =
+        extract_classified_body_and_verify_aad(decrypted_bytes, aad_bytes)?;
+    Ok((
+        parsed.display_body.unwrap_or_default(),
+        parsed.canonical_json,
+        commitment,
+        attestation,
+    ))
+}
+
+/// Extract `(parsed_body, verified_archive_commitment, original_sender_attestation)` from an
+/// OpenMLS `ApplicationMessage` plaintext and its `PrivateMessage` AAD (`Spec §5 I13`, `C33`).
+/// A canonical application AAD always carries a verified commitment and attestation, matched by
+/// the encrypted frame.
+pub fn extract_classified_body_and_verify_aad(
+    decrypted_bytes: &[u8],
+    aad_bytes: &[u8],
+) -> Result<
+    (
+        ParsedMessageBody,
         Option<[u8; 32]>,
         Option<OriginalSenderArchiveAttestationEnvelope>,
     ),
@@ -562,8 +704,8 @@ pub fn extract_plaintext_body_and_verify_aad(
                 "original sender attestation missing or differs between MLS body and AAD".into(),
             ));
         }
-        let (body, json_str) = parse_canonical_message_body(&inner.canonical_payload_bytes)?;
-        return Ok((body, json_str, Some(commitment), Some(attestation)));
+        let parsed = classify_canonical_message_body(&inner.canonical_payload_bytes)?;
+        return Ok((parsed, Some(commitment), Some(attestation)));
     }
 
     if let Some(cbor_aad) = aad_bytes.strip_prefix(DIRECT_REQUEST_APP_AAD_PREFIX) {
@@ -584,8 +726,8 @@ pub fn extract_plaintext_body_and_verify_aad(
         opening.verify(&commitment).map_err(|e| {
             MLSError::Cryptography(format!("C33 introduction commitment mismatch: {e}"))
         })?;
-        let (body, frame_json) = parse_canonical_message_body(&opening.canonical_payload_bytes)?;
-        return Ok((body, frame_json, Some(commitment), None));
+        let parsed = classify_canonical_message_body(&opening.canonical_payload_bytes)?;
+        return Ok((parsed, Some(commitment), None));
     }
 
     // Support both PADMÉ-padded PrivateMessagePlaintextEnvelope (carrying secret 32-byte
@@ -598,9 +740,9 @@ pub fn extract_plaintext_body_and_verify_aad(
         } else {
             None
         };
-        let (body, json_str) = parse_canonical_message_body(&inner.canonical_payload_bytes)?;
+        let parsed = classify_canonical_message_body(&inner.canonical_payload_bytes)?;
         // Outside a canonical AAD an attestation is never authenticated: it is not returned.
-        return Ok((body, json_str, commitment, None));
+        return Ok((parsed, commitment, None));
     }
 
     if !aad_bytes.is_empty() {
@@ -610,8 +752,8 @@ pub fn extract_plaintext_body_and_verify_aad(
         ));
     }
 
-    let (body, json_str) = parse_canonical_message_body(decrypted_bytes)?;
-    Ok((body, json_str, None, None))
+    let parsed = classify_canonical_message_body(decrypted_bytes)?;
+    Ok((parsed, None, None))
 }
 
 /// Purge locally stored messages authored by `deleted_did` after `conversation_id` sequenced an
@@ -694,13 +836,14 @@ mod tests {
     #[test]
     fn canonical_aad_returns_only_a_bound_verified_attestation() {
         let (envelope, aad) = sealed(MID, true);
-        let (body, _, commitment, attestation) =
-            extract_plaintext_body_and_verify_aad(&envelope, &aad).unwrap();
-        assert_eq!(body, "hello");
+        let (parsed, commitment, attestation) =
+            extract_classified_body_and_verify_aad(&envelope, &aad).unwrap();
+        assert_eq!(parsed.display_body.as_deref(), Some("hello"));
+        assert!(parsed.is_displayable);
         assert!(commitment.is_some() && attestation.is_some());
         for (attested_mid, aad_evidence) in [(MID, false), (OTHER_MID, false), (OTHER_MID, true)] {
             let (envelope, aad) = sealed(attested_mid, aad_evidence);
-            let result = extract_plaintext_body_and_verify_aad(&envelope, &aad);
+            let result = extract_classified_body_and_verify_aad(&envelope, &aad);
             assert!(
                 result.is_err(),
                 "{attested_mid} bound={aad_evidence}: {result:?}"
@@ -717,9 +860,10 @@ mod tests {
             .to_aad_bytes()
             .unwrap();
         for aad in [Vec::new(), legacy_aad] {
-            let (body, _, _, attestation) =
-                extract_plaintext_body_and_verify_aad(&envelope, &aad).unwrap();
-            assert_eq!(body, "hello");
+            let (parsed, _, attestation) =
+                extract_classified_body_and_verify_aad(&envelope, &aad).unwrap();
+            assert_eq!(parsed.display_body.as_deref(), Some("hello"));
+            assert!(parsed.is_displayable);
             assert!(attestation.is_none(), "AAD {aad:?}");
         }
     }
@@ -741,7 +885,7 @@ mod tests {
         // Unpadded raw JSON is rejected under canonical AAD (clean-slate, zero v1 shim).
         let (padded_env, aad) = sealed(MID, true);
         let raw_json = unpad_live_plaintext(&padded_env).unwrap();
-        assert!(extract_plaintext_body_and_verify_aad(&raw_json, &aad).is_err());
+        assert!(extract_classified_body_and_verify_aad(&raw_json, &aad).is_err());
 
         // Non-zero padding byte is rejected.
         let mut tampered = pad_live_plaintext(b"hello world!!").unwrap();
@@ -805,5 +949,154 @@ mod tests {
             ct_short.len(),
             crate::push::INLINE_CIPHERTEXT_MAX_BYTES,
         );
+    }
+
+    #[test]
+    fn parse_canonical_message_body_classifies_control_unknown_and_embed_payloads() {
+        use crate::orchestrator::{
+            MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, ReactionAction,
+        };
+
+        // 1. Reaction payload -> non-displayable, canonical unwrapped JSON, no raw JSON body.
+        let reaction_json =
+            serde_json::to_string(&MLSMessagePayload::reaction(MID, "❤️", ReactionAction::Add))
+                .unwrap();
+        let parsed = classify_canonical_message_body(reaction_json.as_bytes()).unwrap();
+        let (text, json) = parse_canonical_message_body(reaction_json.as_bytes()).unwrap();
+        assert!(text.is_empty());
+        assert_eq!(json, parsed.canonical_json);
+        assert!(!parsed.is_displayable);
+        assert_eq!(parsed.display_body, None);
+        assert_eq!(parsed.canonical_json, reaction_json);
+
+        // 2. Typing, readReceipt, adminRoster, adminAction, deliveryAck, recoveryRequest, Unknown
+        let non_displayable_frames = [
+            r#"{"version":1,"messageType":"typing"}"#,
+            r#"{"version":1,"messageType":"readReceipt"}"#,
+            r#"{"version":1,"messageType":"adminRoster"}"#,
+            r#"{"version":1,"messageType":"adminAction"}"#,
+            r#"{"version":1,"messageType":"deliveryAck","deliveryAck":{"messageId":"m1"}}"#,
+            r#"{"version":1,"messageType":"recoveryRequest","recoveryRequest":{"messageId":"m1","epoch":2,"sequenceNumber":5}}"#,
+            r#"{"version":1,"messageType":"futureWidgetV9","widget":{"id":42}}"#,
+            r#"{"version":1,"messageType":"reaction","reaction":42,"text":"hidden"}"#,
+            r#"{"messageType":"typing","content":"hidden"}"#,
+            r#"{"version":1,"messageType":"system","historyBackupChange":false}"#,
+            r#"{"version":1,"messageType":"system","text":"  "}"#,
+            // Valid non-envelope JSON without `text` or `content`
+            r#"{"kind":"customControl","seq":7}"#,
+        ];
+        for frame in non_displayable_frames {
+            let parsed = classify_canonical_message_body(frame.as_bytes()).unwrap();
+            assert!(
+                !parsed.is_displayable,
+                "expected non-displayable for {frame}"
+            );
+            assert_eq!(
+                parsed.display_body, None,
+                "must never echo raw JSON for {frame}"
+            );
+            assert_eq!(
+                parsed.canonical_json, frame,
+                "valid JSON must not be double-wrapped for {frame}"
+            );
+        }
+
+        let notice = MLSMessagePayload::system("History backup turned off");
+        let parsed = classify_canonical_message_body(&notice.encode().unwrap()).unwrap();
+        assert!(parsed.is_displayable);
+        assert_eq!(
+            parsed.display_body.as_deref(),
+            Some("History backup turned off")
+        );
+
+        // 3. Captionless image embed (both text: None and text: Some("")) -> displayable "[Attachment]"
+        let img = MLSEmbedData::image(MLSImageEmbed {
+            blob_id: "blob-img-1".into(),
+            key: vec![1u8; 32],
+            iv: vec![2u8; 12],
+            sha256: "abc".into(),
+            content_type: "image/jpeg".into(),
+            size: 1234,
+            width: 800,
+            height: 600,
+            alt_text: None,
+            blurhash: None,
+        })
+        .unwrap();
+        let img_empty_text =
+            serde_json::to_string(&MLSMessagePayload::text_with_embed("", img.clone())).unwrap();
+        let parsed = classify_canonical_message_body(img_empty_text.as_bytes()).unwrap();
+        assert!(parsed.is_displayable);
+        assert_eq!(parsed.display_body.as_deref(), Some("[Attachment]"));
+        assert_eq!(parsed.canonical_json, img_empty_text);
+
+        let img_none_text = serde_json::to_string(&MLSMessagePayload {
+            text: None,
+            ..MLSMessagePayload::text_with_embed("", img)
+        })
+        .unwrap();
+        let parsed = classify_canonical_message_body(img_none_text.as_bytes()).unwrap();
+        assert!(parsed.is_displayable);
+        assert_eq!(parsed.display_body.as_deref(), Some("[Attachment]"));
+        assert_eq!(parsed.canonical_json, img_none_text);
+
+        // 4. Captionless audio embed -> displayable "🎤 Voice message"
+        let audio = MLSEmbedData::audio(MLSAudioEmbed {
+            blob_id: "blob-aud-1".into(),
+            key: vec![3u8; 32],
+            iv: vec![4u8; 12],
+            sha256: "def".into(),
+            content_type: "audio/ogg".into(),
+            size: 4096,
+            duration_ms: 3200,
+            waveform: vec![0.1, 0.5, 0.9],
+            transcript: None,
+        })
+        .unwrap();
+        let audio_empty_text =
+            serde_json::to_string(&MLSMessagePayload::text_with_embed("", audio)).unwrap();
+        let parsed = classify_canonical_message_body(audio_empty_text.as_bytes()).unwrap();
+        assert!(parsed.is_displayable);
+        assert_eq!(parsed.display_body.as_deref(), Some("🎤 Voice message"));
+        assert_eq!(parsed.canonical_json, audio_empty_text);
+
+        // 5. Legacy plain non-JSON UTF-8 text is still wrapped in {"text": ...}
+        let parsed = classify_canonical_message_body(b"plain legacy hello").unwrap();
+        assert!(parsed.is_displayable);
+        assert_eq!(parsed.display_body.as_deref(), Some("plain legacy hello"));
+        assert_eq!(parsed.canonical_json, r#"{"text":"plain legacy hello"}"#);
+
+        // 6. Legacy double-wrapped control row already stored in SQLite is classified safely
+        let legacy_double_wrapped = serde_json::json!({ "text": reaction_json }).to_string();
+        let parsed = classify_canonical_message_body(legacy_double_wrapped.as_bytes()).unwrap();
+        assert!(!parsed.is_displayable);
+        assert_eq!(parsed.display_body, None);
+        assert_eq!(parsed.canonical_json, legacy_double_wrapped);
+
+        let malformed = r#"{"messageType":"typing","text":"hidden"}"#;
+        let wrapped = serde_json::json!({ "text": malformed }).to_string();
+        let parsed = classify_canonical_message_body(wrapped.as_bytes()).unwrap();
+        assert!(!parsed.is_displayable);
+        assert_eq!(parsed.display_body, None);
+
+        // A new typed text envelope is unambiguous even when its text resembles a control.
+        let literal = serde_json::to_vec(&MLSMessagePayload::text(malformed)).unwrap();
+        let parsed = classify_canonical_message_body(&literal).unwrap();
+        assert!(parsed.is_displayable);
+        assert_eq!(parsed.display_body.as_deref(), Some(malformed));
+
+        for caption in ["", "   "] {
+            let shared_post = serde_json::json!({
+                "version": 1, "messageType": "text", "text": caption,
+                "embed": {"type": "post", "data": {
+                    "uri": "at://did:web:example.test/app.bsky.feed.post/3jzfcijpj2z2a",
+                    "author_did": "did:web:example.test"
+                }}
+            });
+            let parsed =
+                classify_canonical_message_body(shared_post.to_string().as_bytes()).unwrap();
+            assert!(parsed.is_displayable);
+            assert_eq!(parsed.display_body.as_deref(), Some("[Attachment]"));
+        }
     }
 }

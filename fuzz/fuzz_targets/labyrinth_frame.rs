@@ -35,7 +35,7 @@ fn fixture() -> &'static FrameFixture {
             b"archived-frame-seed",
         )
         .expect("seal_owner_attributed");
-        let sk = SigningKey::from_bytes((&[0x11u8; 32]).into()).expect("p256 key");
+        let sk = SigningKey::from_slice(&[0x11u8; 32]).expect("p256 key");
         let sequencer_vk = *sk.verifying_key();
         FrameFixture {
             root,

@@ -307,10 +307,6 @@ impl GatewayXrpcTransport {
         self
     }
 
-    pub(crate) fn home_ds_did(&self) -> Option<&str> {
-        self.home_ds_did.as_deref()
-    }
-
     pub(crate) fn device_id(&self) -> &str {
         &self.device_id
     }

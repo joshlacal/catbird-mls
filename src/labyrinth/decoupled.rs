@@ -95,7 +95,6 @@ pub const CUSTODIAN_META_COLLECTION: &str = "blue.catbird.partridge.custodianMet
 pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
 const SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS: u64 = 30;
 const REGISTER_CAPABILITY_NSID: &str = "com.atproto.space.registerCapability";
-const REVOKE_CAPABILITY_NSID: &str = "com.atproto.space.revokeCapability";
 const PUT_RECORD_NSID: &str = "com.atproto.space.putRecord";
 const DELETE_RECORD_NSID: &str = "com.atproto.space.deleteRecord";
 const AUTHORIZE_SPACE_SYNC_NSID: &str = "com.atproto.space.authorizeSpaceSync";

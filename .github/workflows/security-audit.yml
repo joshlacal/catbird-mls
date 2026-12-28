@@ -16,10 +16,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CATBIRD_ATPROTO_REV: 753dd91460a5ccda6364e120cc288eb06f2cd973
+  CATBIRD_ATPROTO_REV: e4566d590d66cba9bed3411b8be8fb947804d256
   PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
   PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 5447febed676d5d9ea8cf8fa4f019236c46274a8
+  LABYRINTH_REV: 1efddb7a2eb93c62159764c2eefe4029ea40de44
 
 jobs:
   audit:
@@ -44,7 +44,11 @@ jobs:
             git -C "../$name" checkout -q FETCH_HEAD
           done
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
 
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:

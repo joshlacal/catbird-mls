@@ -55,7 +55,7 @@ use labyrinth::vault_key_table::{GgmBucket, VaultKeyTable};
 use openmls::prelude::{
     BasicCredential, CredentialWithKey, Extension, Extensions, GroupId, KeyPackage,
     LeafNodeParameters, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsMessageBodyIn, MlsMessageIn,
-    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, StagedWelcome, UnknownExtension,
+    ProcessedMessageContent, ProtocolVersion, StagedWelcome, UnknownExtension,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
@@ -284,7 +284,7 @@ fn scenario1_openmls_0x0010_0xff02_creator_joiner_self_update_and_legacy_interop
 
     for (g, p) in [(&mut bob_g, &bob_p), (&mut carol_g, &carol_p)] {
         let msg_in = MlsMessageIn::tls_deserialize(&mut update_bytes.as_slice()).unwrap();
-        let proto = ProtocolMessage::from(msg_in.try_into_protocol_message().unwrap());
+        let proto = msg_in.try_into_protocol_message().unwrap();
         let ProcessedMessageContent::StagedCommitMessage(staged) =
             g.process_message(p, proto).unwrap().into_content()
         else {

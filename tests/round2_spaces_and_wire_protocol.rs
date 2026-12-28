@@ -925,7 +925,7 @@ impl SharedMockDs {
             }
             return ok_json(json!({
                 "ticket": format!("ticket-for-{sid}-{}", g.get_subscription_ticket_calls),
-                "endpoint": format!("wss://ds.catbird.blue/xrpc/blue.catbird.chat.subscribeEvents"),
+                "endpoint": "wss://ds.catbird.blue/xrpc/blue.catbird.chat.subscribeEvents",
                 "expiresAt": "2099-01-01T00:00:30.000Z",
             }));
         }

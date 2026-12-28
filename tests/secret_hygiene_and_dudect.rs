@@ -149,40 +149,32 @@ struct DudectReport {
     cropped_t: Vec<(f64, f64)>,
 }
 
-fn run_dudect<F0, F1>(
+/// Time `op` on two input classes. `op` picks its input from the class index, so both classes run
+/// the same machine code and code placement cannot look like a data-dependent difference.
+fn run_dudect<F>(
     name: &'static str,
     warmup_pairs: usize,
     calibration_samples: usize,
     total_samples: usize,
     seed: u64,
-    mut class0: F0,
-    mut class1: F1,
+    mut op: F,
 ) -> DudectReport
 where
-    F0: FnMut(),
-    F1: FnMut(),
+    F: FnMut(usize),
 {
     let mut rng = SplitMix64(seed);
     for _ in 0..warmup_pairs {
-        if rng.next_bit() == 0 {
-            class0();
-            class1();
-        } else {
-            class1();
-            class0();
-        }
+        let first = rng.next_bit();
+        op(std::hint::black_box(first));
+        op(std::hint::black_box(1 - first));
     }
 
     let mut cal_vals = Vec::with_capacity(calibration_samples);
     let mut cal_classes = Vec::with_capacity(calibration_samples);
     for _ in 0..calibration_samples {
-        let cls = rng.next_bit();
+        let cls = std::hint::black_box(rng.next_bit());
         let t0 = read_timer_ticks();
-        if cls == 0 {
-            class0();
-        } else {
-            class1();
-        }
+        op(cls);
         let t1 = read_timer_ticks();
         let dt = t1.saturating_sub(t0) as f64;
         cal_vals.push(dt);
@@ -214,13 +206,9 @@ where
     }
 
     for _ in calibration_samples..total_samples {
-        let cls = rng.next_bit();
+        let cls = std::hint::black_box(rng.next_bit());
         let t0 = read_timer_ticks();
-        if cls == 0 {
-            class0();
-        } else {
-            class1();
-        }
+        op(cls);
         let t1 = read_timer_ticks();
         let dt = t1.saturating_sub(t0) as f64;
         full.push(cls, dt);
@@ -280,21 +268,19 @@ fn dudect_ci_enabled() -> bool {
     std::env::var("CATBIRD_RUN_DUDECT_CI").as_deref() == Ok("1")
 }
 
-fn assert_constant_time<F0, F1>(
+fn assert_constant_time<F>(
     name: &'static str,
     warmup_pairs: usize,
     calibration_samples: usize,
     total_samples: usize,
     seed: u64,
-    mut class0: F0,
-    mut class1: F1,
+    mut op: F,
 ) where
-    F0: FnMut(),
-    F1: FnMut(),
+    F: FnMut(usize),
 {
     if !dudect_ci_enabled() {
-        class0();
-        class1();
+        op(0);
+        op(1);
         return;
     }
     let r1 = run_dudect(
@@ -303,8 +289,7 @@ fn assert_constant_time<F0, F1>(
         calibration_samples,
         total_samples,
         seed,
-        &mut class0,
-        &mut class1,
+        &mut op,
     );
     if cfg!(not(debug_assertions)) && r1.max_abs_t_core > DUDECT_THRESHOLD {
         let r2 = run_dudect(
@@ -313,8 +298,7 @@ fn assert_constant_time<F0, F1>(
             calibration_samples,
             total_samples,
             seed ^ 0xA5A5_5A5A_F0F0_0F0F,
-            &mut class0,
-            &mut class1,
+            &mut op,
         );
         assert!(
             r2.max_abs_t_core <= DUDECT_THRESHOLD,
@@ -356,19 +340,12 @@ fn dudect_negative_control_detects_early_exit_leak() {
         2_000,
         10_000,
         0x3333_4444_5555_6666,
-        || {
+        |class| {
+            let probe = [&early, &late][class];
             for _ in 0..64 {
                 std::hint::black_box(vartime_eq(
                     std::hint::black_box(&target),
-                    std::hint::black_box(&early),
-                ));
-            }
-        },
-        || {
-            for _ in 0..64 {
-                std::hint::black_box(vartime_eq(
-                    std::hint::black_box(&target),
-                    std::hint::black_box(&late),
+                    std::hint::black_box(probe),
                 ));
             }
         },
@@ -398,15 +375,8 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         3_000,
         20_000,
         0x2026_1213_1001,
-        || {
-            let probe = std::hint::black_box(&env_early).clone();
-            let probe = std::hint::black_box(&probe);
-            for _ in 0..16 {
-                let _ = std::hint::black_box(probe.verify_payload(&frame_nonce, payload));
-            }
-        },
-        || {
-            let probe = std::hint::black_box(&env_late).clone();
+        |class| {
+            let probe = std::hint::black_box([&env_early, &env_late][class]).clone();
             let probe = std::hint::black_box(&probe);
             for _ in 0..16 {
                 let _ = std::hint::black_box(probe.verify_payload(&frame_nonce, payload));
@@ -436,22 +406,8 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         3_000,
         20_000,
         0x2026_1213_1002,
-        || {
-            let probe = *std::hint::black_box(&exp_early);
-            let probe = std::hint::black_box(&probe);
-            for _ in 0..16 {
-                let _ = std::hint::black_box(verify_archive_commitment(
-                    probe,
-                    convo_id,
-                    &group_id,
-                    message_id,
-                    payload,
-                    1_700_000_000_000,
-                ));
-            }
-        },
-        || {
-            let probe = *std::hint::black_box(&exp_late);
+        |class| {
+            let probe = *std::hint::black_box([&exp_early, &exp_late][class]);
             let probe = std::hint::black_box(&probe);
             for _ in 0..16 {
                 let _ = std::hint::black_box(verify_archive_commitment(
@@ -497,19 +453,8 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         3_000,
         20_000,
         0x2026_1213_1003,
-        || {
-            let probe = *std::hint::black_box(&nonce_early);
-            let probe = std::hint::black_box(&probe);
-            for _ in 0..16 {
-                let _ = std::hint::black_box(verify_archived_item_commitment(
-                    std::hint::black_box(&signed),
-                    probe,
-                    payload,
-                ));
-            }
-        },
-        || {
-            let probe = *std::hint::black_box(&nonce_late);
+        |class| {
+            let probe = *std::hint::black_box([&nonce_early, &nonce_late][class]);
             let probe = std::hint::black_box(&probe);
             for _ in 0..16 {
                 let _ = std::hint::black_box(verify_archived_item_commitment(
@@ -535,17 +480,8 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         3_000,
         20_000,
         0x2026_1213_1004,
-        || {
-            let probe = *std::hint::black_box(&hmac_early);
-            let probe = std::hint::black_box(&probe);
-            for _ in 0..16 {
-                let _ = std::hint::black_box(verify_entry_hmac(
-                    &root_key, convo_id, None, message_id, payload, probe,
-                ));
-            }
-        },
-        || {
-            let probe = *std::hint::black_box(&hmac_late);
+        |class| {
+            let probe = *std::hint::black_box([&hmac_early, &hmac_late][class]);
             let probe = std::hint::black_box(&probe);
             for _ in 0..16 {
                 let _ = std::hint::black_box(verify_entry_hmac(
@@ -576,20 +512,8 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         5_000,
         40_000,
         0x2026_1213_1005,
-        || {
-            let probe = *std::hint::black_box(&gid_early);
-            let probe = std::hint::black_box(&probe);
-            for _ in 0..4 {
-                let _ = std::hint::black_box(verify_mek_conversation_binding(
-                    &mek,
-                    convo_id,
-                    probe,
-                    &expected_ctx,
-                ));
-            }
-        },
-        || {
-            let probe = *std::hint::black_box(&gid_late);
+        |class| {
+            let probe = *std::hint::black_box([&gid_early, &gid_late][class]);
             let probe = std::hint::black_box(&probe);
             for _ in 0..4 {
                 let _ = std::hint::black_box(verify_mek_conversation_binding(
@@ -707,25 +631,16 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
     assert!(err0.contains("Space MAC verification failed"), "{err0}");
     assert!(err1.contains("Space MAC verification failed"), "{err1}");
 
-    let mut p0_idx = 0usize;
-    let mut p1_idx = 0usize;
+    let mut next = [0usize; 2];
     assert_constant_time(
         "mac_gate::AtprotoSpaceMacVerifier::verify_space_response",
         250,
         2_000,
         12_000,
         0x2026_1213_1006,
-        || {
-            let r = &pool0[p0_idx & (pool_len - 1)];
-            p0_idx += 1;
-            let _ = std::hint::black_box(
-                verifier
-                    .verify_space_response(std::hint::black_box(&mac_req), std::hint::black_box(r)),
-            );
-        },
-        || {
-            let r = &pool1[p1_idx & (pool_len - 1)];
-            p1_idx += 1;
+        |class| {
+            let r = &[&pool0, &pool1][class][next[class] & (pool_len - 1)];
+            next[class] += 1;
             let _ = std::hint::black_box(
                 verifier
                     .verify_space_response(std::hint::black_box(&mac_req), std::hint::black_box(r)),

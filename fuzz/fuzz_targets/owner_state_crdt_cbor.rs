@@ -1,7 +1,9 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
-use labyrinth::client::{CircleOwnerState, HistoryPolicy, RosterConfirmed, RosterEntry, RosterState};
+use labyrinth::client::{
+    CircleOwnerState, HistoryPolicy, RosterConfirmed, RosterEntry, RosterState,
+};
 use labyrinth::records::CircleOwnerStateRecord;
 use libfuzzer_sys::fuzz_target;
 
@@ -95,10 +97,12 @@ impl State {
                 },
             );
         }
-        state.history_policy = self.history.map(|(new_members_see_history, seq)| HistoryPolicy {
-            new_members_see_history,
-            seq: u64::from(seq % 8),
-        });
+        state.history_policy = self
+            .history
+            .map(|(new_members_see_history, seq)| HistoryPolicy {
+                new_members_see_history,
+                seq: u64::from(seq % 8),
+            });
         state.roster_confirmed = self.confirmed.map(|(seq, at)| RosterConfirmed {
             seq: u64::from(seq % 8),
             at: time(at),
@@ -140,7 +144,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let json = serde_json::to_vec(&a).expect("serialize");
-    assert_eq!(serde_json::from_slice::<CircleOwnerState>(&json).expect("decode"), a);
+    assert_eq!(
+        serde_json::from_slice::<CircleOwnerState>(&json).expect("decode"),
+        a
+    );
 
     assert_eq!(a.merge(&a).expect("merge"), a);
     let ab = a.merge(&b).expect("merge");

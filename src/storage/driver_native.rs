@@ -261,7 +261,7 @@ fn record_kv_codec(conn: &Connection) -> Result<(), MLSError> {
 /// Bring an already-initialized database up to the current native indexes, additive columns, and
 /// `kv_codec` declaration. Read-only when all are present, so steady-state opens issue no writes.
 fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSError> {
-    let present: (i64, i64, i64) = conn
+    let present: (i64, i64, i64, i64) = conn
         .query_row(
             "SELECT \
                (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
@@ -272,12 +272,14 @@ fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSEr
                   )), \
                (SELECT COUNT(*) FROM account_meta WHERE key = ?1), \
                (SELECT COUNT(*) FROM pragma_table_info('conversations') \
-                  WHERE name = 'peer_home_ds_did')",
+                  WHERE name = 'peer_home_ds_did'), \
+               (SELECT COUNT(*) FROM pragma_table_info('messages') \
+                  WHERE name = 'is_displayable')",
             [KV_CODEC_KEY],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|e| map_rusqlite_err("native index / kv_codec / column check", &e))?;
-    if present == (3, 1, 1) {
+    if present == (3, 1, 1, 1) {
         return Ok(());
     }
     let tx = conn
@@ -295,6 +297,17 @@ fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSEr
     if has_peer_home_col == 0 {
         tx.execute_batch("ALTER TABLE conversations ADD COLUMN peer_home_ds_did TEXT;")
             .map_err(|e| map_rusqlite_err("add conversations.peer_home_ds_did", &e))?;
+    }
+    let has_is_displayable_col: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'is_displayable'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| map_rusqlite_err("is_displayable column recheck", &e))?;
+    if has_is_displayable_col == 0 {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN is_displayable INTEGER;")
+            .map_err(|e| map_rusqlite_err("add messages.is_displayable", &e))?;
     }
     record_kv_codec(&tx)?;
     tx.commit()
@@ -1432,6 +1445,19 @@ impl MlsAccountDb {
         self.with_raw_conn(|conn| {
             conn.execute_batch(&format!("PRAGMA synchronous = {mode};"))
                 .map_err(|e| map_rusqlite_err("set_synchronous_for_test", &e))
+        })
+    }
+
+    /// Simulation-only read of one pragma from the writer connection. `read_tx` may use a
+    /// pooled read-only connection, whose pragmas say nothing about how writes are made durable.
+    #[cfg(feature = "sim")]
+    pub fn writer_pragma_for_test<T: rusqlite::types::FromSql>(
+        &self,
+        sql: &str,
+    ) -> Result<T, MLSError> {
+        self.with_raw_conn(|conn| {
+            conn.query_row(sql, [], |row| row.get(0))
+                .map_err(|e| map_rusqlite_err("writer_pragma_for_test", &e))
         })
     }
 }
@@ -2665,14 +2691,18 @@ impl<'a> SqlTx<'a> {
         archive_commitment: Option<&[u8]>,
         receipt_json: Option<&str>,
     ) -> Result<(), MLSError> {
+        let is_displayable = crate::messaging::receive::classify_canonical_message_body(
+            row.plaintext_json.as_bytes(),
+        )
+        .map(|parsed| parsed.is_displayable)?;
         self.read
             .conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO messages (\
                     message_id, conversation_id, group_id, epoch, seq, \
                     sender_did, sender_device_id, plaintext_json, \
-                    archive_commitment, receipt_json, created_at_ms, is_own\
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    archive_commitment, receipt_json, created_at_ms, is_own, is_displayable\
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )
             .and_then(|mut stmt| {
                 stmt.execute(rusqlite::params![
@@ -2688,6 +2718,7 @@ impl<'a> SqlTx<'a> {
                     receipt_json,
                     row.created_at_ms,
                     i64::from(row.is_own),
+                    i64::from(is_displayable),
                 ])
             })
             .map_err(|e| map_rusqlite_err("insert_message", &e))?;

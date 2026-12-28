@@ -1,0 +1,4 @@
+# These tests assert on elapsed time, so nothing else may run beside them.
+[[profile.default.overrides]]
+filter = 'binary(secret_hygiene_and_dudect) or test(under_50ms)'
+threads-required = "num-test-threads"

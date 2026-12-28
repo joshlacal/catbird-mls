@@ -566,6 +566,7 @@ pub fn verify_loaded_message_mls_binding(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(crate) fn load_partridge_genesis_id(
     tx: &crate::storage::SqlReadTx<'_>,
     did: &str,
@@ -586,6 +587,7 @@ pub(crate) fn load_partridge_leaf_ext_snapshot(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(crate) fn load_partridge_witness_epoch_floor(
     tx: &crate::storage::SqlReadTx<'_>,
     did: &str,
@@ -597,6 +599,7 @@ pub(crate) fn load_partridge_witness_epoch_floor(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(crate) fn load_partridge_local_anchor(
     tx: &crate::storage::SqlReadTx<'_>,
     did: &str,
@@ -728,6 +731,7 @@ pub(crate) fn mark_active_conversations_for_leaf_refresh_tx(
 /// Clear own `partridge_genesis_id` and `partridge_leaf_ext_snapshot` when destructively
 /// restarting a fresh mailbox ("Start fresh") so the new chain's genesis ID can be adopted cleanly.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(crate) fn clear_own_partridge_leaf_ext_for_start_fresh_tx(
     tx: &crate::storage::SqlTx<'_>,
     own_did: &str,
@@ -742,7 +746,7 @@ mod tests {
     use super::*;
     use openmls::prelude::{
         BasicCredential, CredentialWithKey, GroupId, KeyPackage, Lifetime, MlsGroupCreateConfig,
-        MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent, ProtocolMessage, StagedWelcome,
+        MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent, StagedWelcome,
     };
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_traits::OpenMlsProvider as _;
@@ -898,7 +902,7 @@ mod tests {
 
         for (peer_group, peer_p) in [(&mut bob_group, &bob_p), (&mut carol_group, &carol_p)] {
             let msg_in = MlsMessageIn::tls_deserialize(&mut update_bytes.as_slice()).unwrap();
-            let proto = ProtocolMessage::from(msg_in.try_into_protocol_message().unwrap());
+            let proto = msg_in.try_into_protocol_message().unwrap();
             let proc = peer_group.process_message(peer_p, proto).unwrap();
             let ProcessedMessageContent::StagedCommitMessage(staged) = proc.into_content() else {
                 panic!("expected commit");

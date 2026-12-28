@@ -1694,11 +1694,6 @@ impl CatbirdMlsClient {
         Ok(Some(all_values))
     }
 
-    pub(super) fn offline_flush_labyrinth_queue(&self) -> Result<u32, MLSError> {
-        self.offline_flush_labyrinth_queue_report()
-            .map(|report| report.flushed_count)
-    }
-
     pub(super) fn offline_flush_labyrinth_queue_report(
         &self,
     ) -> Result<LabyrinthFlushReport, MLSError> {
@@ -2213,7 +2208,7 @@ impl CatbirdMlsClient {
             if !seen_ids.insert(msg.message_id.clone()) {
                 continue;
             }
-            let frame_json = canonical_labyrinth_frame_json(&msg.plaintext_json);
+            let frame_json = super::chat_wire::canonical_labyrinth_frame_json(&msg.plaintext_json);
             let owner_msg = self
                 .hooks
                 .with_labyrinth_rng(|| {

@@ -4758,6 +4758,7 @@ pub fn archive_frame_matches_local_plaintext(
     local_val == arch_val
 }
 
+#[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 fn deterministic_tid_wire(timestamp_ms: i64, sub_seq: u64, discriminator: &str) -> String {
     const S32: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
     let micros = (timestamp_ms.max(0) as u64)

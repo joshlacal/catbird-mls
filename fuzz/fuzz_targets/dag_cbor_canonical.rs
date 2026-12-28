@@ -2,81 +2,83 @@
 
 use std::sync::OnceLock;
 
-use atproto_spaces::lthash::compute_dagcbor_cid;
-use atproto_spaces::star::{
-    read_star_metadata, read_star_repo, validate_canonical_dagcbor_record, write_star_repo,
-    StarRecordEntry,
-};
-use catbird_mls::atproto::types::value::Data;
 use libfuzzer_sys::fuzz_target;
+use petrel_core::{Did, Tid, Value};
+use petrel_spaces::set_hash::compute_dagcbor_cid;
+use petrel_spaces::star::{
+    read_star_metadata, read_star_repo_authenticated, verify_json_value_for_dag_cbor,
+    write_star_repo,
+};
+use petrel_spaces::SpaceRef;
 
-const EXPECTED_SPACE: &str = "at://did:plc:alice/blue.catbird.partridge.mailbox/self";
+const EXPECTED_SPACE: &str = "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self";
 const EXPECTED_REPO: &str = "did:plc:alice";
+const MAX_ARCHIVE_BYTES: usize = 131_072;
+
+fn expected_space() -> SpaceRef {
+    SpaceRef::parse(EXPECTED_SPACE).expect("canonical expected space")
+}
+
+fn expected_repo() -> Did {
+    Did::parse(EXPECTED_REPO).expect("expected repo did")
+}
 
 fn star_seed() -> &'static Vec<u8> {
     static SEED: OnceLock<Vec<u8>> = OnceLock::new();
     SEED.get_or_init(|| {
-        let rec = serde_ipld_dagcbor::to_vec(&serde_json::json!({
+        let value = verify_json_value_for_dag_cbor(&serde_json::json!({
             "$type": "blue.catbird.partridge.epoch",
             "epochNumber": 1,
             "createdAt": "2026-11-13T00:00:00.000Z"
         }))
         .expect("encode seed record");
-        let entries = vec![StarRecordEntry {
-            path: "blue.catbird.partridge.epoch/1".to_string(),
-            record_dagcbor: rec,
-        }];
+        let rev = Tid::parse("3lc2zzzzzzzzz").expect("seed rev");
         write_star_repo(
-            EXPECTED_SPACE,
-            EXPECTED_REPO,
-            "3lc2zzzzzzzzz",
-            &[0x42u8; 32],
-            &entries,
+            &expected_space(),
+            &expected_repo(),
+            &rev,
+            &[("blue.catbird.partridge.epoch/1", &value)],
         )
         .expect("write_star_repo")
     })
 }
 
 fuzz_target!(|data: &[u8]| {
-    if data.len() > 131_072 {
+    if data.len() > MAX_ARCHIVE_BYTES {
         return;
     }
 
-    // 1. Canonical DAG-CBOR validator: every accepted frame must hash cleanly to a CID
-    //    and round-trip deterministically without floats or trailing bytes.
-    if validate_canonical_dagcbor_record(data).is_ok() {
-        let cid_a = compute_dagcbor_cid(data);
-        let cid_b = compute_dagcbor_cid(data);
-        assert_eq!(cid_a, cid_b);
-        let _ = serde_ipld_dagcbor::from_slice::<Data>(data);
-    } else {
-        // Non-canonical or malformed frames must still never panic in `Data` decoding.
-        let _ = serde_ipld_dagcbor::from_slice::<Data>(data);
+    // 1. Canonical DAG-CBOR decoding: every accepted frame must hash cleanly to a CID
+    //    and decode deterministically without panicking.
+    if let Ok(val) = serde_ipld_dagcbor::from_slice::<Value>(data) {
+        if let (Ok(cid_a), Ok(cid_b)) = (compute_dagcbor_cid(&val), compute_dagcbor_cid(&val)) {
+            assert_eq!(cid_a, cid_b);
+        }
     }
 
-    // 2. Arbitrary STAR-lite repository archive metadata + full archive parsing.
-    let _ = read_star_metadata(data, EXPECTED_SPACE, EXPECTED_REPO);
-    if let Ok(parsed) = read_star_repo(data, EXPECTED_SPACE, EXPECTED_REPO) {
-        let entries: Vec<StarRecordEntry> = parsed
+    // 2. Arbitrary STAR repository archive metadata + full archive parsing.
+    let space = expected_space();
+    let repo = expected_repo();
+    let _ = read_star_metadata(data);
+    if let Ok(parsed) =
+        read_star_repo_authenticated(data, &space, Some(&repo), None, None, MAX_ARCHIVE_BYTES)
+    {
+        let entries: Vec<(&str, &Value)> = parsed
             .records
             .iter()
-            .map(|r| StarRecordEntry {
-                path: r.path.clone(),
-                record_dagcbor: r.record_dagcbor.clone(),
-            })
+            .map(|r| (r.path.as_str(), &r.value))
             .collect();
         let reencoded = write_star_repo(
-            &parsed.space,
-            &parsed.repo,
-            &parsed.rev,
-            &parsed.data,
+            &parsed.metadata.space,
+            &parsed.metadata.repo,
+            &parsed.metadata.rev,
             &entries,
         )
-        .expect("parsed STAR-lite repo must re-serialize canonically");
+        .expect("parsed STAR repo must re-serialize canonically");
         assert_eq!(reencoded.as_slice(), data);
     }
 
-    // 3. Differential mutation over a valid STAR-lite archive.
+    // 3. Differential mutation over a valid STAR archive.
     if data.len() >= 3 {
         let base = star_seed();
         if !base.is_empty() {
@@ -85,7 +87,14 @@ fuzz_target!(|data: &[u8]| {
             for (dst, &mask) in mutated[off..].iter_mut().zip(data[2..].iter()) {
                 *dst ^= mask;
             }
-            let _ = read_star_repo(&mutated, EXPECTED_SPACE, EXPECTED_REPO);
+            let _ = read_star_repo_authenticated(
+                &mutated,
+                &space,
+                Some(&repo),
+                None,
+                None,
+                MAX_ARCHIVE_BYTES,
+            );
         }
     }
 });

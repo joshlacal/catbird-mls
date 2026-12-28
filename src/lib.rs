@@ -1,5 +1,4 @@
 #![allow(
-    dead_code,
     clippy::too_many_arguments,
     clippy::type_complexity,
     clippy::module_inception
@@ -49,17 +48,16 @@ mod mls_engine_context;
 #[cfg(feature = "legacy-orchestrator")]
 pub mod orchestrator;
 #[cfg(not(feature = "legacy-orchestrator"))]
+#[allow(dead_code)]
 pub(crate) mod orchestrator;
 pub mod planted;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod platform_lifecycle;
 pub mod push;
-pub mod recovery;
 #[cfg(not(feature = "labyrinth"))]
 #[path = "labyrinth/repo_proof.rs"]
 pub mod repo_proof;
 pub mod requests;
-pub mod routing;
 pub mod sim_hooks;
 pub mod storage;
 pub mod sync;
@@ -82,7 +80,9 @@ pub use client::{
     partridge_epoch_floor_extension_type, partridge_leaf_extensions, resolve_sequencer_precedence,
     ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, DeviceRevocationReport,
     LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome, MailboxReadStateRecord,
-    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome, PartridgeEpochFloorExt,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome, OutgoingImageAttachment,
+    OutgoingMessagePayload, OutgoingPostAttachment, OutgoingPostImage, OutgoingReactionAction,
+    OutgoingReplyReference, OutgoingVoiceAttachment, PartridgeEpochFloorExt,
     PartridgeFloorRollbackError, PartridgeLocalAnchor, PeerRepinProposalInfo,
     PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
     PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
@@ -116,7 +116,8 @@ pub use orchestrator::direct_request_types::{
     RequestPreview,
 };
 pub use orchestrator::types::{
-    MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, MLSMessageType, ReactionAction,
+    MLSAudioEmbed, MLSEmbedData, MLSImageEmbed, MLSMessagePayload, MLSMessageType, MLSReplyPayload,
+    ReactionAction,
 };
 #[cfg(not(all(feature = "legacy-orchestrator", not(target_arch = "wasm32"))))]
 pub use orchestrator::MessageProcessingResult;

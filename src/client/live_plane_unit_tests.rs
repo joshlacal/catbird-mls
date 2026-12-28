@@ -2,16 +2,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
+use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
-use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use super::*;
 use crate::client::config::CatbirdMlsClientConfig;
@@ -1006,28 +1004,28 @@ fn live_plane_primitives_did_resolution_and_enrollment_boundaries() {
     set_enrollment_meta(Some(DEV_B1), Some(&key_id), Some(&expected_scoped));
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     // bound_device is None and scoped_identity mismatches -> mismatch!
     set_enrollment_meta(None, Some(&key_id), Some(&format!("{ALICE_DID}#{DEV_B1}")));
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     // bound_device matches, bound_key mismatches -> EnrollmentDeviceIdentityMismatch (not signer missing).
     set_enrollment_meta(Some(DEV_A1), Some("wrong-key-id"), None);
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     // bound_device mismatches, bound_key matches -> EnrollmentDeviceIdentityMismatch.
     set_enrollment_meta(Some(DEV_B1), Some(&key_id), None);
     assert!(matches!(
         client.enroll_device_live(DEV_A1, signer.public()),
-        Err(MLSError::InvalidState(msg)) if msg == "EnrollmentDeviceIdentityMismatch"
+        Err(MLSError::EnrollmentDeviceIdentityMismatch)
     ));
 
     drop((dir, dir_b));
@@ -4586,18 +4584,126 @@ fn group_creation_refusal_summary_keeps_only_short_ascii_codes() {
 }
 
 #[test]
+fn chat_response_error_and_auth_classifiers_use_typed_variants() {
+    let json_resp = |status: u16, error: &str| PlatformHttpResponse {
+        status,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({ "error": error })).unwrap(),
+    };
+
+    let not_auth = chat_response_error("GET /x", &json_resp(401, "NotAuthorized"));
+    assert!(matches!(not_auth, MLSError::NotAuthorized { .. }));
+    assert!(is_device_key_rejection(&not_auth));
+    assert!(is_chat_ds_auth_error(&not_auth));
+    assert_eq!(device_auth_refusal_code(&not_auth), None);
+
+    let auth_req = chat_response_error("GET /x", &json_resp(401, "AuthRequired"));
+    assert!(matches!(auth_req, MLSError::AuthRequired { .. }));
+    assert!(!is_device_key_rejection(&auth_req));
+    assert!(is_chat_ds_auth_error(&auth_req));
+    assert_eq!(device_auth_refusal_code(&auth_req), None);
+
+    let invalid_sig = chat_response_error("GET /x", &json_resp(401, "InvalidSignature"));
+    assert!(matches!(invalid_sig, MLSError::InvalidSignature { .. }));
+    assert!(is_device_key_rejection(&invalid_sig));
+    assert!(is_chat_ds_auth_error(&invalid_sig));
+    assert_eq!(device_auth_refusal_code(&invalid_sig), None);
+
+    let key_mismatch = chat_response_error("GET /x", &json_resp(401, "DeviceKeyMismatch"));
+    assert!(matches!(key_mismatch, MLSError::DeviceKeyMismatch { .. }));
+    assert!(is_device_key_rejection(&key_mismatch));
+    assert!(is_chat_ds_auth_error(&key_mismatch));
+    assert_eq!(device_auth_refusal_code(&key_mismatch), None);
+
+    let not_reg = chat_response_error("GET /x", &json_resp(401, "DeviceNotRegistered"));
+    assert!(matches!(not_reg, MLSError::DeviceNotRegistered { .. }));
+    assert!(!is_device_key_rejection(&not_reg));
+    assert!(is_chat_ds_auth_error(&not_reg));
+    assert_eq!(
+        device_auth_refusal_code(&not_reg),
+        Some("DeviceNotRegistered")
+    );
+
+    let revoked = chat_response_error("GET /x", &json_resp(401, "DeviceRevoked"));
+    assert!(matches!(revoked, MLSError::DeviceRevoked { .. }));
+    assert!(!is_device_key_rejection(&revoked));
+    assert!(is_chat_ds_auth_error(&revoked));
+    assert_eq!(device_auth_refusal_code(&revoked), Some("DeviceRevoked"));
+
+    let pending = chat_response_error("GET /x", &json_resp(403, "DevicePendingApproval"));
+    assert!(matches!(pending, MLSError::PendingDeviceAccess { .. }));
+    assert!(!is_device_key_rejection(&pending));
+    assert!(!is_chat_ds_auth_error(&pending));
+    assert_eq!(
+        device_auth_refusal_code(&pending),
+        Some("DevicePendingApproval")
+    );
+
+    // Non-JSON HTTP 401 -> typed Transport with status Some(401), non-retryable, recognized as auth error
+    let raw_401 = chat_response_error(
+        "GET /x",
+        &PlatformHttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: b"Unauthorized".to_vec(),
+        },
+    );
+    assert!(matches!(
+        raw_401,
+        MLSError::Transport {
+            status: Some(401),
+            retryable: false,
+            ..
+        }
+    ));
+    assert!(!is_device_key_rejection(&raw_401));
+    assert!(is_chat_ds_auth_error(&raw_401));
+
+    // Non-JSON HTTP 503 -> typed Transport with status Some(503), retryable, not an auth error
+    let raw_503 = chat_response_error(
+        "GET /x",
+        &PlatformHttpResponse {
+            status: 503,
+            headers: Vec::new(),
+            body: b"Service Unavailable".to_vec(),
+        },
+    );
+    assert!(matches!(
+        raw_503,
+        MLSError::Transport {
+            status: Some(503),
+            retryable: true,
+            ..
+        }
+    ));
+    assert!(!is_chat_ds_auth_error(&raw_503));
+}
+
+#[test]
 fn device_not_registered_auth_classification_self_heal_and_group_creation_handling() {
     // 1. Auth error classification surfaces DeviceNotRegistered and DeviceRevoked without
     // treating them as device-key mismatches.
-    for code in ["DeviceNotRegistered", "DeviceRevoked"] {
-        let err = MLSError::InvalidState(code.into());
+    for (label, err) in [
+        (
+            "DeviceNotRegistered",
+            MLSError::DeviceNotRegistered {
+                reason: "DeviceNotRegistered".into(),
+            },
+        ),
+        (
+            "DeviceRevoked",
+            MLSError::DeviceRevoked {
+                reason: "DeviceRevoked".into(),
+            },
+        ),
+    ] {
         assert!(
             is_chat_ds_auth_error(&err),
-            "{code} must be treated as a DS auth error so list_devices surfaces it"
+            "{label} must be treated as a DS auth error so list_devices surfaces it"
         );
         assert!(
             !is_device_key_rejection(&err),
-            "{code} is not proof of a signing-key mismatch"
+            "{label} is not proof of a signing-key mismatch"
         );
     }
 
@@ -4726,7 +4832,7 @@ fn device_not_registered_auth_classification_self_heal_and_group_creation_handli
         .enroll_device_live(DEV_A1, &signer_pub)
         .expect_err("revoked device must not re-enroll");
     assert!(
-        matches!(rev_err, MLSError::InvalidState(ref c) if c == "DeviceRevoked"),
+        matches!(rev_err, MLSError::DeviceRevoked { .. }),
         "{rev_err:?}"
     );
     assert_eq!(*enroll_calls.lock().unwrap(), 1);
@@ -4768,7 +4874,7 @@ fn device_not_registered_auth_classification_self_heal_and_group_creation_handli
         )
         .expect_err("unregistered device cannot create group");
     assert!(
-        matches!(create_err, MLSError::InvalidState(ref c) if c == "DeviceNotRegistered"),
+        matches!(create_err, MLSError::DeviceNotRegistered { .. }),
         "expected direct DeviceNotRegistered, got {create_err:?}"
     );
     assert!(
@@ -8473,6 +8579,289 @@ fn update_group_metadata_rejects_non_admin_locally() {
         "expected RosterUnverified when roster is missing, got: {unverified_err:?}"
     );
     assert!(state.lock().unwrap().seen_urls.is_empty());
+}
+
+#[test]
+fn legacy_send_accepts_application_frames_only() {
+    for input in [
+        r#"{"version":1,"messageType":"text","text":"caption","replyTo":{"messageId":"m"}}"#,
+        r#"{"version":1,"messageType":"text","text":"plain","embed":null,"replyTo":null}"#,
+        r#"{"version":1,"messageType":"text","text":"","embed":{"type":"audio","data":{"waveform":[0.25]}}}"#,
+        r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m","emoji":"❤️","action":"add"}}"#,
+        r#"{"version":1,"messageType":"reaction","messageId":"m","emoji":"👍","action":"remove","text":"👍"}"#,
+        r#"{"version":1,"messageType":"edit","edit":{"targetMessageId":"m","newText":"fixed"}}"#,
+    ] {
+        assert!(is_legacy_application_frame(input), "{input}");
+    }
+    for input in [
+        "literal",
+        r#"{"text":"hello","extra":1}"#,
+        r#"{"version":2,"messageType":"text","text":"hello"}"#,
+        r#"{"version":1,"messageType":"text","text":"hello","noBackup":true}"#,
+        r#"{"version":1,"messageType":"text","text":"hello","noBackup":null}"#,
+        r#"{"version":1,"messageType":"text","text":"hello","historyBackupChange":false}"#,
+        r#"{"version":1,"messageType":"system","text":"hello","backupPolicy":1}"#,
+        r#"{"version":1,"messageType":"reaction"}"#,
+        r#"{"version":1,"messageType":"edit","edit":{"newText":"empty target"}}"#,
+        r#"{"version":1,"messageType":"deliveryAck","deliveryAck":{"messageId":"m"}}"#,
+    ] {
+        assert!(!is_legacy_application_frame(input), "{input}");
+    }
+}
+
+#[test]
+fn canonical_labyrinth_frame_for_text_never_parses_or_strips_literal_json() {
+    let inputs = [
+        "plain hello",
+        r#"{"text":"hello","extra":1}"#,
+        r#"{"version":1,"messageType":"system","text":"spoof","noBackup":true}"#,
+        r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m1","emoji":"👍","action":"add"}}"#,
+        "",
+    ];
+
+    for input in inputs {
+        let (display_json, frame_json) = canonical_labyrinth_frame_for_text(input);
+        assert_eq!(
+            display_json, frame_json,
+            "local display_json and wire frame_json must be identical for input: {input}"
+        );
+        let decoded = crate::orchestrator::MLSMessagePayload::decode(frame_json.as_bytes())
+            .expect("canonical frame must decode as MLSMessagePayload");
+        assert_eq!(
+            decoded.message_type,
+            crate::orchestrator::MLSMessageType::Text
+        );
+        assert_eq!(
+            decoded.text.as_deref(),
+            Some(input),
+            "literal input must survive verbatim without JSON coercion"
+        );
+        assert!(decoded.embed.is_none());
+        assert!(decoded.reply_to.is_none());
+        assert!(decoded.reaction.is_none());
+    }
+}
+
+#[test]
+fn outgoing_message_payload_validation_and_wire_roundtrip() {
+    use crate::client::{
+        OutgoingImageAttachment, OutgoingMessagePayload, OutgoingReactionAction,
+        OutgoingReplyReference, OutgoingVoiceAttachment,
+    };
+    use crate::orchestrator::{MLSMessagePayload, MLSMessageType, ReactionAction};
+
+    let valid_sha = "a".repeat(64);
+    let valid_image = OutgoingImageAttachment {
+        blob_id: "blob-img-1".into(),
+        key: vec![0x11; 32],
+        iv: vec![0x22; 12],
+        sha256: valid_sha.clone(),
+        content_type: "image/jpeg".into(),
+        size: 12_345,
+        width: 1080,
+        height: 720,
+        alt_text: Some("A mountain sunrise".into()),
+        blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
+    };
+    let valid_voice = OutgoingVoiceAttachment {
+        blob_id: "blob-voice-1".into(),
+        key: vec![0x33; 32],
+        iv: vec![0x44; 12],
+        sha256: valid_sha.clone(),
+        content_type: "audio/ogg; codecs=opus".into(),
+        size: 8_192,
+        duration_ms: 4_200,
+        waveform: vec![0.0, 0.25, 0.75, 1.0],
+        transcript: Some("Checking in".into()),
+    };
+    let valid_reply = OutgoingReplyReference {
+        message_id: "11111111-1111-4111-8111-111111111111".into(),
+        sender_did: Some("did:plc:alice".into()),
+        preview_text: Some("Original message".into()),
+    };
+
+    // Valid image with caption + reply
+    let img_payload = OutgoingMessagePayload::Image {
+        caption: Some("Look at this".into()),
+        image: valid_image.clone(),
+        reply_to: Some(valid_reply.clone()),
+    }
+    .to_mls_payload()
+    .expect("valid image payload");
+    let img_decoded = MLSMessagePayload::decode(&img_payload.encode().unwrap()).unwrap();
+    assert_eq!(img_decoded.text.as_deref(), Some("Look at this"));
+    assert_eq!(img_decoded.image_embed().unwrap().blob_id, "blob-img-1");
+    assert_eq!(
+        img_decoded.reply_to.as_ref().unwrap().message_id,
+        valid_reply.message_id
+    );
+
+    // Valid voice without caption
+    let voice_payload = OutgoingMessagePayload::Voice {
+        caption: None,
+        voice: valid_voice.clone(),
+        reply_to: None,
+    }
+    .to_mls_payload()
+    .expect("valid voice payload");
+    let voice_decoded = MLSMessagePayload::decode(&voice_payload.encode().unwrap()).unwrap();
+    assert_eq!(voice_decoded.audio_embed().unwrap().duration_ms, 4_200);
+    assert_eq!(voice_decoded.display_text(), "🎤 Voice message");
+
+    // Valid text reply
+    let reply_payload = OutgoingMessagePayload::Reply {
+        text: "Agreed!".into(),
+        reply_to: valid_reply.clone(),
+    }
+    .to_mls_payload()
+    .expect("valid reply payload");
+    let reply_decoded = MLSMessagePayload::decode(&reply_payload.encode().unwrap()).unwrap();
+    assert_eq!(reply_decoded.text.as_deref(), Some("Agreed!"));
+    assert_eq!(
+        reply_decoded
+            .reply_to
+            .as_ref()
+            .unwrap()
+            .sender_did
+            .as_deref(),
+        Some("did:plc:alice")
+    );
+
+    // Valid reaction
+    let reaction_payload = OutgoingMessagePayload::Reaction {
+        target_message_id: "11111111-1111-4111-8111-111111111111".into(),
+        emoji: "🔥".into(),
+        action: OutgoingReactionAction::Add,
+    }
+    .to_mls_payload()
+    .expect("valid reaction payload");
+    let reaction_bytes = reaction_payload.encode().unwrap();
+    let reaction_decoded = MLSMessagePayload::decode(&reaction_bytes).unwrap();
+    assert_eq!(reaction_decoded.message_type, MLSMessageType::Reaction);
+    let r = reaction_decoded.reaction.unwrap();
+    assert_eq!(r.emoji, "🔥");
+    assert_eq!(r.action, ReactionAction::Add);
+
+    // parse_canonical_message_body must preserve reaction JSON without wrapping it in {"text": ...}
+    let (body, canonical) =
+        crate::messaging::receive::parse_canonical_message_body(&reaction_bytes).unwrap();
+    assert!(body.is_empty());
+    assert_eq!(canonical.as_bytes(), reaction_bytes.as_slice());
+
+    // Invalid cases must all return InvalidInput
+    let invalid_cases: Vec<OutgoingMessagePayload> = vec![
+        OutgoingMessagePayload::Reaction {
+            target_message_id: "   ".into(),
+            emoji: "👍".into(),
+            action: OutgoingReactionAction::Add,
+        },
+        OutgoingMessagePayload::Reaction {
+            target_message_id: "msg-1".into(),
+            emoji: "".into(),
+            action: OutgoingReactionAction::Remove,
+        },
+        OutgoingMessagePayload::Reaction {
+            target_message_id: "msg-1".into(),
+            emoji: "a".repeat(65),
+            action: OutgoingReactionAction::Add,
+        },
+        OutgoingMessagePayload::Reply {
+            text: "   ".into(),
+            reply_to: valid_reply.clone(),
+        },
+        OutgoingMessagePayload::Reply {
+            text: "hello".into(),
+            reply_to: OutgoingReplyReference {
+                message_id: "".into(),
+                sender_did: None,
+                preview_text: None,
+            },
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                blob_id: "".into(),
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                key: vec![0; 16],
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                iv: vec![0; 8],
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                sha256: "not-hex".into(),
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Image {
+            caption: None,
+            image: OutgoingImageAttachment {
+                width: 0,
+                ..valid_image.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Voice {
+            caption: None,
+            voice: OutgoingVoiceAttachment {
+                duration_ms: 0,
+                ..valid_voice.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Voice {
+            caption: None,
+            voice: OutgoingVoiceAttachment {
+                waveform: vec![0.5, f32::NAN],
+                ..valid_voice.clone()
+            },
+            reply_to: None,
+        },
+        OutgoingMessagePayload::Voice {
+            caption: None,
+            voice: OutgoingVoiceAttachment {
+                waveform: vec![1.5],
+                ..valid_voice
+            },
+            reply_to: None,
+        },
+    ];
+
+    for (idx, bad) in invalid_cases.into_iter().enumerate() {
+        let err = bad
+            .to_mls_payload()
+            .expect_err(&format!("invalid case #{idx} must fail"));
+        assert!(
+            matches!(err, MLSError::InvalidInput { .. }),
+            "invalid case #{idx} expected InvalidInput, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn same_display_payload_matches_reordered_json_and_archive_stamps_but_rejects_changes() {
+    let original = r#"{"version":1,"messageType":"text","text":"caption","embed":{"type":"image","data":{"blob_id":"photo-a","alt_text":"cat"}},"backupPolicy":1,"noBackup":true}"#;
+    let reordered = r#"{"embed":{"data":{"alt_text":"cat","blob_id":"photo-a"},"type":"image"},"text":"caption","messageType":"text","version":1}"#;
+    let changed = reordered.replace("photo-a", "photo-b");
+
+    assert!(same_display_payload(original, reordered));
+    assert!(!same_display_payload(original, &changed));
 }
 
 #[test]

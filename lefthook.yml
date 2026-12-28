@@ -1,0 +1,15 @@
+pre-commit:
+  parallel: true
+  commands:
+    merge-conflicts:
+      run: |
+        if grep -nE '^(<{7} |\|{7} |>{7} )' {staged_files}; then
+          echo "Merge conflict markers detected in staged files." >&2
+          exit 1
+        fi
+    rustfmt:
+      glob: "*.rs"
+      run: cargo fmt --all -- --check
+    clippy:
+      glob: "*.rs"
+      run: cargo clippy --locked --lib -- -D warnings

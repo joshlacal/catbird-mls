@@ -189,10 +189,7 @@ impl SharedPerfDs {
         let g = self.inner.lock().unwrap();
         let method = dr_transcript::direct_request_receipt_key_id_for_authority(
             DS_DID,
-            g.receipt_sk
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
+            g.receipt_sk.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap();
         serde_json::from_slice(&direct_request_i13::authority_document(

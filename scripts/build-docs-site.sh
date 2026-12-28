@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the rustdoc API site into _site/ (served at https://joshlacal.github.io/catbird-mls/).
+# Build a local rustdoc API preview into _site/ (live GitHub Pages is published by .github/workflows/docs-pages.yml with the API under /api/).
 # Run from anywhere; sibling repos referenced by path dependencies must sit next to this repo.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
