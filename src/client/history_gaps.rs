@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "labyrinth", test)))]
 use std::collections::BTreeSet;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -275,7 +275,7 @@ pub(crate) fn dismiss_permanent_gap(
 /// Independent disjoint ranges (including earlier `Permanent` gaps) are preserved under their own
 /// range-qualified IDs. When an active `PendingRecovery` range is widened to an overlapping
 /// range, the superseded pending entry is replaced while preserving its earliest `discovered_at_ms`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "labyrinth", test)))]
 pub(crate) fn record_missed_leaf_replacement(
     tx: &SqlTx<'_>,
     cid: &str,
@@ -341,7 +341,7 @@ pub(crate) fn record_missed_leaf_replacement(
 /// Remove the `MissedLeafReplacementRange` record for the specific range strictly between
 /// `after_seq` and `before_seq` after recovery completes or the conversation is closed/left,
 /// preserving any other independent ranges in the ledger.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "labyrinth", test)))]
 pub(crate) fn resolve_missed_leaf_replacement(
     tx: &SqlTx<'_>,
     cid: &str,
@@ -363,7 +363,7 @@ pub(crate) fn resolve_missed_leaf_replacement(
 
 /// Transition the specific `MissedLeafReplacementRange` record for `(after_seq, before_seq)` from
 /// `PendingRecovery` to `Permanent` once `missed_history` exhausts `MAX_LOOKS`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "labyrinth", test)))]
 pub(crate) fn mark_missed_leaf_replacement_permanent(
     tx: &SqlTx<'_>,
     cid: &str,
@@ -466,7 +466,7 @@ pub(crate) fn clear_undecryptable_entry(
 /// - Clears any `MissedLeafReplacementRange` record whose entire inclusive range is now covered
 ///   by `accounted_seqs`.
 /// - Clears any `UndecryptableEntry` record whose `message_id` was replaced by a verified copy.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "labyrinth", test)))]
 pub(crate) fn reconcile_archive_restore(
     tx: &SqlTx<'_>,
     cid: &str,
