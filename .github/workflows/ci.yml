@@ -123,7 +123,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          mapfile -t targets < <(python3 - "${SHARD}" 4 <<'PY'
+          targets_file="$(mktemp)"
+          trap 'rm -f "${targets_file}"' EXIT
+          python3 - "${SHARD}" 4 > "${targets_file}" <<'PY'
           import pathlib, re, sys
 
           shard, total = int(sys.argv[1]), int(sys.argv[2])
@@ -143,11 +145,19 @@ jobs:
               if p.stem not in excluded
           )
           assert len(ungated) >= 38, f"expected >=38 ungated test files, found {len(ungated)}"
-          for idx, name in enumerate(ungated):
-              if idx % total == shard:
-                  print(name)
+          shard_targets = [
+              name for idx, name in enumerate(ungated)
+              if idx % total == shard
+          ]
+          assert shard_targets, f"shard {shard}/{total} produced no integration test targets"
+          for name in shard_targets:
+              print(name)
           PY
-          )
+          mapfile -t targets < "${targets_file}"
+          if (( ${#targets[@]} == 0 )); then
+            echo "Error: shard ${SHARD}/4 produced no integration test targets" >&2
+            exit 1
+          fi
           echo "Shard ${SHARD}/4 running ${#targets[@]} targets: ${targets[*]}"
           args=()
           for t in "${targets[@]}"; do
