@@ -2501,3 +2501,64 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
         "expected pagination cap failure, got {cap_err:?}"
     );
 }
+
+#[test]
+fn recovery961_retire_preserves_keys_until_confirmed_and_replays_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let keys = Arc::new(MemKeyStore::new());
+    let device = new_id();
+    let open = || live_client(tmp.path(), &ds, "retire", ALICE_DID, &device, &keys);
+    let alice = open();
+    alice.enroll_device(&oauth_scopes()).unwrap();
+    let original_keys = keys.map.lock().unwrap().clone();
+    assert!(!original_keys.is_empty());
+
+    ds.inner.lock().unwrap().redirect_revocation_record = true;
+    alice.retire_current_device().expect_err("PDS redirect");
+    assert!(ds.inner.lock().unwrap().revoke_requests.is_empty());
+    assert!(!alice.is_handle_closed());
+    assert_eq!(*keys.map.lock().unwrap(), original_keys);
+
+    for status in [307, 503, 200] {
+        ds.inner.lock().unwrap().revoke_status = Some(status);
+        alice
+            .retire_current_device()
+            .expect_err("DS did not commit");
+        assert!(!alice.is_handle_closed());
+        assert_eq!(*keys.map.lock().unwrap(), original_keys);
+    }
+
+    ds.inner.lock().unwrap().lose_revoke_response = true;
+    alice.retire_current_device().expect_err("lost DS reply");
+    assert!(!alice.is_handle_closed());
+    assert_eq!(*keys.map.lock().unwrap(), original_keys);
+    drop(alice);
+
+    let reopened = open();
+    assert_eq!(ds.inner.lock().unwrap().revoke_requests.len(), 4);
+    reopened
+        .retire_current_device()
+        .expect("exact completed replay");
+    assert!(reopened.is_handle_closed());
+    assert!(!keys
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    let g = ds.inner.lock().unwrap();
+    assert_eq!(g.revoke_requests.len(), 5);
+    assert!(g.revoke_requests.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
+fn recovery961_never_enrolled_device_retires_locally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let keys = Arc::new(MemKeyStore::new());
+    let alice = live_client(tmp.path(), &ds, "fresh", ALICE_DID, &new_id(), &keys);
+    alice.retire_current_device().expect("nothing to revoke");
+    assert!(alice.is_handle_closed());
+    assert!(ds.inner.lock().unwrap().revoke_requests.is_empty());
+}

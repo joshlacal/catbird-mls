@@ -397,6 +397,113 @@ fn new_plane_client(
 }
 
 #[test]
+fn recovery961_signing_does_not_recognize_or_replace_a_sibling() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let key = Ed25519SigningKey::from_bytes(&[7; 32])
+        .verifying_key()
+        .to_bytes();
+    let recognized = || {
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta(&format!("recognized_own_device:{DEV_B1}")))
+            .unwrap()
+    };
+
+    let proof = client.sign_sibling_leaf_approval(DEV_B1, &key, 1).unwrap();
+    assert_eq!(
+        client.issued_sibling_leaf_approval(DEV_B1).unwrap(),
+        Some(proof)
+    );
+    assert_eq!(recognized(), None, "delivery cancelled before submission");
+
+    let mut attempt = 0;
+    state.lock().unwrap().route_handlers.push((
+        "/xrpc/blue.catbird.chat.approveDevice".into(),
+        Box::new(move |_| {
+            attempt += 1;
+            if attempt == 1 {
+                return http_json(409, &json!({"error": "TargetKeyMismatch"}));
+            }
+            if attempt == 2 {
+                return http_json(200, &json!({"approved": false}));
+            }
+            http_json(
+                if attempt == 3 { 307 } else { 200 },
+                &json!({"device": {
+                    "deviceId": DEV_B1,
+                    "keyId": derive_key_id(&key),
+                    "signaturePublicKey": {"$bytes": STANDARD.encode(key)},
+                    "authGeneration": 1,
+                    "status": "active",
+                    "verificationTier": "verified"
+                }}),
+            )
+        }),
+    ));
+    for _ in 0..3 {
+        assert!(client.approve_device_with_key(DEV_B1, &key, 1).is_err());
+        assert_eq!(recognized(), None);
+    }
+    client.approve_device_with_key(DEV_B1, &key, 1).unwrap();
+    assert_eq!(recognized(), Some(hex::encode(key)));
+
+    let replacement = Ed25519SigningKey::from_bytes(&[8; 32])
+        .verifying_key()
+        .to_bytes();
+    client
+        .sign_sibling_leaf_approval(DEV_B1, &replacement, 2)
+        .unwrap();
+    assert_eq!(recognized(), Some(hex::encode(key)));
+}
+
+#[test]
+fn recovery961_active_verified_sibling_is_recognized_without_resubmission() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let key = Ed25519SigningKey::from_bytes(&[9; 32])
+        .verifying_key()
+        .to_bytes();
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_B1, &key);
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_B1,
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(key)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
+        ));
+    }
+    client.approve_device(DEV_B1).unwrap();
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta(&format!("recognized_own_device:{DEV_B1}")))
+            .unwrap(),
+        Some(hex::encode(key))
+    );
+    assert!(client
+        .issued_sibling_leaf_approval(DEV_B1)
+        .unwrap()
+        .is_some());
+    assert!(!state
+        .lock()
+        .unwrap()
+        .seen_urls
+        .iter()
+        .any(|url| url.contains("approveDevice")));
+}
+
+#[test]
 fn directory_refresh_requires_signed_sibling_keys_and_remembers_revocations() {
     let (transport, state) = PlaneMockTransport::new();
     let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport);

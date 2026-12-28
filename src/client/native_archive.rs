@@ -8957,10 +8957,30 @@ impl CatbirdMlsClient {
             return Err(MLSError::ContextClosed);
         }
         let _directory_change = self.own_device_directory_change();
-        let _ = self.flush_labyrinth_queue();
-        if let Some(own_device_id) = self.canonical_uuid_v4_device_id() {
-            if let Ok((signer, auth_gen)) = self.load_enrolled_signer_and_auth_gen() {
-                let own_devices_opt = self
+        // A device that never enrolled has nothing on the server to revoke.
+        if self
+            .db
+            .read_tx(|tx| tx.get_account_meta("enrolled_signer_json"))?
+            .is_none()
+        {
+            return self.sign_out_and_wipe();
+        }
+        let own_device_id = self.canonical_uuid_v4_device_id().ok_or_else(|| {
+            MLSError::invalid_input("retire_current_device requires UUIDv4 device_id")
+        })?;
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+        // A completed self-revocation disables ordinary signed reads. Only the exact
+        // signed request can recover a lost response, including across process death.
+        // Keep it until wipe. Never treat a generic DeviceRevoked error as success.
+        const PENDING: &str = "native.pending_self_revocation";
+        let request = match self.db.read_tx(|tx| tx.get_account_meta(PENDING))? {
+            Some(request) => request,
+            None => {
+                let _ = self.flush_labyrinth_queue();
+                // The inventory only decides whether to leave groups first. When it cannot be
+                // read the device does not leave them; the revocation below still has to be
+                // confirmed by the server before anything is wiped.
+                let inventory = self
                     .query_signed_chat_ds(
                         "blue.catbird.chat.getOwnDevices",
                         &[("actorDeviceId", &own_device_id), ("limit", "100")],
@@ -8968,18 +8988,26 @@ impl CatbirdMlsClient {
                         &signer,
                     )
                     .ok();
-                if own_devices_opt.as_ref().is_some_and(|inventory| {
-                    super::chat_wire::is_only_active_device(inventory, &own_device_id)
-                }) {
-                    if let Ok(convs) = self.list_conversations(None, 500) {
-                        for conv in convs {
-                            let _ = self.leave_conversation(&conv.conversation_id);
+                let mut enrolled_map = std::collections::BTreeMap::new();
+                if let Some(inventory) = inventory.as_ref() {
+                    let own = super::chat_wire::own_active_device(
+                        inventory,
+                        &own_device_id,
+                        signer.public(),
+                    )
+                    .ok_or_else(|| MLSError::InvalidState("No active retiring device".into()))?;
+                    if own["device"]["authGeneration"] != auth_gen {
+                        return Err(MLSError::InvalidState(
+                            "Retiring device generation changed".into(),
+                        ));
+                    }
+                    if super::chat_wire::is_only_active_device(inventory, &own_device_id) {
+                        if let Ok(convs) = self.list_conversations(None, 500) {
+                            for conv in convs {
+                                let _ = self.leave_conversation(&conv.conversation_id);
+                            }
                         }
                     }
-                }
-                let mut enrolled_map = std::collections::BTreeMap::new();
-                enrolled_map.insert(own_device_id.clone(), signer.public().to_vec());
-                if let Some(inventory) = own_devices_opt.as_ref() {
                     for item in Self::extract_own_device_views(inventory) {
                         if let Some(dev_id) = item["deviceId"].as_str() {
                             let pk = Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
@@ -8989,49 +9017,80 @@ impl CatbirdMlsClient {
                         }
                     }
                 }
-                let created_at = self.hooks.now_rfc3339_millis();
-                if let Ok(body) =
-                    super::chat_wire::build_pds_device_revocation_create_record_body_at(
-                        &self.normalized_did,
-                        &own_device_id,
-                        &own_device_id,
-                        &created_at,
-                        &signer,
-                        Some("retired"),
-                    )
-                {
-                    let _ = self.publish_pds_record_create_only(
-                        "blue.catbird.chat.deviceRevocation",
-                        &own_device_id,
-                        body,
-                        |existing_val| {
-                            super::chat_wire::verify_pds_device_revocation_record(
-                                &self.normalized_did,
-                                &own_device_id,
-                                existing_val,
-                                &enrolled_map,
-                            )
-                            .is_ok()
-                        },
-                    );
-                }
-                if let Err(error) = self.revoke_own_device_on_ds(&own_device_id, &signer, auth_gen)
-                {
-                    tracing::warn!(%error, "sign-out could not revoke this device on mls-ds");
-                }
+                enrolled_map.insert(own_device_id.clone(), signer.public().to_vec());
+                let body = super::chat_wire::build_pds_device_revocation_create_record_body_at(
+                    &self.normalized_did,
+                    &own_device_id,
+                    &own_device_id,
+                    &self.hooks.now_rfc3339_millis(),
+                    &signer,
+                    Some("retired"),
+                )?;
+                self.publish_pds_record_create_only(
+                    "blue.catbird.chat.deviceRevocation",
+                    &own_device_id,
+                    body,
+                    |existing_val| {
+                        super::chat_wire::verify_pds_device_revocation_record(
+                            &self.normalized_did,
+                            &own_device_id,
+                            existing_val,
+                            &enrolled_map,
+                        )
+                        .is_ok()
+                    },
+                )?;
+                let request = self.prepare_self_revocation(&own_device_id, &signer, auth_gen)?;
+                self.db.write_tx(|tx| {
+                    // A competing handle may already have reserved a request.
+                    if let Some(existing) = tx.get_account_meta(PENDING)? {
+                        return Ok(existing);
+                    }
+                    tx.put_account_meta(PENDING, &request, self.hooks.now_ms())?;
+                    Ok(request)
+                })?
             }
+        };
+        let payload: serde_json::Value = serde_json::from_str(&request)?;
+        let (body, _) = super::chat_wire::verify_signed_mutation_body_and_digest(
+            &payload["signedRequest"],
+            crate::chat_v2::transcript::SignedMutationKind::DeviceRevocation,
+            signer.public(),
+        )?;
+        if body["actorDid"] != self.normalized_did
+            || body["actorDeviceId"] != own_device_id
+            || body["targetDeviceId"] != own_device_id
+            || body["authGeneration"] != auth_gen
+            || body["targetAuthGeneration"] != auth_gen
+        {
+            return Err(MLSError::InvalidState(
+                "Self-revocation identity changed".into(),
+            ));
+        }
+        let response = self.execute_json_post_with_pending_commit(
+            format!("{}/xrpc/blue.catbird.chat.revokeDevice", self.ds_base()),
+            request.into_bytes(),
+            None,
+        )?;
+        let result: serde_json::Value = serde_json::from_slice(&response.body)?;
+        let device = &result["device"];
+        if device["deviceId"] != own_device_id
+            || device["keyId"] != body["keyId"]
+            || device["status"] != "revoked"
+        {
+            return Err(MLSError::InvalidState(
+                "Self-revocation not confirmed".into(),
+            ));
         }
         self.sign_out_and_wipe()
     }
 
-    /// Best-effort `chat.revokeDevice` with this device as both actor and target. A pending
-    /// device is refused by the server, which is harmless: it was never an approver.
-    fn revoke_own_device_on_ds(
+    fn prepare_self_revocation(
         &self,
         own_device_id: &str,
         signer: &SignatureKeyPair,
         auth_gen: i64,
-    ) -> Result<(), MLSError> {
+    ) -> Result<String, MLSError> {
         let key_id = crate::orchestrator::canonical_transport::derive_key_id(signer.public());
         let revoke_body = serde_json::json!({
             "$type": "blue.catbird.chat.defs#deviceRevocationBody",
@@ -9045,14 +9104,16 @@ impl CatbirdMlsClient {
             "keyId": key_id,
             "signedAt": self.hooks.now_rfc3339_millis(),
         });
-        self.submit_signed_chat_op(
+        let prepared = super::chat_wire::sign_clean_chat_mutation(
+            &self.normalized_did,
             own_device_id,
             Some(auth_gen),
             crate::orchestrator::canonical_transport::CanonicalOperation::RevokeDevice,
             &revoke_body,
             signer,
-        )
-        .map(|_| ())
+        )?;
+        String::from_utf8(prepared.body.unwrap_or_default())
+            .map_err(|e| MLSError::Internal(format!("encode self-revocation: {e}")))
     }
 
     /// Unified account device inventory combining `mls-ds` `getOwnDevices` (`deviceName`,
