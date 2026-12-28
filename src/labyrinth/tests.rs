@@ -2926,9 +2926,10 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
     assert_eq!(owner_history.messages[0].message_id, "keep-slot-0");
     assert_eq!(owner_history.messages[0].frame, b"keep-this-msg");
     assert_eq!(owner_history.undecryptable, 0);
+    assert_eq!(owner_history.not_recipient, 0);
     assert!(
-        owner_history.not_recipient >= 1,
-        "punctured slot 1 ciphertext must remain permanently uncomputable (NotRecipient)"
+        owner_history.shredded >= 1,
+        "punctured slot 1 ciphertext must remain permanently uncomputable (Shredded)"
     );
 }
 

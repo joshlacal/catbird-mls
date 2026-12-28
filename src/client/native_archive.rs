@@ -6251,6 +6251,10 @@ impl CatbirdMlsClient {
                 tracing::debug!(conversation_id, skipped = history.not_recipient,
                     "labyrinth restore: skipped authenticated records outside this account's recipient interval");
             }
+            if history.shredded != 0 {
+                tracing::debug!(conversation_id, skipped = history.shredded,
+                    "labyrinth restore: skipped records whose key material was intentionally shredded");
+            }
             if !history.missing_receipt_seqs.is_empty() {
                 tracing::warn!(
                     conversation_id,

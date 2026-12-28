@@ -679,6 +679,9 @@ pub struct HistoryPage {
     /// Authenticated records whose MEK was not addressed to this account,
     /// as expected for history outside its membership interval.
     pub not_recipient: usize,
+    /// Records whose cryptographic key material was intentionally erased
+    /// (punctured GGM slot or pre-cut evicted epoch from Hard Shred).
+    pub shredded: usize,
     /// Witness copies Labyrinth rejected because they contradict an accepted copy (ruling 3).
     pub rejected: usize,
     /// False if the Space refused the conversation's sender records; only the owner archive is included.
@@ -698,12 +701,21 @@ fn control_seqs(markers: &[labyrinth::client::LoadedControlMarker]) -> Vec<u64> 
     markers.iter().map(|loaded| loaded.marker.seq).collect()
 }
 
-fn history_error_counts(items: &[labyrinth::client::Undecryptable]) -> (usize, usize) {
-    let not_recipient = items
-        .iter()
-        .filter(|item| item.error == labyrinth::Error::NotRecipient)
-        .count();
-    (items.len() - not_recipient, not_recipient)
+fn history_error_counts(items: &[labyrinth::client::Undecryptable]) -> (usize, usize, usize) {
+    let mut not_recipient = 0;
+    let mut shredded = 0;
+    for item in items {
+        match item.error {
+            labyrinth::Error::NotRecipient => not_recipient += 1,
+            labyrinth::Error::Shredded => shredded += 1,
+            _ => {}
+        }
+    }
+    (
+        items.len() - not_recipient - shredded,
+        not_recipient,
+        shredded,
+    )
 }
 
 /// What importing a conversation's history into local storage did.
@@ -3958,7 +3970,7 @@ impl LabyrinthSession {
         }
         .await;
         let history = self.finish(raw)?;
-        let (undecryptable, not_recipient) = history_error_counts(&history.undecryptable);
+        let (undecryptable, not_recipient, shredded) = history_error_counts(&history.undecryptable);
         if undecryptable > 0 {
             return Err(OrchestratorError::Api(
                 "labyrinth: owner archive contains undecryptable messages".into(),
@@ -3975,6 +3987,7 @@ impl LabyrinthSession {
         Ok(HistoryPage {
             undecryptable,
             not_recipient,
+            shredded: shredded + history.shredded.len(),
             rejected: history.rejected.len(),
             space_readable: history.space_readable,
             messages: history.messages,
@@ -4015,7 +4028,7 @@ impl LabyrinthSession {
         .await;
         let h = self.finish(raw)?;
         self.verify_loaded_history_mls_bindings(conversation_id, &h.messages)?;
-        let (undecryptable, not_recipient) = history_error_counts(&h.undecryptable);
+        let (undecryptable, not_recipient, shredded) = history_error_counts(&h.undecryptable);
         if !h.missing_receipt_seqs.is_empty() {
             tracing::warn!(
                 conversation_id,
@@ -4027,6 +4040,7 @@ impl LabyrinthSession {
         Ok(HistoryPage {
             undecryptable,
             not_recipient,
+            shredded: shredded + h.shredded.len(),
             rejected: h.rejected.len(),
             space_readable: h.space_readable,
             messages: h.messages,
@@ -4055,7 +4069,8 @@ impl LabyrinthSession {
         .await;
         let p = self.finish(raw)?;
         self.verify_loaded_history_mls_bindings(conversation_id, &p.history.messages)?;
-        let (undecryptable, not_recipient) = history_error_counts(&p.history.undecryptable);
+        let (undecryptable, not_recipient, shredded) =
+            history_error_counts(&p.history.undecryptable);
         if !p.history.missing_receipt_seqs.is_empty() {
             tracing::warn!(
                 conversation_id,
@@ -4068,6 +4083,7 @@ impl LabyrinthSession {
             HistoryPage {
                 undecryptable,
                 not_recipient,
+                shredded: shredded + p.history.shredded.len(),
                 rejected: p.history.rejected.len(),
                 space_readable: p.history.space_readable,
                 messages: p.history.messages,
@@ -4974,13 +4990,19 @@ mod history_error_tests {
                 error: labyrinth::Error::NotRecipient,
             },
             labyrinth::client::Undecryptable {
-                message_id: "tampered".into(),
+                message_id: "shredded".into(),
                 timestamp: 2,
+                sender: Some("did:plc:alice".into()),
+                error: labyrinth::Error::Shredded,
+            },
+            labyrinth::client::Undecryptable {
+                message_id: "tampered".into(),
+                timestamp: 3,
                 sender: Some("did:plc:alice".into()),
                 error: labyrinth::Error::BadSignature,
             },
         ];
-        assert_eq!(history_error_counts(&items), (1, 1));
+        assert_eq!(history_error_counts(&items), (1, 1, 1));
     }
 
     #[test]
