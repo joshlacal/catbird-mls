@@ -1,9 +1,9 @@
-name: Sibling repin
+name: Sibling drift validation
 
-# Daily and manual check against current sibling `main` HEADs.
+# Daily and manual read-only check against current sibling `main` HEADs.
 # Non-blocking on pull requests: runs only on schedule and workflow_dispatch.
-# When tests pass and any sibling pin differs from `main`, opens or refreshes
-# a single repin pull request without auto-merging.
+# Publishes a drift summary table to $GITHUB_STEP_SUMMARY and validates the
+# workspace against sibling `main` heads without writing branches or PRs.
 
 on:
   schedule:
@@ -30,9 +30,6 @@ jobs:
     name: Test against sibling main heads
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    outputs:
-      drift: ${{ steps.heads.outputs.drift }}
-      heads_json: ${{ steps.heads.outputs.heads_json }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +37,6 @@ jobs:
           persist-credentials: false
 
       - name: Clone sibling main heads and publish drift summary
-        id: heads
         run: ./.github/scripts/clone-sibling-heads.sh
 
       - name: Install build dependencies
@@ -91,109 +87,3 @@ jobs:
           cargo test $CARGO_LOCKED \
             --test labyrinth_service_auth \
             --test labyrinth_decoupling_survival
-
-  repin:
-    name: Open or update sibling repin PR
-    needs: [check]
-    if: needs.check.outputs.drift == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Update .github/sibling-pins.json
-        env:
-          HEADS_JSON: ${{ needs.check.outputs.heads_json }}
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib, re, sys
-
-          manifest = pathlib.Path(".github/sibling-pins.json")
-          old_pins = json.loads(manifest.read_text(encoding="utf-8"))
-          new_pins = json.loads(os.environ["HEADS_JSON"])
-
-          if set(new_pins) != set(old_pins):
-              sys.exit(f"Sibling set mismatch: old={sorted(old_pins)} new={sorted(new_pins)}")
-          for repo, sha in new_pins.items():
-              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-                  sys.exit(f"Invalid SHA for {repo}: {sha!r}")
-
-          manifest.write_text(
-              json.dumps(new_pins, indent=2, sort_keys=True) + "\n",
-              encoding="utf-8",
-          )
-
-          lines = ["## Sibling pin updates", "", "| Repository | Previous | New |", "|---|---|---|"]
-          for repo in sorted(new_pins):
-              old_sha = old_pins[repo]
-              new_sha = new_pins[repo]
-              if old_sha != new_sha:
-                  lines.append(f"| `{repo}` | `{old_sha[:12]}` | `{new_sha[:12]}` |")
-          lines.extend([
-              "",
-              "Automated repin from `sibling-repin.yml` after passing build and test checks against sibling `main` heads.",
-              "This pull request is never auto-merged and must pass all required merge gates.",
-          ])
-          pathlib.Path(os.environ["RUNNER_TEMP"]).joinpath("repin-pr-body.md").write_text(
-              "\n".join(lines) + "\n",
-              encoding="utf-8",
-          )
-          PY
-
-      - name: Check out updated sibling pins
-        run: ./.github/scripts/checkout-siblings.sh --all
-
-      - name: Install Rust toolchain
-        run: |
-          set -euo pipefail
-          rustup install
-          rustup show active-toolchain
-
-      - name: Refresh Cargo.lock files if needed
-        run: |
-          cargo metadata --format-version 1 > /dev/null
-          if [[ -f tests/support/labyrinth-services/Cargo.toml ]]; then
-            (cd tests/support/labyrinth-services && cargo metadata --format-version 1 > /dev/null)
-          fi
-
-      - name: Verify sibling pin consistency
-        run: python3 .github/scripts/check-sibling-pins.py
-
-      - name: Push repin branch and open or update PR
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          branch="chore/repin-siblings"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "${branch}"
-          git add .github/sibling-pins.json Cargo.lock
-          if [[ -f tests/support/labyrinth-services/Cargo.lock ]]; then
-            git add tests/support/labyrinth-services/Cargo.lock
-          fi
-          if git diff --cached --quiet; then
-            echo "No changes to commit."
-            exit 0
-          fi
-          git commit -m "chore(ci): repin sibling dependencies to main"
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
-          git -c "http.https://github.com/.extraheader=${auth_header}" push --force origin "HEAD:refs/heads/${branch}"
-          existing=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${branch}" --state open --json number --jq '.[0].number // empty')
-          if [[ -n "${existing}" ]]; then
-            gh pr edit "${existing}" --repo "${GITHUB_REPOSITORY}" \
-              --title "chore(ci): repin sibling dependencies" \
-              --body-file "${RUNNER_TEMP}/repin-pr-body.md"
-          else
-            gh pr create --repo "${GITHUB_REPOSITORY}" \
-              --base main \
-              --head "${branch}" \
-              --title "chore(ci): repin sibling dependencies" \
-              --body-file "${RUNNER_TEMP}/repin-pr-body.md"
-          fi
