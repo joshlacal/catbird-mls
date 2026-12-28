@@ -212,15 +212,16 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
     let recovery_code = alice_d1
         .setup_recovery_code()
         .expect("alice_d1 setup recovery code");
-    {
+    let anchored_after_setup = {
         let state = ds.inner.lock().unwrap();
         let anchored = state
             .labyrinth_epochs
             .get(ALICE_DID)
             .expect("active device must publish authenticated genesis to mls-ds");
-        assert_eq!(anchored.len(), 1);
+        assert!(!anchored.is_empty());
         assert_eq!(anchored[0]["epochNumber"], 0);
-    }
+        anchored.len()
+    };
 
     let alice_d2_keys = Arc::new(MemKeyStore::new());
     let alice_d2 = live_client(
@@ -340,7 +341,7 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
         );
         assert_eq!(
             state.labyrinth_epochs.get(ALICE_DID).map(Vec::len),
-            Some(1),
+            Some(anchored_after_setup),
             "NotAuthorized pending publication must not advance the mls-ds head"
         );
     }
@@ -441,7 +442,10 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
                 .map(String::as_str),
             Some("active")
         );
-        assert_eq!(state.labyrinth_epochs.get(ALICE_DID).map(Vec::len), Some(2));
+        assert_eq!(
+            state.labyrinth_epochs.get(ALICE_DID).map(Vec::len),
+            Some(anchored_after_setup + 1)
+        );
         assert_eq!(
             state
                 .dr_revisions

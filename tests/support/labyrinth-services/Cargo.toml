@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 atproto-spacesd = { path = "../../../../catbird-atproto/atproto-spacesd" }
 axum = "0.8"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 labyrinth-recovery = { path = "../../../../labyrinth/labyrinth-recovery" }
 labyrinth-service-auth = { path = "../../../../labyrinth/labyrinth-service-auth", features = ["test-support"] }
 labyrinth-witness = { path = "../../../../labyrinth/labyrinth-witness" }
@@ -21,3 +21,4 @@ petrel-crypto = { path = "../../../../Petrel/rust/petrel-crypto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread"] }
+zeroize = "1"
