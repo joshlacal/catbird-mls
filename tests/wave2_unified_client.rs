@@ -936,13 +936,8 @@ fn concurrent_circle_roster_changes_from_two_devices_both_survive() {
     );
     assert_eq!(
         remaining_rkeys,
-        vec![
-            format!("{CIRCLE_ID}-000000000001"),
-            format!("{CIRCLE_ID}-000000000002"),
-            format!("{CIRCLE_ID}-000000000003"),
-            format!("{CIRCLE_ID}-000000000004"),
-        ],
-        "append-only versioned CAS retains prior version rows without deleting history"
+        vec![format!("{CIRCLE_ID}-000000000004")],
+        "versioned CAS compacts superseded rows v1..=v3 after writing v4"
     );
 
     // Also verify true mid-flight `#create` conflict on `readState` merges monotonic `MAX(readThroughSeq)`.
