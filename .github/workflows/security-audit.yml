@@ -15,12 +15,6 @@ concurrency:
   group: security-audit-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
-
 jobs:
   audit:
     name: cargo-deny & OSV-Scanner
@@ -34,17 +28,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out sibling repositories
+      - name: Prepare fresh temporary workspace and check out pinned siblings
         run: |
           set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-audit.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
 
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -55,6 +48,7 @@ jobs:
           tool: cargo-deny
 
       - name: Run cargo-deny policy check (root and fuzz manifests)
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           cargo-deny check
@@ -71,6 +65,7 @@ jobs:
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
       - name: Run OSV-Scanner on Cargo.lock files
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
