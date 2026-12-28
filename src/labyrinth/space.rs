@@ -682,6 +682,7 @@ impl MailboxStore for SpaceMailbox {
 /// from persisted `ThreadPlacement` pins or `blue.catbird.chat.getConversationState`.
 pub struct ResolvingSpaceThreadStore {
     did: String,
+    space_rpc: Arc<dyn SpaceRpc>,
     inner: labyrinth::store::space::SpaceThreadStore,
     transport: Option<Arc<super::transport::GatewayXrpcTransport>>,
     placements: Arc<dyn StateVault>,
@@ -697,7 +698,8 @@ impl ResolvingSpaceThreadStore {
         default_authority_did: Option<String>,
     ) -> Self {
         let did = did.into();
-        let mut inner = labyrinth::store::space::SpaceThreadStore::new(space_rpc, did.clone());
+        let mut inner =
+            labyrinth::store::space::SpaceThreadStore::new(space_rpc.clone(), did.clone());
         if let Some(auth) = default_authority_did {
             inner = inner.with_authority_did(auth);
         }
@@ -707,6 +709,7 @@ impl ResolvingSpaceThreadStore {
         }
         Self {
             did,
+            space_rpc,
             inner,
             transport,
             placements,
@@ -922,6 +925,54 @@ impl ResolvingSpaceThreadStore {
             .ok_or(labyrinth::Error::NotFound("attachmentManifest"))?;
         let (cid, _) = manifest.to_meta()?;
         Ok((space_uri, cid, rkey))
+    }
+
+    /// Reads the `attachmentManifest` record once, validates it against the optional
+    /// caller-supplied `expected_sha256` before fetching any blob bytes, downloads the
+    /// bounded ciphertext from the conversation Space using that single manifest
+    /// snapshot, and verifies the ciphertext bytes against the same snapshot.
+    pub async fn download_attachment_verified_with_manifest(
+        &self,
+        thread_id: &str,
+        author_did: &str,
+        rkey: &str,
+        expected_sha256: Option<&[u8; 32]>,
+    ) -> labyrinth::Result<(labyrinth::records::AttachmentManifest, Vec<u8>)> {
+        use labyrinth::store::ThreadStore as _;
+        use subtle::ConstantTimeEq as _;
+
+        self.ensure_thread_space(thread_id).await?;
+        let space_uri = self
+            .inner
+            .thread_space_uri(thread_id)
+            .ok_or(labyrinth::Error::NotFound("thread space"))?;
+        let manifest = self
+            .inner
+            .get_attachment_manifest(thread_id, author_did, rkey)
+            .await?
+            .ok_or(labyrinth::Error::NotFound("attachmentManifest"))?;
+        let (cid, meta) = manifest.to_meta()?;
+        if let Some(expected) = expected_sha256 {
+            if !bool::from(meta.sha256.ct_eq(expected)) {
+                return Err(labyrinth::Error::Decrypt);
+            }
+        }
+        if meta.ciphertext_size == 0
+            || meta.ciphertext_size > labyrinth::attachment::MAX_ATTACHMENT_CIPHERTEXT_SIZE
+        {
+            return Err(labyrinth::Error::Malformed(
+                "attachment ciphertext size out of bounds",
+            ));
+        }
+        let max_bytes = usize::try_from(meta.ciphertext_size)
+            .map_err(|_| labyrinth::Error::Malformed("attachment ciphertext size out of bounds"))?;
+        let bytes = self
+            .space_rpc
+            .get_blob_bounded(&space_uri, author_did, &cid, max_bytes)
+            .await
+            .map_err(labyrinth::store::space::map_member_repo_space_error)?;
+        labyrinth::attachment::verify_attachment_ciphertext(&bytes, &meta)?;
+        Ok((manifest, bytes))
     }
 }
 

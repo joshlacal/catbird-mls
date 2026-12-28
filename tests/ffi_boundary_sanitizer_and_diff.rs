@@ -387,6 +387,46 @@ fn asan_ubsan_libopus_c_voice_ffi_roundtrip_and_adversarial() {
     assert!(!decoded.is_empty());
     assert_eq!(decoded.len() % 2, 0);
 
+    // Standalone decrypt_blob and ffi_decrypt_and_decode_voice_blob round-trip + tamper checks.
+    let decrypted_opus = catbird_mls::ffi_decrypt_blob(
+        prepared.encrypted_blob.clone(),
+        prepared.key.clone(),
+        prepared.iv.clone(),
+        prepared.sha256.clone(),
+    )
+    .expect("ffi_decrypt_blob");
+    assert_eq!(decrypted_opus, prepared.opus_data);
+
+    let decoded_from_sealed = catbird_mls::ffi_decrypt_and_decode_voice_blob(
+        prepared.encrypted_blob.clone(),
+        prepared.key.clone(),
+        prepared.iv.clone(),
+        prepared.sha256.clone(),
+    )
+    .expect("ffi_decrypt_and_decode_voice_blob");
+    assert_eq!(decoded_from_sealed, decoded);
+
+    let mut tampered = prepared.encrypted_blob.clone();
+    tampered[0] ^= 0xff;
+    assert!(matches!(
+        catbird_mls::ffi_decrypt_blob(
+            tampered.clone(),
+            prepared.key.clone(),
+            prepared.iv.clone(),
+            prepared.sha256.clone(),
+        ),
+        Err(catbird_mls::MlsFfiError::Cryptography { .. })
+    ));
+    assert!(matches!(
+        catbird_mls::ffi_decrypt_and_decode_voice_blob(
+            tampered,
+            prepared.key.clone(),
+            prepared.iv.clone(),
+            prepared.sha256.clone(),
+        ),
+        Err(catbird_mls::MlsFfiError::Cryptography { .. })
+    ));
+
     // Adversarial libopus C boundary inputs: must fail closed with zero UB/overflow/leak.
     assert!(ffi_prepare_voice_message(pcm_path.display().to_string(), 11_025).is_err());
     assert!(ffi_prepare_voice_message(
@@ -957,4 +997,137 @@ fn tsan_concurrent_client_sqlcipher_and_ffi_stress() {
         .read_tx(|rx| rx.list_messages("convo-tsan", None, 100))
         .unwrap();
     assert_eq!(total_msgs.len(), 50);
+}
+
+#[test]
+fn uniffi_swift_and_kotlin_binding_generation_smoke_check() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let bindgen_bin = PathBuf::from(env!("CARGO_BIN_EXE_uniffi-bindgen"));
+    let profile_dir = bindgen_bin
+        .parent()
+        .expect("uniffi-bindgen binary has parent directory");
+    let cdylib_name = if cfg!(target_os = "macos") {
+        "libcatbird_mls.dylib"
+    } else if cfg!(target_os = "windows") {
+        "catbird_mls.dll"
+    } else {
+        "libcatbird_mls.so"
+    };
+    let cdylib_path = profile_dir.join(cdylib_name);
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // Sanitizer lanes (ASan/TSan with `-Zbuild-std`) only compile the test harness, not the
+    // cdylib, and spawning a nested cargo build without `-Zbuild-std` would fail under those
+    // flags. In normal and CI unit-and-core-tests runs, build the cdylib incrementally so
+    // uniffi-bindgen always inspects the current exported interface.
+    let under_sanitizer = std::env::var("RUSTFLAGS")
+        .map(|flags| flags.contains("-Zsanitizer="))
+        .unwrap_or(false);
+    if under_sanitizer && !cdylib_path.exists() {
+        return;
+    }
+    if !under_sanitizer {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let mut build = Command::new(cargo);
+        build
+            .arg("build")
+            .arg("--lib")
+            .arg("--manifest-path")
+            .arg(manifest_dir.join("Cargo.toml"));
+        if !cfg!(debug_assertions) {
+            build.arg("--release");
+        }
+        let status = build
+            .status()
+            .expect("invoke cargo build --lib for uniffi-bindgen smoke check");
+        assert!(
+            status.success(),
+            "cargo build --lib failed with status {status}"
+        );
+    }
+    assert!(
+        cdylib_path.exists(),
+        "expected cdylib at {}",
+        cdylib_path.display()
+    );
+
+    let out = tempfile::tempdir().expect("tempdir for generated UniFFI bindings");
+    let swift_dir = out.path().join("swift");
+    let kotlin_dir = out.path().join("kotlin");
+    let config_path = manifest_dir.join("uniffi.toml");
+
+    for (language, out_dir) in [("swift", &swift_dir), ("kotlin", &kotlin_dir)] {
+        let output = Command::new(&bindgen_bin)
+            .arg("generate")
+            .arg("--library")
+            .arg(&cdylib_path)
+            .arg("--language")
+            .arg(language)
+            .arg("--out-dir")
+            .arg(out_dir)
+            .arg("--config")
+            .arg(&config_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run uniffi-bindgen for {language}: {e}"));
+        assert!(
+            output.status.success(),
+            "uniffi-bindgen failed for {language}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    let swift_src = std::fs::read_to_string(swift_dir.join("CatbirdMLS.swift"))
+        .expect("read generated CatbirdMLS.swift");
+    assert!(swift_dir.join("CatbirdMLSFFI.h").exists());
+    assert!(swift_dir.join("CatbirdMLSFFI.modulemap").exists());
+    for expected in [
+        "func downloadConversationAttachment(",
+        "public struct DownloadedConversationAttachment",
+        "public func decryptBlob(",
+    ] {
+        assert!(
+            swift_src.contains(expected),
+            "generated Swift bindings missing `{expected}`"
+        );
+    }
+    #[cfg(feature = "voice")]
+    for expected in [
+        "func uploadVoiceMessage(",
+        "func downloadAndDecodeVoiceMessage(",
+        "public struct UploadedVoiceAttachment",
+        "public func ffiDecryptAndDecodeVoiceBlob(",
+    ] {
+        assert!(
+            swift_src.contains(expected),
+            "generated Swift bindings missing `{expected}`"
+        );
+    }
+
+    let kotlin_src = std::fs::read_to_string(kotlin_dir.join("blue/catbird/mls/catbird_mls.kt"))
+        .expect("read generated catbird_mls.kt");
+    for expected in [
+        "fun `downloadConversationAttachment`(",
+        "data class DownloadedConversationAttachment",
+        "fun `decryptBlob`(",
+    ] {
+        assert!(
+            kotlin_src.contains(expected),
+            "generated Kotlin bindings missing `{expected}`"
+        );
+    }
+    #[cfg(feature = "voice")]
+    for expected in [
+        "fun `uploadVoiceMessage`(",
+        "fun `downloadAndDecodeVoiceMessage`(",
+        "data class UploadedVoiceAttachment",
+        "fun `ffiDecryptAndDecodeVoiceBlob`(",
+    ] {
+        assert!(
+            kotlin_src.contains(expected),
+            "generated Kotlin bindings missing `{expected}`"
+        );
+    }
 }
