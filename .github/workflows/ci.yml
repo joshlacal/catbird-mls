@@ -26,27 +26,16 @@ env:
   MLS_DS_REV: 5f5ca033b41fa7129029616c259d4bcd3249161e
 
 jobs:
-  lint-and-wasm:
-    name: Lint, WASM (browser), compat & shuttle
+  fmt-clippy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out sibling repositories
-        run: |
-          set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
+        with:
+          include-mls-ds: 'false'
       - name: Install Rust toolchain
         run: |
           set -euo pipefail
@@ -55,42 +44,31 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: lint-and-wasm
+          shared-key: fmt-clippy
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
         run: cargo machete
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --lib --no-default-features -- -D warnings
+      - run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
       - name: Check wasm32-unknown-unknown (browser feature)
         env:
           RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
-      - run: cargo test --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
-      - run: cargo test --locked --features shuttle --test shuttle_sync_and_circles_cas
 
-  rust-unit:
-    name: Unit tests (--lib)
+  unit-and-core-tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out sibling repositories
-        run: |
-          set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
+        with:
+          include-mls-ds: 'false'
       - name: Install Rust toolchain
         run: |
           set -euo pipefail
@@ -98,13 +76,26 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: rust-unit
-      - run: cargo test --locked --lib
+          shared-key: unit-and-core-tests
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-nextest
+      - name: Run library unit tests
+        run: cargo nextest run --locked --no-fail-fast --lib
+      - name: Run Labyrinth service harness integration tests
+        # Both targets start the services once per process (tests/support/labyrinth_services/mod.rs),
+        # so run them with cargo test: nextest would start them once per test.
+        run: |
+          cargo test --locked \
+            --test labyrinth_service_auth \
+            --test labyrinth_decoupling_survival
+      - name: Run state-v4-compat test
+        run: cargo nextest run --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
 
-  rust-integration:
+  integration-tests:
     name: Integration tests (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -113,19 +104,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out sibling repositories
-        run: |
-          set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV" "mls-ds:$MLS_DS_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
+        with:
+          include-mls-ds: 'true'
       - name: Install Rust toolchain
         run: |
           set -euo pipefail
@@ -133,7 +114,10 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: rust-integration-${{ matrix.shard }}
+          shared-key: integration-tests-${{ matrix.shard }}
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-nextest
       - name: Run ungated integration test shard ${{ matrix.shard }}/4
         env:
           SHARD: ${{ matrix.shard }}
@@ -151,11 +135,14 @@ jobs:
               m_feat = re.search(r'required-features\s*=\s*\[([^\]]*)\]', blk)
               if m_name and m_feat and re.findall(r'"([^"]+)"', m_feat.group(1)):
                   gated.add(m_name.group(1))
+          # Labyrinth service harness targets run with cargo test in unit-and-core-tests
+          # because they start process-wide services once per binary.
+          excluded = gated | {"labyrinth_service_auth", "labyrinth_decoupling_survival"}
           ungated = sorted(
               p.stem for p in pathlib.Path("tests").glob("*.rs")
-              if p.stem not in gated
+              if p.stem not in excluded
           )
-          assert len(ungated) >= 40, f"expected >=40 ungated test files, found {len(ungated)}"
+          assert len(ungated) >= 38, f"expected >=38 ungated test files, found {len(ungated)}"
           for idx, name in enumerate(ungated):
               if idx % total == shard:
                   print(name)
@@ -166,29 +153,18 @@ jobs:
           for t in "${targets[@]}"; do
             args+=(--test "$t")
           done
-          cargo test --locked --no-fail-fast "${args[@]}"
+          cargo nextest run --locked --no-fail-fast "${args[@]}"
 
-  rust-sim:
-    name: Simulation suites (--features sim)
+  sim-and-shuttle:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out sibling repositories
-        run: |
-          set -euo pipefail
-          for pair in "catbird-atproto:$CATBIRD_ATPROTO_REV" "labyrinth:$LABYRINTH_REV" "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q cmake pkg-config libssl-dev
+      - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
+        with:
+          include-mls-ds: 'false'
       - name: Install Rust toolchain
         run: |
           set -euo pipefail
@@ -196,12 +172,34 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: rust-sim
-      - run: |
-          cargo test --locked --features sim --no-fail-fast \
+          shared-key: sim-and-shuttle
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-nextest
+      - name: Run simulation suites (--features sim)
+        run: |
+          cargo nextest run --locked --features sim --no-fail-fast \
             --test client_labyrinth_fault_lines \
             --test push_processor_memory_and_gap \
             --test torn_write_sqlcipher_durability
+      - name: Run shuttle concurrency tests
+        run: cargo nextest run --locked --features shuttle --test shuttle_sync_and_circles_cas
+
+  rust:
+    needs: [fmt-clippy, unit-and-core-tests, integration-tests, sim-and-shuttle]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every Rust job to pass
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "Results: ${RESULTS}"
+          for result in ${RESULTS}; do
+            [ "${result}" = success ] || exit 1
+          done
 
   mutants-pr-diff:
     name: cargo-mutants PR diff gate
@@ -250,6 +248,8 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.diff.outputs.changed == 'true'
+        with:
+          shared-key: mutants-pr-diff
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         if: steps.diff.outputs.changed == 'true'
         with:

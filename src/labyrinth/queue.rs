@@ -310,12 +310,14 @@ pub async fn flush_in_slot(
 /// Cooperative archive queue state (`G1` zero-spawn design).
 #[derive(Default)]
 pub struct ArchiveWorker {
+    #[cfg(feature = "legacy-orchestrator")]
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     pending: Arc<AtomicUsize>,
     config: Mutex<QueueConfig>,
 }
 
 impl ArchiveWorker {
+    #[cfg(feature = "legacy-orchestrator")]
     pub(super) fn lifecycle_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         self.lifecycle.clone()
     }

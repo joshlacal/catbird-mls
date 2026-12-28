@@ -1,0 +1,38 @@
+name: Setup build environment
+description: Check out pinned sibling repositories and install native build dependencies for catbird-mls
+
+inputs:
+  include-mls-ds:
+    description: Whether to check out the sibling mls-ds repository (test fixtures for crypto_wire_v09_consumer_tests)
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Check out sibling repositories
+      shell: bash
+      env:
+        INCLUDE_MLS_DS: ${{ inputs.include-mls-ds }}
+      run: |
+        set -euo pipefail
+        repos=(
+          "catbird-atproto:$CATBIRD_ATPROTO_REV"
+          "labyrinth:$LABYRINTH_REV"
+          "Petrel:$PETREL_REV"
+          "PetrelCatbird:$PETREL_CATBIRD_REV"
+        )
+        if [[ "${INCLUDE_MLS_DS}" == "true" ]]; then
+          repos+=("mls-ds:$MLS_DS_REV")
+        fi
+        for pair in "${repos[@]}"; do
+          name="${pair%%:*}"; rev="${pair#*:}"
+          git init -q "../$name"
+          git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
+          git -C "../$name" checkout -q FETCH_HEAD
+        done
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q cmake pkg-config libssl-dev

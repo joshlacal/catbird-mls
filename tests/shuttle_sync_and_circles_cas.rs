@@ -848,6 +848,9 @@ fn seed_local_active_group(client: &CatbirdMlsClient, convo_id: &str) {
 
 #[test]
 fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
+    const SCHEDULES_PER_BATCH: usize = 40;
+    const MAX_BATCHES: usize = 10;
+
     let dir = tempfile::tempdir().expect("tempdir");
     let sched_idx = Arc::new(StdAtomicU64::new(0));
     let total_send_http = Arc::new(StdAtomicUsize::new(0));
@@ -856,12 +859,7 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
     let total_send_http_ref = Arc::clone(&total_send_http);
     let total_sync_http_ref = Arc::clone(&total_sync_http);
 
-    // Debug-mode ML-KEM-768 key generation needs more stack than Shuttle's small default coroutine stack.
-    let mut cfg = shuttle::Config::new();
-    cfg.stack_size = 4 * 1024 * 1024;
-    let scheduler = shuttle::scheduler::RandomScheduler::new(40);
-    let runner = shuttle::Runner::new(scheduler, cfg);
-    runner.run(move || {
+    let scenario = Arc::new(move || {
         let run_id = sched_idx.fetch_add(1, StdOrdering::SeqCst);
         let root = dir.path().join(format!("client-run-{run_id}"));
         std::fs::create_dir_all(&root).unwrap();
@@ -974,6 +972,23 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
         drop(client);
         let _ = std::fs::remove_dir_all(&root);
     });
+
+    // Most random schedules close the client for the background before the send starts, so one
+    // batch can miss the send path by chance. Run more batches until both paths were reached.
+    for _ in 0..MAX_BATCHES {
+        // Debug-mode ML-KEM-768 key generation needs more stack than Shuttle's small default
+        // coroutine stack.
+        let mut cfg = shuttle::Config::new();
+        cfg.stack_size = 4 * 1024 * 1024;
+        let scheduler = shuttle::scheduler::RandomScheduler::new(SCHEDULES_PER_BATCH);
+        let scenario = Arc::clone(&scenario);
+        shuttle::Runner::new(scheduler, cfg).run(move || scenario());
+        if total_send_http.load(StdOrdering::SeqCst) > 0
+            && total_sync_http.load(StdOrdering::SeqCst) > 0
+        {
+            break;
+        }
+    }
 
     assert!(
         total_send_http.load(StdOrdering::SeqCst) > 0,
