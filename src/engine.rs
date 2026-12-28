@@ -177,6 +177,7 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn orchestrator(&self) -> Arc<MLSOrchestrator<S, A, C, M>> {
         Arc::clone(&self.orchestrator)
     }

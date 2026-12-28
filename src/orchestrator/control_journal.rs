@@ -47,7 +47,7 @@ pub struct PreparedControlRecord {
         skip_serializing,
         deserialize_with = "ignore_legacy_rejection"
     )]
-    legacy_rejection: (),
+    _legacy_rejection: (),
     /// Applied records remain as durable own-Commit proof after pending removal.
     /// Retain until a durable server-cursor contract can prove echoes will never
     /// replay; a wall-clock TTL would erase restart authority prematurely.
@@ -181,7 +181,7 @@ impl PreparedControlRecord {
             confirmed_entry: None,
             nonacceptance_proof: None,
             attempted: false,
-            legacy_rejection: (),
+            _legacy_rejection: (),
             completed: false,
         })
     }
@@ -629,17 +629,6 @@ where
             .await;
         }
         Ok(())
-    }
-
-    /// Caller owns inbound-processing then rejoin locks. On any storage error
-    /// preserve pending crypto: the journal write may already have committed.
-    pub(crate) async fn journal_prepared_control(
-        &self,
-        prepared: PreparedRequest,
-        projection: GroupState,
-    ) -> Result<()> {
-        self.journal_prepared_control_at_snapshot(prepared, projection, None)
-            .await
     }
 
     pub(crate) async fn journal_prepared_control_with_snapshot(

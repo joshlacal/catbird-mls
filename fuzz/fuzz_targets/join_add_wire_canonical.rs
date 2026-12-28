@@ -216,7 +216,13 @@ impl<'a> Arbitrary<'a> for KindChoice {
             0 => Ok(Self::Add),
             1 => Ok(Self::Replace),
             2 => Ok(Self::JoinAdd),
-            3 => Ok(Self::Invalid(u.arbitrary()?)),
+            // Random text can spell a valid kind; label it as that kind so the assertions match.
+            3 => Ok(match u.arbitrary::<String>()?.as_str() {
+                "add" => Self::Add,
+                "replace" => Self::Replace,
+                "joinAdd" => Self::JoinAdd,
+                other => Self::Invalid(other.to_owned()),
+            }),
             _ => Ok(Self::Missing),
         }
     }

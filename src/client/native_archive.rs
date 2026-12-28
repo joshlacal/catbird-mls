@@ -807,7 +807,7 @@ fn native_archive_error(error: crate::orchestrator::error::OrchestratorError) ->
     }
     // An unproven refusal proves no removal: the restore waits for the authority's signed denial.
     if message.contains(NATIVE_UNAUTHENTICATED_DENIAL) {
-        return MLSError::InvalidState("ArchiveRestorePending".into());
+        return MLSError::ArchiveRestorePending;
     }
     if message.contains("WriterRollback:")
         || message.contains("space writer revision rolled back for ")
@@ -5616,40 +5616,6 @@ impl CatbirdMlsClient {
         }
     }
 
-    pub(crate) fn fetch_pds_record_car(
-        &self,
-        pds_endpoint: &str,
-        did: &str,
-        collection: &str,
-        rkey: &str,
-    ) -> Result<Vec<u8>, MLSError> {
-        let base = pds_endpoint.trim_end_matches('/');
-        let url = format!(
-            "{base}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
-            super::chat_wire::urlencode_form_component(did),
-            super::chat_wire::urlencode_form_component(collection),
-            super::chat_wire::urlencode_form_component(rkey),
-        );
-        let resp = self
-            .transport
-            .get_public(&url, super::deletion_authority::MAX_REVOCATION_PROOF_BYTES)?;
-        if resp.status >= 400 {
-            return Err(MLSError::Cryptography(format!(
-                "CARv1 sync.getRecord(at://{did}/{collection}/{rkey}) failed with HTTP {}",
-                resp.status
-            )));
-        }
-        if resp.body.is_empty()
-            || resp.body.len() > super::deletion_authority::MAX_REVOCATION_PROOF_BYTES
-        {
-            return Err(MLSError::Cryptography(format!(
-                "CARv1 sync.getRecord(at://{did}/{collection}/{rkey}) size {} out of bounds",
-                resp.body.len()
-            )));
-        }
-        Ok(resp.body)
-    }
-
     fn list_pds_revocations_or_tombstone(
         &self,
         pds_endpoint: &str,
@@ -8649,28 +8615,6 @@ impl CatbirdMlsClient {
         Ok(())
     }
 
-    pub(crate) fn get_owner_mailbox_invite_link_secret(
-        &self,
-        invite_link_id: &str,
-    ) -> Result<Option<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
-        let _guard = self
-            .outbox_flush_lock
-            .lock()
-            .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-        self.native_archive_run(async {
-            let (mut session, gateway, checkout_gen) = self.checkout_native_session().await?;
-            let outcome = async {
-                session
-                    .get_invite_link_secret(invite_link_id)
-                    .await
-                    .map_err(native_archive_error)
-            }
-            .await;
-            self.park_native_session(session, gateway, checkout_gen, outcome.is_ok());
-            outcome
-        })
-    }
-
     pub(crate) fn list_owner_mailbox_invite_link_secrets(
         &self,
     ) -> Result<Vec<super::invite_link::AdminInviteLinkSecretRecord>, MLSError> {
@@ -9908,25 +9852,6 @@ impl CatbirdMlsClient {
         )?;
 
         Ok((head_vec, storage_device_key))
-    }
-}
-
-#[cfg(not(feature = "labyrinth"))]
-impl CatbirdMlsClient {
-    pub(super) fn enqueue_control_marker_in_tx(
-        &self,
-        _tx: &crate::storage::SqlTx<'_>,
-        _conversation_id: &str,
-        _verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
-        _now_ms: i64,
-    ) {
-    }
-
-    pub(super) fn enqueue_control_marker_standalone(
-        &self,
-        _conversation_id: &str,
-        _verified: Option<&super::chat_wire::VerifiedControlSeqReceipt>,
-    ) {
     }
 }
 

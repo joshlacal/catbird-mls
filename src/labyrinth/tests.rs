@@ -2036,14 +2036,11 @@ async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_c
     );
     let m3 = make_queued_app(conv_clean, "m3", 3, 1, 1_791_300_003_000, 0x33, "after");
 
-    assert_eq!(
-        alice_s
-            .archive_native_sender(conv_clean, &members, &[m1, m3])
-            .await
-            .expect("archive clean msgs")
-            .expect("not denied"),
-        false
-    );
+    assert!(!alice_s
+        .archive_native_sender(conv_clean, &members, &[m1, m3])
+        .await
+        .expect("archive clean msgs")
+        .expect("not denied"));
     assert!(alice_s
         .archive_control_markers(conv_clean, &members, &[c2])
         .await
@@ -2096,14 +2093,11 @@ async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_c
     );
     let g4 = make_queued_app(conv_gap, "g4", 4, 1, 1_791_300_014_000, 0x42, "g4");
 
-    assert_eq!(
-        alice_s
-            .archive_native_sender(conv_gap, &members, &[g1, g4])
-            .await
-            .expect("archive gap msgs")
-            .expect("not denied"),
-        false
-    );
+    assert!(!alice_s
+        .archive_native_sender(conv_gap, &members, &[g1, g4])
+        .await
+        .expect("archive gap msgs")
+        .expect("not denied"));
     assert!(alice_s
         .archive_control_markers(conv_gap, &members, &[gc2])
         .await
@@ -2456,14 +2450,11 @@ async fn workstream_d_v6_mls_bound_archive_restore_tamper_rejection_and_v4_v5_co
     // 3. Archive a v6 MLS-bound message via the native send queue (`archive_native_sender`).
     let (_, _, v6_q_archived, v6_queued) =
         make_receipt_and_queued("msg-v6-queue", 3, 2, 1_791_400_003_000, 0x33, "v6 queued");
-    assert_eq!(
-        alice_s
-            .archive_native_sender(conv_id, &members, &[v6_queued])
-            .await
-            .expect("archive_native_sender v6")
-            .expect("not denied"),
-        false
-    );
+    assert!(!alice_s
+        .archive_native_sender(conv_id, &members, &[v6_queued])
+        .await
+        .expect("archive_native_sender v6")
+        .expect("not denied"));
 
     // 4. Reject tampered bindings fail-closed on write (`mls_group_id`, `mls_epoch`, `sender_leaf`, `space_uri`).
     let (t_frame, t_nonce, t_archived, _) =
