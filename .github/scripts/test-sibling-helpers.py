@@ -282,6 +282,129 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
         self.assertIn("| Petrel |", summary)
         self.assertIn("| catbird-atproto |", summary)
 
+    def test_checkout_siblings_all_succeeds_in_fresh_temp_workspace(self) -> None:
+        ws = self.tmp_path / "fresh-checkout-all-repo"
+        fake_repo = setup_fake_repo(ws, self.pins)
+        fresh_dest = self.tmp_path / "fresh-all-dest"
+
+        proc = subprocess.run(
+            ["./.github/scripts/checkout-siblings.sh", "--dest", str(fresh_dest), "--all"],
+            cwd=fake_repo,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(run_git(fresh_dest / "Petrel", "rev-parse", "HEAD"), self.petrel_pin)
+        self.assertEqual(
+            run_git(fresh_dest / "catbird-atproto", "rev-parse", "HEAD"),
+            self.atproto_pin,
+        )
+
+    def test_checkout_siblings_all_rejects_malformed_manifest_without_partial_output(self) -> None:
+        cases = [
+            (
+                "invalid-second-sha",
+                json.dumps(
+                    {
+                        "Petrel": self.petrel_pin,
+                        "catbird-atproto": "not-a-valid-sha",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+            ),
+            ("broken-json", '{"Petrel": "' + self.petrel_pin + '", broken\n'),
+            ("empty-object", "{}\n"),
+        ]
+        for label, manifest_text in cases:
+            with self.subTest(case=label):
+                ws = self.tmp_path / f"malformed-checkout-{label}"
+                fake_repo = setup_fake_repo(ws, self.pins)
+                (fake_repo / ".github" / "sibling-pins.json").write_text(
+                    manifest_text,
+                    encoding="utf-8",
+                )
+                fresh_dest = self.tmp_path / f"malformed-checkout-dest-{label}"
+
+                proc = subprocess.run(
+                    ["./.github/scripts/checkout-siblings.sh", "--dest", str(fresh_dest), "--all"],
+                    cwd=fake_repo,
+                    env=self.base_env,
+                    capture_output=True,
+                    text=True,
+                )
+
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"expected failure for malformed manifest ({label})",
+                )
+                self.assertFalse(
+                    fresh_dest.exists(),
+                    f"must not accept partial output or create destination ({label})",
+                )
+
+    def test_clone_sibling_heads_rejects_malformed_manifest_without_partial_output(self) -> None:
+        cases = [
+            (
+                "invalid-second-sha",
+                json.dumps(
+                    {
+                        "Petrel": self.petrel_pin,
+                        "catbird-atproto": "not-a-valid-sha",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+            ),
+            ("broken-json", '{"Petrel": "' + self.petrel_pin + '", broken\n'),
+            ("empty-object", "{}\n"),
+        ]
+        for label, manifest_text in cases:
+            with self.subTest(case=label):
+                ws = self.tmp_path / f"malformed-heads-{label}"
+                fake_repo = setup_fake_repo(ws, self.pins)
+                (fake_repo / ".github" / "sibling-pins.json").write_text(
+                    manifest_text,
+                    encoding="utf-8",
+                )
+                fresh_dest = self.tmp_path / f"malformed-heads-dest-{label}"
+                summary_file = self.tmp_path / f"malformed-summary-{label}.md"
+                env = self.base_env.copy()
+                env["GITHUB_STEP_SUMMARY"] = str(summary_file)
+
+                proc = subprocess.run(
+                    ["./.github/scripts/clone-sibling-heads.sh", "--dest", str(fresh_dest)],
+                    cwd=fake_repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"expected failure for malformed manifest ({label})",
+                )
+                self.assertFalse(
+                    fresh_dest.exists(),
+                    f"must not accept partial output or clone any sibling ({label})",
+                )
+                self.assertFalse(
+                    summary_file.exists(),
+                    f"must not write drift summary when manifest parsing fails ({label})",
+                )
+
+    def test_helpers_do_not_use_bash4_mapfile(self) -> None:
+        for helper in (CHECKOUT_HELPER, CLONE_HEADS_HELPER):
+            content = helper.read_text(encoding="utf-8")
+            self.assertNotIn("mapfile", content, f"{helper.name} must remain Bash 3 compatible")
+            self.assertNotIn("readarray", content, f"{helper.name} must remain Bash 3 compatible")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

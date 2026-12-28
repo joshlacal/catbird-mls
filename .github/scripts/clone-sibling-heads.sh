@@ -59,21 +59,36 @@ if [[ ! -f "${manifest}" ]]; then
   exit 1
 fi
 
-mapfile -t pin_entries < <(python3 - "${manifest}" <<'PY'
+if ! manifest_entries=$(python3 - "${manifest}" <<'PY'
 import json, re, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
 if not isinstance(data, dict) or not data:
     sys.exit("sibling-pins.json must be a non-empty JSON object")
+entries = []
 for repo in sorted(data):
     if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", repo):
         sys.exit(f"invalid sibling repository name: {repo!r}")
     sha = data[repo]
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         sys.exit(f"invalid SHA for {repo!r}: {sha!r}")
-    print(f"{repo}\t{sha}")
+    entries.append(f"{repo}\t{sha}")
+for entry in entries:
+    print(entry)
 PY
-)
+); then
+  exit 1
+fi
+
+pin_entries=()
+while IFS= read -r entry; do
+  [[ -n "${entry}" ]] && pin_entries+=("${entry}")
+done <<< "${manifest_entries}"
+
+if [[ ${#pin_entries[@]} -eq 0 ]]; then
+  echo "error: no sibling pins found in ${manifest}" >&2
+  exit 1
+fi
 
 for entry in "${pin_entries[@]}"; do
   IFS=$'\t' read -r repo _ <<<"${entry}"
