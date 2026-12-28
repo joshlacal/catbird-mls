@@ -1341,12 +1341,6 @@ where
         .await;
     }
 
-    /// Retain the hash as a replay token after both crypto and application
-    /// state are durable, but drop the transient epoch expectation.
-    pub(crate) async fn mark_own_commit_durably_confirmed(&self, hash: &[u8]) {
-        self.own_commit_expectations.lock().await.remove(hash);
-    }
-
     pub(crate) async fn remove_own_commit_tracking(&self, hash: &[u8]) {
         let mut expectations = self.own_commit_expectations.lock().await;
         let mut commits = self.own_commits.lock().await;

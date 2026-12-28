@@ -78,6 +78,8 @@ jobs:
           rustup install
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install mdBook
         run: |
           set -euo pipefail
@@ -102,7 +104,7 @@ jobs:
           GIT_CONFIG_KEY_0: http.version
           GIT_CONFIG_VALUE_0: HTTP/1.1
           CARGO_NET_RETRY: '5'
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps --features labyrinth,legacy-orchestrator,fork-resolution
       - name: Assemble the site
         run: |
           set -euo pipefail

@@ -61,8 +61,11 @@ pub(crate) const NATIVE_ARCHIVE_RECEIPT_OP: &str = "native_archive_receipt";
 pub enum PushWakeKind {
     Application,
     Commit,
+    ControlTransition,
     Welcome,
     Request,
+    GroupJoinFulfillmentNeeded,
+    GroupJoinRequestPending,
     DeviceAdded,
     Other { raw: String },
 }
@@ -73,10 +76,21 @@ impl PushWakeKind {
             "deviceAdded" | "device_added" | "device-added" | "mls_device_added" => {
                 Self::DeviceAdded
             }
-            "application" | "message" | "mls_message" => Self::Application,
+            "application"
+            | "applicationMessage"
+            | "application_message"
+            | "message"
+            | "mls_message" => Self::Application,
             "commit" => Self::Commit,
+            "controlTransition" | "control_transition" => Self::ControlTransition,
             "welcome" => Self::Welcome,
-            "request" | "directRequest" | "mls_message_request" => Self::Request,
+            "request" | "directRequest" | "direct_request" | "mls_message_request" => Self::Request,
+            "groupJoinFulfillmentNeeded" | "group_join_fulfillment_needed" => {
+                Self::GroupJoinFulfillmentNeeded
+            }
+            "groupJoinRequestPending" | "group_join_request_pending" => {
+                Self::GroupJoinRequestPending
+            }
             other => Self::Other {
                 raw: other.to_owned(),
             },
@@ -1100,17 +1114,87 @@ fn build_device_added_preview(wake: &PushWakePayload) -> NotificationPreview {
     }
 }
 
+#[cfg(test)]
+static PUSH_DB_GUARD_PREPARE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard ensuring `MlsAccountDb::prepare_for_background()` runs on every exit path (`I11`).
+struct PushDbBackgroundGuard {
+    db: MlsAccountDb,
+}
+
+impl PushDbBackgroundGuard {
+    fn new(db: MlsAccountDb) -> Self {
+        Self { db }
+    }
+}
+
+impl std::ops::Deref for PushDbBackgroundGuard {
+    type Target = MlsAccountDb;
+
+    fn deref(&self) -> &Self::Target {
+        &self.db
+    }
+}
+
+impl Drop for PushDbBackgroundGuard {
+    fn drop(&mut self) {
+        let _ = self.db.prepare_for_background();
+        #[cfg(test)]
+        PUSH_DB_GUARD_PREPARE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn map_push_process_message_error<StorageError: std::fmt::Debug>(
+    error: ProcessMessageError<StorageError>,
+) -> MLSError {
+    use openmls::framing::errors::MessageDecryptionError;
+    match error {
+        ProcessMessageError::ValidationError(
+            ValidationError::WrongEpoch
+            | ValidationError::NoPastEpochData
+            | ValidationError::UnknownMember
+            | ValidationError::UnableToDecrypt(
+                MessageDecryptionError::GenerationOutOfBound
+                | MessageDecryptionError::AeadError
+                | MessageDecryptionError::SecretTreeError(_),
+            ),
+        ) => foreground_sync_required(),
+        other => MLSError::Cryptography(format!("process_message failed: {other:?}")),
+    }
+}
+
+fn fallback_body_for_wake_kind(kind: &PushWakeKind) -> &'static str {
+    match kind {
+        PushWakeKind::Welcome => "You were invited to an encrypted chat",
+        PushWakeKind::Request => "New message request",
+        PushWakeKind::ControlTransition => "Chat membership or settings updated",
+        PushWakeKind::GroupJoinFulfillmentNeeded => "A member is waiting to finish joining",
+        PushWakeKind::GroupJoinRequestPending => "New request to join a group chat",
+        PushWakeKind::DeviceAdded => {
+            "A device just signed in to your encrypted chats. If it isn't yours, open Catbird to remove it."
+        }
+        PushWakeKind::Application | PushWakeKind::Commit | PushWakeKind::Other { .. } => {
+            "New encrypted message"
+        }
+    }
+}
+
 fn build_generic_fallback_preview(
     wake: &PushWakePayload,
     group_title: Option<String>,
 ) -> NotificationPreview {
+    let kind = PushWakeKind::parse(&wake.kind);
+    if matches!(kind, PushWakeKind::DeviceAdded) {
+        return build_device_added_preview(wake);
+    }
     NotificationPreview {
         message_id: wake.message_id.clone(),
         conversation_id: wake.conversation_id.clone(),
         sender_did: wake.sender_did.clone().unwrap_or_default(),
         sender_display_name: None,
         group_title,
-        body: "New encrypted message".to_string(),
+        body: fallback_body_for_wake_kind(&kind).to_string(),
         epoch: 0,
         seq: wake.entry_seq,
         from_cache: false,
@@ -1162,9 +1246,11 @@ pub fn process_push_notification_with_hooks(
         ));
     }
 
+    let wake_kind = PushWakeKind::parse(&wake.kind);
+
     // P0 S4: handle `DeviceAdded` security wakes authoritatively across iOS NSE and Android FCM
     // before touching any conversation lookup (`wake.conversation_id` carries the new `device_id`).
-    if matches!(PushWakeKind::parse(&wake.kind), PushWakeKind::DeviceAdded) {
+    if matches!(wake_kind, PushWakeKind::DeviceAdded) {
         return Ok(build_device_added_preview(wake));
     }
 
@@ -1196,7 +1282,11 @@ pub fn process_push_notification_with_hooks(
             MLSError::invalid_input("PushKeystore::load_db_key must return exactly 32 bytes")
         })?);
 
-    let db = MlsAccountDb::open_native(&db_path, &db_key_32, OpenMode::PushExtension)?;
+    let db = PushDbBackgroundGuard::new(MlsAccountDb::open_native(
+        &db_path,
+        &db_key_32,
+        OpenMode::PushExtension,
+    )?);
     let keychain_adapter: Arc<dyn KeychainAccess> = Arc::new(PushKeychainAdapter {
         keystore: Arc::clone(&keystore),
     });
@@ -1213,6 +1303,14 @@ pub fn process_push_notification_with_hooks(
         own_device_id: Option<String>,
     }
 
+    let is_direct_non_message_wake = matches!(
+        wake_kind,
+        PushWakeKind::Welcome
+            | PushWakeKind::Request
+            | PushWakeKind::GroupJoinFulfillmentNeeded
+            | PushWakeKind::GroupJoinRequestPending
+    );
+
     let preflight = db.read_tx(|tx| {
         let owner_did = tx.get_account_meta("owner_did")?;
         let own_device_id = tx.get_account_meta("device_id")?;
@@ -1223,15 +1321,19 @@ pub fn process_push_notification_with_hooks(
             .and_then(|m| m.title.clone())
             .or_else(|| convo.as_ref().and_then(|c| c.title.clone()));
 
-        let cached_preview = cached_push_preview(
-            tx,
-            wake,
-            supplied_message_id,
-            cached_title.as_deref(),
-            owner_did.as_deref(),
-            own_device_id.as_deref(),
-            account_did_hash,
-        )?;
+        let cached_preview = if is_direct_non_message_wake {
+            None
+        } else {
+            cached_push_preview(
+                tx,
+                wake,
+                supplied_message_id,
+                cached_title.as_deref(),
+                owner_did.as_deref(),
+                own_device_id.as_deref(),
+                account_did_hash,
+            )?
+        };
         Ok(PreflightState {
             cached_preview,
             convo,
@@ -1241,13 +1343,15 @@ pub fn process_push_notification_with_hooks(
         })
     })?;
 
+    if is_direct_non_message_wake {
+        return Ok(build_generic_fallback_preview(wake, preflight.cached_title));
+    }
+
     if let Some(cached) = preflight.cached_preview {
-        let _ = db.prepare_for_background();
         return Ok(cached);
     }
 
     let Some(convo) = preflight.convo else {
-        let _ = db.prepare_for_background();
         return Ok(build_generic_fallback_preview(wake, None));
     };
 
@@ -1260,7 +1364,9 @@ pub fn process_push_notification_with_hooks(
     // -------------------------------------------------------------------------
     let chat_dpop_token = if transport.is_some() {
         keystore
-            .load_cached_chat_dpop_token(account_did_hash.to_ascii_lowercase())?
+            .load_cached_chat_dpop_token(account_did_hash.to_ascii_lowercase())
+            .ok()
+            .flatten()
             .filter(|token| !token.trim().is_empty())
     } else {
         None
@@ -1336,9 +1442,9 @@ pub fn process_push_notification_with_hooks(
             .and_then(|(query, headers)| net.fetch_missing_entries(query, headers, token.clone()))
         {
             Ok(bundle) => bundle,
-            Err(error) => {
+            Err(_error) => {
                 let Some((message_id, inline_ciphertext)) = inline_preview else {
-                    return Err(error);
+                    return Ok(build_generic_fallback_preview(wake, preflight.cached_title));
                 };
                 preview_only = true;
                 inline_bundle(message_id, inline_ciphertext)
@@ -1348,8 +1454,7 @@ pub fn process_push_notification_with_hooks(
         preview_only = true;
         inline_bundle(message_id, inline_ciphertext)
     } else {
-        // I10: never refresh OAuth in NSE; render generic text cleanly.
-        let _ = db.prepare_for_background();
+        // I10: never refresh OAuth in NSE; render wake-aware fallback text cleanly.
         return Ok(build_generic_fallback_preview(wake, preflight.cached_title));
     };
     let bundle_bytes = fetch_bundle
@@ -1370,7 +1475,6 @@ pub fn process_push_notification_with_hooks(
             .iter()
             .any(|e| e.mls_bytes.len() > MAX_PUSH_ENTRY_MLS_BYTES)
     {
-        let _ = db.prepare_for_background();
         return Ok(build_generic_fallback_preview(wake, preflight.cached_title));
     }
     // -------------------------------------------------------------------------
@@ -1504,7 +1608,7 @@ pub fn process_push_notification_with_hooks(
 
             let processed = group
                 .process_message(&provider, protocol_msg)
-                .map_err(|e| MLSError::Cryptography(format!("process_message failed: {e:?}")))?;
+                .map_err(map_push_process_message_error)?;
             let aad_bytes = processed.aad().to_vec();
             let msg_epoch = processed.epoch().as_u64() as i64;
             let sender = processed.sender().clone();
@@ -1992,8 +2096,8 @@ pub fn process_push_notification_with_hooks(
         }
     });
 
-    // Phase 4: Always checkpoint passively and close the SQLite handle before returning (`I9`, `I11`).
-    let _ = db.prepare_for_background();
+    // Phase 4: Always checkpoint passively and close the SQLite handle via `PushDbBackgroundGuard`
+    // before returning or posting Darwin notifications (`I9`, `I11`).
     drop(db);
 
     let preview = match preview_res {
@@ -2172,5 +2276,378 @@ pub(crate) mod test_exports {
             owner_did,
             authorized_keys,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    struct StaticPushKeystore {
+        db_key: Vec<u8>,
+        token: Result<Option<String>, MLSError>,
+    }
+
+    impl PushKeystore for StaticPushKeystore {
+        fn load_db_key(&self, _account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+            Ok(self.db_key.clone())
+        }
+
+        fn load_signature_keypair(&self, _key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+            Ok(None)
+        }
+
+        fn load_cached_chat_dpop_token(
+            &self,
+            _account_did_hash: String,
+        ) -> Result<Option<String>, MLSError> {
+            match &self.token {
+                Ok(val) => Ok(val.clone()),
+                Err(err) => Err(MLSError::Internal(err.to_string())),
+            }
+        }
+    }
+
+    struct FailingPushTransport;
+
+    impl PushFetchTransport for FailingPushTransport {
+        fn fetch_missing_entries(
+            &self,
+            _canonical_query: String,
+            _read_headers: Vec<PlatformHttpHeader>,
+            _chat_dpop_token: String,
+        ) -> Result<PushFetchBundle, MLSError> {
+            Err(MLSError::Internal("network fetch timeout".into()))
+        }
+
+        fn get_authorized_device_keys(
+            &self,
+            _did: String,
+            _chat_dpop_token: Option<String>,
+        ) -> Result<Vec<AuthorizedPeerDeviceKey>, MLSError> {
+            Err(MLSError::Internal("offline".into()))
+        }
+    }
+
+    #[test]
+    fn push_wake_kind_parse_maps_all_seven_mls_ds_wire_values() {
+        let canonical = [
+            ("applicationMessage", PushWakeKind::Application),
+            ("controlTransition", PushWakeKind::ControlTransition),
+            ("directRequest", PushWakeKind::Request),
+            ("welcome", PushWakeKind::Welcome),
+            (
+                "groupJoinFulfillmentNeeded",
+                PushWakeKind::GroupJoinFulfillmentNeeded,
+            ),
+            (
+                "groupJoinRequestPending",
+                PushWakeKind::GroupJoinRequestPending,
+            ),
+            ("deviceAdded", PushWakeKind::DeviceAdded),
+        ];
+
+        for (wire, expected) in canonical {
+            let parsed = PushWakeKind::parse(wire);
+            assert_eq!(parsed, expected, "wire value {wire:?}");
+            assert!(
+                !matches!(parsed, PushWakeKind::Other { .. }),
+                "canonical mls-ds wake kind {wire:?} must not fall into PushWakeKind::Other"
+            );
+        }
+
+        // Legacy & snake_case aliases
+        assert_eq!(
+            PushWakeKind::parse("application"),
+            PushWakeKind::Application
+        );
+        assert_eq!(
+            PushWakeKind::parse("application_message"),
+            PushWakeKind::Application
+        );
+        assert_eq!(PushWakeKind::parse("message"), PushWakeKind::Application);
+        assert_eq!(
+            PushWakeKind::parse("mls_message"),
+            PushWakeKind::Application
+        );
+        assert_eq!(PushWakeKind::parse("commit"), PushWakeKind::Commit);
+        assert_eq!(
+            PushWakeKind::parse("control_transition"),
+            PushWakeKind::ControlTransition
+        );
+        assert_eq!(PushWakeKind::parse("request"), PushWakeKind::Request);
+        assert_eq!(PushWakeKind::parse("direct_request"), PushWakeKind::Request);
+        assert_eq!(
+            PushWakeKind::parse("mls_message_request"),
+            PushWakeKind::Request
+        );
+        assert_eq!(
+            PushWakeKind::parse("group_join_fulfillment_needed"),
+            PushWakeKind::GroupJoinFulfillmentNeeded
+        );
+        assert_eq!(
+            PushWakeKind::parse("group_join_request_pending"),
+            PushWakeKind::GroupJoinRequestPending
+        );
+        assert_eq!(
+            PushWakeKind::parse("device_added"),
+            PushWakeKind::DeviceAdded
+        );
+        assert_eq!(
+            PushWakeKind::parse("device-added"),
+            PushWakeKind::DeviceAdded
+        );
+        assert_eq!(
+            PushWakeKind::parse("mls_device_added"),
+            PushWakeKind::DeviceAdded
+        );
+        assert_eq!(
+            PushWakeKind::parse("unknownFutureKind"),
+            PushWakeKind::Other {
+                raw: "unknownFutureKind".into()
+            }
+        );
+    }
+
+    #[test]
+    fn non_message_wake_kinds_produce_distinct_preview_text() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let account_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let keystore = Arc::new(StaticPushKeystore {
+            db_key: vec![0x42; 32],
+            token: Ok(None),
+        });
+
+        let non_message_kinds = [
+            "deviceAdded",
+            "welcome",
+            "directRequest",
+            "controlTransition",
+            "groupJoinFulfillmentNeeded",
+            "groupJoinRequestPending",
+        ];
+
+        let mut bodies = HashSet::new();
+        for kind in non_message_kinds {
+            let wake = PushWakePayload {
+                kind: kind.to_string(),
+                conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                generation: 0,
+                entry_seq: 1,
+                message_id: format!("wake-{kind}"),
+                recipient_account_hash: account_hash.to_string(),
+                fetch_required: true,
+                sender_did: None,
+                inline_ciphertext: None,
+            };
+            let preview =
+                process_push_notification(tmp.path(), account_hash, keystore.clone(), None, &wake)
+                    .unwrap_or_else(|e| panic!("wake kind {kind} must succeed: {e:?}"));
+            assert!(
+                !preview.body.is_empty(),
+                "wake kind {kind} must have non-empty body"
+            );
+            assert_ne!(
+                preview.body, "New encrypted message",
+                "non-message wake kind {kind} must not use generic message text"
+            );
+            assert!(
+                bodies.insert(preview.body.clone()),
+                "non-message wake kind {kind} produced duplicate preview text: {:?}",
+                preview.body
+            );
+        }
+        assert_eq!(bodies.len(), non_message_kinds.len());
+
+        // Application wake fallback still renders generic encrypted message copy.
+        let app_wake = PushWakePayload {
+            kind: "applicationMessage".to_string(),
+            conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            generation: 0,
+            entry_seq: 1,
+            message_id: "wake-app".to_string(),
+            recipient_account_hash: account_hash.to_string(),
+            fetch_required: true,
+            sender_did: None,
+            inline_ciphertext: None,
+        };
+        let app_preview =
+            process_push_notification(tmp.path(), account_hash, keystore, None, &app_wake)
+                .expect("applicationMessage fallback must succeed");
+        assert!(app_preview.fallback_generic);
+        assert_eq!(app_preview.body, "New encrypted message");
+    }
+
+    #[test]
+    fn map_push_process_message_error_maps_recoverable_errors_to_foreground_sync() {
+        use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
+
+        let recoverable: [ProcessMessageError<()>; 6] = [
+            ProcessMessageError::ValidationError(ValidationError::WrongEpoch),
+            ProcessMessageError::ValidationError(ValidationError::NoPastEpochData),
+            ProcessMessageError::ValidationError(ValidationError::UnknownMember),
+            ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+                MessageDecryptionError::AeadError,
+            )),
+            ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+                MessageDecryptionError::GenerationOutOfBound,
+            )),
+            ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+                MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
+            )),
+        ];
+        for err in recoverable {
+            let mapped = map_push_process_message_error(err);
+            assert!(
+                matches!(&mapped, MLSError::InvalidState(code) if code == FOREGROUND_SYNC_REQUIRED),
+                "expected foreground sync fallback, got {mapped:?}"
+            );
+        }
+
+        let fatal: [ProcessMessageError<()>; 2] = [
+            ProcessMessageError::ValidationError(ValidationError::WrongGroupId),
+            ProcessMessageError::ValidationError(ValidationError::WrongWireFormat),
+        ];
+        for err in fatal {
+            let mapped = map_push_process_message_error(err);
+            assert!(
+                matches!(&mapped, MLSError::Cryptography(_)),
+                "expected Cryptography error, got {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_failure_without_inline_ciphertext_checkpoints_sqlite_and_returns_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let owner_did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let account_hash = crate::client::account_did_hash_hex(owner_did).unwrap();
+        let db_key = [0x5Au8; 32];
+        let db_dir = tmp.path().join("catbird-mls");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join(format!("{account_hash}.db"));
+        let convo_id = "22222222-2222-4222-8222-222222222222";
+
+        let db = MlsAccountDb::open_native(&db_path, &db_key, OpenMode::App).unwrap();
+        db.write_tx(|tx| {
+            tx.put_account_meta("owner_did", owner_did, 1_700_000_000_000)?;
+            tx.put_account_meta(
+                "device_id",
+                "33333333-3333-4333-8333-333333333333",
+                1_700_000_000_000,
+            )?;
+            tx.upsert_conversation(&ConversationRow {
+                conversation_id: convo_id.to_string(),
+                group_id: b"push-guard-test-group-id-32bytes".to_vec(),
+                generation: 0,
+                epoch: 1,
+                last_seq: 1,
+                sequencer_did: "did:web:ds.example".to_string(),
+                space_uri: None,
+                title: Some("Checkpoint Nest".to_string()),
+                unread_count: 0,
+                updated_at_ms: 1_700_000_000_000,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let _ = db.prepare_for_background();
+        drop(db);
+
+        let keystore = Arc::new(StaticPushKeystore {
+            db_key: db_key.to_vec(),
+            token: Ok(Some("cached-dpop-token".into())),
+        });
+        let wake = PushWakePayload {
+            kind: "applicationMessage".to_string(),
+            conversation_id: convo_id.to_string(),
+            generation: 0,
+            entry_seq: 2,
+            message_id: "msg-large-fetch-fail".to_string(),
+            recipient_account_hash: account_hash.clone(),
+            fetch_required: true,
+            sender_did: Some("did:plc:bob000000000000000000000".to_string()),
+            inline_ciphertext: None,
+        };
+
+        let before_count = PUSH_DB_GUARD_PREPARE_COUNT.load(Ordering::SeqCst);
+        let preview = process_push_notification_with_hooks(
+            tmp.path(),
+            &account_hash,
+            keystore.clone(),
+            Some(Arc::new(FailingPushTransport)),
+            &wake,
+            &crate::sim_hooks::SimClientHooks::system_default(),
+        )
+        .expect("fetch failure without inline ciphertext must return fallback preview");
+        let after_count = PUSH_DB_GUARD_PREPARE_COUNT.load(Ordering::SeqCst);
+
+        assert!(preview.fallback_generic);
+        assert!(!preview.receipt_verified);
+        assert_eq!(preview.body, "New encrypted message");
+        assert_eq!(preview.group_title.as_deref(), Some("Checkpoint Nest"));
+        assert!(
+            after_count > before_count,
+            "PushDbBackgroundGuard must execute prepare_for_background() on fetch failure"
+        );
+
+        // Expired/failing cached token also falls back cleanly while checkpointing SQLite.
+        let expired_token_keystore = Arc::new(StaticPushKeystore {
+            db_key: db_key.to_vec(),
+            token: Err(MLSError::Internal("token expired".into())),
+        });
+        let before_token_fail = PUSH_DB_GUARD_PREPARE_COUNT.load(Ordering::SeqCst);
+        let token_fallback = process_push_notification_with_hooks(
+            tmp.path(),
+            &account_hash,
+            expired_token_keystore,
+            Some(Arc::new(FailingPushTransport)),
+            &wake,
+            &crate::sim_hooks::SimClientHooks::system_default(),
+        )
+        .expect("expired token must return fallback preview");
+        assert!(token_fallback.fallback_generic);
+        assert!(
+            PUSH_DB_GUARD_PREPARE_COUNT.load(Ordering::SeqCst) > before_token_fail,
+            "PushDbBackgroundGuard must execute prepare_for_background() on expired token fallback"
+        );
+
+        // Fatal validation errors must still return Err.
+        let wrong_hash_wake = PushWakePayload {
+            recipient_account_hash:
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
+            ..wake.clone()
+        };
+        assert!(matches!(
+            process_push_notification(
+                tmp.path(),
+                &account_hash,
+                keystore.clone(),
+                None,
+                &wrong_hash_wake
+            ),
+            Err(MLSError::InvalidInput { .. })
+        ));
+
+        let oversized_wake = PushWakePayload {
+            fetch_required: false,
+            inline_ciphertext: Some(vec![0xAB; INLINE_CIPHERTEXT_MAX_BYTES + 1]),
+            ..wake.clone()
+        };
+        assert!(matches!(
+            process_push_notification(tmp.path(), &account_hash, keystore, None, &oversized_wake),
+            Err(MLSError::InvalidInput { .. })
+        ));
+
+        let bad_key_keystore = Arc::new(StaticPushKeystore {
+            db_key: vec![0x11; 16],
+            token: Ok(None),
+        });
+        assert!(matches!(
+            process_push_notification(tmp.path(), &account_hash, bad_key_keystore, None, &wake),
+            Err(MLSError::InvalidInput { .. })
+        ));
     }
 }
