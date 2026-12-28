@@ -2013,7 +2013,8 @@ fn signed_request_spec(
 const TYPE_PREFIX: &str = "blue.catbird.chat.defs#";
 const SIGNED_JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SIGNED_JSON_MAX_DEPTH: usize = 64;
-const CHAT_DEFS_JSON: &str = include_str!("generated/blue.catbird.chat.defs.json");
+const CHAT_DEFS_JSON: &str =
+    include_str!("../chat_v2/transcript/vectors/blue.catbird.chat.defs.json");
 
 /// A duplicate-detecting, null-free JSON tree. `serde_json::Value` is not
 /// suitable at this boundary because it silently keeps the last duplicate
@@ -2165,13 +2166,6 @@ fn chat_contract() -> &'static serde_json::Value {
     CONTRACT.get_or_init(|| {
         serde_json::from_str(CHAT_DEFS_JSON).expect("canonical chat lexicon must be valid JSON")
     })
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn chat_schema_provenance() -> &'static serde_json::Value {
-    chat_contract()
-        .get("_catbird_mls_provenance")
-        .expect("generated chat schema provenance must be present")
 }
 
 fn chat_definition(name: &str) -> Result<&'static serde_json::Value, TransportError> {
@@ -4457,14 +4451,6 @@ fn encode_query_pairs(pairs: &[(&'static str, String)]) -> String {
         .map(|(key, value)| format!("{}={}", encode_query(key), encode_query(value)))
         .collect::<Vec<_>>()
         .join("&")
-}
-
-fn format_query_field(key: &str, value: &serde_json::Value) -> String {
-    let value = match value {
-        serde_json::Value::String(value) => value.clone(),
-        _ => value.to_string(),
-    };
-    format!("{}={}", encode_query(key), encode_query(&value))
 }
 
 fn read_request(
