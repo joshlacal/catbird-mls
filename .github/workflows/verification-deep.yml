@@ -18,10 +18,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  CATBIRD_ATPROTO_REV: a6ab4f711d22f492602930ec107bb8936f7fd9ab
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-  PETREL_CATBIRD_REV: 619743d72809d85a1a95cb99f984430582d9da20
-  LABYRINTH_REV: 96db0d8508c6fb08115fc42bfb8c2056b2ffefb5
 
 jobs:
   kani:
@@ -34,36 +30,21 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-kani.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -79,7 +60,7 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
       - name: Run all Kani library proofs sequentially
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           harnesses="$(python3 -c 'import re; src = open("src/kani_proofs.rs").read(); print("\n".join(re.findall(r"#\[kani::proof\](?:\s*#\[[^\]]+\])*\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\s*\(", src)))')"
@@ -104,30 +85,15 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-miri.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -142,7 +108,7 @@ jobs:
           shared-key: miri
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Miri across pure-Rust catbird-mls slices
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-preemption-rate=0.05 -Zmiri-disable-isolation -Zmiri-many-seeds=0..16"
           RUSTFLAGS: '--cfg aes_backend="soft" --cfg aes_force_soft --cfg sha2_backend="soft" --cfg keccak_backend="soft" --cfg polyval_force_soft'
@@ -178,36 +144,21 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-mutants.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -222,7 +173,7 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants shard ${{ matrix.shard }}/16 and enforce 0 missed/timeout
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         env:
           # rust-cache exports CARGO_INCREMENTAL=0. Every in-place mutant rebuilds
           # the same crate, so incremental compilation is what keeps a shard
@@ -273,30 +224,15 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-fuzz.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/fuzz/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -312,7 +248,7 @@ jobs:
           shared-key: fuzz
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run all 9 fuzz targets (60s each)
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           ART_DIR="${RUNNER_TEMP}/fuzz-artifacts"
@@ -360,36 +296,21 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-proptest.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -400,7 +321,7 @@ jobs:
           shared-key: proptest
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run stateful & migration proptests (PROPTEST_CASES=2000)
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         env:
           PROPTEST_CASES: '2000'
         run: |
@@ -419,37 +340,22 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-macos.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install Homebrew LLVM and nightly toolchain
         run: |
           set -euo pipefail
           brew install llvm
           rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src
       - name: Install Rust toolchain
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -460,7 +366,7 @@ jobs:
           shared-key: macos-san-dudect
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Pass 1 - ASan + C UBSan
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           LLVM_BIN="/opt/homebrew/opt/llvm/bin"
@@ -479,14 +385,14 @@ jobs:
             --test sqlcipher_96hex_and_openmls_kv \
             --test two_process_data_version_and_background
       - name: Pass 1b - macOS leaks --atExit --
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           LEAKS_BIN="$(cargo test --locked --no-run --message-format=json --test ffi_boundary_sanitizer_and_diff | python3 -c 'import json, sys; bins = [json.loads(l).get("executable") for l in sys.stdin if l.startswith("{")]; bins = [b for b in bins if b]; print(bins[-1] if bins else "")')"
           test -n "${LEAKS_BIN}" && test -x "${LEAKS_BIN}"
           leaks --atExit -- "${LEAKS_BIN}" --test-threads=1
       - name: Pass 1c - TSan (-Zsanitizer=thread -Zbuild-std)
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           LLVM_BIN="/opt/homebrew/opt/llvm/bin"
@@ -502,7 +408,7 @@ jobs:
           cargo test --locked -Zbuild-std --target aarch64-apple-darwin \
             --test ffi_boundary_sanitizer_and_diff -- --test-threads=1
       - name: Pass 1d - 50-trace Pure-Rust vs Swift/UniFFI differential check
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           TARGET_DIR="${RUNNER_TEMP}/target-diff"
@@ -549,7 +455,7 @@ jobs:
           trap - EXIT
           "${TRACE_BIN}" compare --rust "${WORK_DIR}/rust_outcomes.jsonl" --swift "${WORK_DIR}/swift_outcomes.jsonl" --min-traces 50
       - name: Pass 1e - multiproc-wal-chaos 100 SIGKILL cycles (FULL & NORMAL)
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           CHAOS_TARGET="${RUNNER_TEMP}/target-chaos"
@@ -575,7 +481,7 @@ jobs:
           PY
           done
       - name: Pass 2 - Release dudect constant-time Welch t-test
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         env:
           CATBIRD_RUN_DUDECT_CI: '1'
         run: |
@@ -590,36 +496,23 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-android.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          mkdir -p "${GITHUB_WORKSPACE}/catbird-mls/target"
+          ln -s "${GITHUB_WORKSPACE}/catbird-mls/target" "${ws}/catbird-mls/target"
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -631,7 +524,7 @@ jobs:
           shared-key: android-targets
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build all 4 Android targets and generate Kotlin bindings
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
@@ -651,34 +544,19 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-apple.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Ensure cmake is installed
         run: command -v cmake >/dev/null || brew install cmake
       - name: Install Rust toolchain
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -697,7 +575,7 @@ jobs:
           shared-key: apple-xcframework
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build 7-target CatbirdMLSFFI.xcframework and Swift bindings
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           ./create-xcframework.sh
@@ -713,36 +591,21 @@ jobs:
         with:
           path: catbird-mls
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-atproto
-          ref: ${{ env.CATBIRD_ATPROTO_REV }}
-          path: catbird-atproto
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: ${{ env.PETREL_REV }}
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          ref: ${{ env.PETREL_CATBIRD_REV }}
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: ${{ env.LABYRINTH_REV }}
-          path: labyrinth
-          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-python.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
       - name: Install Rust toolchain
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -753,15 +616,15 @@ jobs:
           shared-key: python-bindings
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Generate Python bindings and run smoke tests
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           cargo build --locked --lib --release
           mkdir -p build/python/catbird_mls
           cargo run --locked --bin uniffi-bindgen -- generate \
-            --library target/release/libcatbird_mls.so \
+            --library "${CARGO_TARGET_DIR}/release/libcatbird_mls.so" \
             --language python \
             --config uniffi.toml \
             --out-dir build/python/catbird_mls
-          cp target/release/libcatbird_mls.so build/python/catbird_mls/
+          cp "${CARGO_TARGET_DIR}/release/libcatbird_mls.so" build/python/catbird_mls/
           python3 tests/test_python_bindings.py
