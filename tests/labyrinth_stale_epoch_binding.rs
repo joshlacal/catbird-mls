@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::Engine as _;
 use catbird_mls::client::traits::{PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
 use catbird_mls::labyrinth::decoupled::{
     is_stale_epoch, rotate_recovery_custodian, HttpRecoveryShareStore, HttpRequest, HttpResponse,
@@ -15,6 +17,7 @@ use catbird_mls::labyrinth::decoupled::{
 };
 use catbird_mls::labyrinth::recovery_shares::{
     load_pinned_custodian_binding, verify_and_pin_custodian_binding,
+    witness_custodian_signing_bytes,
 };
 use catbird_mls::labyrinth::service_auth::PdsServiceAuth;
 use catbird_mls::labyrinth::state::StateVault;
@@ -140,19 +143,27 @@ impl HttpTransport for FakeServices {
                 );
                 let sent: Value = serde_json::from_slice(&req.body.unwrap_or_default())
                     .map_err(|e| e.to_string())?;
+                let binding: RecoveryCustodianBinding =
+                    serde_json::from_value(sent["binding"].clone()).map_err(|e| e.to_string())?;
                 let mut published = self.published.lock().unwrap();
-                published.push(
-                    serde_json::from_value(sent["binding"].clone()).map_err(|e| e.to_string())?,
-                );
+                published.push(binding.clone());
                 if published.len() <= self.stale_answers {
                     (
                         409,
                         json!({"error": "StaleEpoch", "message": "binding epoch is stale"}),
                     )
                 } else {
+                    let witness_sk = witness_signing_key();
+                    let msg = witness_custodian_signing_bytes(WITNESS, &binding);
+                    let sig = ed25519_dalek::Signer::sign(&witness_sk, &msg).to_bytes();
                     (
                         200,
-                        json!({"binding": sent["binding"], "witnessDid": WITNESS, "witnessSignature": ""}),
+                        json!({
+                            "binding": sent["binding"],
+                            "witnessDid": WITNESS,
+                            "witnessKeyId": format!("{WITNESS}#labyrinth-witness-1"),
+                            "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                        }),
                     )
                 }
             }
@@ -240,12 +251,16 @@ async fn advance_epoch_elsewhere(net: &MemoryBackend, phone: &mut Labyrinth) -> 
     second
 }
 
+fn witness_signing_key() -> EdSigningKey {
+    EdSigningKey::from_bytes(&[0x42; 32])
+}
+
 fn witness_client(services: &Arc<FakeServices>) -> WitnessDirectoryClient {
     WitnessDirectoryClient::with_transport(
         DID,
         WITNESS,
         "https://witness.test",
-        None,
+        witness_signing_key().verifying_key().to_bytes(),
         services.clone(),
         Arc::new(PdsServiceAuth::new(services.clone(), "https://pds.test")),
     )

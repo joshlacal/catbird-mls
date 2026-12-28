@@ -1950,6 +1950,26 @@ fn read_join_restores(raw: Option<String>) -> std::collections::BTreeMap<String,
         .unwrap_or_default()
 }
 
+/// Derive a `did:web` identifier from a validated witness endpoint URL.
+fn witness_did_from_endpoint(validated_endpoint: &str) -> Result<String, MLSError> {
+    let url = reqwest::Url::parse(validated_endpoint)
+        .map_err(|_| MLSError::invalid_input("invalid witness endpoint URL"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| MLSError::invalid_input("witness endpoint missing host"))?;
+    let mut did = match url.port() {
+        Some(port) => format!("did:web:{host}%3A{port}"),
+        None => format!("did:web:{host}"),
+    };
+    if let Some(segments) = url.path_segments() {
+        for seg in segments.filter(|s| !s.is_empty()) {
+            did.push(':');
+            did.push_str(seg);
+        }
+    }
+    Ok(did)
+}
+
 impl CatbirdMlsClient {
     /// Register an owner-authority conversation Space shard configuration (`CB-45`)
     /// so reads/writes target the writer's `#atproto_spaces` host directly with
@@ -2007,6 +2027,13 @@ impl CatbirdMlsClient {
     }
 
     fn ensure_recovery_share_home_service_pin(&self) -> Result<(), MLSError> {
+        self.ensure_recovery_share_home_service_pin_with_http(None)
+    }
+
+    fn ensure_recovery_share_home_service_pin_with_http(
+        &self,
+        http_override: Option<Arc<dyn crate::labyrinth::decoupled::HttpTransport>>,
+    ) -> Result<(), MLSError> {
         let placements = NativeArchiveVault {
             db: self.db.clone(),
             namespace: "native.placements",
@@ -2076,27 +2103,77 @@ impl CatbirdMlsClient {
             .unwrap_or_else(|| self.config.device_id.clone());
 
         if let Some(ep) = witness_endpoint {
-            let witness_client = crate::labyrinth::decoupled::WitnessDirectoryClient::new(
-                self.normalized_did.clone(),
-                "did:web:labyrinth-witness",
-                ep,
-                None,
-                Arc::new(crate::labyrinth::service_auth::PdsServiceAuth::new(
-                    self.transport.clone(),
-                    self.config.pds_endpoint.clone(),
-                )),
-            );
-            if let Ok(Some(witnessed)) =
-                self.native_archive_run(witness_client.get_custodian_binding(&self.normalized_did))
-            {
-                crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
-                    &placements,
-                    &witnessed.binding,
-                    &signer_vk,
-                    Some(&witnessed),
+            let validated_ep = crate::client::witness::validate_witness_endpoint(&ep)?;
+            let witness_did = witness_did_from_endpoint(&validated_ep)?;
+            if let Ok(Some(witness_doc_bytes)) =
+                crate::client::did_resolution::resolve_did_document_strict(
+                    &self.db,
+                    self.transport.as_ref(),
+                    now_ms,
+                    &witness_did,
                 )
-                .map_err(|error| native_archive_error(crate::labyrinth::map_error(error)))?;
-                return Ok(());
+            {
+                let witness_vk = crate::labyrinth::decoupled::parse_did_doc_ed25519_key(
+                    &witness_doc_bytes,
+                    Some(&witness_did),
+                    Some("#labyrinth-witness-1"),
+                )
+                .or_else(|_| {
+                    crate::labyrinth::decoupled::parse_did_doc_ed25519_key(
+                        &witness_doc_bytes,
+                        Some(&witness_did),
+                        None,
+                    )
+                });
+                if let Ok(witness_vk) = witness_vk {
+                    let auth = Arc::new(crate::labyrinth::service_auth::PdsServiceAuth::new(
+                        self.transport.clone(),
+                        self.config.pds_endpoint.clone(),
+                    ));
+                    let witness_client = match http_override {
+                        Some(http) => {
+                            crate::labyrinth::decoupled::WitnessDirectoryClient::with_transport(
+                                self.normalized_did.clone(),
+                                witness_did,
+                                validated_ep,
+                                witness_vk,
+                                http,
+                                auth,
+                            )
+                        }
+                        None => crate::labyrinth::decoupled::WitnessDirectoryClient::new(
+                            self.normalized_did.clone(),
+                            witness_did,
+                            validated_ep,
+                            witness_vk,
+                            auth,
+                        ),
+                    }
+                    .with_witness_did_document(witness_doc_bytes);
+                    match self.native_archive_run(
+                        witness_client.get_custodian_binding(&self.normalized_did),
+                    ) {
+                        Ok(Some(witnessed)) => {
+                            crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
+                                &placements,
+                                &witnessed.binding,
+                                &signer_vk,
+                                Some(&witnessed),
+                            )
+                            .map_err(|error| {
+                                native_archive_error(crate::labyrinth::map_error(error))
+                            })?;
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(labyrinth::Error::BadSignature | labyrinth::Error::BadPublicKey) => {
+                            return Err(MLSError::Cryptography(
+                                "witness custodian binding signature verification failed".into(),
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
         }
 
@@ -10305,5 +10382,394 @@ mod native_restore_tests {
             "the legacy seq-only marker must quarantine a later frame with an unresolved actor"
         );
         assert_eq!(visible(&db, &mut bob, CONVERSATION, true).unwrap(), ["b1"]);
+    }
+
+    fn encode_ed25519_multikey(vk: &ed25519_dalek::VerifyingKey) -> String {
+        let mut raw = Vec::with_capacity(34);
+        raw.extend_from_slice(&[0xed, 0x01]);
+        raw.extend_from_slice(vk.as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, raw)
+    }
+
+    struct MockWitnessHttp {
+        calls: std::sync::Mutex<Vec<String>>,
+        response: std::sync::Mutex<crate::labyrinth::decoupled::HttpResponse>,
+    }
+
+    impl MockWitnessHttp {
+        fn new(status: u16, body: serde_json::Value) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                response: std::sync::Mutex::new(crate::labyrinth::decoupled::HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                }),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::labyrinth::decoupled::HttpTransport for MockWitnessHttp {
+        async fn send(
+            &self,
+            req: crate::labyrinth::decoupled::HttpRequest,
+        ) -> Result<crate::labyrinth::decoupled::HttpResponse, String> {
+            self.calls.lock().unwrap().push(req.url);
+            Ok(self.response.lock().unwrap().clone())
+        }
+    }
+
+    fn seed_cached_account_did_doc(
+        client: &super::CatbirdMlsClient,
+        witness_endpoint: &str,
+        recovery_endpoint: Option<&str>,
+    ) {
+        let now_ms = client.hooks.now_ms();
+        let mut services = vec![serde_json::json!({
+            "id": "#labyrinth_witness",
+            "type": "LabyrinthWitness",
+            "serviceEndpoint": witness_endpoint,
+        })];
+        if let Some(rec) = recovery_endpoint {
+            services.push(serde_json::json!({
+                "id": "#labyrinth_recovery",
+                "type": "LabyrinthRecoveryCustodian",
+                "serviceEndpoint": rec,
+            }));
+        }
+        let doc = serde_json::json!({
+            "id": client.normalized_did,
+            "service": services,
+        });
+        let meta = serde_json::json!({
+            "fetchedAtMs": now_ms,
+            "source": crate::client::did_resolution::DID_DOC_CACHE_SOURCE,
+        });
+        let doc_key = crate::client::did_resolution::did_doc_cache_key(&client.normalized_did);
+        let meta_key = crate::client::did_resolution::did_doc_meta_key(&client.normalized_did);
+        let kp = openmls_basic_credential::SignatureKeyPair::new(
+            openmls::prelude::SignatureScheme::ED25519,
+        )
+        .unwrap();
+        let kp_json = serde_json::to_string(&kp).unwrap();
+        client
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta("enrolled_signer_json", &kp_json, now_ms)?;
+                tx.put_account_meta(&doc_key, &doc.to_string(), now_ms)?;
+                tx.put_account_meta(&meta_key, &meta.to_string(), now_ms)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ensure_recovery_share_home_service_pin_rejects_invalid_witness_endpoints() {
+        use crate::client::did_resolution::identity_unit_tests::{
+            open_client, IdentityMockTransport,
+        };
+
+        for bad_endpoint in [
+            "http://witness.example.com",
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://[::1]",
+            "https://singlelabel",
+            "https://witness.local",
+            "https://witness.internal",
+            "https://localhost",
+        ] {
+            let transport = IdentityMockTransport::new();
+            let (_dir, client) = open_client(transport.clone());
+            seed_cached_account_did_doc(&client, bad_endpoint, Some("https://rec.example.com"));
+            let mock_http = MockWitnessHttp::new(200, serde_json::json!({}));
+
+            let err = client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect_err(&format!("must reject invalid witness endpoint {bad_endpoint}"));
+            assert!(
+                matches!(err, super::MLSError::InvalidInput { .. }),
+                "expected InvalidInput for {bad_endpoint}, got {err:?}"
+            );
+            assert_eq!(
+                mock_http.call_count(),
+                0,
+                "must not send witness request for invalid endpoint {bad_endpoint}"
+            );
+            assert!(
+                transport.urls().is_empty(),
+                "must not fetch DID doc for invalid endpoint {bad_endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_recovery_share_home_service_pin_resolves_witness_did_key_and_pins_binding() {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use base64::Engine as _;
+        use crate::client::did_resolution::identity_unit_tests::{
+            json_response, open_client, IdentityMockTransport,
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        const WITNESS_URL: &str = "https://witness.example.com";
+        const WITNESS_DID: &str = "did:web:witness.example.com";
+        const WITNESS_DOC_URL: &str = "https://witness.example.com/.well-known/did.json";
+
+        let other_sk = SigningKey::from_bytes(&[0x10; 32]);
+        let witness_sk_1 = SigningKey::from_bytes(&[0x21; 32]);
+        let witness_sk_2 = SigningKey::from_bytes(&[0x22; 32]);
+        let fake_payload_sk = SigningKey::from_bytes(&[0x99; 32]);
+
+        let witness_did_doc = serde_json::json!({
+            "id": WITNESS_DID,
+            "verificationMethod": [
+                {
+                    "id": format!("{WITNESS_DID}#atproto"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&other_sk.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_1.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_2.verifying_key()),
+                }
+            ]
+        });
+
+        // Case 1: Default `#labyrinth-witness-1` key selected from multi-key DID doc,
+        // and untrusted `witnessVerifyingKey` in JSON payload is ignored.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport.clone());
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:rec2.example.com".into(),
+                share_generation: 2,
+                prev_custodian_did: Some("did:web:rec1.example.com".into()),
+                epoch_number: 2,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let sig = witness_sk_1
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                    "witnessVerifyingKey": fake_payload_sk.verifying_key().to_bytes().to_vec(),
+                }),
+            );
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("valid witnessed binding must pin");
+            assert_eq!(mock_http.call_count(), 1);
+            assert!(transport.urls().iter().any(|u| u == WITNESS_DOC_URL));
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("pinned custodian binding");
+            assert_eq!(pinned.custodian_did, "did:web:rec2.example.com");
+            assert_eq!(pinned.share_generation, 2);
+        }
+
+        // Case 2: Multi-key DID doc selects `#labyrinth-witness-2` via `witnessKeyId`.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:rec3.example.com".into(),
+                share_generation: 3,
+                prev_custodian_did: Some("did:web:rec2.example.com".into()),
+                epoch_number: 3,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let sig = witness_sk_2
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                }),
+            );
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http))
+                .expect("witnessKeyId #labyrinth-witness-2 must verify and pin");
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("pinned custodian binding");
+            assert_eq!(pinned.custodian_did, "did:web:rec3.example.com");
+            assert_eq!(pinned.share_generation, 3);
+        }
+
+        // Case 3: Forged witness signature fails closed and never pins.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:evil.example.com".into(),
+                share_generation: 4,
+                prev_custodian_did: Some("did:web:rec3.example.com".into()),
+                epoch_number: 4,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let forged_sig = fake_payload_sk
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(forged_sig),
+                    "witnessVerifyingKey": fake_payload_sk.verifying_key().to_bytes().to_vec(),
+                }),
+            );
+            let err = client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http))
+                .expect_err("forged witness signature must be rejected");
+            assert!(
+                matches!(err, super::MLSError::Cryptography(_)),
+                "expected Cryptography error, got {err:?}"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            assert!(
+                crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                    &placements,
+                    &client.normalized_did,
+                )
+                .unwrap()
+                .is_none(),
+                "forged witness response must never pin a custodian binding"
+            );
+        }
+
+        // Case 4: Witness DID document without an Ed25519 key never queries the witness.
+        {
+            let transport = IdentityMockTransport::new();
+            let no_key_doc = serde_json::json!({
+                "id": WITNESS_DID,
+                "verificationMethod": []
+            });
+            transport.queue(WITNESS_DOC_URL, json_response(200, &no_key_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let mock_http = MockWitnessHttp::new(200, serde_json::json!({}));
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("falls back cleanly to self-signed gen-1 custodian binding");
+            assert_eq!(
+                mock_http.call_count(),
+                0,
+                "must not query witness when DID document has no Ed25519 key"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("fallback gen-1 binding pinned");
+            assert_eq!(pinned.custodian_did, "did:web:rec.example.com");
+            assert_eq!(pinned.share_generation, 1);
+        }
     }
 }
