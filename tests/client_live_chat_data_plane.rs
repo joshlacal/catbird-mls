@@ -172,6 +172,11 @@ struct MockDsState {
     omit_next_receipt: bool,
     empty_stub_next_send: bool,
     lose_next_send_response: bool,
+    redirect_revocation_record: bool,
+    revoke_status: Option<u16>,
+    lose_revoke_response: bool,
+    completed_revoke: Option<Value>,
+    revoke_requests: Vec<Value>,
     fail_next_entries: bool,
     stale_next_submit_transition: bool,
     defer_next_commit_transition: bool,
@@ -342,6 +347,11 @@ impl SharedMockDs {
                 omit_next_receipt: false,
                 empty_stub_next_send: false,
                 lose_next_send_response: false,
+                redirect_revocation_record: false,
+                revoke_status: None,
+                lose_revoke_response: false,
+                completed_revoke: None,
+                revoke_requests: Vec::new(),
                 fail_next_entries: false,
                 stale_next_submit_transition: false,
                 defer_next_commit_transition: false,
@@ -784,6 +794,11 @@ impl SharedMockDs {
                 .unwrap_or_default()
                 .to_string();
             let rkey = body_json["rkey"].as_str().unwrap_or_default().to_string();
+            if coll == "blue.catbird.chat.deviceRevocation"
+                && std::mem::take(&mut g.redirect_revocation_record)
+            {
+                return xrpc_error(307, "Redirect", "not written");
+            }
             if g.pds_records
                 .contains_key(&(repo.clone(), coll.clone(), rkey.clone()))
             {
@@ -1497,7 +1512,14 @@ impl SharedMockDs {
             }
             g.device_statuses
                 .insert((actor_did, target_dev), "active".into());
-            return ok_json(json!({ "approved": true }));
+            return ok_json(json!({"device": {
+                "deviceId": b["targetDeviceId"],
+                "keyId": b["targetKeyId"],
+                "signaturePublicKey": b["targetSignaturePublicKey"],
+                "authGeneration": b["targetAuthGeneration"],
+                "status": "active",
+                "verificationTier": "verified"
+            }}));
         }
 
         if url.contains("/xrpc/blue.catbird.chat.revokeDevice") {
@@ -1507,6 +1529,23 @@ impl SharedMockDs {
             let actor_dev = b["actorDeviceId"].as_str().unwrap_or_default().to_string();
             if actor_did != account {
                 return xrpc_error(403, "NotAuthorized", "actorDid is not the session account");
+            }
+            g.revoke_requests.push(sr.clone());
+            let answer = json!({"device": {
+                "deviceId": b["targetDeviceId"], "status": "revoked", "keyId": b["keyId"]
+            }});
+            if let Some(status) = g.revoke_status.take() {
+                let mut resp = ok_json(if status == 200 {
+                    json!({"device": {"status": "active"}})
+                } else {
+                    answer
+                })?;
+                resp.status = status;
+                return Ok(resp);
+            }
+            // The real DS replays a completed self-revocation even for a revoked actor.
+            if g.completed_revoke.as_ref() == Some(sr) {
+                return ok_json(answer);
             }
             if g.device_statuses
                 .get(&(actor_did.clone(), actor_dev.clone()))
@@ -1533,6 +1572,16 @@ impl SharedMockDs {
                     "invalid device revocation signature",
                 );
             }
+            if let Some(mock_now_ms) = g.mock_clock_ms {
+                let signed_at_ms = b["signedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(i64::MIN);
+                if !(mock_now_ms - 300_000..=mock_now_ms + 60_000).contains(&signed_at_ms) {
+                    return xrpc_error(401, "InvalidSignature", "signedAt outside trusted window");
+                }
+            }
             let target_dev = b["targetDeviceId"].as_str().unwrap_or_default().to_string();
             let signed_at = b["signedAt"]
                 .as_str()
@@ -1551,7 +1600,11 @@ impl SharedMockDs {
             if let Some(list) = g.dr_keys.get_mut(&actor_did) {
                 list.retain(|(d, _, _)| d != &target_dev);
             }
-            return ok_json(json!({ "revoked": true }));
+            g.completed_revoke = Some(sr.clone());
+            if std::mem::take(&mut g.lose_revoke_response) {
+                return xrpc_error(503, "Unavailable", "reply lost after commit");
+            }
+            return ok_json(answer);
         }
 
         if url.contains("/xrpc/blue.catbird.chat.getOwnDevices") {
@@ -12009,6 +12062,15 @@ fn c33_pruned_opening_parties_come_from_its_signed_outcome() {
     assert!(r.bob.list_conversations(None, 20).unwrap().is_empty());
 }
 
+// A device admitting its own sibling needs explicit recognition in addition to a proof.
+fn confirm_sibling_for_admission(client: &CatbirdMlsClient, device: &str) -> String {
+    client.approve_device(device).expect("confirm sibling");
+    client
+        .issued_sibling_leaf_approval(device)
+        .expect("read sibling approval")
+        .expect("confirmed sibling must have a proof")
+}
+
 /// The signer `client` enrolled with.
 fn enrolled_signer(client: &CatbirdMlsClient) -> SignatureKeyPair {
     let raw = client
@@ -13921,10 +13983,7 @@ fn own_leaf_recovery_fails_closed_when_device_inventory_is_unavailable_or_missin
         ALICE_DID,
         &alice_second_id,
     );
-    let alice_second_proof = f
-        .alice
-        .sign_sibling_leaf_approval(&alice_second_id, enrolled_signer(&alice_second).public(), 1)
-        .expect("alice signs siblingLeafApproval for alice_second");
+    let alice_second_proof = confirm_sibling_for_admission(&f.alice, &alice_second_id);
     alice_second
         .store_own_admission_proof(&alice_second_proof)
         .expect("alice_second stores siblingLeafApproval");
@@ -16258,10 +16317,7 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
     let (ds, cid) = (&f.ds, f.cid.as_str());
     let alice_d_device = new_id();
     let alice_d = enrolled(&f.tmp, ds, "alice-d", ALICE_DID, &alice_d_device);
-    let alice_d_proof = f
-        .alice
-        .sign_sibling_leaf_approval(&alice_d_device, enrolled_signer(&alice_d).public(), 1)
-        .expect("alice signs siblingLeafApproval for alice_d");
+    let alice_d_proof = confirm_sibling_for_admission(&f.alice, &alice_d_device);
     alice_d
         .store_own_admission_proof(&alice_d_proof)
         .expect("alice_d stores siblingLeafApproval");
@@ -16406,14 +16462,7 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
         ALICE_DID,
         &alice_post_acceptance_device,
     );
-    let alice_post_proof = f
-        .alice
-        .sign_sibling_leaf_approval(
-            &alice_post_acceptance_device,
-            enrolled_signer(&alice_post_acceptance).public(),
-            1,
-        )
-        .expect("Alice signs siblingLeafApproval for alice_post_acceptance");
+    let alice_post_proof = confirm_sibling_for_admission(&f.alice, &alice_post_acceptance_device);
     alice_post_acceptance
         .store_own_admission_proof(&alice_post_proof)
         .expect("alice_post_acceptance stores siblingLeafApproval");
@@ -17257,13 +17306,18 @@ fn archive_reaches_a_contact_whose_new_epoch_was_opened_by_a_device_linked_momen
     let f = send_order_fixture(false);
     let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
     let code = bob.setup_recovery_code().expect("recovery code");
+    let epoch_before_link = bob.labyrinth_status().expect("bob status").epoch_seq;
     let first = new_id();
     alice.send_message(cid, &first, "one").expect("send");
     assert_eq!(alice.flush_labyrinth_queue().expect("first flush"), 1);
 
     let bob2 = enrolled(&f.tmp, &f.ds, "bob-two", BOB_DID, &new_id());
     let restored = bob2.restore_with_recovery_code(&code).expect("restore");
-    assert_eq!(restored.epoch_seq, 1, "the new device opened an epoch");
+    assert_eq!(
+        restored.epoch_seq,
+        epoch_before_link + 1,
+        "the new device opened an epoch"
+    );
 
     let second = new_id();
     alice.send_message(cid, &second, "two").expect("send");

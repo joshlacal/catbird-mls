@@ -18,16 +18,19 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey;
 use labyrinth_recovery::{
-    RecoveryConfig, RecoveryServer, RecoveryState, DEFAULT_LOCKOUT_SECS, MAX_BAD_ATTEMPTS,
+    RecoveryConfig, RecoveryServer, RecoveryState, DEFAULT_LOCKOUT_SECS,
+    DEFAULT_MAX_TOMBSTONES_PER_DID, DEFAULT_MAX_TOMBSTONES_TOTAL, DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+    MAX_BAD_ATTEMPTS,
 };
 use labyrinth_service_auth::test_support::TestCaller;
 use labyrinth_service_auth::ServiceAuthKeyResolver;
-use labyrinth_witness::{WitnessServer, WitnessState};
+use labyrinth_witness::{WitnessConfig, WitnessServer, WitnessState};
 use petrel_crypto::rt::BoxFuture;
 use petrel_crypto::{PublicKey, ServiceAuthError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt as _;
+use zeroize::Zeroizing;
 
 /// Test accounts by DID, each created with its own signing key on first use.
 #[derive(Default)]
@@ -110,12 +113,14 @@ async fn start_witness(
     State(harness): State<Arc<Harness>>,
     Json(input): Json<StartWitness>,
 ) -> Json<Value> {
-    let state = WitnessState::open(
-        &input.service_did,
-        Some(&input.db_path),
-        Some(input.signing_key),
-        harness.accounts.clone(),
-    )
+    let state = WitnessState::open(WitnessConfig {
+        service_did: input.service_did,
+        service_endpoint: None,
+        db_path: Some(input.db_path),
+        signing_seed: Zeroizing::new(input.signing_key),
+        scrub_legacy_keys: false,
+        key_resolver: harness.accounts.clone(),
+    })
     .expect("open witness");
     let server = WitnessServer::serve_on("127.0.0.1:0", state)
         .await
@@ -131,18 +136,37 @@ struct StartRecovery {
     kek_bytes: Vec<u8>,
 }
 
+fn derive_test_seed(kek: &[u8], tag: u8) -> Zeroizing<[u8; 32]> {
+    let mut seed = [0u8; 32];
+    for (i, byte) in seed.iter_mut().enumerate() {
+        let base = kek.get(i).copied().unwrap_or(0);
+        *byte = base.wrapping_add(i as u8).wrapping_add(1) ^ tag;
+    }
+    Zeroizing::new(seed)
+}
+
 async fn start_recovery(
     State(harness): State<Arc<Harness>>,
     Json(input): Json<StartRecovery>,
 ) -> Json<Value> {
+    let ed_signing_seed = derive_test_seed(&input.kek_bytes, 0xA5);
+    let kem_secret = derive_test_seed(&input.kek_bytes, 0x5A);
     let state = RecoveryState::open(RecoveryConfig {
         service_did: input.service_did,
+        service_endpoint: None,
         db_path: Some(input.db_path),
         tombstone_path: input.tombstone_path,
+        ed_signing_seed,
+        kem_secret,
+        scrub_legacy_keys: false,
         kek_id: "kek-test-1".to_owned(),
         kek_bytes: input.kek_bytes.into(),
         max_bad_attempts: MAX_BAD_ATTEMPTS,
         lockout_secs: DEFAULT_LOCKOUT_SECS,
+        rate_limiter_max_entries: DEFAULT_RATE_LIMITER_MAX_ENTRIES,
+        trusted_proxies: Vec::new(),
+        max_tombstones_per_did: DEFAULT_MAX_TOMBSTONES_PER_DID,
+        max_tombstones_total: DEFAULT_MAX_TOMBSTONES_TOTAL,
         key_resolver: harness.accounts.clone(),
     })
     .expect("open recovery");

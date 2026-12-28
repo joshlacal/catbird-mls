@@ -1884,7 +1884,7 @@ fn start_fresh_labyrinth_backup_fail_closed_when_purge_refused() {
     alice.setup_recovery_code().unwrap();
     let before = alice.labyrinth_status().unwrap();
     assert!(before.archive_established);
-    assert_eq!(before.epoch_seq, 0);
+    assert_eq!(before.epoch_seq, 1);
     assert!(before.has_recovery_code);
 
     world.push_json_fault(
@@ -1913,7 +1913,7 @@ fn start_fresh_labyrinth_backup_fail_closed_when_purge_refused() {
     );
     let after = alice.labyrinth_status().unwrap();
     assert!(after.archive_established);
-    assert_eq!(after.epoch_seq, 0);
+    assert_eq!(after.epoch_seq, before.epoch_seq);
     assert!(after.has_recovery_code);
     assert_eq!(after.active_device_ids, vec![dev_id]);
 }
@@ -1931,18 +1931,20 @@ fn start_fresh_labyrinth_backup_restarts_at_monotonic_epoch_and_preserves_device
         .unwrap()
         .expect("enrolled signer");
 
-    // Establish epoch 0, set up recovery code, and restore a sibling device to advance 0 -> 1.
+    // Establish epoch 0, set up recovery code (0 -> 1), and restore a sibling device (1 -> 2).
     let initial = alice_d1
         .prepare_labyrinth_archive()
         .unwrap()
         .expect("initial archive");
     assert_eq!(initial.epoch_seq, 0);
     let old_code = alice_d1.setup_recovery_code().unwrap();
+    let after_setup_epoch = alice_d1.labyrinth_status().unwrap().epoch_seq;
     let sibling_dir = tempfile::tempdir().unwrap();
     let (alice_sibling, _, _) = world.client(ALICE, sibling_dir.path(), clock.clone());
     alice_sibling.enroll_device(&all_scopes()).unwrap();
     let sibling_restored = alice_sibling.restore_with_recovery_code(&old_code).unwrap();
-    assert_eq!(sibling_restored.epoch_seq, 1);
+    assert_eq!(sibling_restored.epoch_seq, after_setup_epoch + 1);
+    let expected_restart_epoch = sibling_restored.epoch_seq + 1;
 
     let before = alice_d1.labyrinth_status().unwrap();
     assert!(before.has_recovery_code);
@@ -1986,7 +1988,7 @@ fn start_fresh_labyrinth_backup_restarts_at_monotonic_epoch_and_preserves_device
         .expect("start_fresh_labyrinth_backup succeeds");
     assert!(restarted.archive_established);
     assert!(restarted.backup_enabled);
-    assert_eq!(restarted.epoch_seq, 2);
+    assert_eq!(restarted.epoch_seq, expected_restart_epoch);
     assert!(!restarted.has_recovery_code);
     assert!(!restarted.has_passkey_prf);
     assert!(!restarted.recovery_needs_attention);
@@ -2004,12 +2006,15 @@ fn start_fresh_labyrinth_backup_restarts_at_monotonic_epoch_and_preserves_device
     assert!(idx("com.atproto.space.deleteSpace") < idx("com.atproto.space.createSpace"));
     assert!(idx("com.atproto.space.createSpace") < idx("blue.catbird.partridge.publishEpochHead"));
 
-    // Verify DS epoch head is an unchained restarted genesis at epoch 2.
+    // Verify DS epoch head is an unchained restarted genesis at expected_restart_epoch.
     {
         let st = world.state.lock().unwrap();
         let heads = st.heads.get(ALICE).expect("restarted heads");
         assert_eq!(heads.len(), 1);
-        assert_eq!(heads[0]["epochNumber"].as_u64(), Some(2));
+        assert_eq!(
+            heads[0]["epochNumber"].as_u64(),
+            Some(expected_restart_epoch)
+        );
         assert!(heads[0]["previousEpochHead"].is_null());
         assert!(heads[0]["prevSig"].is_null());
     }
@@ -2050,10 +2055,11 @@ fn start_fresh_labyrinth_backup_restarts_at_monotonic_epoch_and_preserves_device
         "stale personal mailbox writer floor must be cleared: {floor_entries:?}"
     );
 
-    // A fresh recovery code enrolls on epoch 2, and a second device detects remote presence
-    // even though epoch 0 does not exist, then restores cleanly (2 -> 3).
+    // A fresh recovery code commits the next epoch after restart, and a second device detects
+    // remote presence even though epoch 0 does not exist, then restores cleanly.
     let new_code = alice_d1.setup_recovery_code().unwrap();
-    assert_eq!(alice_d1.labyrinth_status().unwrap().epoch_seq, 2);
+    let post_new_code_epoch = alice_d1.labyrinth_status().unwrap().epoch_seq;
+    assert_eq!(post_new_code_epoch, expected_restart_epoch + 1);
 
     let d2_dir = tempfile::tempdir().unwrap();
     let (alice_d2, _, _) = world.client(ALICE, d2_dir.path(), clock.clone());
@@ -2065,7 +2071,7 @@ fn start_fresh_labyrinth_backup_restarts_at_monotonic_epoch_and_preserves_device
     );
     let restored = alice_d2.restore_with_recovery_code(&new_code).unwrap();
     assert!(restored.archive_established);
-    assert_eq!(restored.epoch_seq, 3);
+    assert_eq!(restored.epoch_seq, post_new_code_epoch + 1);
 }
 
 #[test]
@@ -2108,18 +2114,20 @@ fn start_fresh_labyrinth_backup_removes_old_public_epoch_snapshots_before_restar
         .unwrap()
         .expect("initial archive");
     let old_code = alice_d1.setup_recovery_code().unwrap();
+    let after_old_setup = alice_d1.labyrinth_status().unwrap().epoch_seq;
     let mut old_devices = Vec::new();
-    for expected in 1..=2u64 {
+    for step in 1..=2u64 {
         let dir = tempfile::tempdir().unwrap();
         let (device, _, _) = world.client(ALICE, dir.path(), clock.clone());
         device.enroll_device(&all_scopes()).unwrap();
         let restored = device.restore_with_recovery_code(&old_code).unwrap();
-        assert_eq!(restored.epoch_seq, expected);
+        assert_eq!(restored.epoch_seq, after_old_setup + step);
         old_devices.push((dir, device));
     }
 
     let key = |rkey: &str| (ALICE.to_owned(), MAILBOX_KEYS.to_owned(), rkey.to_owned());
-    let epoch_rkeys = ["000000000000", "000000000001", "000000000002"];
+    let final_epoch = after_old_setup + 2;
+    let epoch_rkeys: Vec<String> = (0..=final_epoch).map(|n| format!("{n:012}")).collect();
     let old_snapshots: Vec<_> = {
         let mut st = world.state.lock().unwrap();
         // The delivery service was wiped: no head chain, no floor.
@@ -2159,22 +2167,25 @@ fn start_fresh_labyrinth_backup_removes_old_public_epoch_snapshots_before_restar
     assert!(idx("com.atproto.repo.deleteRecord") < idx("com.atproto.space.deleteSpace"));
     {
         let st = world.state.lock().unwrap();
-        assert!(!st.repo.contains_key(&key("000000000001")));
-        assert!(!st.repo.contains_key(&key("000000000002")));
+        for rkey in &epoch_rkeys[1..] {
+            assert!(!st.repo.contains_key(&key(rkey)));
+        }
         assert_ne!(st.repo.get(&key("000000000000")), Some(&old_snapshots[0]));
     }
 
-    // The new chain advances 0 -> 1 -> 2 over the numbers the old one used.
+    // The new chain advances over the same epoch numbers the old one used.
     let new_code = alice_new.setup_recovery_code().unwrap();
+    let after_new_setup = alice_new.labyrinth_status().unwrap().epoch_seq;
+    assert_eq!(after_new_setup, after_old_setup);
     let mut new_devices = Vec::new();
-    for expected in 1..=2u64 {
+    for step in 1..=2u64 {
         let dir = tempfile::tempdir().unwrap();
         let (device, _, _) = world.client(ALICE, dir.path(), clock.clone());
         device.enroll_device(&all_scopes()).unwrap();
         let restored = device
             .restore_with_recovery_code(&new_code)
             .expect("the new chain publishes over an old epoch number");
-        assert_eq!(restored.epoch_seq, expected);
+        assert_eq!(restored.epoch_seq, after_new_setup + step);
         assert_eq!(restored.pending_directory_epoch, None);
         new_devices.push((dir, device));
     }
@@ -2187,17 +2198,21 @@ fn start_fresh_labyrinth_backup_removes_old_public_epoch_snapshots_before_restar
             .unwrap_or_else(|| panic!("new chain snapshot at {rkey}"));
         assert_ne!(current, old, "snapshot {rkey} belongs to the new chain");
     }
+    let last_rkey = epoch_rkeys.last().expect("final rkey");
     assert_eq!(
         st.repo
             .get(&key("self"))
             .map(|(record, _)| &record["current"]),
         st.repo
-            .get(&key("000000000002"))
+            .get(&key(last_rkey))
             .map(|(record, _)| &record["current"]),
     );
     let heads = st.heads.get(ALICE).expect("delivery service head chain");
-    assert_eq!(heads.len(), 3);
-    assert_eq!(heads[2]["epochNumber"].as_u64(), Some(2));
+    assert_eq!(heads.len(), (final_epoch + 1) as usize);
+    assert_eq!(
+        heads[final_epoch as usize]["epochNumber"].as_u64(),
+        Some(final_epoch)
+    );
 }
 
 /// The PDS refusing to delete the old public records stops Start fresh before the mailbox
@@ -2262,6 +2277,7 @@ fn start_fresh_labyrinth_backup_promotes_pending_approval_device_to_active() {
         .unwrap()
         .expect("initial archive");
     alice_d1.setup_recovery_code().unwrap();
+    let epoch_before_restart = alice_d1.labyrinth_status().unwrap().epoch_seq;
 
     // Enroll a second device and mark it pending_approval on DS (simulating post-72h hold).
     let d2_dir = tempfile::tempdir().unwrap();
@@ -2287,7 +2303,7 @@ fn start_fresh_labyrinth_backup_promotes_pending_approval_device_to_active() {
         .start_fresh_labyrinth_backup()
         .expect("pending device can start fresh after 72h hold");
     assert!(restarted.archive_established);
-    assert_eq!(restarted.epoch_seq, 1);
+    assert_eq!(restarted.epoch_seq, epoch_before_restart + 1);
     assert_eq!(restarted.pending_directory_epoch, None);
 
     let after_devices = alice_d2.list_devices().unwrap();
@@ -2351,12 +2367,12 @@ fn start_fresh_labyrinth_backup_invalidates_local_status_when_recreate_fails_aft
     assert_eq!(interrupted.epoch_seq, 0);
     assert!(interrupted.active_device_ids.is_empty());
 
-    // Retrying Start fresh after the PDS comes back completes cleanly at restartEpochNumber = 1.
+    // Retrying Start fresh after the PDS comes back completes cleanly at the next monotonic epoch.
     let recovered = alice
         .start_fresh_labyrinth_backup()
         .expect("retry after interrupted start fresh must succeed");
     assert!(recovered.archive_established);
-    assert_eq!(recovered.epoch_seq, 1);
+    assert_eq!(recovered.epoch_seq, before.epoch_seq + 1);
     assert_eq!(recovered.recovery_generation, 0);
     let next = alice.setup_recovery_code_with_receipt().unwrap();
     assert_eq!(next.recovery_generation, previous.recovery_generation + 1);

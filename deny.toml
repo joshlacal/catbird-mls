@@ -12,7 +12,6 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13 / p256 0.13; no fixed 0.5.x release exists (0.7.x is already used on the 0.14 curve line)." },
     # Tracked in docs/DECISIONS.md.
     { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream; no fixed release exists." },
-    { id = "RUSTSEC-2026-0620", reason = "Temporary until CATBIRD_ATPROTO_REV and LABYRINTH_REV are bumped past their dependency unification PRs: curve25519-dalek 4.1.4 is pulled transitively by CI-pinned atproto-spaces (a6ab4f71) and labyrinth-protocol (96db0d85); opt-in AVX-512 IFMA backend is not enabled." },
 ]
 
 [licenses]
@@ -130,13 +129,6 @@ skip = [
     { crate = "windows-link@0.2", reason = "pulled transitively by windows-sys on Windows targets" },
     { crate = "windows-link@0.100", reason = "pulled transitively by windows-* crates on Windows targets" },
     { crate = "windows-sys@0.61", reason = "pulled transitively by tokio/rustix vs anstyle-query 1.1.6 (windows-sys 0.101) in fuzz/Cargo.lock" },
-    # Temporary until CATBIRD_ATPROTO_REV and LABYRINTH_REV are bumped past their dependency unification PRs
-    { crate = "curve25519-dalek@4", reason = "pulled transitively by CI-pinned atproto-spaces (a6ab4f71) and labyrinth-protocol (96db0d85)" },
-    { crate = "ed25519@2", reason = "pulled transitively by ed25519-dalek 2 via CI-pinned atproto-spaces (a6ab4f71) and labyrinth-protocol (96db0d85)" },
-    { crate = "ed25519-dalek@2", reason = "pulled transitively by CI-pinned atproto-spaces (a6ab4f71) and labyrinth-protocol (96db0d85)" },
-    { crate = "fiat-crypto@0.2", reason = "pulled transitively by curve25519-dalek 4 via CI-pinned atproto-spaces (a6ab4f71) and labyrinth-protocol (96db0d85)" },
-    { crate = "hkdf@0.12", reason = "pulled transitively by CI-pinned atproto-spaces (a6ab4f71) and labyrinth-protocol (96db0d85)" },
-    { crate = "x25519-dalek@2", reason = "pulled transitively by CI-pinned labyrinth-protocol (96db0d85)" },
 ]
 
 [sources]
