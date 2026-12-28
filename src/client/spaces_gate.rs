@@ -320,6 +320,14 @@ pub(crate) fn validated_pds_endpoint(pds_endpoint: &str) -> Result<String, MLSEr
         .ok_or_else(|| MLSError::invalid_input("invalid PDS endpoint URL"))
 }
 
+/// Maximum response bytes accepted from an unauthenticated Spaces capability probe.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SPACES_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Request timeout for an unauthenticated Spaces capability probe.
+#[cfg(not(target_arch = "wasm32"))]
+const SPACES_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// One unauthenticated `getSpace` round trip: whether the PDS implements `com.atproto.space.*`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn probe_pds_supports_spaces(
@@ -328,12 +336,16 @@ pub(crate) fn probe_pds_supports_spaces(
 ) -> Result<bool, MLSError> {
     let trimmed_pds = validated_pds_endpoint(pds_endpoint)?;
     let probe_url = format!("{trimmed_pds}/xrpc/com.atproto.space.getSpace");
-    let response = transport.execute_http(super::traits::PlatformHttpRequest {
-        method: "GET".to_string(),
-        url: probe_url,
-        headers: Vec::new(),
-        body: None,
-    })?;
+    let response = transport.request_public(
+        super::traits::PlatformHttpRequest {
+            method: "GET".to_string(),
+            url: probe_url,
+            headers: Vec::new(),
+            body: None,
+        },
+        MAX_SPACES_PROBE_RESPONSE_BYTES,
+        SPACES_PROBE_TIMEOUT,
+    )?;
 
     // On an ATProto PDS implementing `com.atproto.space.*`, calling `getSpace` without params
     // returns 400 InvalidRequest / 401 AuthMissing (or 200), whereas a PDS without Spaces
@@ -532,5 +544,161 @@ mod tests {
                 "{bad} must be rejected"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn spaces_probe_constants_and_outcome_mapping_via_request_public() {
+        use crate::client::traits::{PlatformHttpRequest, PlatformHttpResponse, PlatformTransport};
+        use std::sync::Mutex;
+
+        assert_eq!(MAX_SPACES_PROBE_RESPONSE_BYTES, 64 * 1024);
+        assert_eq!(SPACES_PROBE_TIMEOUT, std::time::Duration::from_secs(15));
+
+        struct ScriptedProbeTransport {
+            next: Mutex<Option<Result<PlatformHttpResponse, MLSError>>>,
+            last_request: Mutex<Option<PlatformHttpRequest>>,
+        }
+
+        impl ScriptedProbeTransport {
+            fn new(response: Result<PlatformHttpResponse, MLSError>) -> Self {
+                Self {
+                    next: Mutex::new(Some(response)),
+                    last_request: Mutex::new(None),
+                }
+            }
+
+            fn set(&self, response: Result<PlatformHttpResponse, MLSError>) {
+                *self.next.lock().unwrap() = Some(response);
+            }
+        }
+
+        impl PlatformTransport for ScriptedProbeTransport {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, MLSError> {
+                *self.last_request.lock().unwrap() = Some(request);
+                self.next.lock().unwrap().take().expect("scripted response")
+            }
+
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let all_scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        // 400 InvalidRequest -> supported (anonymous GET, no headers/body).
+        let transport = ScriptedProbeTransport::new(Ok(PlatformHttpResponse {
+            status: 400,
+            headers: vec![],
+            body: br#"{"error":"InvalidRequest","message":"missing space"}"#.to_vec(),
+        }));
+        let status_400 = probe_and_check_spaces_eligibility(
+            "did:plc:alice",
+            "https://pds.example.org/",
+            &all_scopes,
+            &transport,
+        )
+        .unwrap();
+        assert!(status_400.eligible);
+        assert_eq!(status_400.reason, SpacesUnavailableReason::Available);
+        assert!(status_400.bluesky_dms_available);
+        let req = transport.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(
+            req.url,
+            "https://pds.example.org/xrpc/com.atproto.space.getSpace"
+        );
+        assert!(req.headers.is_empty());
+        assert!(req.body.is_none());
+
+        // 401 AuthMissing -> supported.
+        transport.set(Ok(PlatformHttpResponse {
+            status: 401,
+            headers: vec![],
+            body: br#"{"error":"AuthMissing","message":"Authentication Required"}"#.to_vec(),
+        }));
+        let status_401 = probe_and_check_spaces_eligibility(
+            "did:plc:alice",
+            "https://pds.example.org",
+            &all_scopes,
+            &transport,
+        )
+        .unwrap();
+        assert!(status_401.eligible);
+        assert_eq!(status_401.reason, SpacesUnavailableReason::Available);
+
+        // Unsupported endpoints (404, 501, XRPCNotSupported, MethodNotImplemented, 503) -> PdsDoesNotSupportSpaces.
+        for (status, body) in [
+            (404u16, br#"{"error":"XRPCNotSupported"}"#.as_slice()),
+            (501u16, br#"{"error":"MethodNotImplemented"}"#.as_slice()),
+            (400u16, br#"{"error":"XRPCNotSupported"}"#.as_slice()),
+            (400u16, br#"{"error":"MethodNotImplemented"}"#.as_slice()),
+            (503u16, br#"{"error":"UpstreamUnavailable"}"#.as_slice()),
+        ] {
+            transport.set(Ok(PlatformHttpResponse {
+                status,
+                headers: vec![],
+                body: body.to_vec(),
+            }));
+            let unsupported = probe_and_check_spaces_eligibility(
+                "did:plc:alice",
+                "https://pds.example.org",
+                &all_scopes,
+                &transport,
+            )
+            .unwrap();
+            assert!(!unsupported.eligible, "status {status} must be ineligible");
+            assert_eq!(
+                unsupported.reason,
+                SpacesUnavailableReason::PdsDoesNotSupportSpaces
+            );
+            assert!(unsupported.bluesky_dms_available);
+        }
+
+        // Exact 64 KiB body is accepted; 64 KiB + 1 fails closed.
+        transport.set(Ok(PlatformHttpResponse {
+            status: 400,
+            headers: vec![],
+            body: vec![b' '; MAX_SPACES_PROBE_RESPONSE_BYTES],
+        }));
+        assert!(probe_pds_supports_spaces("https://pds.example.org", &transport).unwrap());
+
+        transport.set(Ok(PlatformHttpResponse {
+            status: 400,
+            headers: vec![],
+            body: vec![b' '; MAX_SPACES_PROBE_RESPONSE_BYTES + 1],
+        }));
+        let oversized_err =
+            probe_pds_supports_spaces("https://pds.example.org", &transport).unwrap_err();
+        assert!(
+            matches!(oversized_err, MLSError::Cryptography(ref msg) if msg.contains("byte limit")),
+            "expected byte limit error, got {oversized_err:?}"
+        );
+
+        // Timeout propagates as Err(MLSError::Internal) instead of mapping to PdsDoesNotSupportSpaces.
+        transport.set(Err(MLSError::Internal(
+            "anonymous public HTTP request: deadline has elapsed".to_string(),
+        )));
+        let timeout_err = probe_and_check_spaces_eligibility(
+            "did:plc:alice",
+            "https://pds.example.org",
+            &all_scopes,
+            &transport,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(timeout_err, MLSError::Internal(ref msg) if msg.contains("deadline has elapsed")),
+            "expected timeout error, got {timeout_err:?}"
+        );
     }
 }

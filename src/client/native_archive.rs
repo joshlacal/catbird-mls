@@ -2053,13 +2053,9 @@ impl CatbirdMlsClient {
                                 }
                             }
                         }
-                        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
-                            if let Some(ep) = svc["serviceEndpoint"].as_str() {
-                                witness_endpoint = Some(ep.trim_end_matches('/').to_owned());
-                            }
-                        }
                     }
                 }
+                witness_endpoint = extract_validated_witness_endpoint(&doc_val);
             }
         }
 
@@ -4110,7 +4106,52 @@ impl CatbirdMlsClient {
             ));
         }
         let unread_changed = std::sync::atomic::AtomicBool::new(false);
+        enum FlushOutcome {
+            NotEstablished,
+            FullFlushed(u32),
+            ReadStateFastFlushed(u32),
+        }
+        let read_state_only = !has_missing_kem_marker
+            && conversations.is_empty()
+            && pending_deletes.is_empty()
+            && pending_control_markers.is_empty()
+            && !pending_read_states.is_empty()
+            && self.unfinished_device_removals()?.is_empty();
         let flushed = self.native_archive_run(async {
+            if read_state_only {
+                let checked_out = match self.checkout_native_session().await {
+                    Ok(checked) => {
+                        self.clear_recovery_required_backoff();
+                        checked
+                    }
+                    Err(MLSError::InvalidInput { message })
+                        if message == LABYRINTH_RESTORE_REQUIRED_MESSAGE =>
+                    {
+                        self.record_recovery_required_backoff();
+                        return Err(MLSError::invalid_input(message));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let (mut session, gateway, checkout_gen) = checked_out;
+                if !session.has_pending_removals() {
+                    let published = self
+                        .publish_pending_read_state_advances(
+                            &mut session,
+                            pending_read_states,
+                            &unread_changed,
+                        )
+                        .await;
+                    let succeeded = published.is_ok();
+                    self.park_native_session(session, gateway, checkout_gen, succeeded);
+                    return published.map(FlushOutcome::ReadStateFastFlushed);
+                }
+                // A pending device removal requires full epoch reconciliation and removal
+                // completion; drop the checked-out session and fall through to the full path.
+            }
+            let (_, checkout_gen, epoch_sync_mark) = self
+                .cached_native_session
+                .take_for_checkout()
+                .map_err(|_| MLSError::lock_poisoned("native session cache"))?;
             let (deps, gateway) = self.native_archive_deps_with_gateway()?;
             self.ensure_account_atproto_kem(&gateway, true)?;
             if has_missing_kem_marker
@@ -4124,7 +4165,7 @@ impl CatbirdMlsClient {
                     })?
                     .is_none()
             {
-                return Ok(None);
+                return Ok(FlushOutcome::NotEstablished);
             }
             let mut session = match deps.clone().enable().await {
                 Ok(session) => {
@@ -4158,7 +4199,11 @@ impl CatbirdMlsClient {
                     }
                 }
             }
-            if conversations.is_empty() {
+            if conversations.is_empty()
+                && pending_deletes.is_empty()
+                && pending_read_states.is_empty()
+                && pending_control_markers.is_empty()
+            {
                 // Only on idle passes: it costs a mailbox listing.
                 if let Err(error) = session.finish_revoked_recovery_deletions().await {
                     tracing::warn!(%error, "could not delete a replaced recovery share");
@@ -4481,7 +4526,11 @@ impl CatbirdMlsClient {
             self.save_native_archive_status(&session, false)?;
             match first_error {
                 Some(error) => Err(error),
-                None => Ok(Some(count)),
+                None => {
+                    session.attach_epoch_sync_mark(epoch_sync_mark, true);
+                    self.park_native_session(session, gateway, checkout_gen, true);
+                    Ok(FlushOutcome::FullFlushed(count))
+                }
             }
         });
         drop(_guard);
@@ -4489,14 +4538,18 @@ impl CatbirdMlsClient {
             self.notify(PlatformChangeEvent::ConversationsUpdated);
         }
         match flushed {
-            Ok(Some(flushed_count)) => {
+            Ok(FlushOutcome::FullFlushed(flushed_count)) => {
                 self.record_idle_archive_refresh(true);
                 Ok(LabyrinthFlushReport {
                     state: LabyrinthFlushState::Flushed,
                     flushed_count,
                 })
             }
-            Ok(None) => Ok(LabyrinthFlushReport {
+            Ok(FlushOutcome::ReadStateFastFlushed(flushed_count)) => Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::Flushed,
+                flushed_count,
+            }),
+            Ok(FlushOutcome::NotEstablished) => Ok(LabyrinthFlushReport {
                 state: LabyrinthFlushState::NotEstablished,
                 flushed_count: 0,
             }),
@@ -8488,79 +8541,117 @@ impl CatbirdMlsClient {
     /// Publish each queued read-state advance to `OwnerMailbox`, update `native.read_watermark:`,
     /// reconcile the resulting record into local `conversations.unread_count`, and delete the
     /// completed `pending_ops` row if not superseded by a newer local read mark.
-    /// Stops at the first network failure; the failing and remaining items stay queued.
+    ///
+    /// Filters already-covered items first in a single read transaction, publishes uncovered
+    /// items over the network (stopping at the first failure), and commits all covered and
+    /// completed updates in one `self.db.write_tx` call — including partial progress on mid-batch
+    /// network errors so completed advances are never repeated.
     async fn publish_pending_read_state_advances(
         &self,
         session: &mut crate::labyrinth::LabyrinthSession,
         items: Vec<PendingReadStateAdvance>,
         unread_changed: &std::sync::atomic::AtomicBool,
     ) -> Result<u32, MLSError> {
-        let mut published = 0u32;
-        for item in items {
-            if let Some(watermark) = self.read_watermark(&item.conversation_id) {
-                if item.read_through_seq <= watermark.read_through_seq {
-                    let changed = self.db.write_tx(|tx| {
-                        Self::delete_pending_read_state_if_covered_tx(
-                            tx,
-                            &item.conversation_id,
-                            watermark.read_through_seq,
-                        )?;
-                        let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
-                        let changed = Self::reconcile_local_read_state_tx(
-                            tx,
-                            &watermark.conversation_id,
-                            seq_i64,
-                        )?
-                        .is_some_and(|(_, changed)| changed);
-                        Ok(changed)
-                    })?;
-                    if changed {
-                        unread_changed.store(true, std::sync::atomic::Ordering::Release);
+        let (covered, to_publish) = self.db.read_tx(|tx| {
+            let mut covered = Vec::new();
+            let mut to_publish = Vec::new();
+            for item in items {
+                if let Some(watermark) = Self::read_watermark_tx(tx, &item.conversation_id) {
+                    if item.read_through_seq <= watermark.read_through_seq {
+                        covered.push((item.conversation_id, watermark));
+                        continue;
                     }
-                    continue;
                 }
+                to_publish.push(item);
             }
-            let state = session
+            Ok((covered, to_publish))
+        })?;
+
+        let mut completed = Vec::with_capacity(to_publish.len());
+        let mut network_err = None;
+        for item in to_publish {
+            match session
                 .advance_read_state(&item.conversation_id, item.read_through_seq)
                 .await
-                .map_err(native_archive_error)?;
-            let advanced = MailboxReadStateRecord {
-                conversation_id: state.conversation_id,
-                read_through_seq: state.read_through_seq,
-                updated_at: state.updated_at,
-            };
+                .map_err(native_archive_error)
+            {
+                Ok(state) => {
+                    completed.push((
+                        item.conversation_id,
+                        MailboxReadStateRecord {
+                            conversation_id: state.conversation_id,
+                            read_through_seq: state.read_through_seq,
+                            updated_at: state.updated_at,
+                        },
+                    ));
+                }
+                Err(error) => {
+                    network_err = Some(error);
+                    break;
+                }
+            }
+        }
+
+        if !covered.is_empty() || !completed.is_empty() {
             let now = self.hooks.now_ms();
-            let changed = self.db.write_tx(|tx| {
-                Self::store_read_watermark_tx(tx, &advanced, now)?;
-                Self::delete_pending_read_state_if_covered_tx(
-                    tx,
-                    &item.conversation_id,
-                    advanced.read_through_seq,
-                )?;
-                let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
-                let changed =
-                    Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
-                        .is_some_and(|(_, changed)| changed);
-                Ok(changed)
+            let any_changed = self.db.write_tx(|tx| {
+                let mut any_changed = false;
+                for (pending_conv_id, watermark) in &covered {
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        pending_conv_id,
+                        watermark.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
+                    if Self::reconcile_local_read_state_tx(tx, &watermark.conversation_id, seq_i64)?
+                        .is_some_and(|(_, changed)| changed)
+                    {
+                        any_changed = true;
+                    }
+                }
+                for (pending_conv_id, advanced) in &completed {
+                    Self::store_read_watermark_tx(tx, advanced, now)?;
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        pending_conv_id,
+                        advanced.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
+                    if Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
+                        .is_some_and(|(_, changed)| changed)
+                    {
+                        any_changed = true;
+                    }
+                }
+                Ok(any_changed)
             })?;
-            if changed {
+            if any_changed {
                 unread_changed.store(true, std::sync::atomic::Ordering::Release);
             }
-            published += 1;
         }
-        Ok(published)
+
+        if let Some(error) = network_err {
+            return Err(error);
+        }
+        Ok(completed.len() as u32)
     }
 
-    fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
+    fn read_watermark_tx(
+        tx: &crate::storage::SqlReadTx<'_>,
+        conversation_id: &str,
+    ) -> Option<MailboxReadStateRecord> {
         let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
-        let raw = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&key))
-            .ok()
-            .flatten()?;
+        let raw = tx.get_account_meta(&key).ok().flatten()?;
         serde_json::from_str::<MailboxReadStateRecord>(&raw)
             .ok()
             .filter(|record| record.conversation_id == conversation_id)
+    }
+
+    fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
+        self.db
+            .read_tx(|tx| Ok(Self::read_watermark_tx(tx, conversation_id)))
+            .ok()
+            .flatten()
     }
 
     fn store_read_watermark_tx(
@@ -10651,4 +10742,71 @@ mod native_restore_tests {
         assert!(client.list_history_gaps(CID_A).unwrap().is_empty());
         assert!(client.list_history_gaps(CID_B).unwrap().is_empty());
     }
+
+    #[test]
+    fn invalid_labyrinth_witness_endpoints_are_ignored() {
+        for bad in [
+            "http://witness.example.com",
+            "https://127.0.0.1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://db.internal",
+            "https://service.local",
+            "https://singlelabel",
+            "https://user@witness.example.com",
+            "https://witness.example.com/?q=1",
+            "https://witness.example.com/#frag",
+        ] {
+            let doc = serde_json::json!({
+                "service": [{
+                    "id": "#labyrinth_witness",
+                    "type": "LabyrinthWitness",
+                    "serviceEndpoint": bad,
+                }]
+            });
+            assert_eq!(
+                super::extract_validated_witness_endpoint(&doc),
+                None,
+                "invalid #labyrinth_witness endpoint {bad} must be ignored"
+            );
+        }
+
+        let valid_doc = serde_json::json!({
+            "service": [{
+                "id": "#labyrinth_witness",
+                "type": "LabyrinthWitness",
+                "serviceEndpoint": "https://witness.catbird.blue/",
+            }]
+        });
+        assert_eq!(
+            super::extract_validated_witness_endpoint(&valid_doc).as_deref(),
+            Some("https://witness.catbird.blue")
+        );
+    }
+}
+
+/// Extract and validate the `#labyrinth_witness` (`LabyrinthWitness`) `serviceEndpoint`
+/// from a DID document, ignoring any malformed or non-public URL before instantiating
+/// [`crate::labyrinth::decoupled::WitnessDirectoryClient`].
+pub(crate) fn extract_validated_witness_endpoint(doc_val: &serde_json::Value) -> Option<String> {
+    let services = doc_val["service"].as_array()?;
+    let mut witness_endpoint = None;
+    for svc in services {
+        let id = svc["id"].as_str().unwrap_or_default();
+        let stype = svc["type"].as_str().unwrap_or_default();
+        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
+            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                if let Some(valid_ep) = crate::client::did_url::validated_public_endpoint(ep) {
+                    witness_endpoint = Some(valid_ep);
+                } else {
+                    tracing::warn!(
+                        target: "catbird_mls::native_archive",
+                        "ignoring invalid #labyrinth_witness serviceEndpoint in DID document"
+                    );
+                }
+            }
+        }
+    }
+    witness_endpoint
 }

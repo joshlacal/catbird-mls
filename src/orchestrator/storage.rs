@@ -107,6 +107,7 @@ pub trait MLSStorageBackend: MLSStorageBackendBounds {
     /// aliases after rechecking account, identity and lifecycle fences. This
     /// must preserve message history and reject unsupported fence dimensions.
     /// An adapter without that transaction cannot claim a successful no-op.
+    #[cfg(feature = "legacy-orchestrator")]
     async fn commit_conversation_projection(
         &self,
         _request: &ConversationProjectionCommitRequest,

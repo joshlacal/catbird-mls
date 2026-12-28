@@ -106,7 +106,7 @@ fn record_invite_answer_cursor(
 
 fn parse_url_or_fragment(raw: &str) -> Result<InviteLinkUrlPayload, MLSError> {
     let trimmed = raw.trim();
-    if trimmed.contains("://") {
+    if invite_link::strip_invite_url_wrapper(trimmed).contains("://") {
         invite_link::decode_invite_link_url(trimmed)
     } else {
         invite_link::decode_invite_link_fragment(trimmed)
@@ -323,6 +323,7 @@ fn inactive_reason_to_error(reason: Option<&str>) -> MLSError {
         Some("revoked") => MLSError::InvalidState("InviteLinkRevoked".into()),
         Some("expired") => MLSError::InvalidState("InviteLinkExpired".into()),
         Some("exhausted") => MLSError::InvalidState("InviteLinkExhausted".into()),
+        Some("closed") => MLSError::InvalidState("ConversationClosed".into()),
         _ => MLSError::InvalidState("InviteLinkNotFound".into()),
     }
 }
@@ -1668,5 +1669,38 @@ impl CatbirdMlsClient {
             MLSError::Cryptography("listOwnJoinRequests missing requests array".into())
         })?;
         requests.iter().map(parse_own_join_request_view).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_reason_maps_closed_distinctly_and_preserves_unavailable_fallback() {
+        assert!(matches!(
+            inactive_reason_to_error(Some("closed")),
+            MLSError::InvalidState(ref msg) if msg == "ConversationClosed"
+        ));
+        assert!(matches!(
+            inactive_reason_to_error(Some("unavailable")),
+            MLSError::InvalidState(ref msg) if msg == "InviteLinkNotFound"
+        ));
+        assert!(matches!(
+            inactive_reason_to_error(None),
+            MLSError::InvalidState(ref msg) if msg == "InviteLinkNotFound"
+        ));
+        assert!(matches!(
+            inactive_reason_to_error(Some("revoked")),
+            MLSError::InvalidState(ref msg) if msg == "InviteLinkRevoked"
+        ));
+        assert!(matches!(
+            inactive_reason_to_error(Some("expired")),
+            MLSError::InvalidState(ref msg) if msg == "InviteLinkExpired"
+        ));
+        assert!(matches!(
+            inactive_reason_to_error(Some("exhausted")),
+            MLSError::InvalidState(ref msg) if msg == "InviteLinkExhausted"
+        ));
     }
 }

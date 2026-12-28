@@ -879,7 +879,9 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
         let client = CatbirdMlsClient::open_with_hooks(
             config,
             keystore,
-            Arc::clone(&transport) as Arc<dyn PlatformTransport>,
+            catbird_mls::client::traits::in_memory_public_reads(
+                Arc::clone(&transport) as Arc<dyn PlatformTransport>
+            ),
             None,
             hooks,
         )
