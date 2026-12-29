@@ -45,6 +45,17 @@ Full per-file breakdown and protocol rules: [docs/ARCHITECTURE_REFERENCE.md](doc
 
 ## Build, Lint & Verification Commands
 
+### Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and activate the repo hooks (`lefthook.yml`) to run merge-conflict, `cargo fmt --all -- --check`, and `cargo clippy --locked --all-targets -- -D warnings` checks locally on staged `.rs` changes:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+lefthook install
+```
+
 ```bash
 # Tier-1 build, lint, and unit/property suites
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
