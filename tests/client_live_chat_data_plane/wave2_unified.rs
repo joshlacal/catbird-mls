@@ -39,13 +39,7 @@ fn carv1_repo_proof_blocks_tampered_peer_keys_with_zero_mek_wraps_and_leaf_attes
     // 1. Positive C33 DM + archive roundtrip with valid signed CARv1 proofs.
     let dm_cid = new_id();
     alice
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![BOB_DID.into()],
-            None,
-            Some("Hello Bob with CARv1 verification".into()),
-        )
+        .create_direct_request(&dm_cid, BOB_DID, "Hello Bob with CARv1 verification")
         .expect("create C33 DM");
     bob.sync().expect("bob sync C33");
     let reqs = bob
@@ -212,15 +206,16 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
     let recovery_code = alice_d1
         .setup_recovery_code()
         .expect("alice_d1 setup recovery code");
-    {
+    let anchored_after_setup = {
         let state = ds.inner.lock().unwrap();
         let anchored = state
             .labyrinth_epochs
             .get(ALICE_DID)
             .expect("active device must publish authenticated genesis to mls-ds");
-        assert_eq!(anchored.len(), 1);
+        assert!(!anchored.is_empty());
         assert_eq!(anchored[0]["epochNumber"], 0);
-    }
+        anchored.len()
+    };
 
     let alice_d2_keys = Arc::new(MemKeyStore::new());
     let alice_d2 = live_client(
@@ -340,7 +335,7 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
         );
         assert_eq!(
             state.labyrinth_epochs.get(ALICE_DID).map(Vec::len),
-            Some(1),
+            Some(anchored_after_setup),
             "NotAuthorized pending publication must not advance the mls-ds head"
         );
     }
@@ -441,7 +436,10 @@ fn pending_approval_blocks_leaf_fulfillment_verifies_pds_key_on_approve_and_hold
                 .map(String::as_str),
             Some("active")
         );
-        assert_eq!(state.labyrinth_epochs.get(ALICE_DID).map(Vec::len), Some(2));
+        assert_eq!(
+            state.labyrinth_epochs.get(ALICE_DID).map(Vec::len),
+            Some(anchored_after_setup + 1)
+        );
         assert_eq!(
             state
                 .dr_revisions
@@ -479,13 +477,7 @@ fn multidevice_direct_onboarding_auto_history_restore_auto_ack_and_sibling_push_
     // 1. Alice d1 opens a C33 1:1 direct conversation with Bob; Bob accepts; messages are archived.
     let dm_cid = new_id();
     alice_d1
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![BOB_DID.into()],
-            None,
-            Some("Opening DM message before d2 exists".into()),
-        )
+        .create_direct_request(&dm_cid, BOB_DID, "Opening DM message before d2 exists")
         .expect("alice_d1 create DM");
     bob.sync().expect("bob syncs DM opening");
     let pending = bob
@@ -1647,13 +1639,7 @@ fn pds_revocation_proof_delete_retry_past_300s_refreshes_signed_at_and_keeps_pds
 
     let dm_cid = new_id();
     carol
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![ALICE_DID.into()],
-            None,
-            Some("Clocked deletion retry".into()),
-        )
+        .create_direct_request(&dm_cid, ALICE_DID, "Clocked deletion retry")
         .expect("create DM");
     alice.sync().expect("alice sync DM");
     let reqs = alice.list_requests(Some("incomingPending")).expect("reqs");
@@ -1969,13 +1955,7 @@ fn d5_flush_requires_signed_space_denial_jwt_fc07_group_leaves_and_attachment_pe
     // 4. Direct 1:1 `leave_conversation` closes immediately (`left_immediately == true`).
     let dm_cid = new_id();
     alice
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![BOB_DID.into()],
-            None,
-            Some("1:1 leave test".into()),
-        )
+        .create_direct_request(&dm_cid, BOB_DID, "1:1 leave test")
         .expect("create DM for leave");
     bob.sync().expect("bob syncs DM");
     let reqs = bob.list_requests(Some("incomingPending")).expect("reqs");
@@ -2394,7 +2374,7 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
     }
     let cid = new_id();
     alice_d1
-        .create_group(&cid, DS_DID, vec![BOB_DID.into()], None, Some("hi".into()))
+        .create_direct_request(&cid, BOB_DID, "hi")
         .expect("create DM across >100 paginated PDS device records");
     bob.sync().expect("bob syncs paginated DM");
     let pending = bob.list_requests(Some("incomingPending")).expect("reqs");
@@ -2406,12 +2386,10 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
     ds.archive_auth.set_omit_atproto_key_for(Some(CAROL_DID));
     let missing_key_cid = new_id();
     let missing_key_err = alice_d1
-        .create_group(
+        .create_direct_request(
             &missing_key_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("must fail closed without #atproto key".into()),
+            CAROL_DID,
+            "must fail closed without #atproto key",
         )
         .expect_err("missing #atproto key must fail closed");
     assert!(
@@ -2424,15 +2402,8 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
     ds.archive_auth.set_omit_atproto_key_for(None);
 
     // MST commit `rev` rollback in CARv1 proof MUST fail closed once a higher `rev` was pinned!
-    let ok_carol_cid = new_id();
     alice_d1
-        .create_group(
-            &ok_carol_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("pins initial commit rev 3lb2zzzzzzzzz".into()),
-        )
+        .retry_pending_direct_request(CAROL_DID)
         .expect("initial Carol DM pins commit rev");
     ds.archive_auth.set_repo_proof_fault(Some((
         CAROL_DID,
@@ -2446,12 +2417,10 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
         .unwrap();
     let rollback_cid = new_id();
     let rollback_err = alice_d1
-        .create_group(
+        .create_direct_request(
             &rollback_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("must reject rolled-back commit rev".into()),
+            CAROL_DID,
+            "must reject rolled-back commit rev",
         )
         .expect_err("rolled-back MST commit rev must fail closed");
     assert!(
@@ -2483,15 +2452,8 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
         .db()
         .write_tx(|tx| tx.delete_account_meta(&format!("pds_device_keys:{CAROL_DID}")))
         .unwrap();
-    let cap_cid = new_id();
     let cap_err = alice_d1
-        .create_group(
-            &cap_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("must fail closed past 10 pages".into()),
-        )
+        .retry_pending_direct_request(CAROL_DID)
         .expect_err("listRecords truncation past 10 pages must fail closed");
     assert!(
         format!("{cap_err:?}").contains("Pagination")
@@ -2500,6 +2462,159 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
             || format!("{cap_err:?}").contains("10"),
         "expected pagination cap failure, got {cap_err:?}"
     );
+}
+
+#[test]
+fn recovery961_retire_preserves_keys_until_confirmed_and_replays_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let keys = Arc::new(MemKeyStore::new());
+    let device = new_id();
+    let open = || live_client(tmp.path(), &ds, "retire", ALICE_DID, &device, &keys);
+    let alice = open();
+    alice.enroll_device(&oauth_scopes()).unwrap();
+    let original_keys = keys.map.lock().unwrap().clone();
+    assert!(!original_keys.is_empty());
+
+    ds.inner.lock().unwrap().redirect_revocation_record = true;
+    alice.retire_current_device().expect_err("PDS redirect");
+    assert!(ds.inner.lock().unwrap().revoke_requests.is_empty());
+    assert!(!alice.is_handle_closed());
+    assert_eq!(*keys.map.lock().unwrap(), original_keys);
+
+    for status in [307, 503, 200] {
+        ds.inner.lock().unwrap().revoke_status = Some(status);
+        alice
+            .retire_current_device()
+            .expect_err("DS did not commit");
+        assert!(!alice.is_handle_closed());
+        assert_eq!(*keys.map.lock().unwrap(), original_keys);
+    }
+
+    ds.inner.lock().unwrap().lose_revoke_response = true;
+    alice.retire_current_device().expect_err("lost DS reply");
+    assert!(!alice.is_handle_closed());
+    assert_eq!(*keys.map.lock().unwrap(), original_keys);
+    drop(alice);
+
+    let reopened = open();
+    assert_eq!(ds.inner.lock().unwrap().revoke_requests.len(), 4);
+    reopened
+        .retire_current_device()
+        .expect("exact completed replay");
+    assert!(reopened.is_handle_closed());
+    assert!(!keys
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    let g = ds.inner.lock().unwrap();
+    assert_eq!(g.revoke_requests.len(), 5);
+    assert!(g.revoke_requests.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
+fn recovery961_never_enrolled_device_retires_locally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = SharedMockDs::new();
+    let keys = Arc::new(MemKeyStore::new());
+    let alice = live_client(tmp.path(), &ds, "fresh", ALICE_DID, &new_id(), &keys);
+    alice.retire_current_device().expect("nothing to revoke");
+    assert!(alice.is_handle_closed());
+    assert!(ds.inner.lock().unwrap().revoke_requests.is_empty());
+}
+
+#[test]
+fn recovery961_retire_recovers_expired_uncommitted_and_replays_expired_committed() {
+    use catbird_mls::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks, SimClock as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let start_ms = chrono::Utc::now().timestamp_millis();
+    let clock = Arc::new(FixedStepClock::new(start_ms, 0));
+    let ds = SharedMockDs::new_with_now_fn(Arc::new({
+        let clock = clock.clone();
+        move || clock.now_ms()
+    }));
+    ds.inner.lock().unwrap().mock_clock_ms = Some(start_ms);
+
+    // Part A: Uncommitted initial POST fails, retry > 5 minutes later expires on DS,
+    // recovers by minting & persisting a fresh signed self-revocation, and retires cleanly.
+    let keys_a = Arc::new(MemKeyStore::new());
+    let dev_a = new_id();
+    let open_a = || {
+        CatbirdMlsClient::open_with_hooks(
+            CatbirdMlsClientConfig {
+                storage_root: tmp.path().join("retire-exp-a").to_string_lossy().into(),
+                account_did: ALICE_DID.into(),
+                device_id: dev_a.clone(),
+                home_ds_did: DS_DID.into(),
+                home_ds_endpoint: DS_URL.into(),
+                pds_endpoint: PDS_URL.into(),
+            },
+            keys_a.clone(),
+            ds.for_account(ALICE_DID),
+            None,
+            SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy)),
+        )
+        .unwrap()
+    };
+    let alice_a = open_a();
+    alice_a.enroll_device(&oauth_scopes()).unwrap();
+    let orig_keys_a = keys_a.map.lock().unwrap().clone();
+
+    ds.inner.lock().unwrap().revoke_status = Some(503);
+    alice_a
+        .retire_current_device()
+        .expect_err("initial uncommitted 503");
+    assert!(!alice_a.is_handle_closed());
+    assert_eq!(*keys_a.map.lock().unwrap(), orig_keys_a);
+    drop(alice_a);
+
+    // Advance +305s (> 300s freshness window). First test transient 503 outage past 5m,
+    // then let DS reject the expired replay and accept the freshly signed recovery request
+    // (dropping the first fresh reply to prove the replacement was persisted before send!).
+    clock.advance_ms(305_000);
+    ds.inner.lock().unwrap().mock_clock_ms = Some(clock.now_ms());
+    ds.inner.lock().unwrap().revoke_status = Some(503);
+    let alice_a = open_a();
+    alice_a
+        .retire_current_device()
+        .expect_err("transient 503 past 5m retains pending");
+    assert!(!alice_a.is_handle_closed());
+
+    ds.inner.lock().unwrap().lose_revoke_response = true;
+    alice_a
+        .retire_current_device()
+        .expect_err("fresh recovery request committed on DS, reply lost");
+    assert!(!alice_a.is_handle_closed());
+    drop(alice_a);
+
+    // Advance another +305s: the newly persisted replacement request replays as completed!
+    clock.advance_ms(305_000);
+    ds.inner.lock().unwrap().mock_clock_ms = Some(clock.now_ms());
+    let alice_a = open_a();
+    alice_a
+        .retire_current_device()
+        .expect("persisted replacement request completes via idempotent replay past 5m");
+    assert!(alice_a.is_handle_closed());
+    assert!(!keys_a
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    {
+        let g = ds.inner.lock().unwrap();
+        assert_eq!(g.revoke_requests.len(), 5);
+        assert_eq!(g.revoke_requests[0], g.revoke_requests[1]);
+        assert_eq!(g.revoke_requests[1], g.revoke_requests[2]);
+        assert_ne!(
+            g.revoke_requests[3]["body"]["idempotencyKey"],
+            g.revoke_requests[0]["body"]["idempotencyKey"]
+        );
+        assert_eq!(g.revoke_requests[3], g.revoke_requests[4]);
+    }
 }
 
 #[test]

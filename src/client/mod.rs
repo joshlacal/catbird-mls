@@ -17,6 +17,9 @@ pub mod deletion_authority;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod did_resolution;
 pub mod did_url;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod hardened_http;
+pub mod history_gaps;
 pub mod invite_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_invite_links;
@@ -45,7 +48,10 @@ use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
-pub use chat_wire::{PendingGroupCreationState, PendingGroupCreationStatus};
+pub use chat_wire::{
+    PendingDirectRequestState, PendingDirectRequestStatus, PendingGroupCreationState,
+    PendingGroupCreationStatus,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use live_plane::{verified_device_directory_digest, verified_device_directory_key};
 
@@ -55,6 +61,7 @@ pub use config::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClientConfig,
     PreCutoverWipeReport,
 };
+pub use history_gaps::{HistoryGapKind, HistoryGapRecord, HistoryGapStatus};
 pub use partridge_leaf_ext::{
     apply_partridge_leaf_ext_to_group_config_builder, apply_partridge_leaf_ext_to_kp_builder,
     clean_chat_capabilities, decode_partridge_genesis_id, decode_partridge_leaf_ext_snapshot,
@@ -143,13 +150,14 @@ pub struct ParsedInviteLinkDto {
 /// Parse and strictly validate a `#fragment` invite link URL or raw fragment (`Spec §5.1`).
 ///
 /// Accepts `https://catbird.blue/join#...`, `https://catmos.catbird.blue/join#...`,
-/// `blue.catbird://join#...`, or a bare canonical base64url fragment. Fails closed on any
-/// malformed input.
+/// `blue.catbird://join#...` (with surrounding whitespace, paired `<...>` wrappers,
+/// scheme/host casing, and optional trailing slash), or a bare canonical base64url
+/// fragment. Fails closed on any other origin, query string, or malformed input.
 pub fn parse_invite_link_url(
     raw_url_or_fragment: &str,
 ) -> Result<ParsedInviteLinkDto, crate::error::MLSError> {
     let trimmed = raw_url_or_fragment.trim();
-    let payload = if trimmed.contains("://") {
+    let payload = if invite_link::strip_invite_url_wrapper(trimmed).contains("://") {
         invite_link::decode_invite_link_url(trimmed)?
     } else {
         invite_link::decode_invite_link_fragment(trimmed)?
@@ -2286,6 +2294,18 @@ pub(crate) mod native_client {
             self.verified_device_directories.clear();
         }
 
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_parked_native_session(&self) -> bool {
+            self.cached_native_session.has_parked_session()
+        }
+
+        #[cfg(feature = "labyrinth")]
+        #[doc(hidden)]
+        pub fn has_native_epoch_sync_mark(&self) -> bool {
+            self.cached_native_session.has_epoch_sync_mark()
+        }
+
         pub fn sim_hooks(&self) -> &crate::sim_hooks::SimClientHooks {
             &self.hooks
         }
@@ -3397,6 +3417,15 @@ pub(crate) mod native_client {
                 description,
                 space_avatar,
             )
+        }
+
+        pub fn create_direct_request(
+            &self,
+            conversation_id: &str,
+            peer_did: &str,
+            intro_text: &str,
+        ) -> Result<ConversationRow, MLSError> {
+            self.create_direct_request_live(conversation_id, peer_did, intro_text)
         }
 
         pub fn accept_direct_request(&self, request_id: &str) -> Result<(), MLSError> {
@@ -5019,7 +5048,9 @@ pub(crate) mod native_client {
 
         #[cfg(not(feature = "labyrinth"))]
         pub fn retire_current_device(&self) -> Result<(), MLSError> {
-            self.sign_out_and_wipe()
+            Err(MLSError::InvalidState(
+                "Device retirement requires the Labyrinth feature".into(),
+            ))
         }
 
         #[cfg(not(feature = "labyrinth"))]

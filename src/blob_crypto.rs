@@ -1,6 +1,4 @@
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
-use aes_gcm::AeadCore;
+use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -28,10 +26,12 @@ pub enum BlobCryptoError {
 
 pub fn encrypt_blob(plaintext: &[u8]) -> Result<EncryptedBlob, BlobCryptoError> {
     let mut raw_key = Zeroizing::new([0u8; KEY_LEN]);
-    OsRng.fill_bytes(&mut *raw_key);
+    getrandom::fill(&mut *raw_key).map_err(|_| BlobCryptoError::EncryptionFailed)?;
     let cipher =
         Aes256Gcm::new_from_slice(&*raw_key).map_err(|_| BlobCryptoError::EncryptionFailed)?;
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let mut nonce_arr = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce_arr).map_err(|_| BlobCryptoError::EncryptionFailed)?;
+    let nonce = Nonce::from(nonce_arr);
     let ciphertext = cipher
         .encrypt(&nonce, plaintext)
         .map_err(|_| BlobCryptoError::EncryptionFailed)?;

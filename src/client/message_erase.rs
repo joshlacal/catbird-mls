@@ -364,6 +364,12 @@ pub(crate) fn erase_message_content(
             ] {
                 delete_state(tx, &key)?;
             }
+            super::history_gaps::clear_undecryptable_entry(
+                tx,
+                conversation_id,
+                message_id,
+                now_ms,
+            )?;
             tx.delete_message_pending_op(
                 crate::push::processor::NATIVE_ARCHIVE_RECEIPT_OP,
                 conversation_id,

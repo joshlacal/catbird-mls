@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
+use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
 use openmls::prelude::tls_codec::Serialize as TlsSerialize;
 use openmls_basic_credential::SignatureKeyPair;
@@ -394,6 +394,806 @@ fn new_plane_client(
     transport: Arc<PlaneMockTransport>,
 ) -> (tempfile::TempDir, Arc<CatbirdMlsClient>, SignatureKeyPair) {
     new_plane_client_with_cfg(did, dev_id, DS_URL, SEQUENCER_DID, transport)
+}
+
+#[test]
+fn recovery961_signing_does_not_recognize_or_replace_a_sibling() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let key = Ed25519SigningKey::from_bytes(&[7; 32])
+        .verifying_key()
+        .to_bytes();
+    let recognized = || {
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta(&format!("recognized_own_device:{DEV_B1}")))
+            .unwrap()
+    };
+
+    let proof = client.sign_sibling_leaf_approval(DEV_B1, &key, 1).unwrap();
+    assert_eq!(
+        client.issued_sibling_leaf_approval(DEV_B1).unwrap(),
+        Some(proof)
+    );
+    assert_eq!(recognized(), None, "delivery cancelled before submission");
+
+    let mut attempt = 0;
+    state.lock().unwrap().route_handlers.push((
+        "/xrpc/blue.catbird.chat.approveDevice".into(),
+        Box::new(move |_| {
+            attempt += 1;
+            if attempt == 1 {
+                return http_json(409, &json!({"error": "TargetKeyMismatch"}));
+            }
+            if attempt == 2 {
+                return http_json(200, &json!({"approved": false}));
+            }
+            http_json(
+                if attempt == 3 { 307 } else { 200 },
+                &json!({"device": {
+                    "deviceId": DEV_B1,
+                    "keyId": derive_key_id(&key),
+                    "signaturePublicKey": {"$bytes": STANDARD.encode(key)},
+                    "authGeneration": 1,
+                    "status": "active",
+                    "verificationTier": "verified"
+                }}),
+            )
+        }),
+    ));
+    for _ in 0..3 {
+        assert!(client.approve_device_with_key(DEV_B1, &key, 1).is_err());
+        assert_eq!(recognized(), None);
+    }
+    client.approve_device_with_key(DEV_B1, &key, 1).unwrap();
+    assert_eq!(recognized(), Some(hex::encode(key)));
+
+    let replacement = Ed25519SigningKey::from_bytes(&[8; 32])
+        .verifying_key()
+        .to_bytes();
+    client
+        .sign_sibling_leaf_approval(DEV_B1, &replacement, 2)
+        .unwrap();
+    assert_eq!(recognized(), Some(hex::encode(key)));
+}
+
+#[test]
+fn recovery961_active_verified_sibling_is_recognized_without_resubmission() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let key = Ed25519SigningKey::from_bytes(&[9; 32])
+        .verifying_key()
+        .to_bytes();
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_B1, &key);
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_B1,
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(key)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
+        ));
+    }
+    client.approve_device(DEV_B1).unwrap();
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta(&format!("recognized_own_device:{DEV_B1}")))
+            .unwrap(),
+        Some(hex::encode(key))
+    );
+    assert!(client
+        .issued_sibling_leaf_approval(DEV_B1)
+        .unwrap()
+        .is_some());
+    assert!(!state
+        .lock()
+        .unwrap()
+        .seen_urls
+        .iter()
+        .any(|url| url.contains("approveDevice")));
+}
+
+fn new_clocked_enrolled_plane_client(
+    clock: Arc<crate::sim_hooks::FixedStepClock>,
+    transport: Arc<PlaneMockTransport>,
+) -> (
+    tempfile::TempDir,
+    Arc<PlaneMemKeyStore>,
+    Arc<CatbirdMlsClient>,
+    SignatureKeyPair,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(PlaneMemKeyStore::new());
+    let cfg = CatbirdMlsClientConfig {
+        account_did: ALICE_DID.to_string(),
+        device_id: DEV_A1.to_string(),
+        storage_root: dir.path().to_string_lossy().into_owned(),
+        home_ds_did: SEQUENCER_DID.to_string(),
+        home_ds_endpoint: DS_URL.to_string(),
+        pds_endpoint: PDS_URL.to_string(),
+    };
+    let hooks =
+        crate::sim_hooks::SimClientHooks::new(clock, Arc::new(crate::sim_hooks::OsSimEntropy));
+    let client =
+        CatbirdMlsClient::open_with_hooks(cfg, keystore.clone(), transport, None, hooks).unwrap();
+    let signer = client
+        .hooks
+        .signature_keypair(CIPHERSUITE.signature_algorithm())
+        .unwrap();
+    let signer_json = serde_json::to_string(&signer).unwrap();
+    let key_id = derive_key_id(signer.public());
+    let now_ms = client.hooks.now_ms();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_account_meta("enrolled_signer_json", &signer_json, now_ms)?;
+            tx.put_account_meta("enrolled_device_id", DEV_A1, now_ms)?;
+            tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)?;
+            tx.put_account_meta("auth_generation", "1", now_ms)?;
+            Ok(())
+        })
+        .unwrap();
+    (dir, keystore, client, signer)
+}
+
+#[test]
+fn recovery961_retire_recovers_expired_uncommitted_self_revocation() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) =
+        new_clocked_enrolled_plane_client(clock.clone(), transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+
+    let revoke_fault: Arc<Mutex<Option<(u16, Value)>>> = Arc::new(Mutex::new(None));
+    let own_devices_fault: Arc<Mutex<Option<(u16, Value)>>> = Arc::new(Mutex::new(None));
+    let seen_revokes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let completed_revoke: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let device_status: Arc<Mutex<String>> = Arc::new(Mutex::new("active".into()));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| {
+                http_json(
+                    200,
+                    &json!({"uri": "at://did:plc:aliceplaneaaaaaaaaaaaaaa/blue.catbird.chat.deviceRevocation/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "cid": "bafyreimock"}),
+                )
+            }),
+        ));
+        let status_for_own = device_status.clone();
+        let fault_for_own = own_devices_fault.clone();
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                if let Some((code, payload)) = fault_for_own.lock().unwrap().take() {
+                    return http_json(code, &payload);
+                }
+                let st = status_for_own.lock().unwrap().clone();
+                if st == "revoked" {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": st,
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
+        ));
+        let clock_for_revoke = clock.clone();
+        let fault_for_revoke = revoke_fault.clone();
+        let seen_for_revoke = seen_revokes.clone();
+        let completed_for_revoke = completed_revoke.clone();
+        let status_for_revoke = device_status.clone();
+        let pub_for_revoke = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |req| {
+                let body_val: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = body_val["signedRequest"].clone();
+                seen_for_revoke.lock().unwrap().push(sr.clone());
+                if let Some((code, payload)) = fault_for_revoke.lock().unwrap().take() {
+                    return http_json(code, &payload);
+                }
+                let answer = json!({"device": {
+                    "deviceId": DEV_A1,
+                    "keyId": derive_key_id(&pub_for_revoke),
+                    "status": "revoked"
+                }});
+                if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
+                    return http_json(200, &answer);
+                }
+                if *status_for_revoke.lock().unwrap() != "active" {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                let signed_at_ms = sr["body"]["signedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap();
+                let now_ms = clock_for_revoke.peek_ms();
+                if !(now_ms - 300_000..=now_ms + 60_000).contains(&signed_at_ms) {
+                    return http_json(401, &json!({"error": "InvalidSignature"}));
+                }
+                *status_for_revoke.lock().unwrap() = "revoked".into();
+                *completed_for_revoke.lock().unwrap() = Some(sr);
+                http_json(200, &answer)
+            }),
+        ));
+    }
+
+    // 1. Initial self-revocation POST fails before server commit.
+    *revoke_fault.lock().unwrap() = Some((503, json!({"error": "CapacityUnavailable"})));
+    client
+        .retire_current_device()
+        .expect_err("initial POST failed before commit");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+    let first_pending = client
+        .db
+        .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+        .unwrap()
+        .expect("pending self-revocation persisted");
+
+    // In-window fault must keep exact replay rather than replacing an in-window signature.
+    clock.advance_ms(60_000);
+    *revoke_fault.lock().unwrap() = Some((401, json!({"error": "InvalidSignature"})));
+    client
+        .retire_current_device()
+        .expect_err("in-window InvalidSignature must not supersede pending request");
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+            .unwrap(),
+        Some(first_pending.clone())
+    );
+
+    // 2. Advance past the 5-minute signedAt freshness window (total +301s > 300s).
+    // If getOwnDevices cannot yet verify active device state (transient 503), retain first_pending.
+    clock.advance_ms(241_000);
+    let first_sr: Value =
+        serde_json::from_str::<Value>(&first_pending).unwrap()["signedRequest"].clone();
+    *own_devices_fault.lock().unwrap() = Some((503, json!({"error": "ServiceUnavailable"})));
+    client
+        .retire_current_device()
+        .expect_err("unverified own-device probe must not discard pending request");
+    assert_eq!(
+        client
+            .db
+            .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+            .unwrap(),
+        Some(first_pending.clone())
+    );
+
+    // Once getOwnDevices confirms the device is still active, supersede with a fresh signed
+    // request, revoke on DS, and wipe local state.
+    client
+        .retire_current_device()
+        .expect("expired uncommitted self-revocation recovers with fresh signed request");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    assert_eq!(*device_status.lock().unwrap(), "revoked");
+
+    let revokes = seen_revokes.lock().unwrap().clone();
+    assert_eq!(
+        revokes.len(),
+        5,
+        "expected initial attempt, in-window replay, unverified-probe expired replay, verified expired replay, and fresh recovery request"
+    );
+    assert_eq!(revokes[0], first_sr);
+    assert_eq!(revokes[1], first_sr);
+    assert_eq!(revokes[2], first_sr);
+    assert_eq!(
+        revokes[3], first_sr,
+        "must try exact replay before superseding"
+    );
+    assert_ne!(
+        revokes[4]["body"]["idempotencyKey"], first_sr["body"]["idempotencyKey"],
+        "recovered request must mint a fresh operation id"
+    );
+    assert_ne!(
+        revokes[4]["body"]["signedAt"], first_sr["body"]["signedAt"],
+        "recovered request must carry a fresh signedAt"
+    );
+}
+
+#[test]
+fn recovery961_retire_completed_replay_past_5m_bypasses_freshness_without_resigning() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) =
+        new_clocked_enrolled_plane_client(clock.clone(), transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+
+    let lose_response = Arc::new(Mutex::new(true));
+    let seen_revokes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let completed_revoke: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))),
+        ));
+        let completed_for_own = completed_revoke.clone();
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                if completed_for_own.lock().unwrap().is_some() {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
+        ));
+        let clock_for_revoke = clock.clone();
+        let lose_for_revoke = lose_response.clone();
+        let seen_for_revoke = seen_revokes.clone();
+        let completed_for_revoke = completed_revoke.clone();
+        let pub_for_revoke = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |req| {
+                let body_val: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = body_val["signedRequest"].clone();
+                seen_for_revoke.lock().unwrap().push(sr.clone());
+                let answer = json!({"device": {
+                    "deviceId": DEV_A1,
+                    "keyId": derive_key_id(&pub_for_revoke),
+                    "status": "revoked"
+                }});
+                if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
+                    return http_json(200, &answer);
+                }
+                if completed_for_revoke.lock().unwrap().is_some() {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                let signed_at_ms = sr["body"]["signedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap();
+                let now_ms = clock_for_revoke.peek_ms();
+                if !(now_ms - 300_000..=now_ms + 60_000).contains(&signed_at_ms) {
+                    return http_json(401, &json!({"error": "InvalidSignature"}));
+                }
+                *completed_for_revoke.lock().unwrap() = Some(sr);
+                if std::mem::take(&mut *lose_for_revoke.lock().unwrap()) {
+                    return Err(MLSError::Transport {
+                        status: None,
+                        retryable: true,
+                        message: "timed out after server commit".into(),
+                    });
+                }
+                http_json(200, &answer)
+            }),
+        ));
+    }
+
+    client
+        .retire_current_device()
+        .expect_err("initial POST timed out after server commit");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // Retry 10 minutes later (> 5m window): exact idempotent replay bypasses freshness window.
+    clock.advance_ms(600_000);
+    client
+        .retire_current_device()
+        .expect("completed replay past 5m succeeds without minting new signature");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    let revokes = seen_revokes.lock().unwrap().clone();
+    assert_eq!(revokes.len(), 2);
+    assert_eq!(revokes[0], revokes[1]);
+}
+
+#[test]
+fn recovery961_retire_transient_outage_past_5m_retains_pending_request() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) =
+        new_clocked_enrolled_plane_client(clock.clone(), transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+
+    let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("commit_then_timeout"));
+    let seen_revokes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let completed_revoke: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))),
+        ));
+        let completed_for_own = completed_revoke.clone();
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                if completed_for_own.lock().unwrap().is_some() {
+                    return http_json(401, &json!({"error": "DeviceRevoked"}));
+                }
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                )
+            }),
+        ));
+        let mode_for_revoke = mode.clone();
+        let seen_for_revoke = seen_revokes.clone();
+        let completed_for_revoke = completed_revoke.clone();
+        let pub_for_revoke = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |req| {
+                let body_val: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let sr = body_val["signedRequest"].clone();
+                seen_for_revoke.lock().unwrap().push(sr.clone());
+                let answer = json!({"device": {
+                    "deviceId": DEV_A1,
+                    "keyId": derive_key_id(&pub_for_revoke),
+                    "status": "revoked"
+                }});
+                match *mode_for_revoke.lock().unwrap() {
+                    "commit_then_timeout" => {
+                        *completed_for_revoke.lock().unwrap() = Some(sr);
+                        Err(MLSError::Transport {
+                            status: None,
+                            retryable: true,
+                            message: "network drop after commit".into(),
+                        })
+                    }
+                    "outage_503" => http_json(503, &json!({"error": "ServiceUnavailable"})),
+                    "outage_transport" => Err(MLSError::Transport {
+                        status: None,
+                        retryable: true,
+                        message: "offline".into(),
+                    }),
+                    _ => {
+                        if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
+                            http_json(200, &answer)
+                        } else {
+                            http_json(401, &json!({"error": "DeviceRevoked"}))
+                        }
+                    }
+                }
+            }),
+        ));
+    }
+
+    client
+        .retire_current_device()
+        .expect_err("initial POST dropped after commit");
+    let first_pending = client
+        .db
+        .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+        .unwrap()
+        .expect("pending stored");
+
+    // Retry > 5 minutes later during transient 503 and transport outages:
+    // ambiguous whether initial POST committed, so pending request MUST be retained!
+    clock.advance_ms(360_000);
+    for transient_mode in ["outage_503", "outage_transport"] {
+        *mode.lock().unwrap() = transient_mode;
+        client
+            .retire_current_device()
+            .expect_err("transient outage past 5m");
+        assert!(!client.is_handle_closed());
+        assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+        assert_eq!(
+            client
+                .db
+                .read_tx(|tx| tx.get_account_meta("native.pending_self_revocation"))
+                .unwrap(),
+            Some(first_pending.clone()),
+            "transient {transient_mode} past 5m must NOT discard pending self-revocation"
+        );
+    }
+
+    // Once outage resolves, retained exact request completes via idempotent replay.
+    *mode.lock().unwrap() = "healthy";
+    client
+        .retire_current_device()
+        .expect("retained request completes after outage");
+    assert!(client.is_handle_closed());
+    let revokes = seen_revokes.lock().unwrap().clone();
+    assert_eq!(revokes.len(), 4);
+    assert!(revokes.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn recovery961_pending_approval_device_retires_locally_only_after_pds_revocation() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) = new_clocked_enrolled_plane_client(clock, transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+    let fail_pds = Arc::new(Mutex::new(true));
+    let revoke_calls = Arc::new(Mutex::new(0usize));
+
+    {
+        let mut st = state.lock().unwrap();
+        let fail_pds_for_create = fail_pds.clone();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(move |_| {
+                if *fail_pds_for_create.lock().unwrap() {
+                    return http_json(503, &json!({"error": "ServiceUnavailable"}));
+                }
+                http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))
+            }),
+        ));
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "pending_approval",
+                        "verificationTier": "unattested"
+                    }}]}),
+                )
+            }),
+        ));
+        let calls = revoke_calls.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |_| {
+                *calls.lock().unwrap() += 1;
+                http_json(403, &json!({"error": "NotAuthorized"}))
+            }),
+        ));
+    }
+
+    // Failed PDS revocation record must block retirement (fail-closed, no wipe).
+    client
+        .retire_current_device()
+        .expect_err("failed PDS revocation must block pending-device retirement");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+    assert_eq!(*revoke_calls.lock().unwrap(), 0);
+
+    // Once PDS succeeds, server-confirmed `pending_approval` wipes locally without calling revokeDevice.
+    *fail_pds.lock().unwrap() = false;
+    client
+        .retire_current_device()
+        .expect("server-confirmed pending_approval wipes locally after PDS revocation");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+    assert_eq!(*revoke_calls.lock().unwrap(), 0);
+}
+
+#[test]
+fn recovery961_already_revoked_device_retires_locally_and_accepts_sibling_signed_pds_revocation() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) = new_clocked_enrolled_plane_client(clock, transport);
+    let sibling_signer = SignatureKeyPair::new(openmls::prelude::SignatureScheme::ED25519).unwrap();
+    let sibling_revocation: Value = serde_json::from_slice(
+        &chat_wire::build_pds_device_revocation_create_record_body_at(
+            ALICE_DID,
+            DEV_B1,
+            DEV_A1,
+            "2026-12-28T11:00:00.000Z",
+            &sibling_signer,
+            Some("revoked_by_sibling"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let original_keys = keystore.map.lock().unwrap().clone();
+    let pds_outage = Arc::new(Mutex::new(true));
+
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, ALICE_DID, DEV_B1, sibling_signer.public());
+        let outage_for_create = pds_outage.clone();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(move |_| {
+                if *outage_for_create.lock().unwrap() {
+                    return http_json(503, &json!({"error": "ServiceUnavailable"}));
+                }
+                http_json(
+                    400,
+                    &json!({"error": "InvalidSwap", "message": "record already exists"}),
+                )
+            }),
+        ));
+        let existing_record = sibling_revocation["record"].clone();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.getRecord".into(),
+            Box::new(move |_| {
+                http_json(
+                    200,
+                    &json!({
+                        "uri": format!("at://{ALICE_DID}/blue.catbird.chat.deviceRevocation/{DEV_A1}"),
+                        "cid": "bafyreisiblingrev",
+                        "value": existing_record
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(|_| http_json(401, &json!({"error": "DeviceRevoked"}))),
+        ));
+    }
+
+    // Even when DS reports `DeviceRevoked`, a PDS failure blocks retirement fail-closed.
+    client
+        .retire_current_device()
+        .expect_err("PDS outage must block already-revoked retirement");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // Once PDS responds with the sibling-signed existing revocation, it verifies against the
+    // PDS device directory and wipes locally.
+    *pds_outage.lock().unwrap() = false;
+    client
+        .retire_current_device()
+        .expect("already-revoked device verifies sibling PDS revocation and wipes locally");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
+}
+
+#[test]
+fn recovery961_not_authorized_on_revoke_wipes_only_when_server_confirms_inactive() {
+    let start_ms = 1_765_000_000_000;
+    let clock = Arc::new(crate::sim_hooks::FixedStepClock::new(start_ms, 0));
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, keystore, client, signer) = new_clocked_enrolled_plane_client(clock, transport);
+    let signer_pub = signer.public().to_vec();
+    let original_keys = keystore.map.lock().unwrap().clone();
+    let own_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("outage_503"));
+    let revoke_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("not_authorized"));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/com.atproto.repo.createRecord".into(),
+            Box::new(|_| http_json(200, &json!({"uri": "at://mock", "cid": "bafyreimock"}))),
+        ));
+        let own_mode_for_handler = own_mode.clone();
+        let pub_for_own = signer_pub.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getOwnDevices".into(),
+            Box::new(move |_| match *own_mode_for_handler.lock().unwrap() {
+                "outage_503" => http_json(503, &json!({"error": "ServiceUnavailable"})),
+                "active" => http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "active",
+                        "verificationTier": "verified"
+                    }}]}),
+                ),
+                "pending_approval" => http_json(
+                    200,
+                    &json!({"items": [{"device": {
+                        "deviceId": DEV_A1,
+                        "keyId": derive_key_id(&pub_for_own),
+                        "signaturePublicKey": {"$bytes": STANDARD.encode(&pub_for_own)},
+                        "authGeneration": 1,
+                        "status": "pending_approval",
+                        "verificationTier": "unattested"
+                    }}]}),
+                ),
+                _ => http_json(401, &json!({"error": "DeviceRevoked"})),
+            }),
+        ));
+        let revoke_mode_for_handler = revoke_mode.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.revokeDevice".into(),
+            Box::new(move |_| match *revoke_mode_for_handler.lock().unwrap() {
+                "not_authorized" => http_json(403, &json!({"error": "NotAuthorized"})),
+                "device_revoked" => http_json(401, &json!({"error": "DeviceRevoked"})),
+                _ => http_json(503, &json!({"error": "ServiceUnavailable"})),
+            }),
+        ));
+    }
+
+    // 1. Initial getOwnDevices is 503; PDS succeeds; PENDING saved; revokeDevice returns
+    //    NotAuthorized; probe getOwnDevices is still 503 -> fail closed, no wipe.
+    client
+        .retire_current_device()
+        .expect_err("transient probe outage must not wipe on NotAuthorized");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // 2. Probe returns `active` -> NotAuthorized is NOT inactive -> fail closed, no wipe.
+    *own_mode.lock().unwrap() = "active";
+    client
+        .retire_current_device()
+        .expect_err("active device must not wipe on NotAuthorized");
+    assert!(!client.is_handle_closed());
+    assert_eq!(*keystore.map.lock().unwrap(), original_keys);
+
+    // 3. Probe explicitly confirms `pending_approval` -> wipes locally!
+    *own_mode.lock().unwrap() = "pending_approval";
+    client
+        .retire_current_device()
+        .expect("server-confirmed pending_approval after NotAuthorized wipes locally");
+    assert!(client.is_handle_closed());
+    assert!(!keystore
+        .map
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("db:")));
 }
 
 #[test]
@@ -1057,6 +1857,7 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
         retry_at_ms: now_ms + 5_000,
         retry_code: Some("DeferredRateLimit".to_string()),
         publish: None,
+        cancel_wrapper: None,
     };
     let deferred_raw = serde_json::to_string(&deferred_journal).unwrap();
     client
@@ -1066,8 +1867,16 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
         })
         .unwrap();
     assert!(matches!(
-        client.create_c33_direct_request_live(CONVO_ID, DEV_A1, BOB_DID, None),
-        Err(MLSError::InvalidState(code)) if code == "DeferredRateLimit"
+        client.create_c33_direct_request_live(DEV_A1, BOB_DID, None),
+        Err(MLSError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            retry_at_ms,
+            last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == CONVO_ID
+            && retry_at_ms == now_ms + 5_000
+            && last_error_code == "DeferredRateLimit"
     ));
 
     // 16-25. publish_c33_direct_request outcome binding disjunctions.
@@ -1266,6 +2075,7 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
             kv_batch,
             publish_wrapper,
         }),
+        cancel_wrapper: None,
     };
     let pending_raw = serde_json::to_string(&pending_pub).unwrap();
 
@@ -1334,7 +2144,8 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
-        let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
+        let sig: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&dr_key, &signing_bytes);
         let sig = sig.normalize_s().unwrap_or(sig);
         json!({
             "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
@@ -3302,7 +4113,8 @@ fn live_plane_direct_request_consent_close_and_reset_boundaries() {
         &serde_json::to_vec(&commit_body).unwrap(),
     )
     .unwrap();
-    let commit_sig: p256::ecdsa::Signature = dr_key.sign(&commit_signing);
+    let commit_sig: p256::ecdsa::Signature =
+        p256::ecdsa::signature::Signer::sign(&dr_key, &commit_signing);
     let commit_sig = commit_sig.normalize_s().unwrap_or(commit_sig);
     let signed_commit_rcpt = json!({
         "body": commit_body,
@@ -6008,7 +6820,8 @@ fn p1_4c_existing_direct_tie_preserves_and_delivers_intro_text() {
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
-        let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
+        let sig: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&dr_key, &signing_bytes);
         let sig = sig.normalize_s().unwrap_or(sig);
         json!({
             "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
@@ -6205,6 +7018,7 @@ fn p1_4c_existing_direct_tie_preserves_and_delivers_intro_text() {
                 kv_batch,
                 publish_wrapper,
             }),
+            cancel_wrapper: None,
         };
         (pending, prepare, verified_pub)
     };
@@ -9141,5 +9955,798 @@ fn existing_v3_db_upgrade_adds_new_native_indexes_and_subsequent_opens_are_read_
     assert_eq!(
         version_before, version_after,
         "steady-state open_native must not commit a write transaction"
+    );
+}
+
+#[test]
+fn create_direct_request_validates_intro_text_and_rejects_conflicting_pending_text() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    let requests_before = state.lock().unwrap().seen_urls.len();
+    for bad_intro in ["", "   \t\n  ", &"x".repeat(16_385)] {
+        let err = client
+            .create_direct_request(CONVO_ID, BOB_DID, bad_intro)
+            .expect_err("blank or oversized intro_text must fail");
+        assert!(
+            matches!(err, MLSError::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let ffi_err = client
+            .ffi_create_direct_request(
+                CONVO_ID.to_string(),
+                BOB_DID.to_string(),
+                bad_intro.to_string(),
+            )
+            .expect_err("FFI wrapper must preserve InvalidInput");
+        assert!(matches!(
+            ffi_err,
+            crate::error::MlsFfiError::InvalidInput { .. }
+        ));
+    }
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "validation failure must make no network calls"
+    );
+    assert!(
+        client
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_none(),
+        "validation failure must write no DIRECT_REQUEST_CREATION_OP row"
+    );
+    assert!(client.pending_direct_requests().unwrap().is_empty());
+
+    // Seed a pending direct request journal for BOB_DID with Retry-After in the future.
+    let now_ms = client.hooks.now_ms();
+    let retry_at = now_ms + 10_000;
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+    let prepare_body = json!({
+        "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+        "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+        "protocolVersion": "2",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "requestId": request_id,
+        "firstMessageId": "44444444-4444-4444-8444-444444444444",
+        "conversationId": CONVO_ID,
+        "recipientDid": BOB_DID,
+        "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+        "profile": "encryptedIntroduction1",
+        "idempotencyKey": request_id,
+        "signedAt": "2026-11-15T12:00:00.000Z",
+    });
+    let prepare_wrapper =
+        chat_wire::sign_direct_request_wrapper(DirectRequestKind::Prepare, prepare_body, &signer)
+            .unwrap();
+    let pending = PendingDirectRequestCreation {
+        version: DIRECT_REQUEST_CREATION_VERSION,
+        request_id: request_id.to_string(),
+        first_message_id: "44444444-4444-4444-8444-444444444444".to_string(),
+        conversation_id: CONVO_ID.to_string(),
+        intro_text: "original intro".to_string(),
+        prepare_wrapper,
+        retry_at_ms: retry_at,
+        retry_code: Some("RateLimited".to_string()),
+        publish: None,
+        cancel_wrapper: None,
+    };
+    let raw = serde_json::to_string(&pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw, now_ms))
+        .unwrap();
+
+    // Inspection APIs read only local DB and return exact status.
+    let status = client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .expect("pending direct request status");
+    assert_eq!(status.peer_did, BOB_DID);
+    assert_eq!(status.conversation_id, CONVO_ID);
+    assert_eq!(status.request_id, request_id);
+    assert_eq!(
+        status.state,
+        chat_wire::PendingDirectRequestState::PendingPrepare
+    );
+    assert_eq!(status.retry_at_ms, Some(retry_at));
+    assert_eq!(status.last_error_code.as_deref(), Some("RateLimited"));
+    assert_eq!(
+        client.pending_direct_requests().unwrap(),
+        vec![status.clone()]
+    );
+    assert_eq!(
+        client
+            .ffi_pending_direct_request_status(BOB_DID.to_string())
+            .unwrap(),
+        Some(status.clone())
+    );
+    assert_eq!(client.ffi_pending_direct_requests().unwrap(), vec![status]);
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "pending inspection must make no network calls"
+    );
+
+    // Inside Retry-After: both create_direct_request (same text) and retry_pending_direct_request
+    // return structured MLSError::DirectRequestPending with exact retry_at_ms and last_error_code.
+    assert!(matches!(
+        client.create_direct_request(CONVO_ID_2, BOB_DID, "original intro"),
+        Err(MLSError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            retry_at_ms,
+            last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == CONVO_ID
+            && retry_at_ms == retry_at
+            && last_error_code == "RateLimited"
+    ));
+    assert!(matches!(
+        client.ffi_retry_pending_direct_request(BOB_DID.to_string()),
+        Err(crate::error::MlsFfiError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            retry_at_ms,
+            last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == CONVO_ID
+            && retry_at_ms == retry_at
+            && last_error_code == "RateLimited"
+    ));
+
+    // Even when retry_at_ms is 0 (not deferred), calling create_direct_request with DIFFERENT
+    // intro_text must return MLSError::DirectRequestPending instead of silently reusing old text.
+    let mut ready_pending: PendingDirectRequestCreation = serde_json::from_str(&raw).unwrap();
+    ready_pending.retry_at_ms = 0;
+    ready_pending.retry_code = None;
+    let ready_raw = serde_json::to_string(&ready_pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &ready_raw, now_ms))
+        .unwrap();
+    assert!(matches!(
+        client.create_direct_request(CONVO_ID_2, BOB_DID, "different intro"),
+        Err(MLSError::DirectRequestPending {
+            peer_did,
+            conversation_id,
+            ..
+        }) if peer_did == BOB_DID && conversation_id == CONVO_ID
+    ));
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "conflicting intro_text must fail locally without network calls"
+    );
+}
+
+#[test]
+fn create_group_with_one_peer_and_no_title_does_not_branch_to_direct_request() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+        // Reject createConversation with 503 so we can inspect which endpoint was hit without
+        // having to mock the entire group creation receipt flow.
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.createConversation".to_string(),
+            Box::new(|_req| {
+                Ok(PlatformHttpResponse {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: br#"{"error":"CapacityUnavailable"}"#.to_vec(),
+                })
+            }),
+        ));
+    }
+
+    let _ = client.create_group(
+        CONVO_ID,
+        SEQUENCER_DID,
+        vec![BOB_DID.to_string()],
+        None,
+        None,
+    );
+
+    let urls = state.lock().unwrap().seen_urls.clone();
+    assert!(
+        urls.iter()
+            .any(|u| u.contains("/xrpc/blue.catbird.chat.createConversation")),
+        "untitled 1-peer create_group must call createConversation, saw: {urls:?}"
+    );
+    assert!(
+        urls.iter()
+            .all(|u| !u.contains("/xrpc/blue.catbird.chat.prepareDirectRequest")),
+        "untitled 1-peer create_group must never call prepareDirectRequest, saw: {urls:?}"
+    );
+    assert!(
+        client
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_none(),
+        "untitled 1-peer create_group must not create a DIRECT_REQUEST_CREATION_OP journal"
+    );
+    assert!(
+        client
+            .pending_group_creation_status(CONVO_ID)
+            .unwrap()
+            .is_some(),
+        "untitled 1-peer create_group must journal under GROUP_CREATION_OP"
+    );
+}
+
+#[test]
+fn cancel_pending_direct_request_requires_verified_cancelled_receipt() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    // Missing journal -> Ok(false) and Ok(None) for retry.
+    assert!(!client.cancel_pending_direct_request(BOB_DID).unwrap());
+    assert!(client
+        .retry_pending_direct_request(BOB_DID)
+        .unwrap()
+        .is_none());
+
+    let now_ms = client.hooks.now_ms();
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+    let prepare_body = json!({
+        "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+        "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+        "protocolVersion": "2",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "requestId": request_id,
+        "firstMessageId": "44444444-4444-4444-8444-444444444444",
+        "conversationId": CONVO_ID,
+        "recipientDid": BOB_DID,
+        "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+        "profile": "encryptedIntroduction1",
+        "idempotencyKey": request_id,
+        "signedAt": "2026-11-15T12:00:00.000Z",
+    });
+    let prepare_wrapper =
+        chat_wire::sign_direct_request_wrapper(DirectRequestKind::Prepare, prepare_body, &signer)
+            .unwrap();
+    let prepare = dr_transcript::verify_signed_request(
+        DirectRequestKind::Prepare,
+        &prepare_wrapper,
+        signer.public(),
+    )
+    .unwrap();
+    let pending = PendingDirectRequestCreation {
+        version: DIRECT_REQUEST_CREATION_VERSION,
+        request_id: request_id.to_string(),
+        first_message_id: "44444444-4444-4444-8444-444444444444".to_string(),
+        conversation_id: CONVO_ID.to_string(),
+        intro_text: "hello bob".to_string(),
+        prepare_wrapper,
+        retry_at_ms: now_ms + 5_000,
+        retry_code: Some("CapacityUnavailable".to_string()),
+        publish: None,
+        cancel_wrapper: None,
+    };
+    let raw = serde_json::to_string(&pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw, now_ms)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let dr_key = state
+        .lock()
+        .unwrap()
+        .authority_dr_keys
+        .get(SEQUENCER_DID)
+        .unwrap()
+        .clone();
+    let dr_sec1 = dr_key
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec();
+    let dr_kid =
+        dr_transcript::direct_request_receipt_key_id_for_authority(SEQUENCER_DID, &dr_sec1)
+            .unwrap();
+    let rogue_key = P256SigningKey::from_slice(&[91u8; 32]).unwrap();
+    let mode = Arc::new(Mutex::new("http_500"));
+    let mode_h = mode.clone();
+    let signer_pub = signer.public().to_vec();
+    let prep_digest_b64 = STANDARD.encode(prepare.request_digest());
+    let dr_key_h = dr_key.clone();
+    let dr_kid_h = dr_kid.clone();
+    let seen_cancel_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_h = seen_cancel_bodies.clone();
+    state.lock().unwrap().route_handlers.push((
+        "/xrpc/blue.catbird.chat.cancelDirectRequestPreparation".to_string(),
+        Box::new(move |req| {
+            let body_bytes = req.body.clone().expect("cancel request body");
+            seen_h.lock().unwrap().push(body_bytes.clone());
+            let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+            let cancel_wrapper = serde_json::to_vec(&parsed["signedRequest"]).unwrap();
+            let verified_cancel = dr_transcript::verify_signed_request(
+                DirectRequestKind::Cancel,
+                &cancel_wrapper,
+                &signer_pub,
+            )
+            .expect("cancel request must be a valid signed DirectRequestKind::Cancel");
+            assert_eq!(
+                verified_cancel.body()["$type"],
+                "blue.catbird.chat.defs#directRequestCancellationBody"
+            );
+            assert_eq!(
+                verified_cancel.body()["preparationRequestDigest"],
+                prep_digest_b64
+            );
+            let cur_mode = *mode_h.lock().unwrap();
+            if cur_mode == "http_500" {
+                return Ok(PlatformHttpResponse {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: br#"{"error":"InternalError"}"#.to_vec(),
+                });
+            }
+            let receipt = json!({
+                "$type": "blue.catbird.chat.defs#directRequestCancelledReceipt",
+                "requestId": if cur_mode == "wrong_req" { "99999999-9999-4999-8999-999999999999" } else { request_id },
+                "requestDigest": STANDARD.encode(verified_cancel.request_digest()),
+                "preparationRequestDigest": prep_digest_b64,
+                "actorDid": ALICE_DID,
+                "actorDeviceId": DEV_A1,
+                "actorKeyId": verified_cancel.body()["keyId"],
+                "authGeneration": 1,
+                "requestKind": "cancel",
+                "recordedAt": "2026-11-15T12:00:05.000Z",
+            });
+            let sign_key = if cur_mode == "forged_sig" {
+                &rogue_key
+            } else {
+                &dr_key_h
+            };
+            let body = json!({
+                "$type": "blue.catbird.chat.defs#directRequestReceiptBody",
+                "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
+                "protocolVersion": "2",
+                "authorityDid": SEQUENCER_DID,
+                "keyId": dr_kid_h,
+                "receipt": receipt,
+            });
+            let signing_bytes = dr_transcript::direct_request_signing_bytes(
+                DirectRequestKind::Outcome,
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap();
+            let sig: p256::ecdsa::Signature =
+                p256::ecdsa::signature::Signer::sign(sign_key, &signing_bytes);
+            let sig = sig.normalize_s().unwrap_or(sig);
+            let outcome = json!({
+                "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+                "body": body,
+                "signature": STANDARD.encode(sig.to_bytes()),
+            });
+            Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({ "outcome": outcome })).unwrap(),
+            })
+        }),
+    ));
+
+    // 1. HTTP 500 -> unproven, journal stays intact.
+    assert!(matches!(
+        client.cancel_pending_direct_request(BOB_DID),
+        Err(MLSError::DirectRequestCancellationUnproven { peer_did, conversation_id, .. })
+            if peer_did == BOB_DID && conversation_id == CONVO_ID
+    ));
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_some());
+
+    // 2. Forged signature -> unproven, journal stays intact.
+    *mode.lock().unwrap() = "forged_sig";
+    assert!(matches!(
+        client.ffi_cancel_pending_direct_request(BOB_DID.to_string()),
+        Err(crate::error::MlsFfiError::DirectRequestCancellationUnproven { .. })
+    ));
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_some());
+
+    // 3. Mismatched requestId -> unproven, journal stays intact.
+    *mode.lock().unwrap() = "wrong_req";
+    assert!(matches!(
+        client.cancel_pending_direct_request(BOB_DID),
+        Err(MLSError::DirectRequestCancellationUnproven { .. })
+    ));
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_some());
+
+    // 4. Verified directRequestCancelledReceipt -> deletes local journal and returns Ok(true).
+    *mode.lock().unwrap() = "valid";
+    assert!(client
+        .ffi_cancel_pending_direct_request(BOB_DID.to_string())
+        .unwrap());
+    assert!(client
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_none());
+    assert!(client.pending_direct_requests().unwrap().is_empty());
+
+    // All 4 attempts replayed the exact same persisted cancel_wrapper bytes.
+    let bodies = seen_cancel_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn create_direct_request_rejects_mismatched_existing_conversations_and_allows_same_peer_retry() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    let now_ms = client.hooks.now_ms();
+    let group_tagged_id = "11111111-1111-4111-8111-111111111111";
+    let group_untagged_id = "22222222-2222-4222-8222-222222222222";
+    let direct_carol_pin_id = "33333333-3333-4333-8333-333333333333";
+    let direct_carol_req_id = "44444444-4444-4444-8444-444444444444";
+    let direct_unattributed_id = "55555555-5555-4555-8555-555555555555";
+    let direct_bob_id = "66666666-6666-4666-8666-666666666666";
+
+    let make_row = |cid: &str, group_byte: u8, title: Option<&str>| ConversationRow {
+        conversation_id: cid.to_string(),
+        group_id: vec![group_byte; 16],
+        generation: 0,
+        epoch: 1,
+        last_seq: 1,
+        sequencer_did: SEQUENCER_DID.to_string(),
+        space_uri: None,
+        title: title.map(str::to_string),
+        unread_count: 0,
+        updated_at_ms: now_ms,
+    };
+
+    client
+        .db
+        .write_tx(|tx| {
+            // 1. Explicitly tagged group conversation.
+            tx.upsert_conversation(&make_row(group_tagged_id, 1, Some("Team")))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{group_tagged_id}"),
+                "group",
+                now_ms,
+            )?;
+
+            // 2. Untagged group conversation (no conversation_kind meta).
+            tx.upsert_conversation(&make_row(group_untagged_id, 2, None))?;
+
+            // 3. Direct conversation with CAROL_DID via pair_coordinator_pin.
+            tx.upsert_conversation(&make_row(direct_carol_pin_id, 3, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_carol_pin_id}"),
+                "direct",
+                now_ms,
+            )?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: direct_carol_pin_id.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(CAROL_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+
+            // 4. Direct conversation with CAROL_DID via requests table only.
+            tx.upsert_conversation(&make_row(direct_carol_req_id, 4, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_carol_req_id}"),
+                "direct",
+                now_ms,
+            )?;
+            tx.upsert_request(&RequestRow {
+                request_id: "77777777-7777-4777-8777-777777777777".to_string(),
+                conversation_id: direct_carol_req_id.to_string(),
+                sender_did: ALICE_DID.to_string(),
+                recipient_did: CAROL_DID.to_string(),
+                consent: "outgoingPending".to_string(),
+                first_message_id: None,
+                first_message_archived: false,
+                payload_json: "{}".to_string(),
+                expires_at_ms: now_ms + 60_000,
+                updated_at_ms: now_ms,
+            })?;
+
+            // 5. Direct conversation with no peer proof anywhere (must fail closed).
+            tx.upsert_conversation(&make_row(direct_unattributed_id, 5, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_unattributed_id}"),
+                "direct",
+                now_ms,
+            )?;
+
+            // 6. Direct conversation with BOB_DID (matches normalized peer).
+            tx.upsert_conversation(&make_row(direct_bob_id, 6, None))?;
+            tx.put_account_meta(
+                &format!("conversation_kind:{direct_bob_id}"),
+                "direct",
+                now_ms,
+            )?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: direct_bob_id.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let requests_before = state.lock().unwrap().seen_urls.len();
+
+    for mismatched_id in [
+        group_tagged_id,
+        group_untagged_id,
+        direct_carol_pin_id,
+        direct_carol_req_id,
+        direct_unattributed_id,
+    ] {
+        let err = client
+            .create_direct_request(mismatched_id, BOB_DID, "hello bob")
+            .expect_err("mismatched existing conversation ID must be rejected");
+        assert!(
+            matches!(err, MLSError::InvalidInput { .. }),
+            "expected InvalidInput for {mismatched_id}, got {err:?}"
+        );
+        let ffi_err = client
+            .ffi_create_direct_request(
+                mismatched_id.to_string(),
+                BOB_DID.to_string(),
+                "hello bob".to_string(),
+            )
+            .expect_err("FFI wrapper must reject mismatched existing conversation ID");
+        assert!(matches!(
+            ffi_err,
+            crate::error::MlsFfiError::InvalidInput { .. }
+        ));
+    }
+
+    // Same-peer idempotent retry succeeds for both exact and unnormalized peer DIDs.
+    let retry_exact = client
+        .create_direct_request(direct_bob_id, BOB_DID, "hello again")
+        .expect("same-peer idempotent retry must succeed");
+    assert_eq!(retry_exact.conversation_id, direct_bob_id);
+    assert_eq!(retry_exact.group_id, vec![6u8; 16]);
+
+    let retry_padded = client
+        .ffi_create_direct_request(
+            direct_bob_id.to_string(),
+            format!("  {BOB_DID}  "),
+            "hello again".to_string(),
+        )
+        .expect("FFI same-peer idempotent retry with padded DID must succeed");
+    assert_eq!(retry_padded.conversation_id, direct_bob_id);
+
+    assert_eq!(
+        state.lock().unwrap().seen_urls.len(),
+        requests_before,
+        "existing-conversation checks must make no network calls"
+    );
+    assert!(client.pending_direct_requests().unwrap().is_empty());
+}
+
+#[test]
+fn cancel_pending_direct_request_surfaces_missing_publish_state_when_racing_publication() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, _bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+
+    let now_ms = client.hooks.now_ms();
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(signer.public()));
+    let prepare_body = json!({
+        "$type": "blue.catbird.chat.defs#directRequestPreparationBody",
+        "signatureDomain": "CATBIRD-DIRECT-REQUEST-PREPARE\0",
+        "protocolVersion": "2",
+        "actorDid": ALICE_DID,
+        "actorDeviceId": DEV_A1,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "requestId": request_id,
+        "firstMessageId": "44444444-4444-4444-8444-444444444444",
+        "conversationId": CONVO_ID,
+        "recipientDid": BOB_DID,
+        "origin": { "$type": "blue.catbird.chat.defs#freshDirectOrigin" },
+        "profile": "encryptedIntroduction1",
+        "idempotencyKey": request_id,
+        "signedAt": "2026-11-15T12:00:00.000Z",
+    });
+    let prepare_wrapper =
+        chat_wire::sign_direct_request_wrapper(DirectRequestKind::Prepare, prepare_body, &signer)
+            .unwrap();
+    let pending = PendingDirectRequestCreation {
+        version: DIRECT_REQUEST_CREATION_VERSION,
+        request_id: request_id.to_string(),
+        first_message_id: "44444444-4444-4444-8444-444444444444".to_string(),
+        conversation_id: CONVO_ID.to_string(),
+        intro_text: "hello bob".to_string(),
+        prepare_wrapper,
+        retry_at_ms: 0,
+        retry_code: None,
+        publish: None,
+        cancel_wrapper: None,
+    };
+    let raw = serde_json::to_string(&pending).unwrap();
+    client
+        .db
+        .write_tx(|tx| {
+            tx.put_pending_op(DIRECT_REQUEST_CREATION_OP, BOB_DID, &raw, now_ms)?;
+            tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                conversation_id: CONVO_ID.to_string(),
+                generation: 0,
+                coordinator_did: SEQUENCER_DID.to_string(),
+                peer_home_ds_did: SEQUENCER_DID.to_string(),
+                peer_did: Some(BOB_DID.to_string()),
+                pinned_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let dr_key = state
+        .lock()
+        .unwrap()
+        .authority_dr_keys
+        .get(SEQUENCER_DID)
+        .unwrap()
+        .clone();
+    let dr_sec1 = dr_key
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec();
+    let dr_kid =
+        dr_transcript::direct_request_receipt_key_id_for_authority(SEQUENCER_DID, &dr_sec1)
+            .unwrap();
+    state.lock().unwrap().route_handlers.push((
+        "/xrpc/blue.catbird.chat.cancelDirectRequestPreparation".to_string(),
+        Box::new(move |_req| {
+            let body = json!({
+                "$type": "blue.catbird.chat.defs#directRequestReceiptBody",
+                "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
+                "protocolVersion": "2",
+                "authorityDid": SEQUENCER_DID,
+                "keyId": dr_kid,
+                "receipt": {
+                    "$type": "blue.catbird.chat.defs#directRequestPublishedReceipt",
+                    "requestId": request_id,
+                    "conversationId": CONVO_ID,
+                    "firstMessageId": "44444444-4444-4444-8444-444444444444",
+                    "requestKind": "publish",
+                    "requestDigest": STANDARD.encode([0x11u8; 32]),
+                    "preparationRequestDigest": STANDARD.encode([0x22u8; 32]),
+                    "actorDid": ALICE_DID,
+                    "actorDeviceId": DEV_A1,
+                    "actorKeyId": key_id,
+                    "authGeneration": 1,
+                    "recordedAt": "2026-11-15T12:00:05.000Z",
+                    "coordinates": {
+                        "conversationId": CONVO_ID,
+                        "generation": 0,
+                        "epoch": 1,
+                        "stateVersion": 1,
+                        "groupId": STANDARD.encode([0x33u8; 32]),
+                        "groupContextHash": STANDARD.encode([0x66u8; 32]),
+                        "confirmationTag": STANDARD.encode([0x77u8; 32]),
+                        "lifecycle": "active",
+                    },
+                    "sequencerReceipt": {
+                        "sequencerDid": SEQUENCER_DID,
+                        "conversationId": CONVO_ID,
+                        "generation": 0,
+                        "groupId": STANDARD.encode([0x33u8; 32]),
+                        "epoch": 1,
+                        "senderDid": ALICE_DID,
+                        "senderDeviceId": DEV_A1,
+                        "entryId": "44444444-4444-4444-8444-444444444444",
+                        "archiveCommitment": STANDARD.encode([0x44u8; 32]),
+                        "seq": 1,
+                        "issuedAtMs": 1_763_208_005_000i64,
+                        "kid": format!("{SEQUENCER_DID}#mls-receipt-1"),
+                        "signature": STANDARD.encode([0x55u8; 64]),
+                    },
+                },
+            });
+            let signing_bytes = dr_transcript::direct_request_signing_bytes(
+                DirectRequestKind::Outcome,
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap();
+            let sig: p256::ecdsa::Signature =
+                p256::ecdsa::signature::Signer::sign(&dr_key, &signing_bytes);
+            let sig = sig.normalize_s().unwrap_or(sig);
+            let outcome = json!({
+                "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+                "body": body,
+                "signature": STANDARD.encode(sig.to_bytes()),
+            });
+            Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({ "outcome": outcome })).unwrap(),
+            })
+        }),
+    ));
+
+    let err = client.cancel_pending_direct_request(BOB_DID).expect_err(
+        "published receipt without local publish state must report unproven with cause",
+    );
+    match err {
+        MLSError::DirectRequestCancellationUnproven {
+            peer_did,
+            conversation_id,
+            reason,
+        } => {
+            assert_eq!(peer_did, BOB_DID);
+            assert_eq!(conversation_id, CONVO_ID);
+            assert!(
+                reason.contains("DirectRequestAlreadyPublished")
+                    && reason.contains("missing local publication state"),
+                "expected missing local publication state reason, got: {reason}"
+            );
+        }
+        other => panic!("expected DirectRequestCancellationUnproven, got {other:?}"),
+    }
+    assert!(
+        client
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_some(),
+        "journal must remain intact when local publication state is missing"
     );
 }

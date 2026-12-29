@@ -46,7 +46,7 @@ impl ChatKeySigner for TestChatSigner {
 }
 
 #[derive(Default)]
-struct MemoryVault {
+pub(super) struct MemoryVault {
     entries: Mutex<HashMap<String, Vec<u8>>>,
 }
 
@@ -1010,11 +1010,17 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
     let recovery_code = alice_s1
         .create_recovery_code()
         .await
-        .expect("create_recovery_code at genesis epoch 0");
-    assert_eq!(alice_s1.latest_epoch(), 0);
+        .expect("create_recovery_code commits share-backed epoch");
+    let committed_epoch = alice_s1.latest_epoch();
+    assert!(
+        committed_epoch >= 1,
+        "share-backed create_recovery_code advances epoch from genesis"
+    );
 
-    // Inject an unanchored squatted `epoch/000000000001` into Alice's personal mailbox Space
-    // (simulating an aborted rotation or rogue unanchored write `[CB-40]`).
+    // Inject an unanchored squatted epoch at `committed_epoch + 1` into Alice's personal mailbox
+    // Space (simulating an aborted rotation or rogue unanchored write `[CB-40]`).
+    let squatted_epoch = committed_epoch + 1;
+    let squatted_rkey = format!("{squatted_epoch:012}");
     let mailbox_space = labyrinth::store::space::SpaceRef::mailbox(alice);
     let mut squatted_val = space_host
         .record(
@@ -1024,7 +1030,7 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
             "000000000000",
         )
         .expect("genesis epoch 0 present");
-    squatted_val["epochNumber"] = serde_json::json!(1);
+    squatted_val["epochNumber"] = serde_json::json!(squatted_epoch);
     squatted_val["signatureDeviceId"] = serde_json::json!("rogue000000000000000000000000000");
     space_host
         .client(alice)
@@ -1036,16 +1042,16 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
                 "writes": [{
                     "$type": "com.atproto.space.applyWrites#create",
                     "collection": labyrinth::records::nsid::EPOCH,
-                    "rkey": "000000000001",
+                    "rkey": squatted_rkey,
                     "value": squatted_val
                 }]
             }))
             .unwrap(),
         )
         .await
-        .expect("inject squatted epoch 1");
+        .expect("inject squatted epoch");
 
-    // Restoring `alice_d2` automatically heals the unanchored squat at epoch 1 and rotates cleanly!
+    // Restoring `alice_d2` automatically heals the unanchored squat and rotates cleanly!
     let alice_d2 = build_deps(
         alice,
         "dev-a2",
@@ -1058,8 +1064,8 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
     let mut alice_s2 = alice_d2
         .restore_with_recovery_code(&recovery_code)
         .await
-        .expect("restore_with_recovery_code heals squatted epoch 1 and rotates cleanly");
-    assert!(alice_s2.latest_epoch() >= 1);
+        .expect("restore_with_recovery_code heals squatted epoch and rotates cleanly");
+    assert!(alice_s2.latest_epoch() >= squatted_epoch);
 
     // Now legitimately revoke `alice_d1` from `alice_s2` (anchoring the new epoch in PDS + DS).
     let d1_key = alice_s1.device_key_pub();
@@ -2848,39 +2854,44 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
         "surviving slot 0 key must remain computable"
     );
 
+    let expected_shred_epoch = alice_s.latest_epoch() + 1;
     let report = alice_s
         .hard_shred_partridge_vault(&table)
         .await
         .expect("explicit hard_shred_partridge_vault");
-    assert_eq!(report.new_epoch, 1);
+    assert_eq!(report.new_epoch, expected_shred_epoch);
     let new_code = report
         .rekeyed_recovery_code
         .clone()
         .expect("V3 recovery code re-targeted on Hard Shred");
     assert_ne!(new_code, old_code);
 
-    // Inspect Epoch 1 record in the personal Space: compaction_cut = true, encrypted_prev_root = None.
+    // Inspect the Hard Shred epoch record in the personal Space: compaction_cut = true,
+    // encrypted_prev_root = None.
     let space_mailbox = labyrinth::store::space::SpaceMailboxStore::new(
         space_host.client(alice),
         labyrinth::store::space::SpaceRef::mailbox(alice),
         alice.to_owned(),
     );
-    let ep1 = space_mailbox
-        .get_epoch(1)
+    let shred_ep = space_mailbox
+        .get_epoch(report.new_epoch)
         .await
-        .expect("get epoch 1")
-        .expect("epoch 1 exists")
+        .expect("get hard shred epoch")
+        .expect("hard shred epoch exists")
         .value
         .to_record()
-        .expect("decode epoch 1");
-    assert!(ep1.compaction_cut, "epoch 1 must be marked compaction_cut");
+        .expect("decode hard shred epoch");
     assert!(
-        ep1.encrypted_prev_root.is_none(),
+        shred_ep.compaction_cut,
+        "hard shred epoch must be marked compaction_cut"
+    );
+    assert!(
+        shred_ep.encrypted_prev_root.is_none(),
         "Hard Shred Compaction Cut MUST sever encrypted_prev_root"
     );
     assert!(
-        ep1.compacted_key_table.is_some(),
-        "epoch 1 must carry sealed compactedKeyTable"
+        shred_ep.compacted_key_table.is_some(),
+        "hard shred epoch must carry sealed compactedKeyTable"
     );
 
     // Authenticate and reload VaultKeyTable via session.
@@ -2910,6 +2921,7 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
         .await
         .expect("fresh device recovers into Epoch 1");
     assert!(!fresh_s.has_epoch_root(0));
+    assert!(!fresh_s.has_epoch_root(expected_shred_epoch - 1));
     let loaded_on_fresh = fresh_s
         .load_vault_key_table()
         .await
@@ -2926,9 +2938,13 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
     assert_eq!(owner_history.messages[0].message_id, "keep-slot-0");
     assert_eq!(owner_history.messages[0].frame, b"keep-this-msg");
     assert_eq!(owner_history.undecryptable, 0);
+    assert_eq!(owner_history.not_recipient, 0);
     assert!(
-        owner_history.not_recipient >= 1,
-        "punctured slot 1 ciphertext must remain permanently uncomputable (NotRecipient)"
+        owner_history
+            .shredded
+            .iter()
+            .any(|msg| msg.message_id == "shred-slot-1"),
+        "punctured slot 1 ciphertext must remain permanently uncomputable (Shredded)"
     );
 }
 

@@ -1950,6 +1950,32 @@ fn read_join_restores(raw: Option<String>) -> std::collections::BTreeMap<String,
         .unwrap_or_default()
 }
 
+/// Derive a `did:web` identifier from a validated witness endpoint URL.
+fn witness_did_from_endpoint(validated_endpoint: &str) -> Result<String, MLSError> {
+    let url = reqwest::Url::parse(validated_endpoint)
+        .map_err(|_| MLSError::invalid_input("invalid witness endpoint URL"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| MLSError::invalid_input("witness endpoint missing host"))?;
+    let mut did = match url.port() {
+        Some(port) => format!("did:web:{host}%3A{port}"),
+        None => format!("did:web:{host}"),
+    };
+    if let Some(segments) = url.path_segments() {
+        for seg in segments.filter(|s| !s.is_empty()) {
+            did.push(':');
+            did.push_str(seg);
+        }
+    }
+    Ok(did)
+}
+
+enum RetiringDeviceDsState {
+    Active(serde_json::Value),
+    ConfirmedInactive(Option<serde_json::Value>),
+    Unavailable,
+}
+
 impl CatbirdMlsClient {
     /// Register an owner-authority conversation Space shard configuration (`CB-45`)
     /// so reads/writes target the writer's `#atproto_spaces` host directly with
@@ -2007,6 +2033,13 @@ impl CatbirdMlsClient {
     }
 
     fn ensure_recovery_share_home_service_pin(&self) -> Result<(), MLSError> {
+        self.ensure_recovery_share_home_service_pin_with_http(None)
+    }
+
+    fn ensure_recovery_share_home_service_pin_with_http(
+        &self,
+        http_override: Option<Arc<dyn crate::labyrinth::decoupled::HttpTransport>>,
+    ) -> Result<(), MLSError> {
         let placements = NativeArchiveVault {
             db: self.db.clone(),
             namespace: "native.placements",
@@ -2076,27 +2109,77 @@ impl CatbirdMlsClient {
             .unwrap_or_else(|| self.config.device_id.clone());
 
         if let Some(ep) = witness_endpoint {
-            let witness_client = crate::labyrinth::decoupled::WitnessDirectoryClient::new(
-                self.normalized_did.clone(),
-                "did:web:labyrinth-witness",
-                ep,
-                None,
-                Arc::new(crate::labyrinth::service_auth::PdsServiceAuth::new(
-                    self.transport.clone(),
-                    self.config.pds_endpoint.clone(),
-                )),
-            );
-            if let Ok(Some(witnessed)) =
-                self.native_archive_run(witness_client.get_custodian_binding(&self.normalized_did))
-            {
-                crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
-                    &placements,
-                    &witnessed.binding,
-                    &signer_vk,
-                    Some(&witnessed),
+            let validated_ep = crate::client::witness::validate_witness_endpoint(&ep)?;
+            let witness_did = witness_did_from_endpoint(&validated_ep)?;
+            if let Ok(Some(witness_doc_bytes)) =
+                crate::client::did_resolution::resolve_did_document_strict(
+                    &self.db,
+                    self.transport.as_ref(),
+                    now_ms,
+                    &witness_did,
                 )
-                .map_err(|error| native_archive_error(crate::labyrinth::map_error(error)))?;
-                return Ok(());
+            {
+                let witness_vk = crate::labyrinth::decoupled::parse_did_doc_ed25519_key(
+                    &witness_doc_bytes,
+                    Some(&witness_did),
+                    Some("#labyrinth-witness-1"),
+                )
+                .or_else(|_| {
+                    crate::labyrinth::decoupled::parse_did_doc_ed25519_key(
+                        &witness_doc_bytes,
+                        Some(&witness_did),
+                        None,
+                    )
+                });
+                if let Ok(witness_vk) = witness_vk {
+                    let auth = Arc::new(crate::labyrinth::service_auth::PdsServiceAuth::new(
+                        self.transport.clone(),
+                        self.config.pds_endpoint.clone(),
+                    ));
+                    let witness_client = match http_override {
+                        Some(http) => {
+                            crate::labyrinth::decoupled::WitnessDirectoryClient::with_transport(
+                                self.normalized_did.clone(),
+                                witness_did,
+                                validated_ep,
+                                witness_vk,
+                                http,
+                                auth,
+                            )
+                        }
+                        None => crate::labyrinth::decoupled::WitnessDirectoryClient::new(
+                            self.normalized_did.clone(),
+                            witness_did,
+                            validated_ep,
+                            witness_vk,
+                            auth,
+                        ),
+                    }
+                    .with_witness_did_document(witness_doc_bytes);
+                    match self.native_archive_run(
+                        witness_client.get_custodian_binding(&self.normalized_did),
+                    ) {
+                        Ok(Some(witnessed)) => {
+                            crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
+                                &placements,
+                                &witnessed.binding,
+                                &signer_vk,
+                                Some(&witnessed),
+                            )
+                            .map_err(|error| {
+                                native_archive_error(crate::labyrinth::map_error(error))
+                            })?;
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(labyrinth::Error::BadSignature | labyrinth::Error::BadPublicKey) => {
+                            return Err(MLSError::Cryptography(
+                                "witness custodian binding signature verification failed".into(),
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
         }
 
@@ -4110,7 +4193,52 @@ impl CatbirdMlsClient {
             ));
         }
         let unread_changed = std::sync::atomic::AtomicBool::new(false);
+        enum FlushOutcome {
+            NotEstablished,
+            FullFlushed(u32),
+            ReadStateFastFlushed(u32),
+        }
+        let read_state_only = !has_missing_kem_marker
+            && conversations.is_empty()
+            && pending_deletes.is_empty()
+            && pending_control_markers.is_empty()
+            && !pending_read_states.is_empty()
+            && self.unfinished_device_removals()?.is_empty();
         let flushed = self.native_archive_run(async {
+            if read_state_only {
+                let checked_out = match self.checkout_native_session().await {
+                    Ok(checked) => {
+                        self.clear_recovery_required_backoff();
+                        checked
+                    }
+                    Err(MLSError::InvalidInput { message })
+                        if message == LABYRINTH_RESTORE_REQUIRED_MESSAGE =>
+                    {
+                        self.record_recovery_required_backoff();
+                        return Err(MLSError::invalid_input(message));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let (mut session, gateway, checkout_gen) = checked_out;
+                if !session.has_pending_removals() {
+                    let published = self
+                        .publish_pending_read_state_advances(
+                            &mut session,
+                            pending_read_states,
+                            &unread_changed,
+                        )
+                        .await;
+                    let succeeded = published.is_ok();
+                    self.park_native_session(session, gateway, checkout_gen, succeeded);
+                    return published.map(FlushOutcome::ReadStateFastFlushed);
+                }
+                // A pending device removal requires full epoch reconciliation and removal
+                // completion; drop the checked-out session and fall through to the full path.
+            }
+            let (_, checkout_gen, epoch_sync_mark) = self
+                .cached_native_session
+                .take_for_checkout()
+                .map_err(|_| MLSError::lock_poisoned("native session cache"))?;
             let (deps, gateway) = self.native_archive_deps_with_gateway()?;
             self.ensure_account_atproto_kem(&gateway, true)?;
             if has_missing_kem_marker
@@ -4124,7 +4252,7 @@ impl CatbirdMlsClient {
                     })?
                     .is_none()
             {
-                return Ok(None);
+                return Ok(FlushOutcome::NotEstablished);
             }
             let mut session = match deps.clone().enable().await {
                 Ok(session) => {
@@ -4158,10 +4286,19 @@ impl CatbirdMlsClient {
                     }
                 }
             }
-            if conversations.is_empty() {
-                // Only on idle passes: it costs a mailbox listing.
-                if let Err(error) = session.finish_revoked_recovery_deletions().await {
-                    tracing::warn!(%error, "could not delete a replaced recovery share");
+            if conversations.is_empty()
+                && pending_deletes.is_empty()
+                && pending_read_states.is_empty()
+                && pending_control_markers.is_empty()
+            {
+                // Only on idle passes: it costs a mailbox listing, and another
+                // process may be staging a recovery share before its epoch write
+                // commits. Leave cleanup for the next idle pass while enrollment
+                // owns the account's recovery lock.
+                if let Ok(_receipt_guard) = self.lock_recovery_receipts() {
+                    if let Err(error) = session.finish_revoked_recovery_deletions().await {
+                        tracing::warn!(%error, "could not finish recovery share cleanup");
+                    }
                 }
             }
             for cid in conversations {
@@ -4481,7 +4618,11 @@ impl CatbirdMlsClient {
             self.save_native_archive_status(&session, false)?;
             match first_error {
                 Some(error) => Err(error),
-                None => Ok(Some(count)),
+                None => {
+                    session.attach_epoch_sync_mark(epoch_sync_mark, true);
+                    self.park_native_session(session, gateway, checkout_gen, true);
+                    Ok(FlushOutcome::FullFlushed(count))
+                }
             }
         });
         drop(_guard);
@@ -4489,14 +4630,18 @@ impl CatbirdMlsClient {
             self.notify(PlatformChangeEvent::ConversationsUpdated);
         }
         match flushed {
-            Ok(Some(flushed_count)) => {
+            Ok(FlushOutcome::FullFlushed(flushed_count)) => {
                 self.record_idle_archive_refresh(true);
                 Ok(LabyrinthFlushReport {
                     state: LabyrinthFlushState::Flushed,
                     flushed_count,
                 })
             }
-            Ok(None) => Ok(LabyrinthFlushReport {
+            Ok(FlushOutcome::ReadStateFastFlushed(flushed_count)) => Ok(LabyrinthFlushReport {
+                state: LabyrinthFlushState::Flushed,
+                flushed_count,
+            }),
+            Ok(FlushOutcome::NotEstablished) => Ok(LabyrinthFlushReport {
                 state: LabyrinthFlushState::NotEstablished,
                 flushed_count: 0,
             }),
@@ -6160,6 +6305,7 @@ impl CatbirdMlsClient {
                             page.redacted,
                             page.deleted_for_me,
                             page.control_seqs,
+                            page.missing_receipt_seqs,
                         )
                     })
                     .map_err(native_archive_error);
@@ -6176,6 +6322,7 @@ impl CatbirdMlsClient {
                         page.redacted,
                         page.deleted_for_me,
                         page.control_seqs,
+                        page.missing_receipt_seqs,
                     ));
                 }
                 let owner = page.messages;
@@ -6218,9 +6365,17 @@ impl CatbirdMlsClient {
                 history.redacted,
                 history.deleted_for_me,
                 history.control_seqs,
+                history.missing_receipt_seqs,
             ))
         })?;
-        let (mut history, rejected, redacted, deleted_for_me, control_seqs) = restored;
+        let (
+            mut history,
+            rejected,
+            redacted,
+            deleted_for_me,
+            control_seqs,
+            missing_receipt_seqs,
+        ) = restored;
         self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         if rejected > 0 {
@@ -6258,7 +6413,7 @@ impl CatbirdMlsClient {
             );
         }
         let copies = native_restore_copies(conversation_id, &self.normalized_did, history)?;
-        let (count, skipped) = self.db.write_tx(|tx| {
+        let (count, skipped, gaps_changed) = self.db.write_tx(|tx| {
             // Erased on this device: a restore never brings back a copy its marker covers.
             let copies = retain_unerased_copies(tx, conversation_id, &copies)?;
             let mut chosen = Vec::new();
@@ -6313,8 +6468,11 @@ impl CatbirdMlsClient {
                     .then_with(|| a.message_id.cmp(&b.message_id))
             });
             let mut count: u32 = 0;
+            let mut resolved_message_ids = std::collections::BTreeSet::new();
             for ((row, evidence, _), write, gap_key, replaced_placeholder_id) in &chosen {
+                resolved_message_ids.insert(row.message_id.clone());
                 if let Some(placeholder_id) = replaced_placeholder_id {
+                    resolved_message_ids.insert(placeholder_id.clone());
                     tx.conn()
                         .execute(
                             "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
@@ -6366,7 +6524,15 @@ impl CatbirdMlsClient {
                     })?;
                 }
             }
-            Ok((count, skipped))
+            let gaps_changed = super::history_gaps::reconcile_archive_restore(
+                tx,
+                conversation_id,
+                &missing_receipt_seqs,
+                &accounted_seqs,
+                &resolved_message_ids,
+                self.hooks.now_ms(),
+            )?;
+            Ok((count, skipped, gaps_changed))
         })?;
         if skipped > 0 {
             tracing::warn!(
@@ -6375,16 +6541,27 @@ impl CatbirdMlsClient {
                 "labyrinth restore: skipped message ids whose archive copies disagree"
             );
         }
-        if count > 0 {
-            self.notify(PlatformChangeEvent::ConversationsUpdated);
-            self.notify(PlatformChangeEvent::MessagesUpdated {
-                conversation_id: conversation_id.into(),
-            });
-        }
+        self.notify_archive_restore_changes(conversation_id, count, gaps_changed);
         Ok(RestoredHistory {
             count,
             accounted_seqs,
         })
+    }
+
+    fn notify_archive_restore_changes(
+        &self,
+        conversation_id: &str,
+        restored_count: u32,
+        gaps_changed: bool,
+    ) {
+        if restored_count > 0 {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
+        if restored_count > 0 || gaps_changed {
+            self.notify(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: conversation_id.into(),
+            });
+        }
     }
 
     fn verify_restored_v6_bindings_against_local_conversation(
@@ -7745,13 +7922,35 @@ impl CatbirdMlsClient {
                     "labyrinth reindex: missing I13 receipt sequence gaps detected"
                 );
             }
-            Ok::<_, MLSError>((page.messages, page.redacted, page.deleted_for_me))
+            Ok::<_, MLSError>((
+                page.messages,
+                page.redacted,
+                page.deleted_for_me,
+                page.control_seqs,
+                page.missing_receipt_seqs,
+            ))
         })?;
-        let (mut history, redacted, deleted_for_me) = history;
+        let (mut history, redacted, deleted_for_me, control_seqs, missing_receipt_seqs) = history;
         self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         let tombstoned_dids =
             self.apply_listed_account_deletions(conversation_id, &history, prefetched_state)?;
+        let accounted_seqs = self.db.read_tx(|tx| {
+            super::missed_history::accounted_seqs(
+                tx,
+                conversation_id,
+                history.iter().filter_map(|message| {
+                    let receipt = &message.archived_receipt.as_ref()?.signed.payload;
+                    Some(super::missed_history::ArchivedAs {
+                        sender: message.sender.as_deref(),
+                        seq: receipt.seq,
+                        issued_at_ms: receipt.issued_at_ms,
+                    })
+                }),
+                control_seqs,
+                &tombstoned_dids,
+            )
+        })?;
         Self::hide_deleted_accounts(&self.db, conversation_id, &tombstoned_dids, &mut history)?;
         let copies = native_restore_copies(conversation_id, &self.normalized_did, history)?;
         let verified = self.db.write_tx(|tx| {
@@ -7878,10 +8077,13 @@ impl CatbirdMlsClient {
                 }
             }
             let mut count = 0u32;
+            let mut resolved_message_ids = std::collections::BTreeSet::new();
             for ((row, evidence, evidence_receipt), gap_key, replaced_placeholder_id) in
                 chosen_by_id.into_values()
             {
+                resolved_message_ids.insert(row.message_id.clone());
                 if let Some(placeholder_id) = replaced_placeholder_id {
+                    resolved_message_ids.insert(placeholder_id.clone());
                     tx.conn()
                         .execute(
                             "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
@@ -7916,6 +8118,14 @@ impl CatbirdMlsClient {
                 )?;
                 count = count.saturating_add(1);
             }
+            let _ = super::history_gaps::reconcile_archive_restore(
+                tx,
+                conversation_id,
+                &missing_receipt_seqs,
+                &accounted_seqs,
+                &resolved_message_ids,
+                self.hooks.now_ms(),
+            )?;
             Ok(count)
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
@@ -8423,79 +8633,117 @@ impl CatbirdMlsClient {
     /// Publish each queued read-state advance to `OwnerMailbox`, update `native.read_watermark:`,
     /// reconcile the resulting record into local `conversations.unread_count`, and delete the
     /// completed `pending_ops` row if not superseded by a newer local read mark.
-    /// Stops at the first network failure; the failing and remaining items stay queued.
+    ///
+    /// Filters already-covered items first in a single read transaction, publishes uncovered
+    /// items over the network (stopping at the first failure), and commits all covered and
+    /// completed updates in one `self.db.write_tx` call — including partial progress on mid-batch
+    /// network errors so completed advances are never repeated.
     async fn publish_pending_read_state_advances(
         &self,
         session: &mut crate::labyrinth::LabyrinthSession,
         items: Vec<PendingReadStateAdvance>,
         unread_changed: &std::sync::atomic::AtomicBool,
     ) -> Result<u32, MLSError> {
-        let mut published = 0u32;
-        for item in items {
-            if let Some(watermark) = self.read_watermark(&item.conversation_id) {
-                if item.read_through_seq <= watermark.read_through_seq {
-                    let changed = self.db.write_tx(|tx| {
-                        Self::delete_pending_read_state_if_covered_tx(
-                            tx,
-                            &item.conversation_id,
-                            watermark.read_through_seq,
-                        )?;
-                        let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
-                        let changed = Self::reconcile_local_read_state_tx(
-                            tx,
-                            &watermark.conversation_id,
-                            seq_i64,
-                        )?
-                        .is_some_and(|(_, changed)| changed);
-                        Ok(changed)
-                    })?;
-                    if changed {
-                        unread_changed.store(true, std::sync::atomic::Ordering::Release);
+        let (covered, to_publish) = self.db.read_tx(|tx| {
+            let mut covered = Vec::new();
+            let mut to_publish = Vec::new();
+            for item in items {
+                if let Some(watermark) = Self::read_watermark_tx(tx, &item.conversation_id) {
+                    if item.read_through_seq <= watermark.read_through_seq {
+                        covered.push((item.conversation_id, watermark));
+                        continue;
                     }
-                    continue;
                 }
+                to_publish.push(item);
             }
-            let state = session
+            Ok((covered, to_publish))
+        })?;
+
+        let mut completed = Vec::with_capacity(to_publish.len());
+        let mut network_err = None;
+        for item in to_publish {
+            match session
                 .advance_read_state(&item.conversation_id, item.read_through_seq)
                 .await
-                .map_err(native_archive_error)?;
-            let advanced = MailboxReadStateRecord {
-                conversation_id: state.conversation_id,
-                read_through_seq: state.read_through_seq,
-                updated_at: state.updated_at,
-            };
+                .map_err(native_archive_error)
+            {
+                Ok(state) => {
+                    completed.push((
+                        item.conversation_id,
+                        MailboxReadStateRecord {
+                            conversation_id: state.conversation_id,
+                            read_through_seq: state.read_through_seq,
+                            updated_at: state.updated_at,
+                        },
+                    ));
+                }
+                Err(error) => {
+                    network_err = Some(error);
+                    break;
+                }
+            }
+        }
+
+        if !covered.is_empty() || !completed.is_empty() {
             let now = self.hooks.now_ms();
-            let changed = self.db.write_tx(|tx| {
-                Self::store_read_watermark_tx(tx, &advanced, now)?;
-                Self::delete_pending_read_state_if_covered_tx(
-                    tx,
-                    &item.conversation_id,
-                    advanced.read_through_seq,
-                )?;
-                let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
-                let changed =
-                    Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
-                        .is_some_and(|(_, changed)| changed);
-                Ok(changed)
+            let any_changed = self.db.write_tx(|tx| {
+                let mut any_changed = false;
+                for (pending_conv_id, watermark) in &covered {
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        pending_conv_id,
+                        watermark.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(watermark.read_through_seq).unwrap_or(i64::MAX);
+                    if Self::reconcile_local_read_state_tx(tx, &watermark.conversation_id, seq_i64)?
+                        .is_some_and(|(_, changed)| changed)
+                    {
+                        any_changed = true;
+                    }
+                }
+                for (pending_conv_id, advanced) in &completed {
+                    Self::store_read_watermark_tx(tx, advanced, now)?;
+                    Self::delete_pending_read_state_if_covered_tx(
+                        tx,
+                        pending_conv_id,
+                        advanced.read_through_seq,
+                    )?;
+                    let seq_i64 = i64::try_from(advanced.read_through_seq).unwrap_or(i64::MAX);
+                    if Self::reconcile_local_read_state_tx(tx, &advanced.conversation_id, seq_i64)?
+                        .is_some_and(|(_, changed)| changed)
+                    {
+                        any_changed = true;
+                    }
+                }
+                Ok(any_changed)
             })?;
-            if changed {
+            if any_changed {
                 unread_changed.store(true, std::sync::atomic::Ordering::Release);
             }
-            published += 1;
         }
-        Ok(published)
+
+        if let Some(error) = network_err {
+            return Err(error);
+        }
+        Ok(completed.len() as u32)
     }
 
-    fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
+    fn read_watermark_tx(
+        tx: &crate::storage::SqlReadTx<'_>,
+        conversation_id: &str,
+    ) -> Option<MailboxReadStateRecord> {
         let key = format!("{READ_WATERMARK_PREFIX}{conversation_id}");
-        let raw = self
-            .db
-            .read_tx(|tx| tx.get_account_meta(&key))
-            .ok()
-            .flatten()?;
+        let raw = tx.get_account_meta(&key).ok().flatten()?;
         serde_json::from_str::<MailboxReadStateRecord>(&raw)
             .ok()
             .filter(|record| record.conversation_id == conversation_id)
+    }
+
+    fn read_watermark(&self, conversation_id: &str) -> Option<MailboxReadStateRecord> {
+        self.db
+            .read_tx(|tx| Ok(Self::read_watermark_tx(tx, conversation_id)))
+            .ok()
+            .flatten()
     }
 
     fn store_read_watermark_tx(
@@ -9085,81 +9333,369 @@ impl CatbirdMlsClient {
             return Err(MLSError::ContextClosed);
         }
         let _directory_change = self.own_device_directory_change();
-        let _ = self.flush_labyrinth_queue();
-        if let Some(own_device_id) = self.canonical_uuid_v4_device_id() {
-            if let Ok((signer, auth_gen)) = self.load_enrolled_signer_and_auth_gen() {
-                let own_devices_opt = self
-                    .query_signed_chat_ds(
+        // A device that never enrolled has nothing on the server to revoke.
+        if self
+            .db
+            .read_tx(|tx| tx.get_account_meta("enrolled_signer_json"))?
+            .is_none()
+        {
+            return self.sign_out_and_wipe();
+        }
+        let own_device_id = self.canonical_uuid_v4_device_id().ok_or_else(|| {
+            MLSError::invalid_input("retire_current_device requires UUIDv4 device_id")
+        })?;
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+        // A completed self-revocation disables ordinary signed reads. Only the exact
+        // signed request can recover a lost response, including across process death.
+        // Keep it until wipe. Only wipe without a 200 revokeDevice confirmation when the
+        // server explicitly confirms this device is not active or already revoked (never on
+        // transient/unknown failures or a failed PDS revocation record).
+        const PENDING: &str = "native.pending_self_revocation";
+        const FIRST_EXECUTION_PAST_SKEW_MS: i64 = 300_000;
+        const FIRST_EXECUTION_FUTURE_SKEW_MS: i64 = 60_000;
+        let request = match self.db.read_tx(|tx| tx.get_account_meta(PENDING))? {
+            Some(request) => request,
+            None => {
+                let _ = self.flush_labyrinth_queue();
+                // Query own-device inventory to detect whether the server already holds this
+                // device as `pending_approval` or `revoked`, or whether this is the sole active
+                // device that should leave conversations first. Transient/unknown read failures
+                // fall through to the explicit `revokeDevice` confirmation below (fail-closed).
+                let ds_state = match self.query_signed_chat_ds(
+                    "blue.catbird.chat.getOwnDevices",
+                    &[("actorDeviceId", &own_device_id), ("limit", "100")],
+                    &own_device_id,
+                    &signer,
+                ) {
+                    Ok(inventory) => {
+                        self.classify_retiring_device_inventory(
+                            &inventory,
+                            &own_device_id,
+                            &signer,
+                            auth_gen,
+                        )?
+                    }
+                    Err(ref error) if Self::is_server_confirmed_inactive_device_error(error) => {
+                        RetiringDeviceDsState::ConfirmedInactive(None)
+                    }
+                    Err(_) => RetiringDeviceDsState::Unavailable,
+                };
+                match ds_state {
+                    RetiringDeviceDsState::ConfirmedInactive(inventory) => {
+                        self.publish_own_pds_device_revocation(
+                            &own_device_id,
+                            &signer,
+                            inventory.as_ref(),
+                        )?;
+                        return self.sign_out_and_wipe();
+                    }
+                    RetiringDeviceDsState::Active(inventory) => {
+                        if super::chat_wire::is_only_active_device(&inventory, &own_device_id) {
+                            if let Ok(convs) = self.list_conversations(None, 500) {
+                                for conv in convs {
+                                    let _ = self.leave_conversation(&conv.conversation_id);
+                                }
+                            }
+                        }
+                        self.publish_own_pds_device_revocation(
+                            &own_device_id,
+                            &signer,
+                            Some(&inventory),
+                        )?;
+                    }
+                    RetiringDeviceDsState::Unavailable => {
+                        self.publish_own_pds_device_revocation(&own_device_id, &signer, None)?;
+                    }
+                }
+                let request = self.prepare_self_revocation(&own_device_id, &signer, auth_gen)?;
+                self.db.write_tx(|tx| {
+                    // A competing handle may already have reserved a request.
+                    if let Some(existing) = tx.get_account_meta(PENDING)? {
+                        return Ok(existing);
+                    }
+                    tx.put_account_meta(PENDING, &request, self.hooks.now_ms())?;
+                    Ok(request)
+                })?
+            }
+        };
+        let (body, signed_at_ms) =
+            self.verify_self_revocation_request(&request, &own_device_id, &signer, auth_gen)?;
+        let url = format!("{}/xrpc/blue.catbird.chat.revokeDevice", self.ds_base());
+        let (response, confirmed_key_id) = match self.execute_json_post_with_pending_commit(
+            url.clone(),
+            request.as_bytes().to_vec(),
+            None,
+        ) {
+            Ok(response) => (response, body["keyId"].clone()),
+            Err(error) => {
+                // On `mls-ds`, exact completed self-revocation replays return `200 OK`.
+                // `DeviceRevoked`, `DevicePendingApproval`, or `DeviceNotRegistered` here
+                // explicitly confirm the device is already revoked or never active on DS
+                // (PDS revocation already succeeded before `PENDING` was written).
+                if Self::is_server_confirmed_inactive_device_error(&error) {
+                    return self.sign_out_and_wipe();
+                }
+                // `mls-ds` `revokeDevice` does not declare `DevicePendingApproval` and maps a
+                // pending-approval actor to `NotAuthorized`. Probe `getOwnDevices` and wipe
+                // only when the server explicitly confirms the device is not active/revoked.
+                if matches!(&error, MLSError::NotAuthorized { .. }) {
+                    match self.query_signed_chat_ds(
                         "blue.catbird.chat.getOwnDevices",
                         &[("actorDeviceId", &own_device_id), ("limit", "100")],
                         &own_device_id,
                         &signer,
-                    )
-                    .ok();
-                if own_devices_opt.as_ref().is_some_and(|inventory| {
-                    super::chat_wire::is_only_active_device(inventory, &own_device_id)
-                }) {
+                    ) {
+                        Ok(inventory)
+                            if matches!(
+                                self.classify_retiring_device_inventory(
+                                    &inventory,
+                                    &own_device_id,
+                                    &signer,
+                                    auth_gen,
+                                ),
+                                Ok(RetiringDeviceDsState::ConfirmedInactive(_))
+                            ) =>
+                        {
+                            return self.sign_out_and_wipe();
+                        }
+                        Err(ref probe_err)
+                            if Self::is_server_confirmed_inactive_device_error(probe_err) =>
+                        {
+                            return self.sign_out_and_wipe();
+                        }
+                        _ => return Err(error),
+                    }
+                }
+                let now_ms = self.hooks.now_ms();
+                let outside_first_execution_window = !(now_ms
+                    .saturating_sub(FIRST_EXECUTION_PAST_SKEW_MS)
+                    ..=now_ms.saturating_add(FIRST_EXECUTION_FUTURE_SKEW_MS))
+                    .contains(&signed_at_ms);
+                let expired_rejection = match &error {
+                    MLSError::InvalidState(code) if code == "SignedOperationExpired" => true,
+                    MLSError::InvalidSignature { .. } => outside_first_execution_window,
+                    _ => false,
+                };
+                if !expired_rejection {
+                    return Err(error);
+                }
+                // Completed idempotent replays bypass `signedAt` freshness on `mls-ds`, while
+                // expired first executions fail `validate_first_execution_signed_at` (`401
+                // InvalidSignature`). Before superseding the stored request, prove via an
+                // authenticated `getOwnDevices` read whether `mls-ds` still holds this exact
+                // device row as `active` at `auth_gen` (so the prior attempt never committed)
+                // or explicitly confirms it is no longer active / already revoked.
+                let inventory = match self.query_signed_chat_ds(
+                    "blue.catbird.chat.getOwnDevices",
+                    &[("actorDeviceId", &own_device_id), ("limit", "100")],
+                    &own_device_id,
+                    &signer,
+                ) {
+                    Ok(inventory) => inventory,
+                    Err(ref probe_err)
+                        if Self::is_server_confirmed_inactive_device_error(probe_err) =>
+                    {
+                        return self.sign_out_and_wipe();
+                    }
+                    Err(probe_err) => return Err(probe_err),
+                };
+                let inventory = match self.classify_retiring_device_inventory(
+                    &inventory,
+                    &own_device_id,
+                    &signer,
+                    auth_gen,
+                )? {
+                    RetiringDeviceDsState::ConfirmedInactive(_) => {
+                        return self.sign_out_and_wipe();
+                    }
+                    RetiringDeviceDsState::Active(inventory) => inventory,
+                    RetiringDeviceDsState::Unavailable => unreachable!(),
+                };
+                if super::chat_wire::is_only_active_device(&inventory, &own_device_id) {
                     if let Ok(convs) = self.list_conversations(None, 500) {
                         for conv in convs {
                             let _ = self.leave_conversation(&conv.conversation_id);
                         }
                     }
                 }
-                let mut enrolled_map = std::collections::BTreeMap::new();
-                enrolled_map.insert(own_device_id.clone(), signer.public().to_vec());
-                if let Some(inventory) = own_devices_opt.as_ref() {
-                    for item in Self::extract_own_device_views(inventory) {
-                        if let Some(dev_id) = item["deviceId"].as_str() {
-                            let pk = Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
-                            if pk.len() == 32 {
-                                enrolled_map.insert(dev_id.to_owned(), pk);
-                            }
-                        }
+                let fresh = self.prepare_self_revocation(&own_device_id, &signer, auth_gen)?;
+                let replacement = self.db.write_tx(|tx| match tx.get_account_meta(PENDING)? {
+                    Some(current) if current != request => Ok(current),
+                    _ => {
+                        tx.put_account_meta(PENDING, &fresh, self.hooks.now_ms())?;
+                        Ok(fresh)
                     }
-                }
-                let created_at = self.hooks.now_rfc3339_millis();
-                if let Ok(body) =
-                    super::chat_wire::build_pds_device_revocation_create_record_body_at(
-                        &self.normalized_did,
-                        &own_device_id,
-                        &own_device_id,
-                        &created_at,
-                        &signer,
-                        Some("retired"),
-                    )
-                {
-                    let _ = self.publish_pds_record_create_only(
-                        "blue.catbird.chat.deviceRevocation",
-                        &own_device_id,
-                        body,
-                        |existing_val| {
-                            super::chat_wire::verify_pds_device_revocation_record(
-                                &self.normalized_did,
-                                &own_device_id,
-                                existing_val,
-                                &enrolled_map,
-                            )
-                            .is_ok()
-                        },
-                    );
-                }
-                if let Err(error) = self.revoke_own_device_on_ds(&own_device_id, &signer, auth_gen)
-                {
-                    tracing::warn!(%error, "sign-out could not revoke this device on mls-ds");
-                }
+                })?;
+                let (replacement_body, _) = self.verify_self_revocation_request(
+                    &replacement,
+                    &own_device_id,
+                    &signer,
+                    auth_gen,
+                )?;
+                let response = match self.execute_json_post_with_pending_commit(
+                    url,
+                    replacement.into_bytes(),
+                    None,
+                ) {
+                    Ok(response) => response,
+                    Err(ref fresh_err)
+                        if Self::is_server_confirmed_inactive_device_error(fresh_err) =>
+                    {
+                        return self.sign_out_and_wipe();
+                    }
+                    Err(fresh_err) => return Err(fresh_err),
+                };
+                (response, replacement_body["keyId"].clone())
             }
+        };
+        let result: serde_json::Value = serde_json::from_slice(&response.body)?;
+        let device = &result["device"];
+        if device["deviceId"] != own_device_id
+            || device["keyId"] != confirmed_key_id
+            || device["status"] != "revoked"
+        {
+            return Err(MLSError::InvalidState(
+                "Self-revocation not confirmed".into(),
+            ));
         }
         self.sign_out_and_wipe()
     }
 
-    /// Best-effort `chat.revokeDevice` with this device as both actor and target. A pending
-    /// device is refused by the server, which is harmless: it was never an approver.
-    fn revoke_own_device_on_ds(
+    fn is_server_confirmed_inactive_device_error(error: &MLSError) -> bool {
+        matches!(
+            error,
+            MLSError::DeviceRevoked { .. }
+                | MLSError::PendingDeviceAccess { .. }
+                | MLSError::DeviceNotRegistered { .. }
+        )
+    }
+
+    fn classify_retiring_device_inventory(
+        &self,
+        inventory: &serde_json::Value,
+        own_device_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+    ) -> Result<RetiringDeviceDsState, MLSError> {
+        let own =
+            super::chat_wire::own_device_view(inventory, own_device_id, signer.public())
+                .ok_or_else(|| MLSError::InvalidState("No active retiring device".into()))?;
+        if own["device"]["authGeneration"] != auth_gen {
+            return Err(MLSError::InvalidState(
+                "Retiring device generation changed".into(),
+            ));
+        }
+        match own["device"]["status"].as_str() {
+            Some("active") => Ok(RetiringDeviceDsState::Active(inventory.clone())),
+            Some("pending_approval") | Some("revoked") => {
+                Ok(RetiringDeviceDsState::ConfirmedInactive(Some(inventory.clone())))
+            }
+            _ => Err(MLSError::InvalidState("No active retiring device".into())),
+        }
+    }
+
+    fn publish_own_pds_device_revocation(
+        &self,
+        own_device_id: &str,
+        signer: &SignatureKeyPair,
+        inventory: Option<&serde_json::Value>,
+    ) -> Result<(), MLSError> {
+        let mut enrolled_map = std::collections::BTreeMap::new();
+        if let Some(inventory) = inventory {
+            for item in Self::extract_own_device_views(inventory) {
+                if let Some(dev_id) = item["deviceId"].as_str() {
+                    let pk = Self::decode_device_pubkey_field(&item["signaturePublicKey"]);
+                    if pk.len() == 32 {
+                        enrolled_map.insert(dev_id.to_owned(), pk);
+                    }
+                }
+            }
+        }
+        enrolled_map.insert(own_device_id.to_owned(), signer.public().to_vec());
+        let body = super::chat_wire::build_pds_device_revocation_create_record_body_at(
+            &self.normalized_did,
+            own_device_id,
+            own_device_id,
+            &self.hooks.now_rfc3339_millis(),
+            signer,
+            Some("retired"),
+        )?;
+        self.publish_pds_record_create_only(
+            "blue.catbird.chat.deviceRevocation",
+            own_device_id,
+            body,
+            |existing_val| {
+                if super::chat_wire::verify_pds_device_revocation_record(
+                    &self.normalized_did,
+                    own_device_id,
+                    existing_val,
+                    &enrolled_map,
+                )
+                .is_ok()
+                {
+                    return true;
+                }
+                // When this device was already revoked on DS by a sibling, `getOwnDevices`
+                // returned `DeviceRevoked` without an inventory. Resolve the account's verified
+                // PDS device directory so an existing sibling-signed revocation record still
+                // verifies instead of deadlocking sign-out.
+                if let Ok(pds_keys) =
+                    self.authorized_pds_device_keys_reusing_verified_directory(&self.normalized_did)
+                {
+                    let mut pds_enrolled = enrolled_map.clone();
+                    for record in pds_keys {
+                        pds_enrolled.insert(record.device_id, record.signature_public_key);
+                    }
+                    return super::chat_wire::verify_pds_device_revocation_record(
+                        &self.normalized_did,
+                        own_device_id,
+                        existing_val,
+                        &pds_enrolled,
+                    )
+                    .is_ok();
+                }
+                false
+            },
+        )
+    }
+
+    fn verify_self_revocation_request(
+        &self,
+        request: &str,
+        own_device_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+    ) -> Result<(serde_json::Value, i64), MLSError> {
+        let payload: serde_json::Value = serde_json::from_str(request)?;
+        let (body, _) = super::chat_wire::verify_signed_mutation_body_and_digest(
+            &payload["signedRequest"],
+            crate::chat_v2::transcript::SignedMutationKind::DeviceRevocation,
+            signer.public(),
+        )?;
+        if body["actorDid"] != self.normalized_did
+            || body["actorDeviceId"] != own_device_id
+            || body["targetDeviceId"] != own_device_id
+            || body["authGeneration"] != auth_gen
+            || body["targetAuthGeneration"] != auth_gen
+        {
+            return Err(MLSError::InvalidState(
+                "Self-revocation identity changed".into(),
+            ));
+        }
+        let signed_at_ms = body["signedAt"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis())
+            .ok_or_else(|| MLSError::Cryptography("Self-revocation signedAt invalid".into()))?;
+        Ok((body, signed_at_ms))
+    }
+
+    fn prepare_self_revocation(
         &self,
         own_device_id: &str,
         signer: &SignatureKeyPair,
         auth_gen: i64,
-    ) -> Result<(), MLSError> {
+    ) -> Result<String, MLSError> {
         let key_id = crate::orchestrator::canonical_transport::derive_key_id(signer.public());
         let revoke_body = serde_json::json!({
             "$type": "blue.catbird.chat.defs#deviceRevocationBody",
@@ -9173,14 +9709,16 @@ impl CatbirdMlsClient {
             "keyId": key_id,
             "signedAt": self.hooks.now_rfc3339_millis(),
         });
-        self.submit_signed_chat_op(
+        let prepared = super::chat_wire::sign_clean_chat_mutation(
+            &self.normalized_did,
             own_device_id,
             Some(auth_gen),
             crate::orchestrator::canonical_transport::CanonicalOperation::RevokeDevice,
             &revoke_body,
             signer,
-        )
-        .map(|_| ())
+        )?;
+        String::from_utf8(prepared.body.unwrap_or_default())
+            .map_err(|e| MLSError::Internal(format!("encode self-revocation: {e}")))
     }
 
     /// Unified account device inventory combining `mls-ds` `getOwnDevices` (`deviceName`,
@@ -10434,4 +10972,965 @@ mod native_restore_tests {
         );
         assert_eq!(visible(&db, &mut bob, CONVERSATION, true).unwrap(), ["b1"]);
     }
+
+    fn encode_ed25519_multikey(vk: &ed25519_dalek::VerifyingKey) -> String {
+        let mut raw = Vec::with_capacity(34);
+        raw.extend_from_slice(&[0xed, 0x01]);
+        raw.extend_from_slice(vk.as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, raw)
+    }
+
+    struct MockWitnessHttp {
+        calls: std::sync::Mutex<Vec<String>>,
+        response: std::sync::Mutex<crate::labyrinth::decoupled::HttpResponse>,
+    }
+
+    impl MockWitnessHttp {
+        fn new(status: u16, body: serde_json::Value) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                response: std::sync::Mutex::new(crate::labyrinth::decoupled::HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                }),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::labyrinth::decoupled::HttpTransport for MockWitnessHttp {
+        async fn send(
+            &self,
+            req: crate::labyrinth::decoupled::HttpRequest,
+        ) -> Result<crate::labyrinth::decoupled::HttpResponse, String> {
+            self.calls.lock().unwrap().push(req.url);
+            Ok(self.response.lock().unwrap().clone())
+        }
+    }
+
+    fn seed_cached_account_did_doc(
+        client: &super::CatbirdMlsClient,
+        witness_endpoint: &str,
+        recovery_endpoint: Option<&str>,
+    ) {
+        let now_ms = client.hooks.now_ms();
+        let mut services = vec![serde_json::json!({
+            "id": "#labyrinth_witness",
+            "type": "LabyrinthWitness",
+            "serviceEndpoint": witness_endpoint,
+        })];
+        if let Some(rec) = recovery_endpoint {
+            services.push(serde_json::json!({
+                "id": "#labyrinth_recovery",
+                "type": "LabyrinthRecoveryCustodian",
+                "serviceEndpoint": rec,
+            }));
+        }
+        let doc = serde_json::json!({
+            "id": client.normalized_did,
+            "service": services,
+        });
+        let meta = serde_json::json!({
+            "fetchedAtMs": now_ms,
+            "source": crate::client::did_resolution::DID_DOC_CACHE_SOURCE,
+        });
+        let doc_key = crate::client::did_resolution::did_doc_cache_key(&client.normalized_did);
+        let meta_key = crate::client::did_resolution::did_doc_meta_key(&client.normalized_did);
+        let kp = openmls_basic_credential::SignatureKeyPair::new(
+            openmls::prelude::SignatureScheme::ED25519,
+        )
+        .unwrap();
+        let kp_json = serde_json::to_string(&kp).unwrap();
+        client
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta("enrolled_signer_json", &kp_json, now_ms)?;
+                tx.put_account_meta(&doc_key, &doc.to_string(), now_ms)?;
+                tx.put_account_meta(&meta_key, &meta.to_string(), now_ms)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ensure_recovery_share_home_service_pin_rejects_invalid_witness_endpoints() {
+        use crate::client::did_resolution::identity_unit_tests::{
+            open_client, IdentityMockTransport,
+        };
+
+        for bad_endpoint in [
+            "http://witness.example.com",
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://[::1]",
+            "https://singlelabel",
+            "https://witness.local",
+            "https://witness.internal",
+            "https://localhost",
+        ] {
+            let transport = IdentityMockTransport::new();
+            let (_dir, client) = open_client(transport.clone());
+            seed_cached_account_did_doc(&client, bad_endpoint, Some("https://rec.example.com"));
+            let mock_http = MockWitnessHttp::new(200, serde_json::json!({}));
+
+            let err = client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect_err(&format!("must reject invalid witness endpoint {bad_endpoint}"));
+            assert!(
+                matches!(err, super::MLSError::InvalidInput { .. }),
+                "expected InvalidInput for {bad_endpoint}, got {err:?}"
+            );
+            assert_eq!(
+                mock_http.call_count(),
+                0,
+                "must not send witness request for invalid endpoint {bad_endpoint}"
+            );
+            assert!(
+                transport.urls().is_empty(),
+                "must not fetch DID doc for invalid endpoint {bad_endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_recovery_share_home_service_pin_resolves_witness_did_key_and_pins_binding() {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use base64::Engine as _;
+        use crate::client::did_resolution::identity_unit_tests::{
+            json_response, open_client, IdentityMockTransport,
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        const WITNESS_URL: &str = "https://witness.example.com";
+        const WITNESS_DID: &str = "did:web:witness.example.com";
+        const WITNESS_DOC_URL: &str = "https://witness.example.com/.well-known/did.json";
+
+        let other_sk = SigningKey::from_bytes(&[0x10; 32]);
+        let witness_sk_1 = SigningKey::from_bytes(&[0x21; 32]);
+        let witness_sk_2 = SigningKey::from_bytes(&[0x22; 32]);
+        let fake_payload_sk = SigningKey::from_bytes(&[0x99; 32]);
+
+        let witness_did_doc = serde_json::json!({
+            "id": WITNESS_DID,
+            "verificationMethod": [
+                {
+                    "id": format!("{WITNESS_DID}#atproto"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&other_sk.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_1.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_2.verifying_key()),
+                }
+            ]
+        });
+
+        // Case 1: Default `#labyrinth-witness-1` key selected from multi-key DID doc,
+        // and untrusted `witnessVerifyingKey` in JSON payload is ignored.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport.clone());
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:rec2.example.com".into(),
+                share_generation: 2,
+                prev_custodian_did: Some("did:web:rec1.example.com".into()),
+                epoch_number: 2,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let sig = witness_sk_1
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                    "witnessVerifyingKey": fake_payload_sk.verifying_key().to_bytes().to_vec(),
+                }),
+            );
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("valid witnessed binding must pin");
+            assert_eq!(mock_http.call_count(), 1);
+            assert!(transport.urls().iter().any(|u| u == WITNESS_DOC_URL));
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("pinned custodian binding");
+            assert_eq!(pinned.custodian_did, "did:web:rec2.example.com");
+            assert_eq!(pinned.share_generation, 2);
+        }
+
+        // Case 2: Multi-key DID doc selects `#labyrinth-witness-2` via `witnessKeyId`.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:rec3.example.com".into(),
+                share_generation: 3,
+                prev_custodian_did: Some("did:web:rec2.example.com".into()),
+                epoch_number: 3,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let sig = witness_sk_2
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                }),
+            );
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http))
+                .expect("witnessKeyId #labyrinth-witness-2 must verify and pin");
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("pinned custodian binding");
+            assert_eq!(pinned.custodian_did, "did:web:rec3.example.com");
+            assert_eq!(pinned.share_generation, 3);
+        }
+
+        // Case 3: Forged witness signature fails closed and never pins.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:evil.example.com".into(),
+                share_generation: 4,
+                prev_custodian_did: Some("did:web:rec3.example.com".into()),
+                epoch_number: 4,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let forged_sig = fake_payload_sk
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(forged_sig),
+                    "witnessVerifyingKey": fake_payload_sk.verifying_key().to_bytes().to_vec(),
+                }),
+            );
+            let err = client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http))
+                .expect_err("forged witness signature must be rejected");
+            assert!(
+                matches!(err, super::MLSError::Cryptography(_)),
+                "expected Cryptography error, got {err:?}"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            assert!(
+                crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                    &placements,
+                    &client.normalized_did,
+                )
+                .unwrap()
+                .is_none(),
+                "forged witness response must never pin a custodian binding"
+            );
+        }
+
+        // Case 4: Witness DID document without an Ed25519 key never queries the witness.
+        {
+            let transport = IdentityMockTransport::new();
+            let no_key_doc = serde_json::json!({
+                "id": WITNESS_DID,
+                "verificationMethod": []
+            });
+            transport.queue(WITNESS_DOC_URL, json_response(200, &no_key_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let mock_http = MockWitnessHttp::new(200, serde_json::json!({}));
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("falls back cleanly to self-signed gen-1 custodian binding");
+            assert_eq!(
+                mock_http.call_count(),
+                0,
+                "must not query witness when DID document has no Ed25519 key"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("fallback gen-1 binding pinned");
+            assert_eq!(pinned.custodian_did, "did:web:rec.example.com");
+            assert_eq!(pinned.share_generation, 1);
+        }
+    }
+
+    #[test]
+    fn existing_configured_account_compatibility_across_store_reopen_and_multi_key_witness() {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use base64::Engine as _;
+        use crate::client::did_resolution::identity_unit_tests::{
+            json_response, IdentityMockTransport,
+        };
+        use crate::client::traits::PlatformKeyStore;
+        use crate::labyrinth::decoupled::{parse_did_doc_ed25519_key, WitnessDirectoryClient};
+        use crate::labyrinth::recovery_shares::{
+            load_pinned_custodian_binding, verify_and_pin_custodian_binding,
+            witness_custodian_signing_bytes, WitnessedCustodianBinding,
+        };
+        use crate::labyrinth::service_auth::PdsServiceAuth;
+        use crate::MLSError;
+        use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        const ACCOUNT_DID: &str = "did:plc:existingacctaaaaaaaaaaaa";
+        const DEVICE_ID: &str = "11111111-1111-4111-8111-111111111111";
+        const HOME_DS_DID: &str = "did:web:ds.example.net";
+        const HOME_DS_URL: &str = "https://ds.example.net";
+        const PDS_URL: &str = "https://pds.example.net";
+        const WITNESS_URL: &str = "https://witness.example.com";
+        const WITNESS_DID: &str = "did:web:witness.example.com";
+        const WITNESS_DOC_URL: &str = "https://witness.example.com/.well-known/did.json";
+
+        struct ReopenKeyStore(Mutex<HashMap<String, Vec<u8>>>);
+        impl PlatformKeyStore for ReopenKeyStore {
+            fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .entry(format!("db:{account_did_hash}"))
+                    .or_insert_with(|| vec![0x5a; 32])
+                    .clone())
+            }
+            fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+                Ok(self.0.lock().unwrap().get(&key_id).cloned())
+            }
+            fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+                self.0.lock().unwrap().insert(key_id, bytes);
+                Ok(())
+            }
+            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+                Ok(None)
+            }
+            fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let open_existing_account = |dir: &tempfile::TempDir,
+                                     ks: Arc<ReopenKeyStore>,
+                                     transport: Arc<IdentityMockTransport>| {
+            let cfg = super::CatbirdMlsClientConfig {
+                account_did: ACCOUNT_DID.into(),
+                device_id: DEVICE_ID.into(),
+                storage_root: dir.path().to_string_lossy().into_owned(),
+                home_ds_did: HOME_DS_DID.into(),
+                home_ds_endpoint: HOME_DS_URL.into(),
+                pds_endpoint: PDS_URL.into(),
+            };
+            super::CatbirdMlsClient::open(cfg, ks, transport, None).expect("open existing account")
+        };
+
+        let witness_sk_1 = SigningKey::from_bytes(&[0x31; 32]);
+        let witness_sk_2 = SigningKey::from_bytes(&[0x32; 32]);
+        let forged_sk = SigningKey::from_bytes(&[0x99; 32]);
+        let witness_did_doc = serde_json::json!({
+            "id": WITNESS_DID,
+            "verificationMethod": [
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_1.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_2.verifying_key()),
+                }
+            ]
+        });
+        let witness_did_doc_bytes = serde_json::to_vec(&witness_did_doc).unwrap();
+        let default_witness_vk = parse_did_doc_ed25519_key(
+            &witness_did_doc_bytes,
+            Some(WITNESS_DID),
+            Some("#labyrinth-witness-1"),
+        )
+        .expect("extract #labyrinth-witness-1");
+
+        // Phase A: Existing configured account with a pre-existing gen-1 custodian pin in SQLCipher.
+        // Reopening preserves the pin, and advancing gen-1 -> gen-2 through the updated
+        // WitnessDirectoryClient path requires the witness DID document for rotated multi-key
+        // responses while keeping all fail-closed checks enforced.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ks = Arc::new(ReopenKeyStore(Mutex::new(HashMap::new())));
+
+            let (signer_vk, archive_signer_bytes) = {
+                let transport = IdentityMockTransport::new();
+                let client = open_existing_account(&dir, ks.clone(), transport);
+                seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec1.example.com"));
+
+                let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+                let pub_bytes: [u8; 32] = signer.public().try_into().unwrap();
+                let signer_vk = VerifyingKey::from_bytes(&pub_bytes).unwrap();
+                let archive_signer = super::NativeArchiveSigner(signer);
+
+                // Seed a pre-1cb456e7 persisted gen-1 custodian pin in native.placements.
+                let mut gen1 = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                    account_did: client.normalized_did.clone(),
+                    custodian_did: "did:web:rec1.example.com".into(),
+                    share_generation: 1,
+                    prev_custodian_did: None,
+                    epoch_number: 1,
+                    signer_device_id: DEVICE_ID.into(),
+                    signature: Vec::new(),
+                };
+                gen1.signature = crate::labyrinth::ChatKeySigner::sign(
+                    &archive_signer,
+                    &gen1.canonical_signable_bytes(),
+                )
+                .unwrap()
+                .to_vec();
+                let placements = super::NativeArchiveVault {
+                    db: client.db.clone(),
+                    namespace: "native.placements",
+                    hooks: client.hooks.clone(),
+                };
+                verify_and_pin_custodian_binding(&placements, &gen1, &signer_vk, None)
+                    .expect("seed existing gen-1 pin");
+
+                // Prepare signed gen-2 rotation binding using the same enrolled account key.
+                let mut gen2 = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                    account_did: client.normalized_did.clone(),
+                    custodian_did: "did:web:rec2.example.com".into(),
+                    share_generation: 2,
+                    prev_custodian_did: Some("did:web:rec1.example.com".into()),
+                    epoch_number: 2,
+                    signer_device_id: DEVICE_ID.into(),
+                    signature: Vec::new(),
+                };
+                gen2.signature = crate::labyrinth::ChatKeySigner::sign(
+                    &archive_signer,
+                    &gen2.canonical_signable_bytes(),
+                )
+                .unwrap()
+                .to_vec();
+                (signer_vk, serde_json::to_vec(&gen2).unwrap())
+            };
+
+            // Reopen the existing configured account from disk.
+            let transport = IdentityMockTransport::new();
+            let reopened = open_existing_account(&dir, ks.clone(), transport.clone());
+            let unexpected_http = MockWitnessHttp::new(500, serde_json::json!({}));
+            reopened
+                .ensure_recovery_share_home_service_pin_with_http(Some(unexpected_http.clone()))
+                .expect("reopened existing account must preserve its existing custodian pin");
+            assert_eq!(
+                unexpected_http.call_count(),
+                0,
+                "existing pinned store must not overwrite or re-query witness on reopen"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: reopened.db.clone(),
+                namespace: "native.placements",
+                hooks: reopened.hooks.clone(),
+            };
+            let persisted = load_pinned_custodian_binding(&placements, &reopened.normalized_did)
+                .unwrap()
+                .expect("existing gen-1 pin still present");
+            assert_eq!(persisted.custodian_did, "did:web:rec1.example.com");
+            assert_eq!(persisted.share_generation, 1);
+
+            let gen2: labyrinth::protocol::bindings::RecoveryCustodianBinding =
+                serde_json::from_slice(&archive_signer_bytes).unwrap();
+            let gen2_witness_sig = witness_sk_2
+                .sign(&witness_custodian_signing_bytes(WITNESS_DID, &gen2))
+                .to_bytes();
+            let multi_key_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": gen2,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(gen2_witness_sig),
+                }),
+            );
+            let auth = Arc::new(PdsServiceAuth::new(
+                reopened.transport.clone(),
+                reopened.config.pds_endpoint.clone(),
+            ));
+
+            // Without `.with_witness_did_document(...)`, rotated `#labyrinth-witness-2` fails closed.
+            let single_key_client = WitnessDirectoryClient::with_transport(
+                reopened.normalized_did.clone(),
+                WITNESS_DID,
+                WITNESS_URL,
+                default_witness_vk,
+                multi_key_http.clone(),
+                auth.clone(),
+            );
+            assert!(
+                reopened
+                    .native_archive_run(
+                        single_key_client.get_custodian_binding(&reopened.normalized_did)
+                    )
+                    .is_err(),
+                "multi-key witness response must fail closed when witness DID doc is not supplied"
+            );
+
+            // With `.with_witness_did_document(...)`, rotated `#labyrinth-witness-2` verifies and
+            // advances the existing store's pin from gen-1 to gen-2.
+            let multi_key_client = WitnessDirectoryClient::with_transport(
+                reopened.normalized_did.clone(),
+                WITNESS_DID,
+                WITNESS_URL,
+                default_witness_vk,
+                multi_key_http,
+                auth,
+            )
+            .with_witness_did_document(witness_did_doc_bytes.clone());
+            let witnessed_gen2 = reopened
+                .native_archive_run(
+                    multi_key_client.get_custodian_binding(&reopened.normalized_did),
+                )
+                .expect("multi-key witness response with DID doc must verify")
+                .expect("witnessed gen-2 binding");
+            verify_and_pin_custodian_binding(
+                &placements,
+                &witnessed_gen2.binding,
+                &signer_vk,
+                Some(&witnessed_gen2),
+            )
+            .expect("existing store advances cleanly from gen-1 to gen-2");
+
+            let updated = load_pinned_custodian_binding(&placements, &reopened.normalized_did)
+                .unwrap()
+                .expect("gen-2 pin persisted");
+            assert_eq!(updated.custodian_did, "did:web:rec2.example.com");
+            assert_eq!(updated.share_generation, 2);
+
+            // Mandatory verification checks remain enforced on the upgraded store:
+            // unkeyed witness binding, forged witness signature, and rollback all fail closed.
+            let unkeyed = WitnessedCustodianBinding {
+                witness_verifying_key: None,
+                ..witnessed_gen2.clone()
+            };
+            assert!(
+                verify_and_pin_custodian_binding(&placements, &gen2, &signer_vk, Some(&unkeyed))
+                    .is_err()
+            );
+            let forged_sig = forged_sk
+                .sign(&witness_custodian_signing_bytes(WITNESS_DID, &gen2))
+                .to_bytes()
+                .to_vec();
+            let forged = WitnessedCustodianBinding {
+                witness_signature: forged_sig,
+                ..witnessed_gen2
+            };
+            assert!(
+                verify_and_pin_custodian_binding(&placements, &gen2, &signer_vk, Some(&forged))
+                    .is_err()
+            );
+            assert!(
+                verify_and_pin_custodian_binding(&placements, &persisted, &signer_vk, None).is_err(),
+                "rollback to gen-1 must remain rejected"
+            );
+        }
+
+        // Phase B: Existing configured account without a prior custodian pin reopens and pins
+        // through the updated `ensure_recovery_share_home_service_pin` multi-key DID-resolution path.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ks = Arc::new(ReopenKeyStore(Mutex::new(HashMap::new())));
+
+            let gen2_bytes = {
+                let transport = IdentityMockTransport::new();
+                let client = open_existing_account(&dir, ks.clone(), transport);
+                seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec1.example.com"));
+                let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+                let archive_signer = super::NativeArchiveSigner(signer);
+                let mut gen2 = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                    account_did: client.normalized_did.clone(),
+                    custodian_did: "did:web:rec2.example.com".into(),
+                    share_generation: 2,
+                    prev_custodian_did: Some("did:web:rec1.example.com".into()),
+                    epoch_number: 2,
+                    signer_device_id: DEVICE_ID.into(),
+                    signature: Vec::new(),
+                };
+                gen2.signature = crate::labyrinth::ChatKeySigner::sign(
+                    &archive_signer,
+                    &gen2.canonical_signable_bytes(),
+                )
+                .unwrap()
+                .to_vec();
+                serde_json::to_vec(&gen2).unwrap()
+            };
+
+            let gen2: labyrinth::protocol::bindings::RecoveryCustodianBinding =
+                serde_json::from_slice(&gen2_bytes).unwrap();
+            let sig = witness_sk_2
+                .sign(&witness_custodian_signing_bytes(WITNESS_DID, &gen2))
+                .to_bytes();
+
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let reopened = open_existing_account(&dir, ks.clone(), transport.clone());
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": gen2,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                }),
+            );
+            reopened
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("existing unpinned configured account must pin via updated multi-key path");
+            assert_eq!(mock_http.call_count(), 1);
+            assert!(transport.urls().iter().any(|u| u == WITNESS_DOC_URL));
+            drop(reopened);
+
+            // Reopen once more to confirm the newly pinned custodian survives restart.
+            let reopened_again =
+                open_existing_account(&dir, ks, IdentityMockTransport::new());
+            let placements = super::NativeArchiveVault {
+                db: reopened_again.db.clone(),
+                namespace: "native.placements",
+                hooks: reopened_again.hooks.clone(),
+            };
+            let pinned =
+                load_pinned_custodian_binding(&placements, &reopened_again.normalized_did)
+                    .unwrap()
+                    .expect("pinned binding must persist across reopen");
+            assert_eq!(pinned.custodian_did, "did:web:rec2.example.com");
+            assert_eq!(pinned.share_generation, 2);
+        }
+    }
+
+    #[test]
+    fn archive_restore_gap_mutation_emits_messages_updated_for_conversation() {
+        use crate::client::traits::{
+            PlatformChangeEvent, PlatformChangeObserver, PlatformHttpRequest, PlatformHttpResponse,
+            PlatformKeyStore, PlatformTransport,
+        };
+        use crate::client::{CatbirdMlsClient, CatbirdMlsClientConfig};
+        use crate::error::MLSError;
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct TestKeyStore(Mutex<Option<Vec<u8>>>);
+        impl PlatformKeyStore for TestKeyStore {
+            fn load_or_create_db_key(&self, _: String) -> Result<Vec<u8>, MLSError> {
+                let mut key = self.0.lock().unwrap();
+                Ok(key.get_or_insert_with(|| vec![0x42; 32]).clone())
+            }
+            fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, MLSError> {
+                Ok(None)
+            }
+            fn store_signature_keypair(&self, _: String, _: Vec<u8>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+                Ok(None)
+            }
+            fn store_cached_chat_dpop_token(
+                &self,
+                _: String,
+                _: String,
+                _: i64,
+            ) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        struct NoopTransport;
+        impl PlatformTransport for NoopTransport {
+            fn execute_http(&self, _: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+                Err(MLSError::Internal("unused in test".into()))
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+        impl PlatformChangeObserver for RecordingObserver {
+            fn on_change(&self, event: PlatformChangeEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        const CID_A: &str = "conv-archive-gap-a";
+        const CID_B: &str = "conv-archive-gap-b";
+
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let client = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                storage_root: dir.path().display().to_string(),
+                account_did: "did:plc:archivegaptestaaaaaaaaaa".to_owned(),
+                device_id: "00000000-0000-4000-8000-0000000000aa".to_owned(),
+                home_ds_did: "did:web:ds.example.test".to_owned(),
+                home_ds_endpoint: "https://ds.example.test".to_owned(),
+                pds_endpoint: "https://pds.example.test".to_owned(),
+            },
+            Arc::new(TestKeyStore::default()),
+            Arc::new(NoopTransport),
+            Some(observer.clone()),
+        )
+        .unwrap();
+
+        // Recording a gap with 0 restored messages must still trigger MessagesUpdated for CID_A.
+        let changed = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[4, 5],
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    1_000,
+                )
+            })
+            .unwrap();
+        assert!(changed);
+        client.notify_archive_restore_changes(CID_A, 0, changed);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![PlatformChangeEvent::MessagesUpdated {
+                conversation_id: CID_A.to_owned(),
+            }]
+        );
+
+        // No-op restore (0 messages, no gap change) must not emit any refresh.
+        observer.0.lock().unwrap().clear();
+        let changed_again = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[4, 5],
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    2_000,
+                )
+            })
+            .unwrap();
+        assert!(!changed_again);
+        client.notify_archive_restore_changes(CID_A, 0, changed_again);
+        assert!(observer.0.lock().unwrap().is_empty());
+
+        // Resolving the gap while restoring messages emits ConversationsUpdated + one MessagesUpdated.
+        let cleared = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[],
+                    &BTreeSet::from([4, 5]),
+                    &BTreeSet::new(),
+                    3_000,
+                )
+            })
+            .unwrap();
+        assert!(cleared);
+        client.notify_archive_restore_changes(CID_A, 2, cleared);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![
+                PlatformChangeEvent::ConversationsUpdated,
+                PlatformChangeEvent::MessagesUpdated {
+                    conversation_id: CID_A.to_owned(),
+                },
+            ]
+        );
+        assert!(client.list_history_gaps(CID_A).unwrap().is_empty());
+        assert!(client.list_history_gaps(CID_B).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_labyrinth_witness_endpoints_are_ignored() {
+        for bad in [
+            "http://witness.example.com",
+            "https://127.0.0.1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://db.internal",
+            "https://service.local",
+            "https://singlelabel",
+            "https://user@witness.example.com",
+            "https://witness.example.com/?q=1",
+            "https://witness.example.com/#frag",
+        ] {
+            let doc = serde_json::json!({
+                "service": [{
+                    "id": "#labyrinth_witness",
+                    "type": "LabyrinthWitness",
+                    "serviceEndpoint": bad,
+                }]
+            });
+            assert_eq!(
+                super::extract_validated_witness_endpoint(&doc),
+                None,
+                "invalid #labyrinth_witness endpoint {bad} must be ignored"
+            );
+        }
+
+        let valid_doc = serde_json::json!({
+            "service": [{
+                "id": "#labyrinth_witness",
+                "type": "LabyrinthWitness",
+                "serviceEndpoint": "https://witness.catbird.blue/",
+            }]
+        });
+        assert_eq!(
+            super::extract_validated_witness_endpoint(&valid_doc).as_deref(),
+            Some("https://witness.catbird.blue")
+        );
+    }
+}
+
+/// Extract and validate the `#labyrinth_witness` (`LabyrinthWitness`) `serviceEndpoint`
+/// from a DID document, ignoring any malformed or non-public URL before instantiating
+/// [`crate::labyrinth::decoupled::WitnessDirectoryClient`].
+#[cfg(test)]
+pub(crate) fn extract_validated_witness_endpoint(doc_val: &serde_json::Value) -> Option<String> {
+    let services = doc_val["service"].as_array()?;
+    let mut witness_endpoint = None;
+    for svc in services {
+        let id = svc["id"].as_str().unwrap_or_default();
+        let stype = svc["type"].as_str().unwrap_or_default();
+        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
+            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                if let Some(valid_ep) = crate::client::did_url::validated_public_endpoint(ep) {
+                    witness_endpoint = Some(valid_ep);
+                } else {
+                    tracing::warn!(
+                        target: "catbird_mls::native_archive",
+                        "ignoring invalid #labyrinth_witness serviceEndpoint in DID document"
+                    );
+                }
+            }
+        }
+    }
+    witness_endpoint
 }

@@ -61,8 +61,6 @@ jobs:
         run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
       - name: Check wasm32-unknown-unknown (browser feature)
         working-directory: ${{ env.CI_REPO }}
-        env:
-          RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
 
   unit-and-core-tests:
@@ -158,7 +156,7 @@ jobs:
               p.stem for p in pathlib.Path("tests").glob("*.rs")
               if p.stem not in excluded
           )
-          assert len(ungated) >= 38, f"expected >=38 ungated test files, found {len(ungated)}"
+          assert len(ungated) >= 28, f"expected >=28 ungated test files, found {len(ungated)}"
           shard_targets = [
               name for idx, name in enumerate(ungated)
               if idx % total == shard

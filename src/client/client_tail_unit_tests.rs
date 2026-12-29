@@ -38,8 +38,10 @@ use crate::messaging::receive::{
     handle_account_deleted_event, OriginalSenderArchiveAttestationEnvelope,
     PrivateMessagePlaintextEnvelope,
 };
+#[cfg(feature = "legacy-orchestrator")]
 use crate::mls_engine_context::MLSContext;
 use crate::orchestrator::canonical_transport::{derive_key_id, CanonicalOperation};
+#[cfg(feature = "legacy-orchestrator")]
 use crate::orchestrator::{MlsCryptoContext, OwnEchoProof, ReservedApplicationSend};
 use crate::push::processor::test_exports::{
     fetched_entry_kind_matches_for_test, stage_verified_push_commit_for_test,
@@ -870,6 +872,7 @@ fn handle_account_deleted_event_purges_exact_sender_messages_and_queue_entries()
     .unwrap();
 }
 
+#[cfg(feature = "legacy-orchestrator")]
 #[test]
 fn mls_context_validates_schema_and_commits_discard_and_spend_application_sends() {
     let tmp = TempDir::new().unwrap();
