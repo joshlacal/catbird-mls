@@ -45,6 +45,7 @@ cargo test --release --features shuttle --test shuttle_sync_and_circles_cas
 | `labyrinth` (default) | History backup (`blue.catbird.partridge.*`), Circles crypto, and their FFI methods. Production apps always build with it. |
 | `browser` | Enables `labyrinth` for the `wasm32` web build. |
 | `fork-resolution` | Fork recovery orchestration paths. |
+| `legacy-orchestrator` | Deprecated no-op compatibility feature retained while downstream consumers (`mls-ds` #198, `BIRDaemon`) complete migration off the removed legacy orchestrator runtime. |
 | `test-utils`, `e2e-aad` | Test harnesses and `pq_0x0010` vector generators. Never shipped. |
 | `fixture-public-reads` | Routes `get_public` / `request_public` (including the Spaces capability probe) through `PlatformTransport::execute_http` and permits plaintext loopback endpoints for host-language FFI test suites. Never shipped. |
 | `sim`, `plant_*` | Deterministic simulation, `TornWriteVfs` WAL fault injection, and planted-bug tests. Never shipped. |

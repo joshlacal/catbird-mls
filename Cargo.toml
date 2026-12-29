@@ -99,7 +99,6 @@ uniffi = { version = "0.28", features = ["cli"] }
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde", "wasmbind"] }
 web-time = "1.1"
-scopeguard = "1.2"
 tracing = "0.1"
 getrandom = "0.4"
 rand = "0.10"
@@ -138,6 +137,9 @@ browser = ["labyrinth"]
 # Enabled by default for iOS and Android callers; pass --no-default-features --features labyrinth
 # to omit libopus when voice messages are not needed.
 voice = ["dep:audiopus", "dep:audiopus_sys", "dep:ogg"]
+# Deprecated no-op compatibility feature retained until all known consumers
+# (`mls-ds` #198 and `BIRDaemon` main at af7e49d7) migrate off `legacy-orchestrator`.
+legacy-orchestrator = []
 # Enables Catbird's fork-recovery orchestration paths.
 fork-resolution = []
 # Routes public DID/PDS reads through the platform transport callback instead of the native
