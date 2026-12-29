@@ -367,6 +367,7 @@ required-features = ["legacy-orchestrator"]
 # Catbird `blue.catbird.*` overlay (sibling checkouts; CI checks them out).
 petrel-core = { path = "../Petrel/rust/petrel-core" }
 petrel-catbird = { path = "../PetrelCatbird/rust/petrel-catbird" }
+catbird-chat-protocol = { path = "../PetrelCatbird/rust/catbird-chat-protocol" }
 atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }
 labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
 # OpenMLS 0.10 release-candidate cutover (draft PQ suite 0x0010). The exact
