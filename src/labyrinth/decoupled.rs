@@ -2138,14 +2138,25 @@ impl ThreadStore for ShardedCapabilityThreadStore {
         Ok(count)
     }
 
+    /// Delete all `MEK`, `BATCH`, and `ATTACHMENT_MANIFEST` records from this
+    /// writer's own shard space for `thread_id`.
+    ///
+    /// Returns `Ok(())` only when the shard index is empty or when the shard
+    /// space/repo is absent (`Error::NotFound("space" | "repo")`). All other
+    /// listing errors (transport, auth, HTTP 5xx, malformed responses, or
+    /// interrupted multi-page listings) propagate to the caller.
     async fn clear_records(&self, thread_id: &str) -> Result<()> {
         let entry = self.thread_entry(thread_id)?;
         let own_host = self.writer_host(&self.self_did)?;
         let space_uri = Self::shard_space_uri(&self.self_did, thread_id, entry.generation);
-        let index = self
+        let index = match self
             .list_shard_index(&self.self_did, thread_id, &entry, None)
             .await
-            .unwrap_or_default();
+        {
+            Ok(index) => index,
+            Err(Error::NotFound("space" | "repo")) => return Ok(()),
+            Err(err) => return Err(err),
+        };
         let to_delete: Vec<(String, String)> = index
             .entries
             .into_iter()
@@ -4040,6 +4051,9 @@ mod tests {
         mek_barrier: Option<(BTreeSet<String>, Arc<Barrier>)>,
         stalled_host: Option<(String, Arc<Notify>)>,
         release_stalled_after_healthy: Option<(usize, Arc<AtomicUsize>, Arc<Notify>)>,
+        list_page_size: Option<usize>,
+        list_call_count: AtomicUsize,
+        list_failures: BTreeMap<usize, std::result::Result<HttpResponse, String>>,
         in_flight_gets: AtomicUsize,
         peak_in_flight_gets: AtomicUsize,
     }
@@ -4059,6 +4073,9 @@ mod tests {
                 mek_barrier: None,
                 stalled_host: None,
                 release_stalled_after_healthy: None,
+                list_page_size: None,
+                list_call_count: AtomicUsize::new(0),
+                list_failures: BTreeMap::new(),
                 in_flight_gets: AtomicUsize::new(0),
                 peak_in_flight_gets: AtomicUsize::new(0),
             }
@@ -4126,12 +4143,16 @@ mod tests {
                     if let Some(ref barrier) = self.list_barrier {
                         barrier.wait().await;
                     }
+                    let call_idx = self.list_call_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(failure) = self.list_failures.get(&call_idx) {
+                        return failure.clone();
+                    }
                     let collection_filter = query.get("collection").map(String::as_str);
                     let exclude_values = matches!(
                         query.get("excludeValues").map(String::as_str),
                         Some("true" | "1")
                     );
-                    let records: Vec<Value> = host
+                    let all_records: Vec<Value> = host
                         .records
                         .lock()
                         .unwrap()
@@ -4152,10 +4173,30 @@ mod tests {
                             obj
                         })
                         .collect();
+                    let (records, next_cursor) = if let Some(page_size) = self.list_page_size {
+                        let start = query
+                            .get("cursor")
+                            .and_then(|c| c.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let end = start.saturating_add(page_size).min(all_records.len());
+                        let slice = if start < all_records.len() {
+                            all_records[start..end].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let cursor = (end < all_records.len()).then(|| end.to_string());
+                        (slice, cursor)
+                    } else {
+                        (all_records, None)
+                    };
+                    let mut resp_body = json!({ "records": records });
+                    if let Some(cursor) = next_cursor {
+                        resp_body["cursor"] = Value::String(cursor);
+                    }
                     Ok(HttpResponse {
                         status: 200,
                         headers: Vec::new(),
-                        body: serde_json::to_vec(&json!({ "records": records })).unwrap(),
+                        body: serde_json::to_vec(&resp_body).unwrap(),
                     })
                 }
                 endpoint::GET_RECORD => {
@@ -4704,5 +4745,232 @@ mod tests {
             .map(|r| format!("{}/{}", r.collection, r.rkey))
             .collect();
         assert_eq!(remaining, vec![format!("{}/red-1", nsid::AUTHOR_REDACTION)]);
+    }
+
+    #[tokio::test]
+    async fn clear_records_succeeds_on_empty_index_and_absent_space() {
+        // Case 1: actually empty shard index returns Ok(()) with zero deletes.
+        let empty_host = Arc::new(MockHost::new("writer-empty"));
+        let empty_transport = Arc::new(MockSpaceTransport::new(vec![Arc::clone(&empty_host)]));
+        let empty_store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-empty",
+            test_owner_signer(),
+            empty_host.host_info(),
+            empty_transport.clone(),
+        );
+        empty_store.register_thread_shard("thread-empty", 1, &[23u8; 32], Vec::new());
+
+        empty_store
+            .clear_records("thread-empty")
+            .await
+            .expect("empty shard index must succeed");
+
+        let empty_recorded = empty_transport.recorded();
+        let empty_list_reqs: Vec<&RecordedRequest> = empty_recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(empty_list_reqs.len(), 1);
+        assert_eq!(
+            empty_list_reqs[0]
+                .query
+                .get("excludeValues")
+                .map(String::as_str),
+            Some("true"),
+        );
+        assert!(empty_recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+
+        // Case 2: explicitly absent space (404 SpaceNotFound) returns Ok(()) with zero deletes.
+        let absent_host = Arc::new(MockHost::new("writer-absent"));
+        let mut absent_mock = MockSpaceTransport::new(vec![Arc::clone(&absent_host)]);
+        absent_mock.list_failures.insert(
+            1,
+            Ok(HttpResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({
+                    "error": "SpaceNotFound",
+                    "message": "space does not exist",
+                }))
+                .unwrap(),
+            }),
+        );
+        let absent_transport = Arc::new(absent_mock);
+        let absent_store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-absent",
+            test_owner_signer(),
+            absent_host.host_info(),
+            absent_transport.clone(),
+        );
+        absent_store.register_thread_shard("thread-absent", 1, &[24u8; 32], Vec::new());
+
+        absent_store
+            .clear_records("thread-absent")
+            .await
+            .expect("explicitly absent space must succeed");
+
+        let absent_recorded = absent_transport.recorded();
+        assert_eq!(
+            absent_recorded
+                .iter()
+                .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+                .count(),
+            1
+        );
+        assert!(absent_recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+    }
+
+    #[tokio::test]
+    async fn clear_records_propagates_failed_first_list_page() {
+        let host_a = Arc::new(MockHost::new("writer-fail-first"));
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-1",
+            "3rev-1",
+            serde_json::to_value(make_batch("thread-fail-first", "m1", 1, 1000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::MEK,
+            "010101010101010101010101",
+            "3rev-2",
+            serde_json::to_value(make_mek("thread-fail-first", [1u8; 12])).unwrap(),
+        );
+
+        let mut mock = MockSpaceTransport::new(vec![Arc::clone(&host_a)]);
+        mock.list_failures.insert(
+            1,
+            Ok(HttpResponse {
+                status: 500,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({
+                    "error": "InternalServerError",
+                    "message": "listRecords failed on first page",
+                }))
+                .unwrap(),
+            }),
+        );
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-fail-first",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_thread_shard("thread-fail-first", 1, &[25u8; 32], Vec::new());
+
+        let err = store
+            .clear_records("thread-fail-first")
+            .await
+            .expect_err("failed first listRecords page must propagate error");
+        assert!(
+            matches!(err, Error::Backend(ref msg) if msg.contains("500")),
+            "expected backend 500 error, got: {err:?}"
+        );
+
+        let recorded = transport.recorded();
+        let list_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(list_reqs.len(), 1);
+        assert_eq!(
+            list_reqs[0].query.get("excludeValues").map(String::as_str),
+            Some("true"),
+        );
+        assert!(recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+        assert_eq!(host_a.records.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn clear_records_propagates_failed_later_list_page() {
+        let host_a = Arc::new(MockHost::new("writer-fail-later"));
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-1",
+            "3rev-1",
+            serde_json::to_value(make_batch("thread-fail-later", "m1", 1, 1000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-2",
+            "3rev-2",
+            serde_json::to_value(make_batch("thread-fail-later", "m2", 2, 2000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::MEK,
+            "010101010101010101010101",
+            "3rev-3",
+            serde_json::to_value(make_mek("thread-fail-later", [1u8; 12])).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::ATTACHMENT_MANIFEST,
+            "att-1",
+            "3rev-4",
+            json!({ "$type": nsid::ATTACHMENT_MANIFEST }),
+        );
+
+        let mut mock = MockSpaceTransport::new(vec![Arc::clone(&host_a)]);
+        mock.list_page_size = Some(2);
+        mock.list_failures.insert(
+            2,
+            Ok(HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({
+                    "error": "ServiceUnavailable",
+                    "message": "listRecords interrupted on page 2",
+                }))
+                .unwrap(),
+            }),
+        );
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-fail-later",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_thread_shard("thread-fail-later", 1, &[26u8; 32], Vec::new());
+
+        let err = store
+            .clear_records("thread-fail-later")
+            .await
+            .expect_err("failed later listRecords page must propagate error");
+        assert!(
+            matches!(err, Error::Backend(ref msg) if msg.contains("503")),
+            "expected backend 503 error, got: {err:?}"
+        );
+
+        let recorded = transport.recorded();
+        let list_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(list_reqs.len(), 2);
+        assert_eq!(list_reqs[0].query.get("cursor"), None);
+        assert_eq!(
+            list_reqs[1].query.get("cursor").map(String::as_str),
+            Some("2"),
+            "second page must pass the cursor returned by the first page"
+        );
+        assert!(list_reqs
+            .iter()
+            .all(|r| r.query.get("excludeValues").map(String::as_str) == Some("true")));
+        assert!(recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+        assert_eq!(
+            host_a.records.lock().unwrap().len(),
+            4,
+            "interrupted listing must not delete any records or report success"
+        );
     }
 }
