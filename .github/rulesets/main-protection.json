@@ -35,6 +35,9 @@
         "required_status_checks": [
           {
             "context": "rust"
+          },
+          {
+            "context": "cargo-deny & OSV-Scanner"
           }
         ]
       }

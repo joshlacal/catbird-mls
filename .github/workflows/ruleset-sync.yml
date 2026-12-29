@@ -1,0 +1,55 @@
+name: Ruleset Sync & Drift Audit
+
+on:
+  schedule:
+    - cron: '0 10 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check (read-only drift audit) or apply (create/update Protect main ruleset)'
+        required: true
+        default: 'check'
+        type: choice
+        options:
+          - check
+          - apply
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ruleset-sync-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Protect main ruleset
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run ruleset check or apply
+        env:
+          SYNC_MODE: ${{ inputs.mode || 'check' }}
+          RULESET_SYNC_TOKEN: ${{ secrets.RULESET_SYNC_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${SYNC_MODE}" = "apply" ]; then
+            if [ -z "${RULESET_SYNC_TOKEN}" ]; then
+              echo "Error: RULESET_SYNC_TOKEN secret is required for apply mode (default GITHUB_TOKEN cannot edit repository rulesets)." >&2
+              exit 1
+            fi
+            python3 .github/scripts/sync-rulesets.py \
+              --repo "${GITHUB_REPOSITORY}" \
+              --ruleset-file .github/rulesets/main-protection.json
+          else
+            python3 .github/scripts/sync-rulesets.py \
+              --repo "${GITHUB_REPOSITORY}" \
+              --ruleset-file .github/rulesets/main-protection.json \
+              --check
+          fi
