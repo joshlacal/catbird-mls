@@ -62,6 +62,8 @@ jobs:
         run: python3 .github/scripts/check-sibling-pins.py
       - name: Test sibling checkout helpers
         run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Test changed-path filter and rust gate script
+        run: python3 .github/scripts/test-changed-paths.py
       - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
         with:
           include-mls-ds: 'false'
@@ -225,19 +227,34 @@ jobs:
           SIM_RESULT: ${{ needs.sim-and-shuttle.result }}
         run: |
           set -euo pipefail
-          RESULTS="${FMT_CLIPPY_RESULT} ${UNIT_RESULT} ${INTEGRATION_RESULT} ${SIM_RESULT}"
-          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} results=${RESULTS}"
+          RESULTS=("${FMT_CLIPPY_RESULT}" "${UNIT_RESULT}" "${INTEGRATION_RESULT}" "${SIM_RESULT}")
+          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} results=${RESULTS[*]}"
           if [ "${CHANGES_RESULT}" != "success" ]; then
             echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
             exit 1
           fi
-          for result in ${RESULTS}; do
-            if [ "${CODE_CHANGED}" = "true" ]; then
-              [ "${result}" = "success" ] || exit 1
-            else
-              [ "${result}" = "skipped" ] || [ "${result}" = "success" ] || exit 1
-            fi
-          done
+          case "${CODE_CHANGED}" in
+            true)
+              for result in "${RESULTS[@]}"; do
+                if [ "${result}" != "success" ]; then
+                  echo "Expected all Rust jobs to succeed when code=true, got: ${RESULTS[*]}" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            false)
+              for result in "${RESULTS[@]}"; do
+                if [ "${result}" != "skipped" ] && [ "${result}" != "success" ]; then
+                  echo "Unexpected Rust job result when code=false: '${result}'" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            *)
+              echo "Invalid or empty code output from changes job: '${CODE_CHANGED}'" >&2
+              exit 1
+              ;;
+          esac
 
   mutants-pr-diff:
     name: cargo-mutants PR diff gate
