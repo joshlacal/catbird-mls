@@ -714,6 +714,62 @@ impl SqliteLibcruxProvider {
             storage,
         })
     }
+
+    /// Build a copy-on-write staging provider over a temporary [`crate::storage::KvWriteOverlay`]
+    /// (`Workstream C C-Q1`, `openmls#2316`). Writes/deletes stay in memory until the caller
+    /// explicitly commits the resulting [`crate::storage::KvWriteBatch`] into SQLite.
+    pub(crate) fn staging_provider(&self) -> Result<StagingSqliteLibcruxProvider, MLSError> {
+        Ok(StagingSqliteLibcruxProvider {
+            crypto: LibcruxCrypto::new()
+                .map_err(|e| MLSError::Internal(format!("Staging crypto init failed: {:?}", e)))?,
+            storage: self.storage.staging_overlay(),
+        })
+    }
+
+    /// Atomically apply a verified staging [`crate::storage::KvWriteBatch`] to the underlying
+    /// SQLite database inside a single `BEGIN IMMEDIATE` write transaction.
+    pub(crate) fn apply_staging_batch(
+        &self,
+        batch: &crate::storage::KvWriteBatch,
+    ) -> Result<(), MLSError> {
+        self.storage.backend().0.write_tx(|tx| {
+            batch
+                .apply(&crate::storage::RusqliteKvBackend(tx.conn()))
+                .map_err(|e| MLSError::Internal(format!("apply staging kv batch: {e}")))
+        })
+    }
+}
+
+/// Temporary copy-on-write [`OpenMlsProvider`] used by `MlsEngineContext::process_welcome`
+/// (`Workstream C C-Q1`) so a damaged Welcome can never delete a one-time KeyPackage from SQLite.
+pub(crate) struct StagingSqliteLibcruxProvider {
+    crypto: LibcruxCrypto,
+    storage: OpenMlsKvStorage<crate::storage::KvWriteOverlay<SharedAccountDbKvBackend>>,
+}
+
+impl StagingSqliteLibcruxProvider {
+    pub(crate) fn into_batch(self) -> crate::storage::KvWriteBatch {
+        self.storage.into_backend().into_batch()
+    }
+}
+
+impl OpenMlsProvider for StagingSqliteLibcruxProvider {
+    type CryptoProvider = LibcruxCrypto;
+    type RandProvider = LibcruxCrypto;
+    type StorageProvider =
+        OpenMlsKvStorage<crate::storage::KvWriteOverlay<SharedAccountDbKvBackend>>;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        &self.crypto
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        &self.crypto
+    }
 }
 
 impl OpenMlsProvider for SqliteLibcruxProvider {

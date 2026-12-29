@@ -94,7 +94,8 @@ pub(crate) fn observed_recovery_key(cid: &str) -> String {
     format!("verified_recovery_request:{cid}")
 }
 
-/// A recovery Welcome has exactly one recipient. Its MLS recipient reference, signed
+/// A recovery Welcome has one recipient in single recovery (`LeafRecoveryFulfillment`), or
+/// `1..=64` recipients in `BatchMembershipFulfillment`. Its MLS recipient reference, signed
 /// delivery provenance and declared Add must all name the identical KeyPackage.
 pub(crate) fn require_welcome_recipient(
     body: &Value,
@@ -120,6 +121,48 @@ pub(crate) fn require_welcome_recipient(
     Ok(())
 }
 
+/// Verify a batch recovery Welcome recipient against `batchMembershipFulfillmentBody`: the
+/// manifest must add `(did, device)` with `recipient_ref`, under one of `manifest.recoveryRequestIds`.
+pub(crate) fn require_batch_welcome_recipient(
+    body: &Value,
+    did: &str,
+    device: &str,
+    recipient_ref: &[u8],
+) -> Result<String, MLSError> {
+    let manifest = &body["manifest"];
+    let req_ids: BTreeSet<String> = manifest["recoveryRequestIds"]
+        .as_array()
+        .ok_or_else(|| refused("batch manifest missing recoveryRequestIds"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| refused("batch recoveryRequestIds entry must be string"))
+        })
+        .collect::<Result<_, _>>()?;
+    let target = (did.to_owned(), device.to_owned());
+    let changes = LeafChanges::from_manifest_with_requests(manifest, &req_ids)?;
+    if changes.adds.get(&target).map(Vec::as_slice) != Some(recipient_ref) {
+        return Err(refused(
+            "batch Welcome recipient and signed recovery effects differ",
+        ));
+    }
+    let delivery = manifest["welcomeBundle"]["deliveries"]
+        .as_array()
+        .ok_or_else(|| refused("batch welcomeBundle missing deliveries"))?
+        .iter()
+        .find(|d| d["recipientDid"] == did && d["recipientDeviceId"] == device)
+        .ok_or_else(|| refused("batch welcomeBundle has no delivery for recipient"))?;
+    if json_bytes(&delivery["keyPackageRef"])? != recipient_ref {
+        return Err(refused("batch Welcome delivery keyPackageRef mismatch"));
+    }
+    let req_id = delivery["recoveryRequestId"]
+        .as_str()
+        .filter(|id| req_ids.contains(*id))
+        .ok_or_else(|| refused("batch delivery recoveryRequestId not in manifest"))?;
+    Ok(req_id.to_owned())
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LeafChanges {
     removes: BTreeSet<Device>,
@@ -135,7 +178,28 @@ impl LeafChanges {
         Ok(())
     }
 
+    fn require_manifest_with_requests(
+        &self,
+        manifest: &Value,
+        requests: &BTreeSet<String>,
+    ) -> Result<(), MLSError> {
+        if *self != Self::from_manifest_with_requests(manifest, requests)? {
+            return Err(refused(
+                "MLS proposals differ from the signed batch manifest",
+            ));
+        }
+        Ok(())
+    }
+
     fn from_manifest(manifest: &Value, request: Option<&str>) -> Result<Self, MLSError> {
+        let requests: BTreeSet<String> = request.into_iter().map(str::to_owned).collect();
+        Self::from_manifest_with_requests(manifest, &requests)
+    }
+
+    fn from_manifest_with_requests(
+        manifest: &Value,
+        requests: &BTreeSet<String>,
+    ) -> Result<Self, MLSError> {
         let rows = manifest["leafChanges"]
             .as_array()
             .ok_or_else(|| refused("missing leafChanges"))?;
@@ -155,8 +219,11 @@ impl LeafChanges {
                     0
                 }
                 Some("blue.catbird.chat.defs#addLeafByRecovery") => {
-                    if request.is_none() || row["recoveryRequestId"].as_str() != request {
-                        return Err(refused("Add does not name the recovery request"));
+                    let row_req = row["recoveryRequestId"]
+                        .as_str()
+                        .ok_or_else(|| refused("Add missing recoveryRequestId"))?;
+                    if !requests.contains(row_req) {
+                        return Err(refused("Add does not name an authorized recovery request"));
                     }
                     result
                         .adds
@@ -230,7 +297,8 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
         }
     }
     let mut changes = LeafChanges::default();
-    let mut added_key = None;
+    let mut added_keys: BTreeMap<Device, Vec<u8>> = BTreeMap::new();
+    let is_batch = kind == SignedMutationKind::BatchMembershipFulfillment;
     for queued in staged.queued_proposals() {
         if queued.sender() != &Sender::Member(actor_member.index)
             || queued.proposal_or_ref_type() != ProposalOrRefType::Proposal
@@ -250,25 +318,57 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
             Proposal::Add(add) => {
                 let kp = add.key_package();
                 let target = identity(kp.leaf_node().credential().serialized_content())?;
-                if !changes.adds.is_empty() {
+                if !is_batch && !changes.adds.is_empty() {
                     return Err(refused("multiple Add proposals"));
+                }
+                if is_batch
+                    && changes.adds.len()
+                        >= crate::client::channel_scaling::MAX_BATCH_MEMBERSHIP_ITEMS
+                {
+                    return Err(refused("batch Commit exceeds 64 Add proposals"));
+                }
+                if changes.adds.contains_key(&target) {
+                    return Err(refused("duplicate Add target in Commit"));
                 }
                 let reference = kp
                     .hash_ref(provider.crypto())
                     .map_err(|_| refused("KeyPackage reference"))?;
-                changes.adds.insert(target, reference.as_slice().to_vec());
-                added_key = Some(kp.leaf_node().signature_key().as_slice());
+                changes
+                    .adds
+                    .insert(target.clone(), reference.as_slice().to_vec());
+                added_keys.insert(target, kp.leaf_node().signature_key().as_slice().to_vec());
             }
             _ => return Err(refused("unsupported proposal in conversation Commit")),
         }
     }
     let manifest = &body["manifest"];
     let request = body["recoveryRequestId"].as_str();
-    changes.require_manifest(manifest, request)?;
+    let batch_req_ids: BTreeSet<String> = if is_batch {
+        manifest
+            .get("recoveryRequestIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| refused("batch recoveryRequestIds must be strings"))
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        BTreeSet::new()
+    };
+    if is_batch {
+        changes.require_manifest_with_requests(manifest, &batch_req_ids)?;
+    } else {
+        changes.require_manifest(manifest, request)?;
+    }
     let participants = manifest["participantChanges"]
         .as_array()
         .ok_or_else(|| refused("missing participantChanges"))?;
     let mut roster = meta(tx, &conversation_roster_key(cid))?;
+    let conversation_kind = tx.get_account_meta(&format!("conversation_kind:{cid}"))?;
+    let is_channel = conversation_kind.as_deref() == Some("channel");
     let direct = if roster.is_none() || kind == SignedMutationKind::LeaveCommitFulfillment {
         accepted_direct_pair(tx, cid)?
     } else {
@@ -287,6 +387,7 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
         return Err(refused("actor is not active in the prior roster"));
     }
     if kind != SignedMutationKind::LeafRecoveryFulfillment
+        && kind != SignedMutationKind::BatchMembershipFulfillment
         && (!changes.adds.is_empty()
             || manifest.get("welcomeBundle").is_some()
             || manifest.get("leafRecoveryRequestId").is_some())
@@ -296,7 +397,6 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
     match kind {
         SignedMutationKind::CommitTransition if participants.is_empty() => {
             if changes.removes.iter().any(|(did, _)| did != &actor.0) {
-                let conversation_kind = tx.get_account_meta(&format!("conversation_kind:{cid}"))?;
                 crate::client::chat_wire::require_active_admin_or_channel_moderator(
                     roster.as_ref(),
                     conversation_kind.as_deref(),
@@ -329,6 +429,9 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
                 .adds
                 .first_key_value()
                 .ok_or_else(|| refused("missing recovery Add"))?;
+            let added_key = added_keys
+                .get(&(did.clone(), device.clone()))
+                .map(Vec::as_slice);
             let req = request.ok_or_else(|| refused("missing recovery request ID"))?;
             let replace = !changes.removes.is_empty();
             if replace
@@ -359,10 +462,6 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
             {
                 return Err(refused("requester is not entitled at the prior coordinate"));
             }
-            // Acceptance is sequenced and verified by existing members. Compare any retained
-            // authorization for this request with the target and the KeyPackage signature key.
-            // Ordinary requestLeafRecovery is out of band: its ID, package and delivery are
-            // bound to the receipted fulfillment; peers cannot fetch consumed requests in v1.
             for auth in [
                 meta(tx, &leaf_recovery_authorization_key(cid))?,
                 meta(tx, &observed_recovery_key(cid))?,
@@ -372,12 +471,16 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
             {
                 let target_matches =
                     auth["requesterDid"] == *did && auth["requesterDeviceId"] == *device;
-                if (auth["recoveryRequestId"] == req
-                    || (target_matches && auth["boundCoordinate"] == prior))
+                let coord_matches = if is_channel {
+                    auth["boundCoordinate"]["generation"] == prior["generation"]
+                } else {
+                    auth["boundCoordinate"] == prior
+                };
+                if (auth["recoveryRequestId"] == req || (target_matches && coord_matches))
                     && (auth["recoveryRequestId"] != req
                         || auth["requesterDid"] != *did
                         || auth["requesterDeviceId"] != *device
-                        || auth["boundCoordinate"] != prior
+                        || !coord_matches
                         || auth["recoveryKind"] != request_kind
                         || auth.get("keyPackageRef").is_some_and(|raw| {
                             !json_bytes(raw).is_ok_and(|expected| expected == *reference)
@@ -402,6 +505,238 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
             if !matches!(welcome.secrets(), [recipient] if recipient.new_member().as_slice() == reference)
             {
                 return Err(refused("Welcome does not address the Add KeyPackage"));
+            }
+        }
+        SignedMutationKind::BatchMembershipFulfillment => {
+            let prior_leaves = prior_members
+                .values()
+                .map(|m| identity(m.credential.serialized_content()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let batch_leave_ids: BTreeSet<String> = manifest
+                .get("leaveRequestIds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| refused("batch leaveRequestIds must be strings"))
+                })
+                .collect::<Result<_, _>>()?;
+            if changes.adds.is_empty() && changes.removes.is_empty() && participants.is_empty() {
+                return Err(refused("empty batch membership fulfillment"));
+            }
+            if changes.adds.len() + participants.len()
+                > crate::client::channel_scaling::MAX_BATCH_MEMBERSHIP_ITEMS
+            {
+                return Err(refused("batch fulfillment exceeds 64 items"));
+            }
+
+            // Validate Adds + batch Welcome bundle (`Spec §6.3 #1`).
+            if changes.adds.is_empty() {
+                if manifest.get("welcomeBundle").is_some_and(|v| !v.is_null()) {
+                    return Err(refused("batch without Adds must omit welcomeBundle"));
+                }
+            } else {
+                let bundle = manifest
+                    .get("welcomeBundle")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| refused("batch with Adds missing welcomeBundle"))?;
+                let bytes = json_bytes(&bundle["opaqueWelcome"])?;
+                let components =
+                    crate::client::channel_scaling::parse_welcome_wire_components(&bytes)?;
+                let expected_gi_sha = json_bytes(&bundle["sharedEncryptedGroupInfoSha256"])?;
+                if expected_gi_sha.as_slice() != components.shared_encrypted_group_info_sha256 {
+                    return Err(refused(
+                        "batch welcomeBundle sharedEncryptedGroupInfoSha256 mismatch",
+                    ));
+                }
+                let deliveries = bundle["deliveries"]
+                    .as_array()
+                    .ok_or_else(|| refused("batch welcomeBundle missing deliveries"))?;
+                if deliveries.len() != changes.adds.len()
+                    || components.secrets.len() != changes.adds.len()
+                {
+                    return Err(refused(
+                        "batch Welcome secrets/deliveries count differs from staged Adds",
+                    ));
+                }
+                let secret_by_ref: BTreeMap<&[u8], [u8; 32]> = components
+                    .secrets
+                    .iter()
+                    .map(|s| (s.key_package_ref.as_slice(), s.sha256))
+                    .collect();
+                let mut seen_deliveries = BTreeSet::new();
+                for delivery in deliveries {
+                    let did = delivery["recipientDid"]
+                        .as_str()
+                        .ok_or_else(|| refused("batch delivery missing recipientDid"))?;
+                    let device = delivery["recipientDeviceId"]
+                        .as_str()
+                        .ok_or_else(|| refused("batch delivery missing recipientDeviceId"))?;
+                    let req_id = delivery["recoveryRequestId"]
+                        .as_str()
+                        .ok_or_else(|| refused("batch delivery missing recoveryRequestId"))?;
+                    if !batch_req_ids.contains(req_id) {
+                        return Err(refused("batch delivery recoveryRequestId not in manifest"));
+                    }
+                    let target = (did.to_owned(), device.to_owned());
+                    if !seen_deliveries.insert(target.clone()) {
+                        return Err(refused("duplicate batch Welcome delivery"));
+                    }
+                    let expected_ref = changes
+                        .adds
+                        .get(&target)
+                        .ok_or_else(|| refused("batch delivery names non-added device"))?;
+                    let del_ref = json_bytes(&delivery["keyPackageRef"])?;
+                    if del_ref != *expected_ref {
+                        return Err(refused("batch delivery keyPackageRef mismatch"));
+                    }
+                    let del_egs_sha = json_bytes(&delivery["encryptedGroupSecretsSha256"])?;
+                    let Some(actual_egs_sha) = secret_by_ref.get(expected_ref.as_slice()) else {
+                        return Err(refused(
+                            "batch Welcome missing EncryptedGroupSecrets for Add",
+                        ));
+                    };
+                    if del_egs_sha.as_slice() != actual_egs_sha {
+                        return Err(refused(
+                            "batch delivery encryptedGroupSecretsSha256 mismatch",
+                        ));
+                    }
+                }
+                // Check each added device's entitlement against local verified roster & D-2 split.
+                let invite_table: Option<crate::client::invite_link::VerifiedInviteLinkTable> = tx
+                    .get_account_meta(&crate::client::invite_link::verified_invite_links_key(cid))?
+                    .and_then(|raw| serde_json::from_str(&raw).ok());
+                let mut observed_kinds = Vec::with_capacity(changes.adds.len());
+                for (did, device) in changes.adds.keys() {
+                    if roster
+                        .as_ref()
+                        .is_some_and(|r| !roster_active(Some(r), did))
+                    {
+                        return Err(refused("batch added participant is not active in roster"));
+                    }
+                    let is_replace = changes.removes.contains(&(did.clone(), device.clone()));
+                    let is_join_add = invite_table.as_ref().is_some_and(|tbl| {
+                        tbl.pending_join_adds.values().any(|auth| {
+                            auth.requester_did == *did
+                                && auth.requester_device_id == *device
+                                && batch_req_ids.contains(&auth.recovery_request_id)
+                        })
+                    });
+                    if is_join_add {
+                        observed_kinds
+                            .push(crate::client::channel_scaling::BatchRecoveryKind::JoinAdd);
+                    } else if is_replace {
+                        observed_kinds
+                            .push(crate::client::channel_scaling::BatchRecoveryKind::Replace);
+                    } else {
+                        observed_kinds.push(crate::client::channel_scaling::BatchRecoveryKind::Add);
+                    }
+                    let req_kind = if is_join_add {
+                        "joinAdd"
+                    } else if is_replace {
+                        "replace"
+                    } else {
+                        "add"
+                    };
+                    let authorization = serde_json::json!({
+                        "requesterDid": did,
+                        "requesterDeviceId": device,
+                        "recoveryKind": req_kind,
+                    });
+                    if !is_join_add
+                        && !recovery_request_entitled(
+                            &authorization,
+                            &prior_leaves,
+                            roster.as_ref(),
+                            tx.get_account_meta(&verified_participant_admission_key(cid, did))?
+                                .is_some()
+                                || direct.as_ref().is_some_and(|(a, b)| a == did || b == did),
+                            true,
+                            &actor.0,
+                            &actor.1,
+                        )
+                    {
+                        return Err(refused(
+                            "batch requester is not entitled at prior coordinate",
+                        ));
+                    }
+                }
+                crate::client::channel_scaling::validate_batch_composition(&observed_kinds)?;
+            }
+
+            // Validate participant removals (voluntary leaves or admin/moderator removals).
+            let mut voluntary_leave_dids = BTreeSet::new();
+            let mut admin_removed_dids = BTreeSet::new();
+            for row in participants {
+                if row["$type"] != "blue.catbird.chat.defs#removeParticipant" {
+                    return Err(refused(
+                        "batch participantChanges only supports removeParticipant",
+                    ));
+                }
+                let did = row["userDid"]
+                    .as_str()
+                    .ok_or_else(|| refused("batch removeParticipant missing userDid"))?;
+                if did == actor.0 {
+                    return Err(refused("actor cannot remove self in batch fulfillment"));
+                }
+                if let Some(consent) = meta(tx, &leave_key(cid, did))? {
+                    let req_id_matches = consent["leaveRequestId"]
+                        .as_str()
+                        .is_some_and(|id| batch_leave_ids.contains(id));
+                    let coord_matches = if is_channel {
+                        consent["prior"]["generation"] == prior["generation"]
+                    } else {
+                        canonicalize_wire_coordinate(&consent["prior"], None)
+                            .is_ok_and(|c| c == prior)
+                    };
+                    if req_id_matches && consent["actorDid"] == did && coord_matches {
+                        voluntary_leave_dids.insert(did.to_owned());
+                        continue;
+                    }
+                }
+                admin_removed_dids.insert(did.to_owned());
+            }
+
+            // Any non-replace, non-voluntary-leave leaf removal requires admin or channel moderator
+            // authority (or own sibling device removal), and moderators can never remove admins.
+            let extra_removes: Vec<&Device> = changes
+                .removes
+                .iter()
+                .filter(|dev| {
+                    !changes.adds.contains_key(*dev) && !voluntary_leave_dids.contains(&dev.0)
+                })
+                .collect();
+            let needs_mod_or_admin = !admin_removed_dids.is_empty()
+                || extra_removes.iter().any(|(did, _)| did != &actor.0);
+            if needs_mod_or_admin {
+                let role = crate::client::chat_wire::require_active_admin_or_channel_moderator(
+                    roster.as_ref(),
+                    conversation_kind.as_deref(),
+                    &actor.0,
+                    cid,
+                )?;
+                if role == crate::groups::lifecycle::MemberRole::Moderator {
+                    for target_did in admin_removed_dids
+                        .iter()
+                        .chain(extra_removes.iter().map(|(did, _)| did))
+                    {
+                        if target_did != &actor.0
+                            && crate::client::chat_wire::active_roster_role(
+                                roster.as_ref(),
+                                target_did,
+                            ) == Some(crate::groups::lifecycle::MemberRole::Admin)
+                        {
+                            return Err(MLSError::NotAuthorized {
+                                reason: format!(
+                                    "ChannelModeratorCannotRemoveAdmin: moderator {} cannot remove admin {} in {cid}",
+                                    actor.0, target_did
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
         SignedMutationKind::LeaveCommitFulfillment if participants.len() == 1 => {
@@ -445,10 +780,15 @@ pub(crate) fn verify_staged_membership<P: OpenMlsProvider>(
             let age_ms = consent["issuedAtMs"]
                 .as_i64()
                 .and_then(|issued| sequenced_at_ms.checked_sub(issued));
+            let coord_matches = if is_channel {
+                consent["prior"]["generation"] == prior["generation"]
+            } else {
+                canonicalize_wire_coordinate(&consent["prior"], None)? == prior
+            };
             if !age_ms.is_some_and(|age| (0..86_400_000).contains(&age))
                 || consent["leaveRequestId"] != body["leaveRequestId"]
                 || consent["actorDid"] != did
-                || canonicalize_wire_coordinate(&consent["prior"], None)? != prior
+                || !coord_matches
             {
                 return Err(refused("leave does not fulfill the verified request"));
             }

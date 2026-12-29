@@ -155,6 +155,13 @@ control_entry_kinds!(
         &["recovery"],
         true
     ),
+    (
+        BatchMembershipFulfillment,
+        "batchMembershipFulfillmentEntry",
+        None,
+        &[],
+        true
+    ),
 );
 
 /// Why a fingerprint could not be computed.

@@ -115,6 +115,7 @@ fn every_signing_domain_is_now_pinned_by_a_server_vector() {
                     | SignedMutationKind::JoinRequestApprove
                     | SignedMutationKind::JoinRequestReject
                     | SignedMutationKind::JoinRequestWithdraw
+                    | SignedMutationKind::BatchMembershipFulfillment
             ) && !pinned
                 .iter()
                 .any(|domain| domain.as_bytes() == kind.domain())
@@ -125,7 +126,7 @@ fn every_signing_domain_is_now_pinned_by_a_server_vector() {
         unpinned.is_empty(),
         "every legacy signing domain must have a server vector; unpinned: {unpinned:?}"
     );
-    assert_eq!(pinned.len() + 6, SignedMutationKind::ALL.len());
+    assert_eq!(pinned.len() + 7, SignedMutationKind::ALL.len());
 }
 
 #[test]
@@ -142,6 +143,7 @@ fn the_ten_cases_are_exactly_the_kinds_no_other_fixture_covers() {
                     | SignedMutationKind::JoinRequestApprove
                     | SignedMutationKind::JoinRequestReject
                     | SignedMutationKind::JoinRequestWithdraw
+                    | SignedMutationKind::BatchMembershipFulfillment
             ) && !already
                 .iter()
                 .any(|domain| domain.as_bytes() == kind.domain())

@@ -263,6 +263,11 @@ signed_mutation_kinds!(
         "joinRequestWithdrawBody",
         "CATBIRD-CHAT-JOIN-REQUEST-WITHDRAW\0"
     ),
+    (
+        BatchMembershipFulfillment,
+        "batchMembershipFulfillmentBody",
+        "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0"
+    ),
 );
 
 /// Why a transcript could not be built.

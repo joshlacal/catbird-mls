@@ -1301,6 +1301,9 @@ pub fn process_push_notification_with_hooks(
         cached_title: Option<String>,
         owner_did: Option<String>,
         own_device_id: Option<String>,
+        is_channel: bool,
+        channel_leaf_count: u32,
+        channel_notification_mode: crate::client::channel_scaling::ChannelNotificationMode,
     }
 
     let is_direct_non_message_wake = matches!(
@@ -1321,6 +1324,42 @@ pub fn process_push_notification_with_hooks(
             .and_then(|m| m.title.clone())
             .or_else(|| convo.as_ref().and_then(|c| c.title.clone()));
 
+        let is_channel = tx
+            .get_account_meta(&format!("conversation_kind:{}", wake.conversation_id))?
+            .as_deref()
+            == Some("channel");
+        let channel_leaf_count = tx
+            .get_account_meta(&crate::client::channel_scaling::channel_leaf_count_key(
+                &wake.conversation_id,
+            ))?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let channel_member_count = tx
+            .get_account_meta(&crate::client::channel_scaling::channel_member_count_key(
+                &wake.conversation_id,
+            ))?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                tx.get_account_meta(&chat_wire::conversation_roster_key(&wake.conversation_id))
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| v.as_object().map(|m| m.len() as u32))
+                    .unwrap_or(0)
+            });
+        let channel_notification_mode = tx
+            .get_account_meta(&crate::client::channel_scaling::channel_notification_mode_key(
+                &wake.conversation_id,
+            ))?
+            .and_then(|raw| {
+                crate::client::channel_scaling::ChannelNotificationMode::from_wire_str(&raw).ok()
+            })
+            .unwrap_or_else(|| {
+                crate::client::channel_scaling::ChannelNotificationMode::default_for_channel_member_count(
+                    channel_member_count,
+                )
+            });
+
         let cached_preview = if is_direct_non_message_wake {
             None
         } else {
@@ -1340,6 +1379,9 @@ pub fn process_push_notification_with_hooks(
             cached_title,
             owner_did,
             own_device_id,
+            is_channel,
+            channel_leaf_count,
+            channel_notification_mode,
         })
     })?;
 
@@ -1354,6 +1396,37 @@ pub fn process_push_notification_with_hooks(
     let Some(convo) = preflight.convo else {
         return Ok(build_generic_fallback_preview(wake, None));
     };
+
+    // Phase 2 Scalable MLS Channels push policy (`Spec §6.2 #7`, `§6.5`, `7A`):
+    // 1. Per-channel notification mode (`mentions` default >50 members; `muted` suppresses):
+    //    under `7A` (zero mention hints), `Mentions` and `Muted` suppress background application
+    //    wakes without loading `MlsGroup` or fetching from `mls-ds`.
+    // 2. Content-free wakes for large channels (`> 100` active leaves): NEVER load the large
+    //    `MlsGroup` ratchet tree or call `fetch_missing_entries` inside the 24 MB iOS NSE /
+    //    Android push processor; return a content-free displayable fallback so the main app
+    //    decrypts on foreground/sync.
+    if preflight.is_channel {
+        if matches!(wake_kind, PushWakeKind::Application)
+            && !preflight
+                .channel_notification_mode
+                .allows_background_application_wake()
+        {
+            let mut suppressed = build_generic_fallback_preview(wake, preflight.cached_title);
+            suppressed.is_displayable = false;
+            suppressed.epoch = convo.epoch;
+            return Ok(suppressed);
+        }
+        if preflight.channel_leaf_count
+            > crate::client::channel_scaling::CHANNEL_CONTENT_FREE_WAKE_LEAF_THRESHOLD
+        {
+            let mut preview = build_generic_fallback_preview(wake, preflight.cached_title);
+            preview.epoch = convo.epoch;
+            if matches!(wake_kind, PushWakeKind::Application) {
+                preview.body = "New channel message".to_string();
+            }
+            return Ok(preview);
+        }
+    }
 
     // A wake carries no signed I13 receipt. Fetch the sequenced entry even when ciphertext was
     // inlined so the NSE cannot advance a cursor from wake/server metadata alone. When offline,

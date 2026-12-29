@@ -9,6 +9,7 @@ pub(crate) mod archive_policy;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod caches;
+pub mod channel_scaling;
 pub mod chat_wire;
 pub mod config;
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +46,28 @@ use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
+pub use channel_scaling::{
+    compute_canonical_roster_hash, compute_canonical_roster_hash_from_roster_value,
+    compute_committer_jitter_delay_ms, compute_join_self_update_delay_ms,
+    count_commit_update_path_ciphertexts, evaluate_tree_healing_lottery,
+    parse_welcome_wire_components, plan_membership_fulfillment_batches,
+    ratchet_tree_leaf_has_blank_ancestor, rebuild_single_recipient_welcome,
+    roster_value_from_paginated_participants, select_dormant_leaves_for_batch_cleanup,
+    should_run_channel_pcs_self_update, validate_batch_composition,
+    verify_rebuilt_batch_welcome_components, AdminRemovalCandidate, BatchRecoveryKind,
+    ChannelD1LeafRecord, ChannelD1LeafStatus, ChannelD1QuarantineRecord,
+    ChannelD1VerificationState, ChannelNotificationMode, ChannelRosterLeaf,
+    ChannelRosterParticipant, ChannelVerificationProgress, PaginatedRosterPage,
+    ParsedWelcomeComponents, ParsedWelcomeSecret, PendingLeaveCandidate, PendingRecoveryCandidate,
+    PlannedBatchKind, PlannedMembershipBatch, CHANNEL_CONTENT_FREE_WAKE_LEAF_THRESHOLD,
+    CHANNEL_D1_BACKLOG_CONCURRENCY, CHANNEL_DEFAULT_MENTIONS_MEMBER_THRESHOLD,
+    CHANNEL_DORMANT_LEAF_INACTIVE_DAYS, CHANNEL_INVITE_DENIAL_AUTO_ROTATE_THRESHOLD,
+    CHANNEL_PCS_MAX_ACTIVE_AGE_MS, CHANNEL_PCS_MAX_SENT_MESSAGES, COMMITTER_SPREAD_LEAF_THRESHOLD,
+    COMMITTER_SPREAD_MAX_DELAY_MS, JOIN_HEALING_SELF_UPDATE_MAX_DELAY_MS,
+    JOIN_HEALING_SELF_UPDATE_MIN_DELAY_MS, MAX_BATCH_MEMBERSHIP_ITEMS, MAX_ROSTER_PAGES,
+    MAX_ROSTER_SNAPSHOT_RESTARTS, OUT_OF_BAND_RATCHET_TREE_THRESHOLD_BYTES, ROSTER_HASH_DOMAIN,
+    TREE_HEALING_CIPHERTEXT_THRESHOLD, TREE_HEALING_DEFAULT_RATE_LIMIT_MS,
+};
 pub use chat_wire::{PendingGroupCreationState, PendingGroupCreationStatus};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use live_plane::{verified_device_directory_digest, verified_device_directory_key};

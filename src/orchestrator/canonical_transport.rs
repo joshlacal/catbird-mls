@@ -1809,6 +1809,7 @@ const RESET_ACTIVATE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-RESET-ACTIVATE\0";
 const LEAF_RECOVERY_REQUEST_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\0";
 const LEAF_RECOVERY_CANCEL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAF-RECOVERY-CANCEL\0";
 const LEAF_RECOVERY_FULFILL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\0";
+const BATCH_MEMBERSHIP_FULFILL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0";
 const CLOSE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-CLOSE\0";
 const LEAVE_REQUEST_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-REQUEST\0";
 const LEAVE_ZERO_LEAF_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-ZERO-LEAF\0";
@@ -1993,6 +1994,11 @@ fn signed_request_spec(
                 domain: LEAVE_FULFILL_SIGNATURE_DOMAIN,
                 body_type: "blue.catbird.chat.defs#leaveCommitFulfillmentBody",
                 variant: Some("blue.catbird.chat.defs#signedLeaveCommitFulfillment"),
+            },
+            Some("blue.catbird.chat.defs#signedBatchMembershipFulfillment") => SignedRequestSpec {
+                domain: BATCH_MEMBERSHIP_FULFILL_SIGNATURE_DOMAIN,
+                body_type: "blue.catbird.chat.defs#batchMembershipFulfillmentBody",
+                variant: Some("blue.catbird.chat.defs#signedBatchMembershipFulfillment"),
             },
             _ => {
                 return Err(TransportError::Serialization(
@@ -3575,6 +3581,9 @@ fn signed_spec_for_body(
             }
             "blue.catbird.chat.defs#leaveCommitFulfillmentBody" => {
                 "blue.catbird.chat.defs#signedLeaveCommitFulfillment"
+            }
+            "blue.catbird.chat.defs#batchMembershipFulfillmentBody" => {
+                "blue.catbird.chat.defs#signedBatchMembershipFulfillment"
             }
             _ => {
                 return Err(TransportError::Serialization(

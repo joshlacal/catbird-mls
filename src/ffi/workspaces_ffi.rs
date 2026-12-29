@@ -12,7 +12,9 @@ use super::callbacks::{
     adapt_platform_keystore, adapt_platform_transport, PlatformKeyStore, PlatformTransport,
 };
 use crate::client::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, PlatformChangeObserver, RedeemInviteLinkResult,
+    CatbirdMlsClient, CatbirdMlsClientConfig, ChannelD1QuarantineRecord, ChannelNotificationMode,
+    ChannelRosterLeaf, ChannelVerificationProgress, InviteLinkInfo, PaginatedRosterPage,
+    PlatformChangeObserver, RedeemInviteLinkResult,
 };
 use crate::error::{MLSError, MlsFfiError};
 use crate::metadata::{validate_workspace_binding, WorkspaceBinding};
@@ -178,6 +180,125 @@ impl CatbirdMlsClient {
         host_did: String,
     ) -> Result<(), MlsFfiError> {
         self.cache_workspace_host_hint(&group_did, &host_origin, &host_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "get_conversation_roster_page")]
+    pub fn ffi_get_conversation_roster_page(
+        &self,
+        conversation_id: String,
+        cursor: Option<String>,
+        limit: Option<u32>,
+        roster_version: Option<i64>,
+    ) -> Result<PaginatedRosterPage, MlsFfiError> {
+        self.get_conversation_roster_page(
+            &conversation_id,
+            cursor.as_deref(),
+            limit,
+            roster_version,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "fetch_complete_conversation_roster")]
+    pub fn ffi_fetch_complete_conversation_roster(
+        &self,
+        conversation_id: String,
+    ) -> Result<PaginatedRosterPage, MlsFfiError> {
+        self.fetch_complete_conversation_roster(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "get_channel_verification_progress")]
+    pub fn ffi_get_channel_verification_progress(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelVerificationProgress, MlsFfiError> {
+        self.get_channel_verification_progress(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "advance_channel_d1_verification_backlog")]
+    pub fn ffi_advance_channel_d1_verification_backlog(
+        &self,
+        conversation_id: String,
+        max_dids: Option<u32>,
+    ) -> Result<ChannelVerificationProgress, MlsFfiError> {
+        self.advance_channel_d1_verification_backlog(&conversation_id, max_dids)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_channel_d1_quarantined_entries")]
+    pub fn ffi_list_channel_d1_quarantined_entries(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<ChannelD1QuarantineRecord>, MlsFfiError> {
+        self.list_channel_d1_quarantined_entries(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "get_channel_notification_mode")]
+    pub fn ffi_get_channel_notification_mode(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelNotificationMode, MlsFfiError> {
+        self.get_channel_notification_mode(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "set_channel_notification_mode")]
+    pub fn ffi_set_channel_notification_mode(
+        &self,
+        conversation_id: String,
+        mode: ChannelNotificationMode,
+    ) -> Result<ChannelNotificationMode, MlsFfiError> {
+        self.set_channel_notification_mode(&conversation_id, mode)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "fetch_channel_notification_mode")]
+    pub fn ffi_fetch_channel_notification_mode(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelNotificationMode, MlsFfiError> {
+        self.fetch_channel_notification_mode(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_dormant_channel_leaves")]
+    pub fn ffi_list_dormant_channel_leaves(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<ChannelRosterLeaf>, MlsFfiError> {
+        self.list_dormant_channel_leaves(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "cleanup_dormant_channel_leaves")]
+    pub fn ffi_cleanup_dormant_channel_leaves(
+        &self,
+        conversation_id: String,
+        max_removals: u32,
+    ) -> Result<u32, MlsFfiError> {
+        self.cleanup_dormant_channel_leaves(&conversation_id, max_removals)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "auto_rotate_channel_invite_links_if_needed")]
+    pub fn ffi_auto_rotate_channel_invite_links_if_needed(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<InviteLinkInfo>, MlsFfiError> {
+        self.auto_rotate_channel_invite_links_if_needed(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "committer_fulfillment_delay_ms")]
+    pub fn ffi_committer_fulfillment_delay_ms(
+        &self,
+        conversation_id: String,
+    ) -> Result<u64, MlsFfiError> {
+        self.committer_fulfillment_delay_ms(&conversation_id)
             .map_err(MlsFfiError::from)
     }
 }

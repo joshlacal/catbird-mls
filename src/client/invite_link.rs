@@ -1408,6 +1408,19 @@ impl VerifiedInviteLinkTable {
         self.pending_join_adds.remove(recovery_request_id);
     }
 
+    /// Return active invite links whose `denied_did_hashes_after_created_seq` list has reached
+    /// the channel auto-rotation threshold (`>= 100`, `Spec §6.2 #2`).
+    pub fn links_needing_denial_auto_rotation(&self) -> Vec<VerifiedActiveInviteLink> {
+        self.active
+            .values()
+            .filter(|link| {
+                link.denied_did_hashes_after_created_seq.len()
+                    >= crate::client::channel_scaling::CHANNEL_INVITE_DENIAL_AUTO_ROTATE_THRESHOLD
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Clear all links and `joinAdd` authorizations on generation reset or terminal close.
     pub fn clear_for_reset_or_close(&mut self) {
         self.active.clear();

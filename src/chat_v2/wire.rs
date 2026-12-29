@@ -107,8 +107,8 @@ pub const SET_WORKSPACE_BINDING_ENTRY_KIND: &str =
     "blue.catbird.chat.defs#setWorkspaceBindingEntry";
 
 /// Every arm of the closed `#conversationEntry` union: the application entry
-/// plus the seventeen control kinds.
-pub const ENTRY_KINDS: [&str; 18] = [
+/// plus the eighteen control kinds.
+pub const ENTRY_KINDS: [&str; 19] = [
     APPLICATION_ENTRY_KIND,
     COMMIT_ENTRY_KIND,
     POLICY_ENTRY_KIND,
@@ -127,6 +127,7 @@ pub const ENTRY_KINDS: [&str; 18] = [
     INVITE_LINK_REVOKED_ENTRY_KIND,
     INVITE_LINK_REDEMPTION_ENTRY_KIND,
     JOIN_REQUEST_APPROVED_ENTRY_KIND,
+    BATCH_MEMBERSHIP_FULFILLMENT_ENTRY_KIND,
 ];
 
 /// The control arms whose `serverFields` may be non-empty.
@@ -232,12 +233,12 @@ mod tests {
 
     #[test]
     fn the_union_has_the_application_arm_plus_thirteen_control_kinds() {
-        assert_eq!(ENTRY_KINDS.len(), 18);
+        assert_eq!(ENTRY_KINDS.len(), 19);
         let control_kinds = ENTRY_KINDS
             .iter()
             .filter(|kind| **kind != APPLICATION_ENTRY_KIND)
             .count();
-        assert_eq!(control_kinds, 17);
+        assert_eq!(control_kinds, 18);
     }
 
     #[test]
