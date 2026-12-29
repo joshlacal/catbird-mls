@@ -10,7 +10,7 @@ Supports two mutually exclusive modes matching GitHub Actions `paths` and
     does NOT match any PATTERN, otherwise `code=false`.
 
 When `--files` is not provided, changed files are discovered with:
-  git diff --name-only <base>...<head>
+  git diff --no-renames --name-only <base>...<head>
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ def git_changed_files(base: str, head: str = "HEAD", repo: Path | None = None) -
     cmd = ["git"]
     if repo is not None:
         cmd.extend(["-C", str(repo)])
-    cmd.extend(["diff", "--name-only", f"{base}...{head}"])
+    cmd.extend(["diff", "--no-renames", "--name-only", f"{base}...{head}"])
     result = subprocess.run(cmd, check=True, capture_output=True, text=True)
     return [line for line in result.stdout.splitlines() if line.strip()]
 

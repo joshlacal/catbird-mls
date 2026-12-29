@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
@@ -78,6 +79,56 @@ class PathFilterTests(unittest.TestCase):
 
         changed, _ = check_paths.evaluate_changed_files(["sub/Cargo.toml"], include=patterns)
         self.assertFalse(changed)
+
+    def test_git_changed_files_reports_old_source_path_when_moved_into_docs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            git_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_AUTHOR_NAME": "Test User",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test User",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "HOME": tmpdir,
+            }
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    env=git_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            git("init", "-b", "main")
+            git("config", "diff.renames", "true")
+            src_file = repo / "src" / "example.rs"
+            src_file.parent.mkdir(parents=True)
+            src_file.write_text(
+                "pub fn critical_invariant() -> u64 {\n    42\n}\n",
+                encoding="utf-8",
+            )
+            git("add", "src/example.rs")
+            git("commit", "-m", "add source file")
+
+            git("checkout", "-b", "move-to-docs")
+            docs_dir = repo / "docs"
+            docs_dir.mkdir(parents=True)
+            git("mv", "src/example.rs", "docs/example.md")
+            git("commit", "-m", "move source file into docs")
+
+            files = check_paths.git_changed_files("main", "HEAD", repo=repo)
+            self.assertIn("src/example.rs", files)
+            self.assertIn("docs/example.md", files)
+
+            changed, triggers = check_paths.evaluate_changed_files(
+                files,
+                ignore=["docs/**", "**/*.md"],
+            )
+            self.assertTrue(changed)
+            self.assertEqual(triggers, ["src/example.rs"])
 
 
 def _extract_rust_aggregate_script(workflow_text: str) -> str:
