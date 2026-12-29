@@ -10347,7 +10347,8 @@ fn cancel_pending_direct_request_requires_verified_cancelled_receipt() {
                 &serde_json::to_vec(&body).unwrap(),
             )
             .unwrap();
-            let sig: p256::ecdsa::Signature = sign_key.sign(&signing_bytes);
+            let sig: p256::ecdsa::Signature =
+                p256::ecdsa::signature::Signer::sign(sign_key, &signing_bytes);
             let sig = sig.normalize_s().unwrap_or(sig);
             let outcome = json!({
                 "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
@@ -10706,7 +10707,8 @@ fn cancel_pending_direct_request_surfaces_missing_publish_state_when_racing_publ
                 &serde_json::to_vec(&body).unwrap(),
             )
             .unwrap();
-            let sig: p256::ecdsa::Signature = dr_key.sign(&signing_bytes);
+            let sig: p256::ecdsa::Signature =
+                p256::ecdsa::signature::Signer::sign(&dr_key, &signing_bytes);
             let sig = sig.normalize_s().unwrap_or(sig);
             let outcome = json!({
                 "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
