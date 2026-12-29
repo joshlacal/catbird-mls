@@ -8,14 +8,14 @@ When you want to run heavy compilation, tests, or verification locally, you can 
 
 | Workflow | Default Runner(s) | `workflow_dispatch` Opt-In Input | Self-Hosted Runner Labels | Jobs Affected |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | `ubuntu-24.04` | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `fmt-clippy`, `unit-and-core-tests`, `integration-tests`, `sim-and-shuttle` (`rust` and `mutants-pr-diff` always stay on `ubuntu-24.04`) |
+| `.github/workflows/ci.yml` | `ubuntu-24.04` | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `fmt-clippy`, `unit-and-core-tests`, `integration-tests`, `sim-and-shuttle` (`rust` always stays on `ubuntu-24.04`) |
 | `.github/workflows/verification-deep.yml` | `ubuntu-24.04` / `macos-15` (including daily `schedule`) | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `kani`, `miri`, `mutants`, `fuzz`, `proptest-deep` |
 | `.github/workflows/verification-deep.yml` | `macos-15` (including daily `schedule`) | `use_self_hosted_macos` (`false`) | `["self-hosted", "macOS", "ARM64"]` | `sanitizers-and-dudect-macos` |
 | `.github/workflows/apple-ffi-verify.yml` | `macos-15` | `use_self_hosted_macos` (`false`) | `["self-hosted", "macOS"]` | `build-and-verify-apple` |
 
 - `push`, `pull_request`, `schedule`, and default `workflow_dispatch` runs always use GitHub-hosted runners (`ubuntu-24.04` / `macos-15`).
 - The labels `self-hosted`, `linux`, `macOS`, and `ARM64` are standard built-in labels automatically applied by the GitHub Actions runner for its host OS and architecture; no custom repository settings or extra runner labels are required.
-- Lightweight workflows (`workflow-lint.yml`, `security-audit.yml`, `docs-pages.yml`, `archive-policy.yml`, `sibling-repin.yml`, `claude-code-review.yml`, and `claude.yml`) are unchanged.
+- Other workflows (`workflow-lint.yml`, `security-audit.yml`, `mutants-pr-diff.yml`, `docs-pages.yml`, `sibling-repin.yml`, `claude-code-review.yml`, and `claude.yml`) are unchanged.
 
 ## Required Local Tools
 
