@@ -6,6 +6,11 @@ on:
     paths-ignore: ['docs/**', '**/*.md']
   pull_request:
   workflow_dispatch:
+    inputs:
+      use_self_hosted_linux:
+        description: 'Run Linux CI jobs on a self-hosted Linux runner (["self-hosted", "linux"])'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,7 +57,16 @@ jobs:
   fmt-clippy:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,6 +78,8 @@ jobs:
         run: python3 .github/scripts/test-sibling-helpers.py
       - name: Test changed-path filter and rust gate script
         run: python3 .github/scripts/test-changed-paths.py
+      - name: Test self-hosted runner opt-in guards
+        run: python3 .github/scripts/test-runner-selection.py
       - name: Check archive policy direct enqueues
         run: bash scripts/check_archive_policy_enqueues.sh
       - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
@@ -76,7 +92,8 @@ jobs:
           rustup install
           rustup target add wasm32-unknown-unknown
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fmt-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -100,7 +117,16 @@ jobs:
   unit-and-core-tests:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,7 +141,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: unit-and-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -148,7 +175,16 @@ jobs:
   integration-tests:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -163,7 +199,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: integration-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -184,7 +221,16 @@ jobs:
   sim-and-shuttle:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -199,7 +245,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sim-and-shuttle
           save-if: ${{ github.ref == 'refs/heads/main' }}
