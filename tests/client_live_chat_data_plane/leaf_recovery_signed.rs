@@ -193,12 +193,8 @@ fn malicious_ds_recovery_views_never_add_a_device() {
     assert_eq!(before.1, [format!("{ALICE_DID}#{alice_dev}")]);
 
     let alice2_signer = enrolled_signer(&alice2);
-    let alice2_proof: Value = serde_json::from_str(
-        &alice
-            .sign_sibling_leaf_approval(&alice2_dev, alice2_signer.public(), 1)
-            .expect("alice signs siblingLeafApproval for alice2"),
-    )
-    .unwrap();
+    let alice2_proof: Value =
+        serde_json::from_str(&confirm_sibling_for_admission(&alice, &alice2_dev)).unwrap();
     let genuine = request_recovery_with_proof(
         &ds,
         &alice2_signer,

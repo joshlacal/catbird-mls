@@ -1147,9 +1147,12 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Re-pinned 2026-12-25 (macOS and Linux agree): the control-marker flush first asks for this
     // account's member devices. That is the only added request; the others keep their order and
     // shape, and differ only in the clock ticks and nonces drawn after it.
+    // Re-pinned 2026-12-28 (macOS and Linux agree, with and without `--features sim`): labyrinth
+    // pin bumped to `ca42a73394bf` (#55/#73/#76/#89/#90/#91/#93) + `catbird-atproto@0bb157717dec`
+    // (parallel `getRecord` fan-out, bounded epoch scans, compacted CAS, and atomic recovery setup).
     assert_eq!(
         hash_recorded_calls(&t1),
-        "8b3c779ef104d59c0430e6a53c3b7438838f4f81b7bcd392a00127090ff84c11",
+        "5f498a7635e8165e8e50da5c6a6439a05c533bb3dd94a6c2aff3c9ec93e8af2a",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1256,9 +1259,12 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Moved again (four processes agree, with and without `--features sim`): labyrinth PR 46 and the
     // signed Circle member list, which owner-key rotation now reads and carries forward. Every other
     // change merged with it reproduces the previous digest on the previous labyrinth.
+    // Re-pinned 2026-12-28 (macOS and Linux agree, with and without `--features sim`): labyrinth#55
+    // (`ca42a73394bf`) commits share-backed `setup_recovery_code` inside an epoch rotation (#922)
+    // with post-commit verification (#924), alongside #76/#90/#91 and `catbird-atproto@0bb157717dec`.
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "02c0d454a1c60c7e3b41393e6fcc4ec38c100df16073d0078471242523425fa2",
+        "d03bb7c904ca869a5b321d41d5b07e01a4e78b80f2257e7d2573b9c20d096bf8",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }

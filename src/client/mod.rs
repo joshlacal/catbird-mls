@@ -48,7 +48,10 @@ use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
-pub use chat_wire::{PendingGroupCreationState, PendingGroupCreationStatus};
+pub use chat_wire::{
+    PendingDirectRequestState, PendingDirectRequestStatus, PendingGroupCreationState,
+    PendingGroupCreationStatus,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use live_plane::{verified_device_directory_digest, verified_device_directory_key};
 
@@ -3416,6 +3419,15 @@ pub(crate) mod native_client {
             )
         }
 
+        pub fn create_direct_request(
+            &self,
+            conversation_id: &str,
+            peer_did: &str,
+            intro_text: &str,
+        ) -> Result<ConversationRow, MLSError> {
+            self.create_direct_request_live(conversation_id, peer_did, intro_text)
+        }
+
         pub fn accept_direct_request(&self, request_id: &str) -> Result<(), MLSError> {
             self.accept_direct_request_live_or_offline(request_id)
         }
@@ -5036,7 +5048,9 @@ pub(crate) mod native_client {
 
         #[cfg(not(feature = "labyrinth"))]
         pub fn retire_current_device(&self) -> Result<(), MLSError> {
-            self.sign_out_and_wipe()
+            Err(MLSError::InvalidState(
+                "Device retirement requires the Labyrinth feature".into(),
+            ))
         }
 
         #[cfg(not(feature = "labyrinth"))]

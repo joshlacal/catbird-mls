@@ -80,7 +80,8 @@ use zeroize::Zeroizing;
 
 use super::recovery_shares::{
     load_pinned_custodian_binding, open_hpke_sealed_share, prepare_hpke_ephemeral,
-    validate_and_cache_capability, verify_and_pin_custodian_binding, WitnessedCustodianBinding,
+    sign_custodian_binding, validate_and_cache_capability, verify_and_pin_custodian_binding,
+    WitnessedCustodianBinding,
 };
 use super::service_auth::PdsServiceAuth;
 use super::state::StateVault;
@@ -2051,11 +2052,24 @@ pub fn witness_epoch_signing_bytes(
 ///
 /// Calls that change the account's record carry a service token from `auth`, addressed to
 /// `witness_did`. That must be the DID the service runs as, or it refuses the token.
+///
+/// # Trust & Multi-Key Migration
+///
+/// Every witness response is verified fail-closed with Ed25519 (`verify_strict`):
+/// - [`Self::new`] and [`Self::with_transport`] require a non-optional `[u8; 32]`
+///   `witness_verifying_key` resolved from the witness's trusted DID document (or pinned
+///   out-of-band). Untrusted `witnessVerifyingKey` fields in JSON responses are ignored.
+/// - For witnesses that rotate keys or publish multiple verification methods (e.g.
+///   `#labyrinth-witness-1` and `#labyrinth-witness-2`), callers **must** chain
+///   [`Self::with_witness_did_document`] with the strictly resolved witness DID document bytes
+///   so `witnessKeyId` fragments resolve to the matching key. Without it, responses signed by
+///   any key other than the constructor's `witness_verifying_key` fail closed.
 pub struct WitnessDirectoryClient {
     owner_did: String,
     witness_did: String,
     endpoint: String,
-    witness_verifying_key: Option<[u8; 32]>,
+    witness_verifying_key: [u8; 32],
+    witness_did_document: Option<Vec<u8>>,
     http: Arc<dyn HttpTransport>,
     auth: Arc<PdsServiceAuth>,
     /// Optional non-witness resolver for chat device / member device keys (e.g.
@@ -2063,12 +2077,48 @@ pub struct WitnessDirectoryClient {
     device_directory: Option<Arc<dyn MailboxDirectory>>,
 }
 
+fn extract_witness_key_fragment<'a>(
+    witness_key_id: &'a str,
+    expected_witness_did: &str,
+) -> Result<&'a str> {
+    let Some((prefix, frag_body)) = witness_key_id.split_once('#') else {
+        return Err(Error::BadSignature);
+    };
+    if frag_body.is_empty() {
+        return Err(Error::BadSignature);
+    }
+    if !prefix.is_empty() && prefix != expected_witness_did {
+        return Err(Error::BadSignature);
+    }
+    let hash_idx = prefix.len();
+    Ok(&witness_key_id[hash_idx..])
+}
+
+fn resolve_witness_verifying_key(
+    expected_witness_did: &str,
+    default_vk: [u8; 32],
+    witness_did_doc: Option<&[u8]>,
+    witness_key_id: Option<&str>,
+) -> Result<[u8; 32]> {
+    if let Some(kid) = witness_key_id {
+        let fragment = extract_witness_key_fragment(kid, expected_witness_did)?;
+        if let Some(doc_bytes) = witness_did_doc {
+            return parse_did_doc_ed25519_key(
+                doc_bytes,
+                Some(expected_witness_did),
+                Some(fragment),
+            );
+        }
+    }
+    Ok(default_vk)
+}
+
 impl WitnessDirectoryClient {
     pub fn with_transport(
         owner_did: impl Into<String>,
         witness_did: impl Into<String>,
         endpoint: impl Into<String>,
-        witness_verifying_key: Option<[u8; 32]>,
+        witness_verifying_key: [u8; 32],
         http: Arc<dyn HttpTransport>,
         auth: Arc<PdsServiceAuth>,
     ) -> Self {
@@ -2077,6 +2127,7 @@ impl WitnessDirectoryClient {
             witness_did: witness_did.into(),
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
             witness_verifying_key,
+            witness_did_document: None,
             http,
             auth,
             device_directory: None,
@@ -2088,7 +2139,7 @@ impl WitnessDirectoryClient {
         owner_did: impl Into<String>,
         witness_did: impl Into<String>,
         endpoint: impl Into<String>,
-        witness_verifying_key: Option<[u8; 32]>,
+        witness_verifying_key: [u8; 32],
         auth: Arc<PdsServiceAuth>,
     ) -> Self {
         Self::with_transport(
@@ -2099,6 +2150,13 @@ impl WitnessDirectoryClient {
             Arc::new(ReqwestHttpTransport::default()),
             auth,
         )
+    }
+
+    /// Attach the strictly resolved witness DID document so multi-key witnesses can be verified
+    /// by the exact `witnessKeyId` fragment returned in responses.
+    pub fn with_witness_did_document(mut self, did_doc_bytes: Vec<u8>) -> Self {
+        self.witness_did_document = Some(did_doc_bytes);
+        self
     }
 
     pub fn with_device_directory(mut self, dir: Arc<dyn MailboxDirectory>) -> Self {
@@ -2115,10 +2173,14 @@ impl WitnessDirectoryClient {
         account_did: &str,
         header: &EpochPublicHeader,
         raw_sig: Option<&Value>,
+        witness_key_id: Option<&str>,
     ) -> Result<()> {
-        let Some(vk_bytes) = self.witness_verifying_key else {
-            return Ok(());
-        };
+        let vk_bytes = resolve_witness_verifying_key(
+            &self.witness_did,
+            self.witness_verifying_key,
+            self.witness_did_document.as_deref(),
+            witness_key_id,
+        )?;
         let b64 = raw_sig
             .and_then(|v| v["$bytes"].as_str().or_else(|| v.as_str()))
             .ok_or(Error::BadSignature)?;
@@ -2209,6 +2271,7 @@ impl WitnessDirectoryClient {
             &resp.body,
             &self.witness_did,
             self.witness_verifying_key,
+            self.witness_did_document.as_deref(),
         )
     }
 
@@ -2241,6 +2304,7 @@ impl WitnessDirectoryClient {
             &resp.body,
             &self.witness_did,
             self.witness_verifying_key,
+            self.witness_did_document.as_deref(),
         )
         .map(Some)
     }
@@ -2248,7 +2312,8 @@ impl WitnessDirectoryClient {
     fn parse_witnessed_custodian_response(
         body: &[u8],
         expected_witness_did: &str,
-        witness_vk: Option<[u8; 32]>,
+        witness_vk: [u8; 32],
+        witness_did_doc: Option<&[u8]>,
     ) -> Result<WitnessedCustodianBinding> {
         let val: Value = serde_json::from_slice(body)
             .map_err(|_| Error::Malformed("custodian binding response JSON"))?;
@@ -2262,6 +2327,14 @@ impl WitnessDirectoryClient {
             return Err(Error::BadSignature);
         }
         let witness_key_id = val["witnessKeyId"].as_str().map(str::to_owned);
+        // Never trust a verifying key supplied inside the untrusted JSON payload; always resolve
+        // against the client's trusted key / strictly resolved witness DID document.
+        let resolved_vk = resolve_witness_verifying_key(
+            expected_witness_did,
+            witness_vk,
+            witness_did_doc,
+            witness_key_id.as_deref(),
+        )?;
         let sig_b64 = val["witnessSignature"]["$bytes"]
             .as_str()
             .or_else(|| val["witnessSignature"].as_str())
@@ -2279,7 +2352,7 @@ impl WitnessDirectoryClient {
             witness_did,
             witness_key_id,
             witness_signature,
-            witness_verifying_key: witness_vk,
+            witness_verifying_key: Some(resolved_vk),
         };
         super::recovery_shares::verify_witnessed_custodian_binding(&binding, &witnessed)?;
         Ok(witnessed)
@@ -2300,6 +2373,7 @@ impl MailboxDirectory for WitnessDirectoryClient {
             did,
             &public.to_protocol_header(),
             val.get("witnessSignature"),
+            val["witnessKeyId"].as_str(),
         )?;
         Ok(Some(public))
     }
@@ -2318,6 +2392,7 @@ impl MailboxDirectory for WitnessDirectoryClient {
             did,
             &public.to_protocol_header(),
             val.get("witnessSignature"),
+            val["witnessKeyId"].as_str(),
         )?;
         Ok(Some(public))
     }
@@ -2334,6 +2409,7 @@ impl MailboxDirectory for WitnessDirectoryClient {
             did,
             &latest.to_protocol_header(),
             val.get("witnessSignature"),
+            val["witnessKeyId"].as_str(),
         )?;
         let chain_defs: Vec<EpochPublicDef> = match val["chain"].as_array() {
             Some(arr) if !arr.is_empty() => serde_json::from_value(Value::Array(arr.clone()))
@@ -2422,6 +2498,7 @@ impl KeyPublisher for WitnessDirectoryClient {
             &self.owner_did,
             &public.to_protocol_header(),
             out.get("witnessSignature"),
+            out["witnessKeyId"].as_str(),
         )?;
         Ok(())
     }
@@ -3138,8 +3215,7 @@ pub async fn rotate_recovery_custodian(
         signer_device_id: signer_device_id.into(),
         signature: Vec::new(),
     };
-    next_binding
-        .sign(device_signing_key)
+    sign_custodian_binding(&mut next_binding, device_signing_key)
         .map_err(|_| Error::BadSignature)?;
 
     let witnessed = match witness.publish_custodian_binding(&next_binding).await {
@@ -3152,8 +3228,7 @@ pub async fn rotate_recovery_custodian(
                 return Err(stale);
             }
             next_binding.epoch_number = epoch;
-            next_binding
-                .sign(device_signing_key)
+            sign_custodian_binding(&mut next_binding, device_signing_key)
                 .map_err(|_| Error::BadSignature)?;
             witness.publish_custodian_binding(&next_binding).await?
         }

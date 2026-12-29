@@ -173,6 +173,11 @@ struct MockDsState {
     omit_next_receipt: bool,
     empty_stub_next_send: bool,
     lose_next_send_response: bool,
+    redirect_revocation_record: bool,
+    revoke_status: Option<u16>,
+    lose_revoke_response: bool,
+    completed_revoke: Option<Value>,
+    revoke_requests: Vec<Value>,
     fail_next_entries: bool,
     stale_next_submit_transition: bool,
     defer_next_commit_transition: bool,
@@ -219,6 +224,14 @@ struct MockDsState {
     lose_next_dr_keys_response: bool,
     // Apply the next `createConversation`, then lose its response.
     lose_next_create_response: bool,
+    // Apply the next `publishDirectRequest`, then lose its response.
+    lose_next_publish_response: bool,
+    // Recorded `directRequestPublishedReceipt` outcomes by `requestId` so a subsequent
+    // `cancelDirectRequestPreparation` can report the raced publication.
+    published_direct_request_outcomes: BTreeMap<String, Value>,
+    // Tamper the next published outcome returned by `cancelDirectRequestPreparation` so
+    // `commit_c33_published_receipt` fails locally.
+    tamper_next_cancel_published_receipt: bool,
     // Completed create by conversation: exact request bytes and recorded byte-identical answer.
     creates: BTreeMap<String, (Vec<u8>, Value)>,
     // Signed `getConversationState.accountDeletions`: cid -> `#accountDeletedEntry`s.
@@ -343,6 +356,11 @@ impl SharedMockDs {
                 omit_next_receipt: false,
                 empty_stub_next_send: false,
                 lose_next_send_response: false,
+                redirect_revocation_record: false,
+                revoke_status: None,
+                lose_revoke_response: false,
+                completed_revoke: None,
+                revoke_requests: Vec::new(),
                 fail_next_entries: false,
                 stale_next_submit_transition: false,
                 defer_next_commit_transition: false,
@@ -373,6 +391,9 @@ impl SharedMockDs {
                 lose_next_enroll_response: false,
                 lose_next_dr_keys_response: false,
                 lose_next_create_response: false,
+                lose_next_publish_response: false,
+                published_direct_request_outcomes: BTreeMap::new(),
+                tamper_next_cancel_published_receipt: false,
                 creates: BTreeMap::new(),
                 account_deletions: BTreeMap::new(),
                 conversation_state_errors: BTreeMap::new(),
@@ -785,6 +806,11 @@ impl SharedMockDs {
                 .unwrap_or_default()
                 .to_string();
             let rkey = body_json["rkey"].as_str().unwrap_or_default().to_string();
+            if coll == "blue.catbird.chat.deviceRevocation"
+                && std::mem::take(&mut g.redirect_revocation_record)
+            {
+                return xrpc_error(307, "Redirect", "not written");
+            }
             if g.pds_records
                 .contains_key(&(repo.clone(), coll.clone(), rkey.clone()))
             {
@@ -1498,7 +1524,14 @@ impl SharedMockDs {
             }
             g.device_statuses
                 .insert((actor_did, target_dev), "active".into());
-            return ok_json(json!({ "approved": true }));
+            return ok_json(json!({"device": {
+                "deviceId": b["targetDeviceId"],
+                "keyId": b["targetKeyId"],
+                "signaturePublicKey": b["targetSignaturePublicKey"],
+                "authGeneration": b["targetAuthGeneration"],
+                "status": "active",
+                "verificationTier": "verified"
+            }}));
         }
 
         if url.contains("/xrpc/blue.catbird.chat.revokeDevice") {
@@ -1508,6 +1541,23 @@ impl SharedMockDs {
             let actor_dev = b["actorDeviceId"].as_str().unwrap_or_default().to_string();
             if actor_did != account {
                 return xrpc_error(403, "NotAuthorized", "actorDid is not the session account");
+            }
+            g.revoke_requests.push(sr.clone());
+            let answer = json!({"device": {
+                "deviceId": b["targetDeviceId"], "status": "revoked", "keyId": b["keyId"]
+            }});
+            if let Some(status) = g.revoke_status.take() {
+                let mut resp = ok_json(if status == 200 {
+                    json!({"device": {"status": "active"}})
+                } else {
+                    answer
+                })?;
+                resp.status = status;
+                return Ok(resp);
+            }
+            // The real DS replays a completed self-revocation even for a revoked actor.
+            if g.completed_revoke.as_ref() == Some(sr) {
+                return ok_json(answer);
             }
             if g.device_statuses
                 .get(&(actor_did.clone(), actor_dev.clone()))
@@ -1534,6 +1584,16 @@ impl SharedMockDs {
                     "invalid device revocation signature",
                 );
             }
+            if let Some(mock_now_ms) = g.mock_clock_ms {
+                let signed_at_ms = b["signedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(i64::MIN);
+                if !(mock_now_ms - 300_000..=mock_now_ms + 60_000).contains(&signed_at_ms) {
+                    return xrpc_error(401, "InvalidSignature", "signedAt outside trusted window");
+                }
+            }
             let target_dev = b["targetDeviceId"].as_str().unwrap_or_default().to_string();
             let signed_at = b["signedAt"]
                 .as_str()
@@ -1552,7 +1612,11 @@ impl SharedMockDs {
             if let Some(list) = g.dr_keys.get_mut(&actor_did) {
                 list.retain(|(d, _, _)| d != &target_dev);
             }
-            return ok_json(json!({ "revoked": true }));
+            g.completed_revoke = Some(sr.clone());
+            if std::mem::take(&mut g.lose_revoke_response) {
+                return xrpc_error(503, "Unavailable", "reply lost after commit");
+            }
+            return ok_json(answer);
         }
 
         if url.contains("/xrpc/blue.catbird.chat.getOwnDevices") {
@@ -1744,6 +1808,81 @@ impl SharedMockDs {
             }));
         }
 
+        if url.contains("/xrpc/blue.catbird.chat.cancelDirectRequestPreparation") {
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let req_id = b["requestId"].as_str().unwrap_or_default();
+            let outcome_key = g
+                .rotated_outcome_sk
+                .clone()
+                .unwrap_or_else(|| g.receipt_sk.clone());
+            if let Some(published_outcome) =
+                g.published_direct_request_outcomes.get(req_id).cloned()
+            {
+                let outcome = if std::mem::take(&mut g.tamper_next_cancel_published_receipt) {
+                    let mut body = published_outcome["body"].clone();
+                    body["receipt"]["coordinates"]["stateVersion"] = json!(99);
+                    let transcript = dr_transcript::direct_request_signing_bytes(
+                        DirectRequestKind::Outcome,
+                        &serde_json::to_vec(&body).unwrap(),
+                    )
+                    .unwrap();
+                    let signature: p256::ecdsa::Signature = outcome_key.sign(&transcript);
+                    let signature = signature.normalize_s().unwrap_or(signature);
+                    json!({
+                        "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+                        "body": body,
+                        "signature": STANDARD.encode(signature.to_bytes()),
+                    })
+                } else {
+                    published_outcome
+                };
+                return ok_json(json!({ "outcome": outcome }));
+            }
+            let cancel_transcript = dr_transcript::direct_request_signing_bytes(
+                DirectRequestKind::Cancel,
+                &serde_json::to_vec(b).unwrap(),
+            )
+            .unwrap();
+            let outcome_body = json!({
+                "$type": "blue.catbird.chat.defs#directRequestReceiptBody",
+                "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
+                "protocolVersion": "2",
+                "authorityDid": DS_DID,
+                "keyId": dr_transcript::direct_request_receipt_key_id_for_authority(
+                    DS_DID,
+                    outcome_key.verifying_key().to_encoded_point(true).as_bytes(),
+                )
+                .unwrap(),
+                "receipt": {
+                    "$type": "blue.catbird.chat.defs#directRequestCancelledReceipt",
+                    "requestId": b["requestId"],
+                    "requestKind": "cancel",
+                    "requestDigest": STANDARD.encode(Sha256::digest(&cancel_transcript)),
+                    "preparationRequestDigest": b["preparationRequestDigest"],
+                    "actorDid": b["actorDid"],
+                    "actorDeviceId": b["actorDeviceId"],
+                    "actorKeyId": b["keyId"],
+                    "authGeneration": b["authGeneration"],
+                    "recordedAt": b["signedAt"],
+                },
+            });
+            let transcript = dr_transcript::direct_request_signing_bytes(
+                DirectRequestKind::Outcome,
+                &serde_json::to_vec(&outcome_body).unwrap(),
+            )
+            .unwrap();
+            let signature: p256::ecdsa::Signature = outcome_key.sign(&transcript);
+            let signature = signature.normalize_s().unwrap_or(signature);
+            return ok_json(json!({
+                "outcome": {
+                    "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
+                    "body": outcome_body,
+                    "signature": STANDARD.encode(signature.to_bytes()),
+                }
+            }));
+        }
+
         if url.contains("/xrpc/blue.catbird.chat.publishDirectRequest") {
             let sr = body_json["signedRequest"].clone();
             let b = &sr["body"];
@@ -1852,8 +1991,17 @@ impl SharedMockDs {
                 "sequencerDid": DS_DID,
                 "signedRequest": sr,
             }));
+            if let Some(req_id) = b["requestId"].as_str() {
+                g.published_direct_request_outcomes
+                    .insert(req_id.to_string(), outcome.clone());
+            }
             if let Some(callback) = g.after_next_publish.take() {
                 callback();
+            }
+            if std::mem::take(&mut g.lose_next_publish_response) {
+                return Err(MLSError::Internal(
+                    "publishDirectRequest response lost after publication".into(),
+                ));
             }
             return ok_json(json!({ "outcome": outcome }));
         }
@@ -3645,13 +3793,7 @@ fn run_live_catbird_mls_client_c33_dm_i4_i13_i14_labyrinth_and_group_sync(
     }
     let bad_c33_cid = uuid::Uuid::new_v4().to_string();
     let i4_err = alice
-        .create_group(
-            &bad_c33_cid,
-            DS_DID,
-            vec![EVE_DID.to_string()],
-            None,
-            Some("Should fail I4!".to_string()),
-        )
+        .create_direct_request(&bad_c33_cid, EVE_DID, "Should fail I4!")
         .expect_err("forged PDS device key must be rejected by I4 before group creation");
     assert!(
         i4_err.to_string().contains("I4") || i4_err.to_string().contains("authorized"),
@@ -3674,13 +3816,7 @@ fn run_live_catbird_mls_client_c33_dm_i4_i13_i14_labyrinth_and_group_sync(
     };
     let dm_cid = uuid::Uuid::new_v4().to_string();
     let alice_dm = alice
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("Hey Bob, live C33!".to_string()),
-        )
+        .create_direct_request(&dm_cid, BOB_DID, "Hey Bob, live C33!")
         .expect("alice create C33 DM");
     assert_eq!(alice_dm.epoch, 1);
     let publication_receipt_method = {
@@ -5999,13 +6135,7 @@ fn c33_peer_quarantines_account_deletion_and_restore_reconciles_complete_invento
 
     let cid = uuid::Uuid::new_v4().to_string();
     alice
-        .create_group(
-            &cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening from D".into()),
-        )
+        .create_direct_request(&cid, BOB_DID, "opening from D")
         .expect("alice C33 request");
     bob.sync().expect("bob imports the request");
     let request = bob
@@ -8595,13 +8725,7 @@ fn accepting_moves_the_cursor_only_over_its_verified_entry() {
     let (next, gap) = (new_id(), new_id());
     for cid in [&next, &gap] {
         alice
-            .create_group(
-                cid,
-                DS_DID,
-                vec![BOB_DID.to_string()],
-                None,
-                Some("Hi".into()),
-            )
+            .create_direct_request(cid, BOB_DID, "Hi")
             .expect("alice requests a conversation with bob");
     }
     bob.sync().expect("bob imports both openings");
@@ -8941,13 +9065,7 @@ fn c33_pruned_opening_keeps_imported_devices_and_terminates_fresh_ones() {
     let bob = open("bob", BOB_DID);
     let cid = uuid::Uuid::new_v4().to_string();
     alice
-        .create_group(
-            &cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening".into()),
-        )
+        .create_direct_request(&cid, BOB_DID, "opening")
         .expect("alice C33 request");
     bob.sync().expect("bob imports the opening");
     let request = bob
@@ -9105,13 +9223,7 @@ fn c33_opening_publication_receipt_requires_exact_union_tag() {
     let bob = open("bob", BOB_DID);
     let cid = uuid::Uuid::new_v4().to_string();
     alice
-        .create_group(
-            &cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening".into()),
-        )
+        .create_direct_request(&cid, BOB_DID, "opening")
         .expect("alice C33 request");
     let set_receipt_tag = |tag: Option<&str>| {
         let mut g = ds.inner.lock().unwrap();
@@ -9248,16 +9360,13 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
             .push((route, status, code, retry_after));
     };
     let create = |client: &CatbirdMlsClient, cid: &str, text: &str| {
-        client.create_group(
-            cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some(text.to_string()),
-        )
+        client.create_direct_request(cid, BOB_DID, text)
     };
     let refusal = |result: Result<_, MLSError>| match result {
         Err(MLSError::InvalidState(code)) => code,
+        Err(MLSError::DirectRequestPending {
+            last_error_code, ..
+        }) => last_error_code,
         other => panic!("expected a refusal, got {other:?}"),
     };
 
@@ -9279,15 +9388,60 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
     assert_eq!(first_publish.len(), 1);
     let prepares = posts(ALICE_DID, PREPARE).len();
 
-    // Inside `Retry-After` a new tap answers the same error without any request.
-    clock.advance_ms(4_999);
+    // Pending inspection exposes exact Retry-After deadline and error code without network calls.
+    let expected_retry_at = clock.now_ms() + 5_000;
     let requests = alice_requests();
-    let early = create(&alice, &uuid::Uuid::new_v4().to_string(), "early tap");
-    assert_eq!(refusal(early), "CapacityUnavailable");
+    let pending_status = alice
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .expect("pending direct request status");
+    assert_eq!(pending_status.peer_did, BOB_DID);
+    assert_eq!(pending_status.conversation_id, first_cid);
+    assert_eq!(pending_status.retry_at_ms, Some(expected_retry_at));
+    assert_eq!(
+        pending_status.last_error_code.as_deref(),
+        Some("CapacityUnavailable")
+    );
+    assert_eq!(
+        alice.pending_direct_requests().unwrap(),
+        vec![pending_status]
+    );
     assert_eq!(alice_requests(), requests);
 
-    // After a restart and the full delay, the journaled publication is replayed exactly: no
-    // second prepare or key package, and the journaled conversation, group and text win.
+    // Inside `Retry-After` a new tap answers structured DirectRequestPending without any request.
+    clock.advance_ms(4_999);
+    let requests = alice_requests();
+    let early = create(&alice, &uuid::Uuid::new_v4().to_string(), "first tap");
+    assert!(matches!(
+        early,
+        Err(MLSError::DirectRequestPending {
+            ref peer_did,
+            ref conversation_id,
+            retry_at_ms,
+            ref last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == &first_cid
+            && retry_at_ms == expected_retry_at
+            && last_error_code == "CapacityUnavailable"
+    ));
+    let early_retry = alice.retry_pending_direct_request(BOB_DID);
+    assert!(matches!(
+        early_retry,
+        Err(MLSError::DirectRequestPending {
+            ref peer_did,
+            ref conversation_id,
+            retry_at_ms,
+            ref last_error_code,
+        }) if peer_did == BOB_DID
+            && conversation_id == &first_cid
+            && retry_at_ms == expected_retry_at
+            && last_error_code == "CapacityUnavailable"
+    ));
+    assert_eq!(alice_requests(), requests);
+
+    // After a restart and the full delay, calling create_direct_request with a DIFFERENT text
+    // returns DirectRequestPending instead of silently ignoring the new input, while
+    // retry_pending_direct_request replays the exact journaled publication.
     let journaled: Value = serde_json::from_str(&journal(&alice).unwrap()).unwrap();
     let journaled_group: Vec<u8> =
         serde_json::from_value(journaled["publish"]["group_id"].clone()).unwrap();
@@ -9295,7 +9449,18 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
     let alice = open_alice();
     clock.advance_ms(1);
     let late_cid = uuid::Uuid::new_v4().to_string();
-    let row = create(&alice, &late_cid, "late tap").expect("the journaled publication lands");
+    assert!(matches!(
+        create(&alice, &late_cid, "different late tap"),
+        Err(MLSError::DirectRequestPending {
+            ref peer_did,
+            ref conversation_id,
+            ..
+        }) if peer_did == BOB_DID && conversation_id == &first_cid
+    ));
+    let row = alice
+        .retry_pending_direct_request(BOB_DID)
+        .expect("the journaled publication lands")
+        .expect("pending journal existed");
     assert_eq!(row.conversation_id, first_cid);
     assert_eq!(row.group_id, journaled_group);
     let publishes = posts(ALICE_DID, PUBLISH);
@@ -9354,7 +9519,7 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
         .unwrap()
         .xrpc_failures
         .push((PUBLISH, 401, "AuthRequired", None));
-    assert!(create(&alice, &uuid::Uuid::new_v4().to_string(), "auth retry").is_err());
+    assert!(alice.retry_pending_direct_request(BOB_DID).is_err());
     let after_auth: Value =
         serde_json::from_str(&journal(&alice).expect("auth refusal retains the publication"))
             .unwrap();
@@ -9362,8 +9527,10 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
     assert_eq!(posts(ALICE_DID, PREPARE).len(), prepares_before_unknown + 1);
 
     let later_caller_cid = uuid::Uuid::new_v4().to_string();
-    let resumed = create(&alice, &later_caller_cid, "later tap")
-        .expect("a signed published outcome resolves the retained attempt");
+    let resumed = alice
+        .retry_pending_direct_request(BOB_DID)
+        .expect("a signed published outcome resolves the retained attempt")
+        .expect("pending journal existed");
     assert_eq!(resumed.conversation_id, retained_conversation_id);
     assert_ne!(resumed.conversation_id, later_caller_cid);
     let publications = posts(ALICE_DID, PUBLISH);
@@ -9398,15 +9565,8 @@ fn c33_prepare_stage_terminal_receipt_must_verify_before_the_journal_is_dropped(
             .read_tx(|tx| tx.get_pending_op("direct_request_creation", BOB_DID))
             .unwrap()
     };
-    let create = || {
-        alice.create_group(
-            &uuid::Uuid::new_v4().to_string(),
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("hello".to_string()),
-        )
-    };
+    let create =
+        || alice.create_direct_request(&uuid::Uuid::new_v4().to_string(), BOB_DID, "hello");
 
     // The DS cannot reach the coordinator, so the journaled attempt stays at its prepare.
     let refusal = (PREPARE, 400, "CapacityUnavailable", None);
@@ -10361,13 +10521,7 @@ fn c33_opening_and_import_verify_a_rotated_receipt_method() {
     bob.enroll_device(&scopes).expect("enroll bob");
     let cid = new_id();
     alice
-        .create_group(
-            &cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("rotated opening".into()),
-        )
+        .create_direct_request(&cid, BOB_DID, "rotated opening")
         .expect("the opening receipt verifies under #mls-receipt-2");
     bob.sync()
         .expect("the import verifies under #mls-receipt-2");
@@ -10721,13 +10875,7 @@ impl C33Request {
         let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &bob_dev);
         let cid = new_id();
         alice
-            .create_group(
-                &cid,
-                DS_DID,
-                vec![BOB_DID.to_string()],
-                None,
-                Some("opening".into()),
-            )
+            .create_direct_request(&cid, BOB_DID, "opening")
             .expect("alice C33 request");
         Self {
             tmp,
@@ -12006,6 +12154,15 @@ fn c33_pruned_opening_parties_come_from_its_signed_outcome() {
         )]
     );
     assert!(r.bob.list_conversations(None, 20).unwrap().is_empty());
+}
+
+// A device admitting its own sibling needs explicit recognition in addition to a proof.
+fn confirm_sibling_for_admission(client: &CatbirdMlsClient, device: &str) -> String {
+    client.approve_device(device).expect("confirm sibling");
+    client
+        .issued_sibling_leaf_approval(device)
+        .expect("read sibling approval")
+        .expect("confirmed sibling must have a proof")
 }
 
 /// The signer `client` enrolled with.
@@ -13763,13 +13920,7 @@ fn sibling_device_imports_its_accounts_opening_as_outgoing() {
     ds.inner.lock().unwrap().select_sender_siblings = true;
     let cid = new_id();
     alice
-        .create_group(
-            &cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening".into()),
-        )
+        .create_direct_request(&cid, BOB_DID, "opening")
         .expect("alice's request");
     alice2.sync().expect("alice2 imports her account's opening");
     let request = alice2.list_requests(None).unwrap().remove(0);
@@ -13920,10 +14071,7 @@ fn own_leaf_recovery_fails_closed_when_device_inventory_is_unavailable_or_missin
         ALICE_DID,
         &alice_second_id,
     );
-    let alice_second_proof = f
-        .alice
-        .sign_sibling_leaf_approval(&alice_second_id, enrolled_signer(&alice_second).public(), 1)
-        .expect("alice signs siblingLeafApproval for alice_second");
+    let alice_second_proof = confirm_sibling_for_admission(&f.alice, &alice_second_id);
     alice_second
         .store_own_admission_proof(&alice_second_proof)
         .expect("alice_second stores siblingLeafApproval");
@@ -14252,13 +14400,7 @@ fn c33_publication_rejects_a_signed_receipt_with_wrong_coordinates() {
     ds.inner.lock().unwrap().tamper_next_publication_coordinates = true;
 
     let error = alice
-        .create_group(
-            &new_id(),
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening".into()),
-        )
+        .create_direct_request(&new_id(), BOB_DID, "opening")
         .expect_err("receipt coordinates must bind the published bootstrap");
     assert!(
         matches!(&error, MLSError::Cryptography(message)
@@ -14418,13 +14560,7 @@ fn direct_request_publication_detects_journal_ownership_change() {
     }));
 
     let error = alice
-        .create_group(
-            &new_id(),
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening".into()),
-        )
+        .create_direct_request(&new_id(), BOB_DID, "opening")
         .expect_err("changed journal must not be committed");
     assert!(
         matches!(error, MLSError::InvalidState(code) if code == "DirectRequestOwnershipChanged")
@@ -16257,10 +16393,7 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
     let (ds, cid) = (&f.ds, f.cid.as_str());
     let alice_d_device = new_id();
     let alice_d = enrolled(&f.tmp, ds, "alice-d", ALICE_DID, &alice_d_device);
-    let alice_d_proof = f
-        .alice
-        .sign_sibling_leaf_approval(&alice_d_device, enrolled_signer(&alice_d).public(), 1)
-        .expect("alice signs siblingLeafApproval for alice_d");
+    let alice_d_proof = confirm_sibling_for_admission(&f.alice, &alice_d_device);
     alice_d
         .store_own_admission_proof(&alice_d_proof)
         .expect("alice_d stores siblingLeafApproval");
@@ -16405,14 +16538,7 @@ fn late_joiners_advance_and_can_fulfill_a_later_invitees_acceptance() {
         ALICE_DID,
         &alice_post_acceptance_device,
     );
-    let alice_post_proof = f
-        .alice
-        .sign_sibling_leaf_approval(
-            &alice_post_acceptance_device,
-            enrolled_signer(&alice_post_acceptance).public(),
-            1,
-        )
-        .expect("Alice signs siblingLeafApproval for alice_post_acceptance");
+    let alice_post_proof = confirm_sibling_for_admission(&f.alice, &alice_post_acceptance_device);
     alice_post_acceptance
         .store_own_admission_proof(&alice_post_proof)
         .expect("alice_post_acceptance stores siblingLeafApproval");
@@ -16714,7 +16840,7 @@ impl PlatformTransport for ContendedDirectRequestTransport {
                             .get_pending_op("direct_request_creation", &peer_did)?
                             .expect("pending direct request journal");
                         let mut value: Value = serde_json::from_str(&raw).unwrap();
-                        value["intro_text"] = json!(format!("contended-{call}"));
+                        value["retry_code"] = json!(format!("contended-{call}"));
                         let mutated = serde_json::to_string(&value).unwrap();
                         assert!(tx.compare_exchange_pending_op(
                             "direct_request_creation",
@@ -16779,13 +16905,7 @@ fn direct_request_creation_cas_contention_terminates_after_four_attempts() {
     *transport.client.lock().unwrap() = Some(Arc::downgrade(&alice));
 
     let err = alice
-        .create_group(
-            &new_id(),
-            DS_DID,
-            vec![BOB_DID.into()],
-            None,
-            Some("Hello under contention".into()),
-        )
+        .create_direct_request(&new_id(), BOB_DID, "Hello under contention")
         .expect_err("persistent CAS contention must terminate cleanly");
     assert!(
         matches!(&err, MLSError::InvalidState(code) if code == "DirectRequestJournalContention"),
@@ -16942,13 +17062,7 @@ fn mark_conversation_read_recounts_unread_above_read_point() {
     let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
     let cid = new_id();
     alice
-        .create_group(
-            &cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening".into()),
-        )
+        .create_direct_request(&cid, BOB_DID, "opening")
         .expect("alice's request");
     bob.sync().expect("bob imports the request");
     let request = bob
@@ -17256,13 +17370,18 @@ fn archive_reaches_a_contact_whose_new_epoch_was_opened_by_a_device_linked_momen
     let f = send_order_fixture(false);
     let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
     let code = bob.setup_recovery_code().expect("recovery code");
+    let epoch_before_link = bob.labyrinth_status().expect("bob status").epoch_seq;
     let first = new_id();
     alice.send_message(cid, &first, "one").expect("send");
     assert_eq!(alice.flush_labyrinth_queue().expect("first flush"), 1);
 
     let bob2 = enrolled(&f.tmp, &f.ds, "bob-two", BOB_DID, &new_id());
     let restored = bob2.restore_with_recovery_code(&code).expect("restore");
-    assert_eq!(restored.epoch_seq, 1, "the new device opened an epoch");
+    assert_eq!(
+        restored.epoch_seq,
+        epoch_before_link + 1,
+        "the new device opened an epoch"
+    );
 
     let second = new_id();
     alice.send_message(cid, &second, "two").expect("send");
@@ -17287,13 +17406,7 @@ fn live_sync_single_and_batched_gate_unread_count_and_mark_read_excludes_control
     let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
     let cid = new_id();
     alice
-        .create_group(
-            &cid,
-            DS_DID,
-            vec![BOB_DID.to_string()],
-            None,
-            Some("opening".into()),
-        )
+        .create_direct_request(&cid, BOB_DID, "opening")
         .expect("alice creates group");
     bob.sync().expect("bob imports request");
     let request = bob
@@ -17438,4 +17551,254 @@ fn live_sync_single_and_batched_gate_unread_count_and_mark_read_excludes_control
         "control rows with seq > msg2.seq must not leave phantom unread_count"
     );
     assert_eq!(unread(&bob, &cid), 0);
+}
+
+#[test]
+fn c33_explicit_direct_request_and_server_verified_cancellation() {
+    const PREPARE: &str = "/xrpc/blue.catbird.chat.prepareDirectRequest";
+    const CANCEL: &str = "/xrpc/blue.catbird.chat.cancelDirectRequestPreparation";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice-c33-cancel", ALICE_DID, &new_id());
+    let _bob = enrolled(&tmp, &ds, "bob-c33-cancel", BOB_DID, &new_id());
+
+    // 1. Untitled 1-peer `create_group` creates a group conversation, NOT a C33 direct request.
+    let grp_cid = new_id();
+    let grp = alice
+        .create_group(&grp_cid, DS_DID, vec![BOB_DID.to_string()], None, None)
+        .expect("untitled 1-peer create_group creates a group");
+    assert_eq!(grp.conversation_id, grp_cid);
+    assert!(
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .all(|(who, url, _)| !(who == ALICE_DID && url.ends_with(PREPARE))),
+        "create_group must not call prepareDirectRequest"
+    );
+
+    // 2. Transient refusal on `create_direct_request` leaves a pending journal that can be
+    //    inspected locally and cancelled via server-verified `cancelDirectRequestPreparation`.
+    ds.inner
+        .lock()
+        .unwrap()
+        .xrpc_failures
+        .push((PREPARE, 503, "CapacityUnavailable", Some("30")));
+    let dm_cid = new_id();
+    let err = alice
+        .create_direct_request(&dm_cid, BOB_DID, "Hey Bob!")
+        .expect_err("transient prepare failure");
+    assert!(matches!(err, MLSError::InvalidState(ref c) if c == "CapacityUnavailable"));
+
+    let status = alice
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .expect("pending direct request journal");
+    assert_eq!(status.peer_did, BOB_DID);
+    assert_eq!(status.conversation_id, dm_cid);
+    assert_eq!(
+        status.last_error_code.as_deref(),
+        Some("CapacityUnavailable")
+    );
+    assert!(status.retry_at_ms.is_some());
+
+    assert!(alice
+        .cancel_pending_direct_request(BOB_DID)
+        .expect("server-verified cancel succeeds"));
+    assert!(alice
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .is_none());
+    assert!(alice.pending_direct_requests().unwrap().is_empty());
+    assert!(
+        ds.inner
+            .lock()
+            .unwrap()
+            .http_log
+            .iter()
+            .any(|(who, url, _)| who == ALICE_DID && url.ends_with(CANCEL)),
+        "cancel_pending_direct_request must call cancelDirectRequestPreparation"
+    );
+
+    // 3. After cancellation, Alice can immediately start a new direct request with different text.
+    let dm_cid_2 = new_id();
+    let dm = alice
+        .create_direct_request(&dm_cid_2, BOB_DID, "Fresh intro after cancel")
+        .expect("new direct request succeeds after cancel");
+    assert_eq!(dm.conversation_id, dm_cid_2);
+    let msgs = alice.list_messages(&dm_cid_2, None, 20).unwrap();
+    assert!(msgs[0].plaintext_json.contains("Fresh intro after cancel"));
+    assert!(!msgs[0].plaintext_json.contains("👋"));
+}
+
+#[test]
+fn c33_create_direct_request_rejects_mismatched_existing_id_and_allows_same_peer_retry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice-c33-existing", ALICE_DID, &new_id());
+    let _bob = enrolled(&tmp, &ds, "bob-c33-existing", BOB_DID, &new_id());
+    let _carol = enrolled(&tmp, &ds, "carol-c33-existing", CAROL_DID, &new_id());
+
+    // 1. Create a real group conversation and a real 1:1 direct conversation with Carol.
+    let grp_cid = new_id();
+    let grp = alice
+        .create_group(&grp_cid, DS_DID, vec![BOB_DID.to_string()], None, None)
+        .expect("create group");
+    assert_eq!(grp.conversation_id, grp_cid);
+
+    let carol_cid = new_id();
+    let carol_dm = alice
+        .create_direct_request(&carol_cid, CAROL_DID, "Hello Carol")
+        .expect("create direct request with Carol");
+    assert_eq!(carol_dm.conversation_id, carol_cid);
+
+    let log_len_before = ds.inner.lock().unwrap().http_log.len();
+
+    // 2. Reusing the group conversation ID for a direct request must be rejected locally.
+    let grp_err = alice
+        .create_direct_request(&grp_cid, BOB_DID, "Should fail on group ID")
+        .expect_err("reusing group ID must fail");
+    assert!(
+        matches!(grp_err, MLSError::InvalidInput { .. }),
+        "expected InvalidInput for group ID reuse, got {grp_err:?}"
+    );
+
+    // 3. Reusing Carol's direct conversation ID for Bob must be rejected locally.
+    let peer_err = alice
+        .create_direct_request(&carol_cid, BOB_DID, "Should fail on wrong peer")
+        .expect_err("reusing direct conversation ID for another peer must fail");
+    assert!(
+        matches!(peer_err, MLSError::InvalidInput { .. }),
+        "expected InvalidInput for wrong-peer direct ID reuse, got {peer_err:?}"
+    );
+
+    // 4. Same-peer idempotent retry (including unnormalized peer DID casing) succeeds locally.
+    let retry_exact = alice
+        .create_direct_request(&carol_cid, CAROL_DID, "Idempotent retry")
+        .expect("same-peer idempotent retry must succeed");
+    assert_eq!(retry_exact.conversation_id, carol_dm.conversation_id);
+    assert_eq!(retry_exact.group_id, carol_dm.group_id);
+
+    let retry_padded = alice
+        .create_direct_request(&carol_cid, &format!("  {CAROL_DID}  "), "Idempotent retry")
+        .expect("normalized same-peer idempotent retry must succeed");
+    assert_eq!(retry_padded.conversation_id, carol_dm.conversation_id);
+
+    // None of the existing-conversation checks should have made network calls or created journals.
+    assert_eq!(
+        ds.inner.lock().unwrap().http_log.len(),
+        log_len_before,
+        "existing-conversation validation and idempotent retry must make no network calls"
+    );
+    assert!(alice.pending_direct_requests().unwrap().is_empty());
+}
+
+#[test]
+fn c33_cancel_racing_publication_surfaces_persist_failure_and_adopts_on_retry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let alice = enrolled(&tmp, &ds, "alice-c33-race", ALICE_DID, &new_id());
+    let _bob = enrolled(&tmp, &ds, "bob-c33-race", BOB_DID, &new_id());
+
+    // 1. Publish succeeds on the DS, but the HTTP response is lost so Alice retains a
+    //    `PendingPublish` journal while the server already recorded the published receipt.
+    ds.inner.lock().unwrap().lose_next_publish_response = true;
+    let dm_cid = new_id();
+    let pub_err = alice
+        .create_direct_request(&dm_cid, BOB_DID, "Raced intro message")
+        .expect_err("lost publish response must fail locally");
+    assert!(
+        matches!(pub_err, MLSError::Internal(_)),
+        "expected transport error on lost publish response, got {pub_err:?}"
+    );
+    let status = alice
+        .pending_direct_request_status(BOB_DID)
+        .unwrap()
+        .expect("PendingPublish journal must be retained");
+    assert_eq!(status.conversation_id, dm_cid);
+    assert_eq!(
+        status.state,
+        catbird_mls::client::PendingDirectRequestState::PendingPublish
+    );
+    assert!(alice
+        .list_conversations(None, 50)
+        .unwrap()
+        .iter()
+        .all(|c| c.conversation_id != dm_cid));
+
+    // 2. Cancellation races publication, and persisting the returned published receipt fails
+    //    (simulated via tampered receipt coordinates). The commit error must be surfaced in
+    //    `DirectRequestCancellationUnproven.reason` and the journal must stay pending for retry.
+    ds.inner
+        .lock()
+        .unwrap()
+        .tamper_next_cancel_published_receipt = true;
+    let fail_err = alice
+        .cancel_pending_direct_request(BOB_DID)
+        .expect_err("cancel racing publication with persist failure must error");
+    match fail_err {
+        MLSError::DirectRequestCancellationUnproven {
+            peer_did,
+            conversation_id,
+            reason,
+        } => {
+            assert_eq!(peer_did, BOB_DID);
+            assert_eq!(conversation_id, dm_cid);
+            assert!(
+                reason.contains("DirectRequestAlreadyPublished")
+                    && reason.contains("failed to persist published receipt"),
+                "reason must surface published-receipt persistence failure for retry, got: {reason}"
+            );
+        }
+        other => panic!("expected DirectRequestCancellationUnproven, got {other:?}"),
+    }
+    assert!(
+        alice
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_some(),
+        "journal must remain pending when persisting the published receipt fails"
+    );
+    assert!(alice
+        .list_conversations(None, 50)
+        .unwrap()
+        .iter()
+        .all(|c| c.conversation_id != dm_cid));
+
+    // 3. Retrying cancellation receives the genuine published receipt, persists the conversation
+    //    and opening message atomically, clears the pending journal, and reports
+    //    `DirectRequestAlreadyPublished`.
+    let adopt_err = alice
+        .cancel_pending_direct_request(BOB_DID)
+        .expect_err("cancel racing publication must still report cancellation unproven");
+    match adopt_err {
+        MLSError::DirectRequestCancellationUnproven {
+            peer_did,
+            conversation_id,
+            reason,
+        } => {
+            assert_eq!(peer_did, BOB_DID);
+            assert_eq!(conversation_id, dm_cid);
+            assert_eq!(reason, "DirectRequestAlreadyPublished");
+        }
+        other => panic!("expected DirectRequestCancellationUnproven, got {other:?}"),
+    }
+    assert!(
+        alice
+            .pending_direct_request_status(BOB_DID)
+            .unwrap()
+            .is_none(),
+        "journal must be cleared once the published receipt is committed"
+    );
+    let convo = alice
+        .list_conversations(None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.conversation_id == dm_cid)
+        .expect("published conversation must be persisted locally");
+    assert_eq!(convo.conversation_id, dm_cid);
+    let msgs = alice.list_messages(&dm_cid, None, 20).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].plaintext_json.contains("Raced intro message"));
 }
