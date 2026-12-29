@@ -21,6 +21,17 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build
 CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test --release
 ```
 
+## Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and enable the repository hooks (`lefthook.yml`) to run merge-conflict, `cargo fmt --all -- --check`, and `cargo clippy --locked --all-targets -- -D warnings` checks on staged Rust changes:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+lefthook install
+```
+
 ## Documentation
 
 - [Agent & engineering guidelines](AGENTS.md) and [detailed client/archive reference](CLAUDE.md).

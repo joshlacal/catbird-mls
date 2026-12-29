@@ -77,12 +77,12 @@ jobs:
 
       - name: Type-check all targets
         working-directory: ${{ env.CI_REPO }}
-        run: cargo check $CARGO_LOCKED --all-targets
+        run: cargo check ${CARGO_LOCKED:+"$CARGO_LOCKED"} --all-targets
 
       - name: Run unit, core, and cross-repo consumer tests
         working-directory: ${{ env.CI_REPO }}
         run: |
-          cargo nextest run $CARGO_LOCKED --no-fail-fast --lib \
+          cargo nextest run ${CARGO_LOCKED:+"$CARGO_LOCKED"} --no-fail-fast --lib \
             --test crypto_wire_v09_consumer_tests \
             --test proptest_mls_group_sqlcipher_state_machine \
             --test mutants_wire_and_circles_killers \
@@ -95,6 +95,6 @@ jobs:
       - name: Run Labyrinth service harness integration tests
         working-directory: ${{ env.CI_REPO }}
         run: |
-          cargo test $CARGO_LOCKED \
+          cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} \
             --test labyrinth_service_auth \
             --test labyrinth_decoupling_survival
