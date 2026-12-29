@@ -38,6 +38,7 @@ pub const DEFAULT_RESET_REASON: &str = "manualRecovery";
 
 /// Candidate sequencer authority for a conversation generation and term.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct SequencerCandidate {
     pub generation: i64,
@@ -49,6 +50,7 @@ pub struct SequencerCandidate {
 /// when two authenticated admin-signed migrations target different delivery
 /// services at the same `(generation, sequencer_term)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct SequencerEquivocationAlert {
     pub conversation_id: String,
@@ -62,6 +64,7 @@ pub struct SequencerEquivocationAlert {
 /// Deterministic outcome of comparing a current local sequencer authority
 /// against an incoming authenticated sequencer candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
 #[serde(rename_all = "camelCase")]
 pub enum SequencerPrecedenceDecision {
     /// Incoming strictly supersedes current (higher `generation`, or equal
@@ -388,7 +391,7 @@ pub(crate) fn record_sequencer_equivocation_alert(
     tx: &SqlTx<'_>,
     alert: &SequencerEquivocationAlert,
     now_ms: i64,
-) -> Result<(), MLSError> {
+) -> Result<bool, MLSError> {
     let mut alerts = read_sequencer_equivocation_alerts(tx, &alert.conversation_id)?;
     let duplicate = alerts.iter().any(|existing| {
         existing.generation == alert.generation
@@ -397,7 +400,7 @@ pub(crate) fn record_sequencer_equivocation_alert(
             && existing.competing_sequencer_did == alert.competing_sequencer_did
     });
     if duplicate {
-        return Ok(());
+        return Ok(false);
     }
     alerts.push(alert.clone());
     let encoded = serde_json::to_string(&alerts)
@@ -406,7 +409,8 @@ pub(crate) fn record_sequencer_equivocation_alert(
         &sequencer_equivocation_key(&alert.conversation_id),
         &encoded,
         now_ms,
-    )
+    )?;
+    Ok(true)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

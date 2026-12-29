@@ -43,8 +43,8 @@ use crate::client::{
     PendingDirectRequestStatus, PendingGroupCreationStatus, PendingOtcSessionInfo,
     PlatformChangeObserver, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
     RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
-    SignedPushGatewayRegistration, SpacesEligibilityInput, SpacesEligibilityStatus,
-    UploadedConversationAttachment,
+    SequencerEquivocationAlert, SequencerPrecedenceDecision, SignedPushGatewayRegistration,
+    SpacesEligibilityInput, SpacesEligibilityStatus, UploadedConversationAttachment,
 };
 use crate::error::{MLSError, MlsFfiError};
 use crate::groups::lifecycle::MemberRole;
@@ -574,6 +574,55 @@ impl CatbirdMlsClient {
         conversation_id: String,
     ) -> Result<ConversationRow, MlsFfiError> {
         self.reset_conversation(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    /// Read durable ATProto non-CAS sequencer equivocation alerts recorded for
+    /// `conversation_id` (`P2-5a`), in observation order.
+    #[uniffi::method(name = "sequencer_equivocation_alerts")]
+    pub fn ffi_sequencer_equivocation_alerts(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<SequencerEquivocationAlert>, MlsFfiError> {
+        self.sequencer_equivocation_alerts(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    /// Read the durable `sequencer_term` persisted for `conversation_id`
+    /// (defaults to `0` prior to any admin-signed sequencer migration).
+    #[uniffi::method(name = "sequencer_term")]
+    pub fn ffi_sequencer_term(&self, conversation_id: String) -> Result<i64, MlsFfiError> {
+        self.sequencer_term(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    /// Admin-signed `generation + 1` sequencer migration to `new_sequencer_did`.
+    #[uniffi::method(name = "migrate_conversation_sequencer")]
+    pub fn ffi_migrate_conversation_sequencer(
+        &self,
+        conversation_id: String,
+        new_sequencer_did: String,
+        reason: Option<String>,
+    ) -> Result<ConversationRow, MlsFfiError> {
+        self.migrate_conversation_sequencer(&conversation_id, &new_sequencer_did, reason.as_deref())
+            .map_err(MlsFfiError::from)
+    }
+
+    /// Verify and apply a single JSON-encoded admin-signed `resetActivationEntry` carrying a
+    /// sequencer migration, including out-of-band competing migrations from another delivery
+    /// service at the same `(generation, sequencer_term)`.
+    #[uniffi::method(name = "verify_and_apply_sequencer_migration_entry")]
+    pub fn ffi_verify_and_apply_sequencer_migration_entry(
+        &self,
+        conversation_id: String,
+        entry_json: String,
+    ) -> Result<SequencerPrecedenceDecision, MlsFfiError> {
+        let entry: serde_json::Value = serde_json::from_str(&entry_json).map_err(|e| {
+            MlsFfiError::from(MLSError::invalid_input(format!(
+                "invalid resetActivationEntry JSON: {e}"
+            )))
+        })?;
+        self.verify_and_apply_sequencer_migration_entry(&conversation_id, &entry)
             .map_err(MlsFfiError::from)
     }
 
