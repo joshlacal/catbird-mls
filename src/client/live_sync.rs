@@ -6923,15 +6923,16 @@ impl CatbirdMlsClient {
                             .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
                     {
                         let tree = group.export_ratchet_tree();
+                        let occupied = channel_scaling::extract_ratchet_tree_occupancy(&tree);
                         let own_idx = group.own_leaf_index().u32();
                         let has_blank =
-                            channel_scaling::ratchet_tree_leaf_has_blank_ancestor(&tree, own_idx);
+                            channel_scaling::occupancy_leaf_has_blank_ancestor(&occupied, own_idx);
                         if has_blank {
                             let eligible_pool = group
                                 .members()
                                 .filter(|m| {
-                                    channel_scaling::ratchet_tree_leaf_has_blank_ancestor(
-                                        &tree,
+                                    channel_scaling::occupancy_leaf_has_blank_ancestor(
+                                        &occupied,
                                         m.index.u32(),
                                     )
                                 })
@@ -12984,37 +12985,6 @@ impl CatbirdMlsClient {
             return Ok(0);
         }
 
-        // Deterministic-jitter committer spreading (`Spec §6.3 #3`, zero desktop/daemon priority):
-        // when active leaves > 10, wait until `first_seen_ms + jitter_ms` before committing.
-        let jitter_ms = channel_scaling::compute_committer_jitter_delay_ms(
-            cid,
-            prior_epoch,
-            canonical_dev_id,
-            leaves.len(),
-        );
-        if jitter_ms > 0 {
-            let now_ms = self.hooks.now_ms();
-            let ready_key = channel_scaling::channel_committer_spread_ready_key(cid, prior_epoch);
-            let ready_at = self.db.read_tx(|tx| {
-                Ok(tx
-                    .get_account_meta(&ready_key)?
-                    .and_then(|raw| raw.parse::<i64>().ok()))
-            })?;
-            match ready_at {
-                None => {
-                    let target = now_ms.saturating_add(jitter_ms as i64);
-                    self.db.write_tx(|tx| {
-                        tx.put_account_meta(&ready_key, &target.to_string(), now_ms)
-                    })?;
-                    return Ok(0);
-                }
-                Some(target) if now_ms < target => {
-                    return Ok(0);
-                }
-                Some(_) => {}
-            }
-        }
-
         let resp = match prefetched_state {
             Some(snapshot) => snapshot,
             None => match self.query_signed_chat_ds(
@@ -13361,8 +13331,48 @@ impl CatbirdMlsClient {
             Vec::new(),
             channel_scaling::MAX_BATCH_MEMBERSHIP_ITEMS,
         );
+        let ready_key = channel_scaling::channel_committer_spread_ready_key(cid, prior_epoch);
         if batches.is_empty() {
+            // Clear any previously armed spread window so future work arriving later in this
+            // epoch gets a fresh deterministic jitter window instead of firing immediately.
+            let has_armed = self
+                .db
+                .read_tx(|tx| Ok(tx.get_account_meta(&ready_key)?.is_some()))?;
+            if has_armed {
+                self.db.write_tx(|tx| tx.delete_account_meta(&ready_key))?;
+            }
             return Ok(0);
+        }
+
+        // Deterministic-jitter committer spreading (`Spec §6.3 #3`, zero desktop/daemon priority):
+        // arm and enforce ONLY after confirming real pending batch work exists (`!batches.is_empty()`),
+        // so idle syncs in the same epoch never pre-expire the spread window for a later join burst.
+        let jitter_ms = channel_scaling::compute_committer_jitter_delay_ms(
+            cid,
+            prior_epoch,
+            canonical_dev_id,
+            leaves.len(),
+        );
+        if jitter_ms > 0 {
+            let spread_now_ms = self.hooks.now_ms();
+            let ready_at = self.db.read_tx(|tx| {
+                Ok(tx
+                    .get_account_meta(&ready_key)?
+                    .and_then(|raw| raw.parse::<i64>().ok()))
+            })?;
+            match ready_at {
+                None => {
+                    let target = spread_now_ms.saturating_add(jitter_ms as i64);
+                    self.db.write_tx(|tx| {
+                        tx.put_account_meta(&ready_key, &target.to_string(), spread_now_ms)
+                    })?;
+                    return Ok(0);
+                }
+                Some(target) if spread_now_ms < target => {
+                    return Ok(0);
+                }
+                Some(_) => {}
+            }
         }
 
         // Execute the first planned batch for this coordinate (subsequent sync passes or loop
@@ -13931,6 +13941,7 @@ impl CatbirdMlsClient {
             tx.delete_account_meta(&channel_scaling::channel_join_self_update_due_key(
                 cid, prior_gen,
             ))?;
+            tx.delete_account_meta(&ready_key)?;
             Self::prune_pending_commit_transitions(tx, cid, prior_gen, next_epoch as i64, false)?;
             Ok(())
         })?;

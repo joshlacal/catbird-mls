@@ -46,11 +46,12 @@ use base64::Engine as _;
 use catbird_mls::canonical_transport::derive_key_id;
 use catbird_mls::chat_v2::transcript::SignedMutationKind;
 use catbird_mls::client::channel_scaling::{
-    channel_d1_state_key, channel_join_self_update_due_key, channel_last_commit_ct_key,
-    channel_last_path_update_ms_key, channel_leaf_count_key, channel_member_count_key,
-    channel_notification_mode_key, channel_own_sent_since_update_key,
+    channel_committer_spread_ready_key, channel_d1_state_key, channel_join_self_update_due_key,
+    channel_last_commit_ct_key, channel_last_path_update_ms_key, channel_leaf_count_key,
+    channel_member_count_key, channel_notification_mode_key, channel_own_sent_since_update_key,
     channel_tree_heal_last_ms_key, compute_canonical_roster_hash,
     compute_committer_jitter_delay_ms, evaluate_tree_healing_lottery,
+    extract_ratchet_tree_occupancy, occupancy_leaf_has_blank_ancestor,
     parse_welcome_wire_components, plan_membership_fulfillment_batches,
     ratchet_tree_leaf_has_blank_ancestor, rebuild_single_recipient_welcome,
     should_run_channel_pcs_self_update, validate_batch_composition, BatchRecoveryKind,
@@ -2339,6 +2340,204 @@ fn test_committer_spreading_deterministic_jitter_and_zero_desktop_priority() {
     assert_ne!(delays_e1, delays_e2, "jitter must rotate across epochs");
 }
 
+#[test]
+fn test_committer_spreading_live_over_10_leaves_idle_sync_never_pre_expires() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_767_000_000_000);
+    let net = Phase2Network::new(Arc::clone(&clock));
+    let hooks = || SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy));
+
+    // Create channel with deterministic conversation ID so Alice's epoch-1 jitter delay is
+    // strictly > 500 ms and deterministic across runs.
+    let alice_dev = "00000000-0000-4000-8000-00000000a042";
+    let cid = "44444444-4444-4444-8444-444444444444".to_owned();
+    let epoch1_delay_ms = compute_committer_jitter_delay_ms(&cid, 1, alice_dev, 11);
+    assert!(
+        epoch1_delay_ms > 50,
+        "test expects a non-trivial deterministic epoch-1 jitter delay (got {epoch1_delay_ms} ms)"
+    );
+
+    let (alice, _) = open_enrolled_client(&tmp, "alice", ALICE_DID, alice_dev, &net, hooks());
+    let space_uri = channels_space_uri(WS_GROUP_DID, DEFAULT_CHANNELS_SKEY);
+    let binding = WorkspaceBinding {
+        group_did: WS_GROUP_DID.to_owned(),
+        channel_space_uri: space_uri.clone(),
+        channel_rkey: "rk-spread".to_owned(),
+        channel_mode: "mls".to_owned(),
+        history_policy: ChannelHistoryPolicy::FromJoin,
+        post_policy: ChannelPostPolicy::AllMembers,
+        predecessor_conversation_id: None,
+    };
+    alice
+        .create_channel_conversation(
+            &cid,
+            DS_DID,
+            vec![],
+            Some("#spread-test".to_owned()),
+            Some("Live >10-leaf jitter spreading test".to_owned()),
+            binding,
+        )
+        .expect("create channel conversation");
+    net.inner.lock().unwrap().ws_channel_records.push((
+        "rk-spread".to_owned(),
+        json!({
+            "$type": CHANNEL_COLLECTION,
+            "channelMode": "mls",
+            "conversationId": cid,
+            "sequencerDid": DS_DID,
+            "name": "#spread-test",
+            "order": 10,
+            "historyVisibility": { "$type": "blue.catbird.chat.channel#historyFromJoin" },
+            "postPolicy": "allMembers",
+            "createdAt": "2026-12-28T00:00:00.000Z",
+        }),
+    ));
+    let link = alice
+        .create_invite_link(CreateInviteLinkInput {
+            conversation_id: cid.clone(),
+            mode: InviteLinkModeDto::Open,
+            allowed_dids: None,
+            max_uses: None,
+            expires_at: None,
+            replace_invite_link_id: None,
+            preview_title: Some("#spread-test".to_owned()),
+            preview_description: None,
+            inviter_handle: None,
+        })
+        .expect("create channel invite link");
+    let frag = link
+        .invite_url
+        .as_deref()
+        .unwrap()
+        .split('#')
+        .nth(1)
+        .unwrap();
+    let decoded = decode_invite_link_fragment(frag).unwrap();
+    let secret = URL_SAFE_NO_PAD.encode(decoded.invite_secret.as_slice());
+
+    // Bring channel to 11 active leaves in ONE batch commit (Alice + 10 devices of Bob).
+    // At epoch 0 Alice holds only 1 leaf (<= 10), so this initial batch fires immediately (0 ms).
+    for idx in 0..10u32 {
+        let dev = format!("00000000-0000-4000-8000-00000000b1{idx:02}");
+        let (bob_dev, _) = open_enrolled_client(
+            &tmp,
+            &format!("bob-dev-{idx}"),
+            BOB_DID,
+            &dev,
+            &net,
+            hooks(),
+        );
+        redeem_channel_link(&bob_dev, &cid, "rk-spread", &link.invite_link_id, &secret);
+    }
+    alice
+        .sync()
+        .expect("epoch-0 initial 10-leaf batch commits immediately");
+    assert_eq!(net.inner.lock().unwrap().batch_fulfillment_commits, 1);
+
+    let ready_key_e1 = channel_committer_spread_ready_key(&cid, 1);
+
+    // 1. Idle sync at epoch 1 (11 active leaves, zero pending recoveries/leaves):
+    //    MUST NOT arm `channel_committer_spread_ready_ms:{cid}:1`!
+    alice.sync().expect("idle sync at epoch 1");
+    assert!(
+        alice
+            .db()
+            .read_tx(|tx| tx.get_account_meta(&ready_key_e1))
+            .unwrap()
+            .is_none(),
+        "idle sync with no pending work MUST NOT arm committer spread window"
+    );
+
+    // 2. Advance clock by 10,000 ms (> 3,000 ms max jitter!) while still idle, then Carol redeems.
+    clock.advance_ms(10_000);
+    let carol_dev = "00000000-0000-4000-8000-00000000c042";
+    let (carol, _) = open_enrolled_client(&tmp, "carol", CAROL_DID, carol_dev, &net, hooks());
+    redeem_channel_link(&carol, &cid, "rk-spread", &link.invite_link_id, &secret);
+
+    // 3. First sync that observes real pending work arms `ready_at = now_ms + epoch1_delay_ms`
+    //    and defers committing (`batch_fulfillment_commits` stays 1)!
+    let first_seen_ms = clock.now_ms();
+    alice.sync().expect("first sync seeing work arms jitter");
+    assert_eq!(
+        net.inner.lock().unwrap().batch_fulfillment_commits,
+        1,
+        "live work on >10-leaf channel must defer until ready_at even after earlier idle sync"
+    );
+    let armed_raw = alice
+        .db()
+        .read_tx(|tx| tx.get_account_meta(&ready_key_e1))
+        .unwrap()
+        .expect("spread ready_at must now be armed");
+    assert_eq!(
+        armed_raw.parse::<i64>().unwrap(),
+        first_seen_ms + epoch1_delay_ms as i64
+    );
+
+    // 4. Sync 1 ms before `ready_at`: STILL deferred!
+    clock.advance_ms(epoch1_delay_ms as i64 - 1);
+    alice.sync().expect("sync 1ms before ready_at still defers");
+    assert_eq!(net.inner.lock().unwrap().batch_fulfillment_commits, 1);
+
+    // 5. Sync at `ready_at`: commits the batch and clears the spread key!
+    clock.advance_ms(1);
+    alice.sync().expect("sync at ready_at fulfills batch");
+    assert_eq!(net.inner.lock().unwrap().batch_fulfillment_commits, 2);
+    assert!(
+        alice
+            .db()
+            .read_tx(|tx| tx.get_account_meta(&ready_key_e1))
+            .unwrap()
+            .is_none(),
+        "committer spread ready key should clear after committing"
+    );
+    carol
+        .sync()
+        .expect("carol joins 12-leaf channel after spread commit");
+    assert_eq!(carol.list_conversations(None, 20).unwrap().len(), 1);
+
+    // 6. Verify that if pending work disappears before `ready_at` (e.g. fulfilled/cancelled by
+    //    a peer), an idle sync in the same epoch clears the armed spread key cleanly.
+    let epoch2_delay_ms = compute_committer_jitter_delay_ms(&cid, 2, alice_dev, 12);
+    if epoch2_delay_ms > 0 {
+        let ready_key_e2 = channel_committer_spread_ready_key(&cid, 2);
+        let dave_dev = "00000000-0000-4000-8000-00000000d042";
+        let (dave, _) = open_enrolled_client(&tmp, "dave", DAVE_DID, dave_dev, &net, hooks());
+        redeem_channel_link(&dave, &cid, "rk-spread", &link.invite_link_id, &secret);
+        alice.sync().expect("arms epoch-2 spread window");
+        assert!(
+            alice
+                .db()
+                .read_tx(|tx| tx.get_account_meta(&ready_key_e2))
+                .unwrap()
+                .is_some(),
+            "epoch-2 spread key should be armed while Dave's recovery is open"
+        );
+        // Mark Dave's recovery as cancelled before `ready_at`, then Alice runs an idle sync.
+        for r in net
+            .inner
+            .lock()
+            .unwrap()
+            .leaf_recoveries
+            .get_mut(&cid)
+            .into_iter()
+            .flatten()
+        {
+            if r["requesterDid"] == DAVE_DID {
+                r["status"] = json!("cancelled");
+            }
+        }
+        alice.sync().expect("idle sync clears stale epoch-2 window");
+        assert!(
+            alice
+                .db()
+                .read_tx(|tx| tx.get_account_meta(&ready_key_e2))
+                .unwrap()
+                .is_none(),
+            "idle sync MUST clear stale spread window when no work remains"
+        );
+    }
+}
+
 // ============================================================================
 // 5. Tree Healing (24h Join Self-Update + >128-CT Blank-Subtree Lottery) &
 //    Relaxed Active-Sender PCS on `channel`
@@ -2512,7 +2711,8 @@ fn test_tree_healing_join_self_update_blank_subtree_lottery_and_relaxed_pcs() {
     // Carol was just added at leaf index 2 (its parent node 5 is blank until Carol commits!).
     // Clear Carol's join-self-update due marker so ONLY the >128-ct blank-subtree lottery can fire!
     let carol_epoch_before = carol.list_conversations(None, 20).unwrap()[0].epoch;
-    let has_blank = carol
+    // Verify zero-DOM occupancy bitmap matches `ratchet_tree_leaf_has_blank_ancestor` on a real tree.
+    let (has_blank, occupied_len) = carol
         .db()
         .read_tx(|tx| {
             let convo = tx.get_conversation(&cid)?.unwrap();
@@ -2524,12 +2724,19 @@ fn test_tree_healing_join_self_update_blank_subtree_lottery_and_relaxed_pcs() {
                 .unwrap()
                 .unwrap();
             let tree = group.export_ratchet_tree();
-            Ok(ratchet_tree_leaf_has_blank_ancestor(
-                &tree,
-                group.own_leaf_index().u32(),
+            let occupied = extract_ratchet_tree_occupancy(&tree);
+            let own_idx = group.own_leaf_index().u32();
+            assert_eq!(
+                occupancy_leaf_has_blank_ancestor(&occupied, own_idx),
+                ratchet_tree_leaf_has_blank_ancestor(&tree, own_idx)
+            );
+            Ok((
+                occupancy_leaf_has_blank_ancestor(&occupied, own_idx),
+                occupied.len(),
             ))
         })
         .unwrap();
+    assert!(occupied_len >= 5);
     assert!(
         has_blank,
         "newly added leaf Carol must have a blank ancestor in the ratchet tree"
@@ -2745,10 +2952,48 @@ fn test_dormant_leaf_batch_cleanup_preserves_logical_participant() {
     assert_eq!(dormant.len(), 1);
     assert_eq!(dormant[0].device_id, bob_dormant_dev);
 
+    // Seed a pending join self-update marker on Alice so we verify dormant-leaf batch cleanup
+    // clears it alongside syncing `channel_d1_state`, `channel_leaf_count`, and send-counter chain.
+    alice
+        .db()
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &channel_join_self_update_due_key(&cid, 0),
+                &(clock.now_ms() + 60_000).to_string(),
+                clock.now_ms(),
+            )
+        })
+        .unwrap();
+
     let removed = alice
         .cleanup_dormant_channel_leaves(&cid, 64)
         .expect("cleanup dormant leaves");
     assert_eq!(removed, 1);
+
+    // Local metadata on committer (Alice) MUST be updated atomically with the dormant removal:
+    // pruned `channel_d1_state`, updated `channel_leaf_count`, cleared join self-update marker.
+    let alice_d1_after = alice.get_channel_verification_progress(&cid).unwrap();
+    assert_eq!(
+        alice_d1_after.total_leaves, 2,
+        "dormant leaf must be pruned from committer's channel_d1_state"
+    );
+    assert_eq!(
+        alice
+            .db()
+            .read_tx(|tx| tx.get_account_meta(&channel_leaf_count_key(&cid)))
+            .unwrap()
+            .as_deref(),
+        Some("2"),
+        "channel_leaf_count must decrement after dormant-leaf batch removal"
+    );
+    assert!(
+        alice
+            .db()
+            .read_tx(|tx| tx.get_account_meta(&channel_join_self_update_due_key(&cid, 0)))
+            .unwrap()
+            .is_none(),
+        "join self-update due marker must clear after dormant-leaf batch commit"
+    );
 
     // Bob's dormant leaf is gone, while Bob remains an active logical participant with `bob_active_dev`!
     let roster_after = alice.fetch_complete_conversation_roster(&cid).unwrap();

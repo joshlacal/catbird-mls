@@ -50,6 +50,7 @@ pub use channel_scaling::{
     compute_canonical_roster_hash, compute_canonical_roster_hash_from_roster_value,
     compute_committer_jitter_delay_ms, compute_join_self_update_delay_ms,
     count_commit_update_path_ciphertexts, evaluate_tree_healing_lottery,
+    extract_ratchet_tree_occupancy, occupancy_leaf_has_blank_ancestor,
     parse_welcome_wire_components, plan_membership_fulfillment_batches,
     ratchet_tree_leaf_has_blank_ancestor, rebuild_single_recipient_welcome,
     roster_value_from_paginated_participants, select_dormant_leaves_for_batch_cleanup,

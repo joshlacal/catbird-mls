@@ -12415,6 +12415,46 @@ impl CatbirdMlsClient {
             kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
             self.evict_cached_group(&convo.group_id);
             if let Some(mut c) = current {
+                if (next_epoch as i64) > c.epoch {
+                    let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                    let provider = self.hooks.openmls_provider(storage);
+                    if let Some(group) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
+                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                    {
+                        super::send_counter::advance_send_counter_epoch_chain(
+                            tx,
+                            cid,
+                            c.generation,
+                            c.epoch,
+                            next_epoch as i64,
+                            &super::send_counter::group_leaf_devices(&group),
+                            now_ms,
+                        )?;
+                        let live_leaves: Vec<(String, String, Vec<u8>)> = group
+                            .members()
+                            .filter_map(|m| {
+                                crate::push::root_did_from_credential_bytes(
+                                    m.credential.serialized_content(),
+                                )
+                                .ok()
+                                .map(|(d, dev)| (d, dev, m.signature_key))
+                            })
+                            .collect();
+                        let d1_key = channel_scaling::channel_d1_state_key(cid);
+                        let mut d1_state: channel_scaling::ChannelD1VerificationState = tx
+                            .get_account_meta(&d1_key)?
+                            .and_then(|raw| serde_json::from_str(&raw).ok())
+                            .unwrap_or_default();
+                        d1_state.sync_with_live_leaves(&live_leaves, now_ms);
+                        tx.put_account_meta(&d1_key, &serde_json::to_string(&d1_state)?, now_ms)?;
+                        tx.put_account_meta(
+                            &channel_scaling::channel_leaf_count_key(cid),
+                            &live_leaves.len().to_string(),
+                            now_ms,
+                        )?;
+                    }
+                }
                 c.epoch = next_epoch as i64;
                 if auth_seq == c.last_seq.saturating_add(1) {
                     c.last_seq = auth_seq;
@@ -12435,6 +12475,13 @@ impl CatbirdMlsClient {
                 &now_ms.to_string(),
                 now_ms,
             )?;
+            tx.delete_account_meta(&channel_scaling::channel_join_self_update_due_key(
+                cid, prior_gen,
+            ))?;
+            tx.delete_account_meta(&channel_scaling::channel_committer_spread_ready_key(
+                cid,
+                prior_epoch,
+            ))?;
             Ok(())
         })?;
         Ok(removed_count)

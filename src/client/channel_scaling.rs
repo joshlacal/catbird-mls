@@ -1050,25 +1050,360 @@ pub fn count_commit_update_path_ciphertexts(commit_bytes: &[u8]) -> Result<usize
         .sum())
 }
 
-/// Inspect an exported OpenMLS [`RatchetTree`] to determine whether `own_leaf_index` has at least
-/// one blank parent node along its RFC 9420 direct path (making it eligible for blank-subtree
-/// tree healing per `Spec §6.3 #4`).
-pub fn ratchet_tree_leaf_has_blank_ancestor(
-    ratchet_tree: &RatchetTree,
-    own_leaf_index: u32,
-) -> bool {
-    let Ok(Value::Array(nodes)) = serde_json::to_value(ratchet_tree) else {
-        return false;
+/// Zero-DOM `serde::Serializer` that extracts only the node-occupancy bitmap
+/// (`occupied[node_idx] == node.is_some()`) from an exported OpenMLS [`RatchetTree`]
+/// (`struct RatchetTree(Vec<Option<Node>>)`).
+///
+/// Crucially, `serialize_some` records `true` and returns immediately WITHOUT traversing the
+/// inner `Node` payload — avoiding both `serde_json::Value` DOM allocation (tens/hundreds of MiB
+/// for 1,000–2,000 PQ `0x0010` leaves) and per-node key copying. Total allocation is a single
+/// `Vec<bool>` of `2L - 1` bytes (~4 KiB for 2,000 leaves).
+#[derive(Debug)]
+struct OccupancySerError;
+
+impl std::fmt::Display for OccupancySerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unexpected RatchetTree serde layout")
+    }
+}
+
+impl std::error::Error for OccupancySerError {}
+
+impl serde::ser::Error for OccupancySerError {
+    fn custom<T: std::fmt::Display>(_msg: T) -> Self {
+        Self
+    }
+}
+
+struct RatchetTreeOccupancyExtractor {
+    occupied: Vec<bool>,
+}
+
+struct OccupancySeqExtractor<'a> {
+    occupied: &'a mut Vec<bool>,
+}
+
+struct OccupancyOptionExtractor<'a> {
+    occupied: &'a mut Vec<bool>,
+}
+
+impl serde::ser::SerializeSeq for OccupancySeqExtractor<'_> {
+    type Ok = ();
+    type Error = OccupancySerError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        value.serialize(OccupancyOptionExtractor {
+            occupied: self.occupied,
+        })
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl<'a> serde::Serializer for OccupancyOptionExtractor<'a> {
+    type Ok = ();
+    type Error = OccupancySerError;
+    type SerializeSeq = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeTuple = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeMap = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeStruct = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeStructVariant = serde::ser::Impossible<(), OccupancySerError>;
+
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        self.occupied.push(false);
+        Ok(())
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, _value: &T) -> Result<(), Self::Error> {
+        // Deliberately do NOT recurse into `_value`: we only need node presence (`O(1)` per slot).
+        self.occupied.push(true);
+        Ok(())
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(OccupancySerError)
+    }
+}
+
+impl<'a> serde::Serializer for &'a mut RatchetTreeOccupancyExtractor {
+    type Ok = ();
+    type Error = OccupancySerError;
+    type SerializeSeq = OccupancySeqExtractor<'a>;
+    type SerializeTuple = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeMap = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeStruct = serde::ser::Impossible<(), OccupancySerError>;
+    type SerializeStructVariant = serde::ser::Impossible<(), OccupancySerError>;
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        if let Some(cap) = len {
+            self.occupied.reserve(cap);
+        }
+        Ok(OccupancySeqExtractor {
+            occupied: &mut self.occupied,
+        })
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Err(OccupancySerError)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(OccupancySerError)
+    }
+}
+
+/// Extract a compact node-occupancy bitmap (`occupied[node_idx] == node.is_some()`) from an
+/// exported OpenMLS [`RatchetTree`] in `O(L)` time and `O(L)` bytes without constructing any
+/// `serde_json::Value` DOM or serializing node contents.
+pub fn extract_ratchet_tree_occupancy(ratchet_tree: &RatchetTree) -> Vec<bool> {
+    let mut extractor = RatchetTreeOccupancyExtractor {
+        occupied: Vec::new(),
     };
-    if nodes.len() <= 1 {
+    if ratchet_tree.serialize(&mut extractor).is_ok() {
+        extractor.occupied
+    } else {
+        Vec::new()
+    }
+}
+
+/// Evaluate whether `leaf_index` has at least one blank parent node along its RFC 9420 direct path
+/// using a pre-extracted occupancy bitmap from [`extract_ratchet_tree_occupancy`] (`O(log L)`).
+pub fn occupancy_leaf_has_blank_ancestor(occupied: &[bool], leaf_index: u32) -> bool {
+    if occupied.len() <= 1 {
         return false;
     }
     let mut leaf_slots = 1usize;
-    while 2 * leaf_slots - 1 < nodes.len() {
+    while 2 * leaf_slots - 1 < occupied.len() {
         leaf_slots *= 2;
     }
     let root = leaf_slots - 1;
-    let mut cur = (own_leaf_index as usize).saturating_mul(2);
+    let mut cur = (leaf_index as usize).saturating_mul(2);
     if cur >= 2 * leaf_slots - 1 {
         return false;
     }
@@ -1077,11 +1412,25 @@ pub fn ratchet_tree_leaf_has_blank_ancestor(
         let next = lvl + 1;
         let branch = (cur >> next) & 1;
         cur = (cur | (1usize << lvl)) ^ (branch << next);
-        if cur >= nodes.len() || nodes[cur].is_null() {
+        if cur >= occupied.len() || !occupied[cur] {
             return true;
         }
     }
     false
+}
+
+/// Inspect an exported OpenMLS [`RatchetTree`] to determine whether `own_leaf_index` has at least
+/// one blank parent node along its RFC 9420 direct path (making it eligible for blank-subtree
+/// tree healing per `Spec §6.3 #4`).
+///
+/// For checking multiple leaves against the same tree, call [`extract_ratchet_tree_occupancy`]
+/// once and evaluate [`occupancy_leaf_has_blank_ancestor`] per leaf (`O(L log L)` total).
+pub fn ratchet_tree_leaf_has_blank_ancestor(
+    ratchet_tree: &RatchetTree,
+    own_leaf_index: u32,
+) -> bool {
+    let occupied = extract_ratchet_tree_occupancy(ratchet_tree);
+    occupancy_leaf_has_blank_ancestor(&occupied, own_leaf_index)
 }
 
 /// Evaluate whether this leaf wins the deterministic blank-subtree healing hash lottery
@@ -1543,5 +1892,29 @@ mod tests {
             CHANNEL_PCS_MAX_SENT_MESSAGES,
             CHANNEL_PCS_MAX_ACTIVE_AGE_MS,
         ));
+    }
+
+    #[test]
+    fn occupancy_bitmap_checks_blank_ancestors_in_o_l_log_l_without_json_dom() {
+        // 4-leaf full binary tree: 7 nodes (0,2,4,6 leaves; 1,5 level-1 parents; 3 root).
+        let full = vec![true; 7];
+        for leaf in 0..4 {
+            assert!(!occupancy_leaf_has_blank_ancestor(&full, leaf));
+        }
+        // Blank parent node 5 (above leaves 2 and 3): only leaves 2 and 3 have a blank ancestor.
+        let mut blank_right = vec![true; 7];
+        blank_right[5] = false;
+        assert!(!occupancy_leaf_has_blank_ancestor(&blank_right, 0));
+        assert!(!occupancy_leaf_has_blank_ancestor(&blank_right, 1));
+        assert!(occupancy_leaf_has_blank_ancestor(&blank_right, 2));
+        assert!(occupancy_leaf_has_blank_ancestor(&blank_right, 3));
+
+        // 2,048-leaf tree (4,095 nodes): verify scanning all 2,048 leaves is exact and fast.
+        let mut large = vec![true; 4095];
+        large[4093] = false; // parent of leaves 2046 and 2047
+        let eligible: usize = (0u32..2048)
+            .filter(|&leaf| occupancy_leaf_has_blank_ancestor(&large, leaf))
+            .count();
+        assert_eq!(eligible, 2);
     }
 }
