@@ -1319,18 +1319,39 @@ impl WorkspaceClient {
             predecessor_conversation_id: None,
         };
         let od1c_enabled = self.is_od1c_enforcement_enabled();
-        let _ = client.create_channel_conversation(
-            &general_convo_id,
-            &input.default_sequencer_did,
-            Vec::new(),
-            Some("general".to_owned()),
-            Some("General workspace chat".to_owned()),
-            binding,
-        )?;
-        let join_access = if od1c_enabled {
-            // Wave 4 OD-1C: NEVER populate static `inviteSecret` on new channel records.
-            Some(build_channel_join_access_for_od1c(false))
+        let (config, category, channel) = if od1c_enabled {
+            // Wave 4 OD-1C: Create `workspace/self` + `channels/default` (`publicRead: false`)
+            // BEFORE `createConversation` so `mls-ds`'s pre-tx `authorizeSpaceSync` probe observes
+            // the live private Space, and NEVER populate static `inviteSecret`.
+            let spaces_out = self.initialize_workspace_spaces(
+                &input.host_origin,
+                &input.host_did,
+                &created.did,
+                &input.default_sequencer_did,
+                input.archive_indexer_did,
+                history_policy,
+                &general_rkey,
+                &general_convo_id,
+                Some(build_channel_join_access_for_od1c(false)),
+            )?;
+            let _ = client.create_channel_conversation(
+                &general_convo_id,
+                &input.default_sequencer_did,
+                Vec::new(),
+                Some("general".to_owned()),
+                Some("General workspace chat".to_owned()),
+                binding,
+            )?;
+            spaces_out
         } else {
+            let _ = client.create_channel_conversation(
+                &general_convo_id,
+                &input.default_sequencer_did,
+                Vec::new(),
+                Some("general".to_owned()),
+                Some("General workspace chat".to_owned()),
+                binding,
+            )?;
             let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
                 &general_convo_id,
                 crate::client::InviteLinkModeDto::Open,
@@ -1338,24 +1359,23 @@ impl WorkspaceClient {
                 Some("general".to_owned()),
                 Some("General workspace chat".to_owned()),
             )?;
-            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+            let join_access = Some(ChannelJoinAccessRecord::InviteLinkAccess {
                 invite_link_id: link_info.invite_link_id,
                 invite_secret: Some(raw_secret_b64),
                 mode: Some("open".to_owned()),
-            })
+            });
+            self.initialize_workspace_spaces(
+                &input.host_origin,
+                &input.host_did,
+                &created.did,
+                &input.default_sequencer_did,
+                input.archive_indexer_did,
+                history_policy,
+                &general_rkey,
+                &general_convo_id,
+                join_access,
+            )?
         };
-
-        let (config, category, channel) = self.initialize_workspace_spaces(
-            &input.host_origin,
-            &input.host_did,
-            &created.did,
-            &input.default_sequencer_did,
-            input.archive_indexer_did,
-            history_policy,
-            &general_rkey,
-            &general_convo_id,
-            join_access,
-        )?;
 
         Ok(WorkspaceSummary {
             group_did: created.did,
@@ -1419,17 +1439,38 @@ impl WorkspaceClient {
             predecessor_conversation_id: None,
         };
         let od1c_enabled = self.is_od1c_enforcement_enabled();
-        let _ = client.create_channel_conversation(
-            &general_convo_id,
-            &input.default_sequencer_did,
-            Vec::new(),
-            Some("general".to_owned()),
-            Some("General workspace chat".to_owned()),
-            binding,
-        )?;
-        let join_access = if od1c_enabled {
-            Some(build_channel_join_access_for_od1c(false))
+        let (config, category, channel) = if od1c_enabled {
+            // Wave 4 OD-1C: Create `workspace/self` + `channels/default` (`publicRead: false`)
+            // BEFORE `createConversation` so `mls-ds` probes a real live private Space.
+            let spaces_out = self.initialize_workspace_spaces(
+                &input.host_origin,
+                &input.host_did,
+                &input.group_did,
+                &input.default_sequencer_did,
+                input.archive_indexer_did,
+                history_policy,
+                &general_rkey,
+                &general_convo_id,
+                Some(build_channel_join_access_for_od1c(false)),
+            )?;
+            let _ = client.create_channel_conversation(
+                &general_convo_id,
+                &input.default_sequencer_did,
+                Vec::new(),
+                Some("general".to_owned()),
+                Some("General workspace chat".to_owned()),
+                binding,
+            )?;
+            spaces_out
         } else {
+            let _ = client.create_channel_conversation(
+                &general_convo_id,
+                &input.default_sequencer_did,
+                Vec::new(),
+                Some("general".to_owned()),
+                Some("General workspace chat".to_owned()),
+                binding,
+            )?;
             let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
                 &general_convo_id,
                 crate::client::InviteLinkModeDto::Open,
@@ -1437,24 +1478,23 @@ impl WorkspaceClient {
                 Some("general".to_owned()),
                 Some("General workspace chat".to_owned()),
             )?;
-            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+            let join_access = Some(ChannelJoinAccessRecord::InviteLinkAccess {
                 invite_link_id: link_info.invite_link_id,
                 invite_secret: Some(raw_secret_b64),
                 mode: Some("open".to_owned()),
-            })
+            });
+            self.initialize_workspace_spaces(
+                &input.host_origin,
+                &input.host_did,
+                &input.group_did,
+                &input.default_sequencer_did,
+                input.archive_indexer_did,
+                history_policy,
+                &general_rkey,
+                &general_convo_id,
+                join_access,
+            )?
         };
-
-        let (config, category, channel) = self.initialize_workspace_spaces(
-            &input.host_origin,
-            &input.host_did,
-            &input.group_did,
-            &input.default_sequencer_did,
-            input.archive_indexer_did,
-            history_policy,
-            &general_rkey,
-            &general_convo_id,
-            join_access,
-        )?;
 
         Ok(WorkspaceSummary {
             group_did: input.group_did,
@@ -1635,6 +1675,32 @@ impl WorkspaceClient {
         input: JoinChannelInput,
     ) -> Result<crate::client::RedeemInviteLinkResult, MLSError> {
         if input.invite_link_id.trim().is_empty() && input.invite_secret.trim().is_empty() {
+            // Inspect the channel Space record (best-effort) so `approvalRequired: true` on
+            // `channels/default` OD-1C channels is respected automatically; callers that already
+            // know `approval_required` may invoke `join_channel_od1c` directly without a Space read.
+            let approval_required = self
+                .host_transport
+                .read_channels_in_space(
+                    &input.host_origin,
+                    &input.host_did,
+                    &input.group_did,
+                    &input.channel_space_uri,
+                )
+                .ok()
+                .and_then(|recs| {
+                    recs.into_iter()
+                        .find(|(rk, _)| rk == &input.channel_rkey)
+                        .and_then(|(_, rec)| match rec.join_access {
+                            Some(ChannelJoinAccessRecord::DelegationAccess {
+                                approval_required,
+                            }) => approval_required,
+                            Some(ChannelJoinAccessRecord::InviteLinkAccess { mode, .. }) => {
+                                Some(mode.as_deref() == Some("approvalRequired"))
+                            }
+                            None => None,
+                        })
+                })
+                .unwrap_or(false);
             return self.join_channel_od1c(JoinChannelOd1cInput {
                 group_did: input.group_did,
                 host_origin: input.host_origin,
@@ -1643,7 +1709,7 @@ impl WorkspaceClient {
                 channel_rkey: input.channel_rkey,
                 conversation_id: input.conversation_id,
                 sequencer_did: input.sequencer_did,
-                approval_required: false,
+                approval_required,
             });
         }
         let client = self.require_mls_client()?;
@@ -1659,6 +1725,7 @@ impl WorkspaceClient {
             &input.invite_link_id,
             &input.invite_secret,
             &input.sequencer_did,
+            Some((&input.group_did, &input.channel_space_uri)),
         )
     }
 

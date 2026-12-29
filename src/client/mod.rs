@@ -3677,13 +3677,38 @@ pub(crate) mod native_client {
                     "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
                 )));
             }
+            self.enforce_channel_auth_retry_after_window(channel_space_uri)?;
             let host_transport = crate::workspaces::WorkspaceHostTransport::new(
                 Arc::clone(&self.transport),
                 self.normalized_did.clone(),
                 self.pds_base(),
             );
             let expected_aud = crate::workspaces::delegation_token_audience(bare_group)?;
-            host_transport.mint_delegation_token(channel_space_uri, &expected_aud)
+            match host_transport.mint_delegation_token(channel_space_uri, &expected_aud) {
+                Ok(tok) => Ok(tok),
+                Err(MLSError::ChannelAuthRateLimited {
+                    channel_space_uri: err_space,
+                    retry_after_seconds,
+                    reason,
+                }) => {
+                    let now_ms = self.hooks.now_ms();
+                    let _ = self.db.write_tx(|tx| {
+                        tx.record_channel_auth_rate_limited(
+                            &self.normalized_did,
+                            channel_space_uri,
+                            bare_group,
+                            now_ms,
+                            retry_after_seconds,
+                        )
+                    });
+                    Err(MLSError::ChannelAuthRateLimited {
+                        channel_space_uri: err_space,
+                        retry_after_seconds,
+                        reason,
+                    })
+                }
+                Err(err) => Err(err),
+            }
         }
 
         /// Atomically coordinate cold-cache OAuth / delegation refresh across processes (e.g. iOS
@@ -4037,17 +4062,31 @@ pub(crate) mod native_client {
                 let convo = tx
                     .get_conversation(conversation_id)?
                     .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
-                let binding = tx
-                    .get_group_metadata(conversation_id)?
-                    .as_ref()
-                    .map(super::chat_wire::group_metadata_v1_from_row)
-                    .and_then(|meta| meta.workspace_binding);
-                let role_at_origin = tx
-                    .get_account_meta(&format!("metadata_snapshot_json:{conversation_id}"))?
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .and_then(|snap| {
-                        super::chat_wire::metadata_snapshot_role_at_origin(&snap).map(str::to_owned)
-                    });
+                let (binding, role_at_origin) = if let Some(verified_binding) = tx
+                    .get_account_meta(&crate::workspaces::channel_workspace_binding_meta_key(
+                        conversation_id,
+                    ))?
+                    .and_then(|raw| {
+                        serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok()
+                    }) {
+                    // `channel_workspace_binding:{cid}` is written ONLY after admin-verified
+                    // `createConversation` or `setWorkspaceBinding` control-log acceptance.
+                    (Some(verified_binding), Some("admin".to_owned()))
+                } else {
+                    let binding = tx
+                        .get_group_metadata(conversation_id)?
+                        .as_ref()
+                        .map(super::chat_wire::group_metadata_v1_from_row)
+                        .and_then(|meta| meta.workspace_binding);
+                    let role_at_origin = tx
+                        .get_account_meta(&format!("metadata_snapshot_json:{conversation_id}"))?
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|snap| {
+                            super::chat_wire::metadata_snapshot_role_at_origin(&snap)
+                                .map(str::to_owned)
+                        });
+                    (binding, role_at_origin)
+                };
                 let sequencer_did = if convo.sequencer_did.is_empty() {
                     self.config.home_ds_did.clone()
                 } else {

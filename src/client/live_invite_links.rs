@@ -1088,12 +1088,15 @@ impl CatbirdMlsClient {
     /// `#inviteLinkRedemptionBody`, and handles `joinedAwaitingLeaf`, `joinRequested`, and
     /// `alreadyParticipant`.
     /// Redeem a channel invite using raw `{ inviteLinkId, inviteSecret }` read directly from a
-    /// `blue.catbird.chat.channel` Space record (no `#fragment` URL required, `Spec §5.2`).
+    /// `blue.catbird.chat.channel` Space record (no `#fragment` URL required, `Spec §5.2`),
+    /// threading `(group_did, channel_space_uri)` so OD-1C transitions attach a fresh single-use
+    /// `delegationToken` proactively and reactively retry once on `ChannelAuthorizationRequired`.
     pub(crate) fn redeem_channel_invite_secret(
         &self,
         invite_link_id: &str,
         invite_secret_b64: &str,
         sequencer_did: &str,
+        channel_space: Option<(&str, &str)>,
     ) -> Result<RedeemInviteLinkResult, MLSError> {
         self.require_personal_session_for_mls_ops()?;
         let raw_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1105,7 +1108,7 @@ impl CatbirdMlsClient {
             .map_err(|_| MLSError::invalid_input("channel inviteSecret must decode to 32 bytes"))?;
         let bare_seq = chat_wire::bare_sequencer_did(sequencer_did);
         let url = invite_link::encode_invite_link_url(invite_link_id.trim(), &secret, bare_seq)?;
-        self.redeem_invite_link(&url)
+        self.redeem_invite_link_with_channel_space(&url, channel_space)
     }
 
     /// Join an OD-1C workspace channel (or submit an `approvalRequired` knock keyed by
@@ -1374,6 +1377,14 @@ impl CatbirdMlsClient {
         &self,
         raw_url_or_fragment: &str,
     ) -> Result<RedeemInviteLinkResult, MLSError> {
+        self.redeem_invite_link_with_channel_space(raw_url_or_fragment, None)
+    }
+
+    fn redeem_invite_link_with_channel_space(
+        &self,
+        raw_url_or_fragment: &str,
+        channel_space: Option<(&str, &str)>,
+    ) -> Result<RedeemInviteLinkResult, MLSError> {
         self.require_personal_session_for_mls_ops()?;
         let (canonical_dev_id, signer, auth_generation) = self.require_active_enrolled_device()?;
         let parsed = parse_url_or_fragment(raw_url_or_fragment)?;
@@ -1385,6 +1396,31 @@ impl CatbirdMlsClient {
             MLSError::Cryptography("active invite link preview missing conversationId".into())
         })?;
         let keys = invite_link::derive_invite_link_keys(&parsed.invite_secret);
+
+        // Resolve OD-1C channel `(group_did, channel_space_uri)` from caller or persisted
+        // `expected_channel_binding:{cid}` so legacy `inviteLinkAccess` transitions seamlessly
+        // authenticate with `delegationToken` against Wave 4 `mls-ds`.
+        let resolved_channel_space: Option<(String, String)> = match channel_space {
+            Some((group_did, space_uri)) => {
+                let bare_group = crate::client::did_url::bare_did(group_did.trim()).to_owned();
+                Some((bare_group, space_uri.trim().to_owned()))
+            }
+            None => self.db.read_tx(|tx| {
+                Ok(tx
+                    .get_account_meta(&format!("expected_channel_binding:{cid}"))?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| {
+                        Some((
+                            crate::client::did_url::bare_did(v.get("groupDid")?.as_str()?)
+                                .to_owned(),
+                            v.get("channelSpaceUri")?.as_str()?.to_owned(),
+                        ))
+                    }))
+            })?,
+        };
+        if let Some((_, ref space_uri)) = resolved_channel_space {
+            self.enforce_channel_auth_retry_after_window(space_uri)?;
+        }
 
         // Mint one dedicated fresh KeyPackage and persist its private material in SQLCipher.
         let (kp_ref, kp_artifact) = self.db.write_tx(|tx| {
@@ -1478,7 +1514,7 @@ impl CatbirdMlsClient {
             signer.public(),
         )?;
 
-        let wire_body = serde_json::to_vec(&json!({
+        let base_wire_body = serde_json::to_vec(&json!({
             "signedRequest": signed_request,
             "keyPackage": kp_artifact,
         }))
@@ -1486,7 +1522,96 @@ impl CatbirdMlsClient {
 
         // D1: ALWAYS submit to caller's home DS.
         let url = format!("{}/xrpc/blue.catbird.chat.redeemInviteLink", self.ds_base());
-        let resp = self.execute_json_post(url, wire_body)?;
+        let resp = if let Some((ref group_did, ref space_uri)) = resolved_channel_space {
+            let od1c_active =
+                self.is_od1c_enforcement_enabled()? || self.is_channel_od1c_enabled(&cid)?;
+            let mut attached_token = false;
+            let req_body = if od1c_active {
+                let tok = self.mint_channel_delegation_token(space_uri, group_did)?;
+                attached_token = true;
+                crate::workspaces::inject_delegation_token_into_request_json(&base_wire_body, &tok)?
+            } else {
+                base_wire_body.clone()
+            };
+            let mut resp = self.post_json_raw(&url, req_body)?;
+            // Reactive single-retry during OD-1A -> OD-1C transition if `mls-ds` requires a
+            // delegation token on a legacy `inviteLinkAccess` channel record.
+            if resp.status >= 400
+                && !attached_token
+                && matches!(
+                    crate::workspaces::classify_od1c_wire_error(&resp),
+                    Some(
+                        crate::workspaces::ChannelDelegationErrorKind::ChannelAuthorizationRequired
+                    )
+                )
+            {
+                let now_ms = self.hooks.now_ms();
+                let _ = self.db.write_tx(|tx| {
+                    tx.invalidate_channel_delegation_lease(
+                        &self.normalized_did,
+                        space_uri,
+                        group_did,
+                        now_ms,
+                    )
+                });
+                let fresh_tok = self.mint_channel_delegation_token(space_uri, group_did)?;
+                attached_token = true;
+                let retry_body = crate::workspaces::inject_delegation_token_into_request_json(
+                    &base_wire_body,
+                    &fresh_tok,
+                )?;
+                resp = self.post_json_raw(&url, retry_body)?;
+            }
+            if resp.status >= 400 {
+                let now_ms = self.hooks.now_ms();
+                if let Some(kind) = crate::workspaces::classify_od1c_wire_error(&resp) {
+                    match kind {
+                        crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded {
+                            retry_after_seconds,
+                        } => {
+                            let _ = self.db.write_tx(|tx| {
+                                tx.record_channel_auth_rate_limited(
+                                    &self.normalized_did,
+                                    space_uri,
+                                    group_did,
+                                    now_ms,
+                                    retry_after_seconds,
+                                )
+                            });
+                        }
+                        crate::workspaces::ChannelDelegationErrorKind::ChannelAccessDenied
+                        | crate::workspaces::ChannelDelegationErrorKind::DelegationTokenRejected => {
+                            let _ = self.db.write_tx(|tx| {
+                                tx.invalidate_channel_delegation_lease(
+                                    &self.normalized_did,
+                                    space_uri,
+                                    group_did,
+                                    now_ms,
+                                )
+                            });
+                        }
+                        _ => {}
+                    }
+                    return Err(crate::workspaces::od1c_error_to_mls_error(
+                        kind, space_uri, None, None,
+                    ));
+                }
+                return Err(super::live_plane::chat_response_error(
+                    format_args!("POST {url}"),
+                    &resp,
+                ));
+            }
+            if attached_token {
+                let _ = self.record_delegation_lease(
+                    space_uri,
+                    group_did,
+                    Some(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS),
+                );
+            }
+            resp
+        } else {
+            self.execute_json_post(url, base_wire_body)?
+        };
         let answer: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| MLSError::Internal(format!("parse redeemInviteLink response: {e}")))?;
 

@@ -651,10 +651,16 @@ fn evaluate_channel_post_policy_in_tx(
         .get_account_meta(&format!("conversation_kind:{cid}"))?
         .is_some_and(|kind| kind == "channel");
     let stored_binding = tx
-        .get_group_metadata(cid)?
-        .as_ref()
-        .map(chat_wire::group_metadata_v1_from_row)
-        .and_then(|meta| meta.workspace_binding);
+        .get_account_meta(&crate::workspaces::channel_workspace_binding_meta_key(cid))?
+        .and_then(|raw| serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok())
+        .or_else(|| {
+            tx.get_group_metadata(cid)
+                .ok()
+                .flatten()
+                .as_ref()
+                .map(chat_wire::group_metadata_v1_from_row)
+                .and_then(|meta| meta.workspace_binding)
+        });
     if !is_channel && stored_binding.is_none() {
         return Ok(true);
     }

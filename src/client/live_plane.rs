@@ -960,8 +960,9 @@ impl CatbirdMlsClient {
     }
 
     /// Load `(workspaceBinding, od1c_active)` for `conversation_id` when it is a workspace
-    /// channel carrying a binding in either `channel_workspace_binding:{cid}` (server-registered
-    /// OD-1C binding) or `GroupMetadataV1.workspace_binding`.
+    /// channel carrying a binding in `channel_workspace_binding:{cid}` (server-registered OD-1C
+    /// binding), `GroupMetadataV1.workspace_binding`, or `expected_channel_binding:{cid}` (for
+    /// unwelcomed devices recovering a channel leaf before receiving their Welcome).
     pub(crate) fn load_channel_od1c_binding_context(
         &self,
         conversation_id: &str,
@@ -980,7 +981,27 @@ impl CatbirdMlsClient {
                     .get_group_metadata(conversation_id)?
                     .as_ref()
                     .map(chat_wire::group_metadata_v1_from_row)
-                    .and_then(|m| m.workspace_binding),
+                    .and_then(|m| m.workspace_binding)
+                    .or_else(|| {
+                        tx.get_account_meta(&format!("expected_channel_binding:{conversation_id}"))
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                            .and_then(|v| {
+                                Some(crate::metadata::WorkspaceBinding {
+                                    group_did: v.get("groupDid")?.as_str()?.to_owned(),
+                                    channel_space_uri: v
+                                        .get("channelSpaceUri")?
+                                        .as_str()?
+                                        .to_owned(),
+                                    channel_rkey: v.get("channelRkey")?.as_str()?.to_owned(),
+                                    channel_mode: "mls".to_owned(),
+                                    history_policy: crate::metadata::ChannelHistoryPolicy::Shared,
+                                    post_policy: crate::metadata::ChannelPostPolicy::AllMembers,
+                                    predecessor_conversation_id: None,
+                                })
+                            })
+                    }),
             };
             let Some(binding) = binding else {
                 return Ok(None);
@@ -1060,11 +1081,13 @@ impl CatbirdMlsClient {
         body: Vec<u8>,
         pending_transition_id: Option<&str>,
         od1c_ctx: Option<(&crate::metadata::WorkspaceBinding, bool)>,
+        force_mint_when_enabled: bool,
     ) -> Result<PlatformHttpResponse, MLSError> {
         let mut attached_token = false;
         let wire_body = if let Some((binding, od1c_enabled)) = od1c_ctx {
+            let force_mint = force_mint_when_enabled && od1c_enabled;
             if let Some(tok) =
-                self.prepare_channel_delegation_token_for_send(binding, od1c_enabled, false)?
+                self.prepare_channel_delegation_token_for_send(binding, od1c_enabled, force_mint)?
             {
                 attached_token = true;
                 crate::workspaces::inject_delegation_token_into_request_json(&body, &tok)?
@@ -1218,7 +1241,13 @@ impl CatbirdMlsClient {
         body: Vec<u8>,
         pending_transition_id: Option<&str>,
     ) -> Result<PlatformHttpResponse, MLSError> {
-        self.execute_json_post_with_pending_commit_and_od1c(url, body, pending_transition_id, None)
+        self.execute_json_post_with_pending_commit_and_od1c(
+            url,
+            body,
+            pending_transition_id,
+            None,
+            false,
+        )
     }
 
     pub(crate) fn submit_signed_chat_op(
@@ -1371,11 +1400,16 @@ impl CatbirdMlsClient {
         } else {
             None
         };
+        // `mls-ds` enforces `authorize_join` on `requestLeafRecovery` (always requires a fresh
+        // single-use `delegationToken`, never accepts warm cache), so proactively force-mint when
+        // OD-1C is active for the channel to avoid wasting a challenge RTT.
+        let force_mint_when_enabled = matches!(operation, CanonicalOperation::RequestLeafRecovery);
         let resp = self.execute_json_post_with_pending_commit_and_od1c(
             url,
             prepared.body.unwrap_or_default(),
             pending_transition_id,
             od1c_ctx.as_ref().map(|(b, e)| (b, *e)),
+            force_mint_when_enabled,
         )?;
         if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(MLSError::Internal(format!(
@@ -9580,6 +9614,7 @@ impl CatbirdMlsClient {
             prepared.body.unwrap_or_default(),
             Some(&transition_id),
             Some((&binding, od1c_active)),
+            false,
         )?;
         let answer: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| MLSError::Internal(format!("parse setWorkspaceBinding response: {e}")))?;

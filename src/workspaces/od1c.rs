@@ -410,6 +410,15 @@ pub fn validate_delegation_jwt_claims(
             reason: format!("invalid delegation JWT payload JSON: {e}"),
         })?;
 
+    if !matches!(
+        header.get("alg").and_then(Value::as_str),
+        Some("ES256" | "ES256K")
+    ) {
+        return Err(MLSError::DelegationTokenRejected {
+            channel_space_uri: expected_space_uri.to_owned(),
+            reason: "delegation JWT header.alg must be ES256 or ES256K".into(),
+        });
+    }
     if header.get("typ").and_then(Value::as_str) != Some("atproto-space-delegation+jwt") {
         return Err(MLSError::DelegationTokenRejected {
             channel_space_uri: expected_space_uri.to_owned(),
@@ -439,6 +448,28 @@ pub fn validate_delegation_jwt_claims(
             channel_space_uri: expected_space_uri.to_owned(),
             reason: format!("delegation JWT aud does not match expected `{expected_aud}`"),
         });
+    }
+    let exp = claims
+        .get("exp")
+        .and_then(Value::as_i64)
+        .filter(|e| *e > 0)
+        .ok_or_else(|| MLSError::DelegationTokenRejected {
+            channel_space_uri: expected_space_uri.to_owned(),
+            reason: "delegation JWT missing positive numeric exp".into(),
+        })?;
+    if let Some(raw_iat) = claims.get("iat").filter(|v| !v.is_null()) {
+        let iat = raw_iat.as_i64().filter(|i| *i > 0).ok_or_else(|| {
+            MLSError::DelegationTokenRejected {
+                channel_space_uri: expected_space_uri.to_owned(),
+                reason: "delegation JWT iat must be a positive integer".into(),
+            }
+        })?;
+        if exp <= iat {
+            return Err(MLSError::DelegationTokenRejected {
+                channel_space_uri: expected_space_uri.to_owned(),
+                reason: "delegation JWT exp must be strictly greater than iat".into(),
+            });
+        }
     }
     let jti = claims
         .get("jti")
@@ -901,6 +932,57 @@ mod tests {
             &aud
         )
         .is_err());
+
+        // Strict alg (`ES256`/`ES256K` only) and numeric `exp`/`iat` checks
+        let make_raw = |hdr: Value, pay: Value| {
+            let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&hdr).unwrap());
+            let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&pay).unwrap());
+            format!("{h}.{p}.AAAA")
+        };
+        let valid_pay =
+            json!({"iss":member,"sub":&space,"aud":&aud,"jti":"jti-k","iat":1000,"exp":1060});
+        assert_eq!(
+            validate_delegation_jwt_claims(
+                &make_raw(
+                    json!({"alg":"ES256K","typ":"atproto-space-delegation+jwt","kid":"#atproto"}),
+                    valid_pay.clone()
+                ),
+                member,
+                &space,
+                &aud
+            )
+            .unwrap(),
+            "jti-k"
+        );
+        for bad_alg in ["none", "HS256", "RS256"] {
+            assert!(validate_delegation_jwt_claims(
+                &make_raw(
+                    json!({"alg":bad_alg,"typ":"atproto-space-delegation+jwt","kid":"#atproto"}),
+                    valid_pay.clone()
+                ),
+                member,
+                &space,
+                &aud
+            )
+            .is_err());
+        }
+        let valid_hdr =
+            json!({"alg":"ES256","typ":"atproto-space-delegation+jwt","kid":"#atproto"});
+        // Missing exp, non-numeric exp, non-numeric iat, exp <= iat all fail closed
+        for bad_pay in [
+            json!({"iss":member,"sub":&space,"aud":&aud,"jti":"j1"}),
+            json!({"iss":member,"sub":&space,"aud":&aud,"jti":"j1","exp":"not-a-number"}),
+            json!({"iss":member,"sub":&space,"aud":&aud,"jti":"j1","exp":1060,"iat":"bad"}),
+            json!({"iss":member,"sub":&space,"aud":&aud,"jti":"j1","iat":1060,"exp":1060}),
+        ] {
+            assert!(validate_delegation_jwt_claims(
+                &make_raw(valid_hdr.clone(), bad_pay),
+                member,
+                &space,
+                &aud
+            )
+            .is_err());
+        }
     }
 
     #[test]

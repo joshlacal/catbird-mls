@@ -45,17 +45,21 @@ use catbird_mls::client::{
     PlatformHttpResponse, PlatformKeyStore, PlatformTransport, RedeemInviteLinkOutcomeDto,
     REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
-use catbird_mls::metadata::{ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBinding};
+use catbird_mls::metadata::{
+    ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBinding, WorkspaceBindingStatus,
+    WORKSPACE_CHANNELS_SPACE_TYPE,
+};
 use catbird_mls::sim_hooks::{OsSimEntropy, SimClientHooks, SimClock};
 use catbird_mls::storage::OpenMode;
 use catbird_mls::workspaces::{
-    channels_space_uri, delegation_token_audience, is_legacy_pds_spaces_unsupported,
-    parse_stale_allow_signal, strip_static_invite_secret_from_channel_record,
-    ChannelAuthOutageState, ChannelHistoryVisibilityRecord, ChannelJoinAccessRecord, ChannelRecord,
-    CreateChannelInput, CreateWorkspaceInput, JoinChannelOd1cInput, UpdateChannelCategoryInput,
-    WorkspaceClient, CHANNEL_COLLECTION, DEFAULT_CHANNELS_SKEY, OD1C_NO_DEDUP_HEADER,
-    OD1C_PROACTIVE_LEASE_TTL_MS, OD1C_STALE_ALLOW_GRACE_MS, SPACE_POLICY_COLLECTION,
-    WORKSPACE_HOST_STALE_ALLOW_HEADER,
+    build_channels_space_policy, channels_space_uri, delegation_token_audience,
+    is_legacy_pds_spaces_unsupported, parse_stale_allow_signal,
+    strip_static_invite_secret_from_channel_record, ChannelAuthOutageState,
+    ChannelHistoryVisibilityRecord, ChannelJoinAccessRecord, ChannelRecord, CreateChannelInput,
+    CreateWorkspaceInput, EnableChannelsInput, JoinChannelInput, JoinChannelOd1cInput,
+    UpdateChannelCategoryInput, WorkspaceClient, CHANNEL_COLLECTION, DEFAULT_CHANNELS_SKEY,
+    OD1C_NO_DEDUP_HEADER, OD1C_PROACTIVE_LEASE_TTL_MS, OD1C_STALE_ALLOW_GRACE_MS,
+    SPACE_POLICY_COLLECTION, WORKSPACE_HOST_STALE_ALLOW_HEADER,
 };
 use catbird_mls::{MLSError, MlsFfiError};
 use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
@@ -162,6 +166,7 @@ enum MockPdsDelegationBehavior {
     XrpcNotSupported,
     InvalidRequest400,
     Unauthorized401,
+    RateLimited { retry_after_secs: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -191,16 +196,37 @@ struct Od1cMockState {
     public_read_spaces: BTreeSet<String>,
     /// Tracks every `com.atproto.space.getDelegationToken` call: `(url, no_dedup_header, jti)`.
     delegation_calls: Vec<(String, Option<String>, String)>,
+    /// Counts every HTTP hit to `com.atproto.space.getDelegationToken` (including 429/errors).
+    pds_delegation_attempts: AtomicUsize,
     /// Tracks every `sendMessage` call: `(conversation_id, has_delegation_token, delegation_token)`.
     send_calls: Vec<(String, bool, Option<String>)>,
     /// Tracks every `setWorkspaceBinding` call: `(conversation_id, binding_json)`.
     set_binding_calls: Vec<(String, Value)>,
     /// Tracks every `redeemInviteLink` call: `(body_json)`.
     redeem_calls: Vec<Value>,
+    /// Tracks every `requestLeafRecovery` call: `(cid, has_delegation_token, delegation_token)`.
+    leaf_recovery_calls: Vec<(String, bool, Option<String>)>,
+    /// Ordered trace of Space creation and `createConversation` calls.
+    request_trace: Vec<String>,
+    /// When `true`, `createConversation` with `workspaceBinding` fails unless `channelSpaceUri`
+    /// already exists in `self.spaces` (simulating `mls-ds`'s live pre-tx `authorizeSpaceSync`).
+    require_space_before_create_convo: bool,
+    /// Last group DID authorized via `org.atgrp.internal.getGroupAuth` for mock `createSpace`.
+    last_group_auth_did: Option<String>,
     /// Stored Space records: `space_uri -> (collection, rkey) -> Value`.
     space_records: BTreeMap<String, BTreeMap<(String, String), Value>>,
     /// Stored spaces: `group_did -> space_uri -> space_type`.
     spaces: BTreeMap<String, BTreeMap<String, String>>,
+    /// Stored workspace members for `listMembers`: `(did, roles)`.
+    ws_members: Vec<(String, Vec<String>)>,
+    /// Stored invite links for `createInviteLink` / `getInviteLinkPreview`.
+    invite_links: BTreeMap<String, Value>,
+    /// When `true`, 1st `redeemInviteLink` without `delegationToken` returns `ChannelAuthorizationRequired`.
+    redeem_require_delegation_once: bool,
+    /// Counter for `redeemInviteLink` reactive retry simulation.
+    redeem_challenge_count: AtomicUsize,
+    /// Conversations served by `getConversations` / `getConversationState` for `sync()` tests.
+    conversations_for_sync: BTreeMap<String, Value>,
     /// Stored join requests per conversation: `conversation_id -> Vec<Value>`.
     join_requests: BTreeMap<String, Vec<Value>>,
     /// Registered `mls-ds` bindings: `conversation_id -> Value`.
@@ -237,11 +263,27 @@ impl Od1cMockState {
             },
             public_read_spaces: BTreeSet::new(),
             delegation_calls: Vec::new(),
+            pds_delegation_attempts: AtomicUsize::new(0),
             send_calls: Vec::new(),
             set_binding_calls: Vec::new(),
             redeem_calls: Vec::new(),
+            leaf_recovery_calls: Vec::new(),
+            request_trace: Vec::new(),
+            require_space_before_create_convo: false,
+            last_group_auth_did: None,
             space_records: BTreeMap::new(),
             spaces: BTreeMap::new(),
+            ws_members: vec![
+                (
+                    ALICE_DID.to_owned(),
+                    vec!["admin".to_owned(), "member".to_owned()],
+                ),
+                (BOB_DID.to_owned(), vec!["member".to_owned()]),
+            ],
+            invite_links: BTreeMap::new(),
+            redeem_require_delegation_once: false,
+            redeem_challenge_count: AtomicUsize::new(0),
+            conversations_for_sync: BTreeMap::new(),
             join_requests: BTreeMap::new(),
             ds_bindings: BTreeMap::new(),
             next_seq: BTreeMap::new(),
@@ -639,6 +681,7 @@ impl Od1cMockTransport {
             .url
             .contains("/xrpc/com.atproto.space.getDelegationToken")
         {
+            st.pds_delegation_attempts.fetch_add(1, Ordering::SeqCst);
             let q = parse_query(&req.url);
             let space_uri = q.get("space").cloned().unwrap_or_default();
             let no_dedup = header_val(&req, OD1C_NO_DEDUP_HEADER).map(str::to_owned);
@@ -672,6 +715,19 @@ impl Od1cMockTransport {
                         401,
                         vec![],
                         json!({"error": "AuthRequired", "message": "session expired"}),
+                    ));
+                }
+                MockPdsDelegationBehavior::RateLimited { retry_after_secs } => {
+                    return Ok(err_json(
+                        429,
+                        vec![PlatformHttpHeader {
+                            name: "retry-after".into(),
+                            value: retry_after_secs.to_string(),
+                        }],
+                        json!({
+                            "error": "RateLimitExceeded",
+                            "message": "PDS delegation mint throttled"
+                        }),
                     ));
                 }
                 MockPdsDelegationBehavior::Normal => {}
@@ -714,7 +770,8 @@ impl Od1cMockTransport {
         }
         if req.url.contains("/xrpc/org.atgrp.internal.getGroupAuth") {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
-            let group = body["group"].as_str().unwrap_or(WS_GROUP_DID);
+            let group = body["group"].as_str().unwrap_or(WS_GROUP_DID).to_owned();
+            st.last_group_auth_did = Some(group.clone());
             return Ok(ok_json(json!({
                 "did": group,
                 "accessJwt": "mock.group.jwt",
@@ -727,10 +784,14 @@ impl Od1cMockTransport {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
             let stype = body["spaceType"].as_str().unwrap_or_default();
             let skey = body["skey"].as_str().unwrap_or_default();
-            let group_did = WS_GROUP_DID;
+            let group_did = st
+                .last_group_auth_did
+                .clone()
+                .unwrap_or_else(|| WS_GROUP_DID.to_owned());
             let uri = format!("at:space/{group_did}/{stype}/{skey}");
+            st.request_trace.push(format!("createSpace:{stype}/{skey}"));
             st.spaces
-                .entry(group_did.to_owned())
+                .entry(group_did)
                 .or_default()
                 .insert(uri.clone(), stype.to_owned());
             if let Some(pol) = body.get("policy") {
@@ -784,21 +845,62 @@ impl Od1cMockTransport {
             }
             return Ok(ok_json(json!({ "records": records })));
         }
+        if req.url.contains("/xrpc/org.atgrp.internal.listMembers") {
+            let members: Vec<Value> = st
+                .ws_members
+                .iter()
+                .map(|(did, roles)| {
+                    let role_objs: Vec<Value> =
+                        roles.iter().map(|r| json!({ "role": r })).collect();
+                    json!({ "actor": { "did": did }, "roles": role_objs })
+                })
+                .collect();
+            return Ok(ok_json(json!({ "members": members })));
+        }
         if req.url.contains("/xrpc/org.atgrp.internal.getGroup") {
             let q = parse_query(&req.url);
             let group = q
                 .get("group")
                 .cloned()
                 .unwrap_or_else(|| WS_GROUP_DID.to_owned());
+            let spaces: Vec<Value> = st
+                .spaces
+                .get(&group)
+                .into_iter()
+                .flatten()
+                .map(|(uri, stype)| {
+                    let skey = uri.rsplit('/').next().unwrap_or("default");
+                    let pol = st
+                        .space_records
+                        .get(uri)
+                        .and_then(|recs| {
+                            recs.get(&(SPACE_POLICY_COLLECTION.to_owned(), "self".to_owned()))
+                        })
+                        .cloned();
+                    let mut obj = json!({
+                        "uri": uri,
+                        "spaceType": stype,
+                        "skey": skey,
+                    });
+                    if let Some(p) = pol {
+                        obj["policy"] = p;
+                    }
+                    obj
+                })
+                .collect();
             return Ok(ok_json(json!({
                 "group": {
                     "did": group,
                     "handle": "team.groups.phase4.test",
                     "displayName": "Phase 4 Team",
-                    "memberCount": 2,
-                    "viewer": { "roles": [{ "role": "admin" }, { "role": "member" }] }
+                    "memberCount": st.ws_members.len(),
+                    "viewer": {
+                        "member": true,
+                        "roles": [{ "role": "admin" }, { "role": "member" }],
+                        "actions": []
+                    }
                 },
-                "spaces": []
+                "spaces": spaces
             })));
         }
 
@@ -844,8 +946,26 @@ impl Od1cMockTransport {
                 .as_str()
                 .unwrap()
                 .to_owned();
+            st.request_trace.push(format!("createConversation:{cid}"));
             if let Some(wb) = signed_req["body"].get("workspaceBinding") {
                 let space_uri = wb["channelSpaceUri"].as_str().unwrap_or_default();
+                let group_did = wb["groupDid"].as_str().unwrap_or_default();
+                if st.require_space_before_create_convo {
+                    let exists = st
+                        .spaces
+                        .get(group_did)
+                        .is_some_and(|m| m.contains_key(space_uri));
+                    if !exists {
+                        return Ok(err_json(
+                            400,
+                            vec![],
+                            json!({
+                                "error": "SpaceNotFound",
+                                "message": format!("Space {space_uri} does not exist yet on group-host")
+                            }),
+                        ));
+                    }
+                }
                 if st.public_read_spaces.contains(space_uri) {
                     return Ok(err_json(
                         400,
@@ -1034,9 +1154,90 @@ impl Od1cMockTransport {
                 body: serde_json::to_vec(&out).unwrap(),
             });
         }
+        if req.url.contains("/xrpc/blue.catbird.chat.createInviteLink") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let sr = body["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["conversationId"].as_str().unwrap().to_owned();
+            let next_coords = b["next"].clone();
+            let seq = st.next_convo_seq(&cid);
+            let link_id = b["inviteLinkId"].as_str().unwrap().to_owned();
+            let view = json!({
+                "inviteLinkId": link_id,
+                "conversationId": cid,
+                "generation": next_coords["generation"],
+                "createdSeq": seq,
+                "createdByDid": b["actorDid"],
+                "createdByDeviceId": b["actorDeviceId"],
+                "inviteKeyId": b["inviteKeyId"],
+                "invitePublicKey": b["invitePublicKey"],
+                "mode": b["mode"],
+                "allowedDids": b.get("allowedDids"),
+                "maxUses": b.get("maxUses"),
+                "useCount": 0,
+                "expiresAt": b.get("expiresAt"),
+                "status": "active",
+                "createdAt": b["signedAt"],
+                "replacedByInviteLinkId": Value::Null,
+            });
+            st.invite_links.insert(
+                link_id,
+                json!({
+                    "view": view.clone(),
+                    "encryptedPreview": body["encryptedPreview"],
+                    "previewNonce": { "$bytes": b["previewNonce"] },
+                }),
+            );
+            let rc = st.sign_control_receipt(&cid, seq, &sr, &next_coords);
+            return Ok(ok_json(json!({
+                "inviteLink": view,
+                "coordinates": next_coords,
+                "entry": {
+                    "$type": "blue.catbird.chat.defs#inviteLinkCreatedEntry",
+                    "entryId": rc["entryId"],
+                    "conversationId": cid,
+                    "seq": seq,
+                    "signedRequest": sr,
+                    "sequencerReceipt": rc["receipt"],
+                    "receivedAt": rc["receivedAt"],
+                }
+            })));
+        }
+        if req
+            .url
+            .contains("/xrpc/blue.catbird.chat.getInviteLinkPreview")
+        {
+            let q = parse_query(&req.url);
+            let link_id = q.get("inviteLinkId").cloned().unwrap_or_default();
+            let Some(rec) = st.invite_links.get(&link_id).cloned() else {
+                return Ok(ok_json(json!({
+                    "active": false,
+                    "inactiveReason": "notFound"
+                })));
+            };
+            let view = &rec["view"];
+            return Ok(ok_json(json!({
+                "active": true,
+                "mode": view["mode"],
+                "encryptedPreview": rec["encryptedPreview"],
+                "previewNonce": rec["previewNonce"],
+                "memberCount": 1,
+                "restrictedByAllowlist": false,
+            })));
+        }
         if req.url.contains("/xrpc/blue.catbird.chat.redeemInviteLink") {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
             st.redeem_calls.push(body.clone());
+            if st.redeem_require_delegation_once
+                && body.get("delegationToken").is_none()
+                && st.redeem_challenge_count.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return Ok(err_json(
+                    400,
+                    vec![],
+                    json!({"error": "ChannelAuthorizationRequired", "message": "ChannelAuthorizationRequired"}),
+                ));
+            }
             match st.send_behavior.clone() {
                 MockSendAuthBehavior::ChannelAccessDenied => {
                     return Ok(err_json(
@@ -1217,6 +1418,96 @@ impl Od1cMockTransport {
             .contains("/xrpc/blue.catbird.chat.getLeafRecoveryInbox")
         {
             return Ok(ok_json(json!({ "requests": [] })));
+        }
+        if req.url.contains("/xrpc/blue.catbird.chat.getOwnDevices") {
+            let items: Vec<Value> = st
+                .device_keys
+                .iter()
+                .filter(|((owner, _), _)| owner == &self.actor_did)
+                .map(|((_, dev), key)| {
+                    json!({
+                        "device": {
+                            "deviceId": dev,
+                            "keyId": derive_key_id(key),
+                            "signaturePublicKey": { "$bytes": STANDARD.encode(key) },
+                            "authGeneration": 1,
+                            "status": "active",
+                            "verificationTier": "verified",
+                            "createdAt": "2026-12-28T00:00:00.000Z",
+                            "updatedAt": "2026-12-28T00:00:00.000Z",
+                            "availablePackageCount": 8,
+                            "reservedPackageCount": 0,
+                        }
+                    })
+                })
+                .collect();
+            return Ok(ok_json(json!({ "items": items })));
+        }
+        if req.url.contains("/xrpc/blue.catbird.chat.getConversations") {
+            let items: Vec<Value> = st.conversations_for_sync.values().cloned().collect();
+            return Ok(ok_json(json!({
+                "items": items,
+                "hasMore": false,
+                "inventorySessionId": "00000000-0000-4000-8000-0000000000a4",
+                "snapshotExpiresAt": "2099-01-01T00:00:00.000Z",
+            })));
+        }
+        if req
+            .url
+            .contains("/xrpc/blue.catbird.chat.getPendingWelcomes")
+        {
+            return Ok(ok_json(json!({ "items": [] })));
+        }
+        if req
+            .url
+            .contains("/xrpc/blue.catbird.chat.getConversationState")
+        {
+            let q = parse_query(&req.url);
+            let cid = q.get("conversationId").cloned().unwrap_or_default();
+            let Some(conv) = st.conversations_for_sync.get(&cid).cloned() else {
+                return Ok(err_json(
+                    404,
+                    vec![],
+                    json!({"error": "ConversationNotFound", "message": "not found"}),
+                ));
+            };
+            return Ok(ok_json(json!({
+                "state": conv,
+                "pendingLeafRecoveryRequests": [],
+                "pendingLeaveRequests": [],
+            })));
+        }
+        if req.url.contains("/xrpc/blue.catbird.chat.getEntries") {
+            return Ok(ok_json(json!({ "entries": [] })));
+        }
+        if req
+            .url
+            .contains("/xrpc/blue.catbird.chat.requestLeafRecovery")
+        {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let signed_body = &body["signedRequest"]["body"];
+            let cid = signed_body["prior"]["conversationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let del_tok = body
+                .get("delegationToken")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            st.leaf_recovery_calls
+                .push((cid.clone(), del_tok.is_some(), del_tok));
+            return Ok(ok_json(json!({
+                "recovery": {
+                    "recoveryRequestId": signed_body["recoveryRequestId"],
+                    "conversationId": cid,
+                    "requesterDid": signed_body["actorDid"],
+                    "requesterDeviceId": signed_body["actorDeviceId"],
+                    "recoveryKind": signed_body["recoveryKind"],
+                    "status": "open",
+                    "boundCoordinate": signed_body["prior"],
+                    "expiresAt": "2099-01-01T00:00:00.000Z",
+                }
+            })));
         }
 
         Ok(err_json(
@@ -2391,4 +2682,596 @@ fn test_od1c_multi_process_share_extension_lease_and_refresh_slot_coordination()
         "share_ext must observe outage banner across shared SQLCipher WAL"
     );
     assert_eq!(ext_outage.group_did.as_deref(), Some(WS_GROUP_DID));
+}
+
+#[test]
+fn test_od1c_regression_legacy_invite_link_join_and_approval_lookup() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_767_001_100_000);
+    let state = Arc::new(Mutex::new(Od1cMockState::new(clock.clone())));
+
+    let alice = open_enrolled_client(
+        ALICE_DID,
+        "11111111-1111-4111-8111-111111111131",
+        dir_a.path(),
+        Arc::new(MemKeyStore::new()),
+        state.clone(),
+        clock.clone(),
+        OpenMode::App,
+    );
+    let bob = open_enrolled_client(
+        BOB_DID,
+        "22222222-2222-4222-8222-222222222231",
+        dir_b.path(),
+        Arc::new(MemKeyStore::new()),
+        state.clone(),
+        clock.clone(),
+        OpenMode::App,
+    );
+    let bob_transition = open_enrolled_client(
+        BOB_DID,
+        "22222222-2222-4222-8222-222222222232",
+        dir_c.path(),
+        Arc::new(MemKeyStore::new()),
+        state.clone(),
+        clock,
+        OpenMode::App,
+    );
+
+    // Create a legacy OD-1A channel record WITH static inviteLinkId + inviteSecret.
+    let ws_alice = WorkspaceClient::with_mls_client(alice);
+    let legacy_ch = ws_alice
+        .create_channel(CreateChannelInput {
+            group_did: WS_GROUP_DID.into(),
+            host_origin: WS_HOST_ORIGIN.into(),
+            host_did: WS_HOST_DID.into(),
+            channel_space_uri: Some(channels_space_uri(WS_GROUP_DID, DEFAULT_CHANNELS_SKEY)),
+            category_rkey: None,
+            name: "legacy-transition".into(),
+            topic: None,
+            order: 100,
+            history_policy: ChannelHistoryPolicy::Shared,
+            rolling_days: None,
+            post_policy: ChannelPostPolicy::AllMembers,
+            unlisted: false,
+            allowed_roles: vec![],
+            approval_required: Some(false),
+            sequencer_did: DS_DID.into(),
+        })
+        .unwrap();
+    let cid = legacy_ch.conversation_id;
+    let channel_space_uri = legacy_ch.space_uri;
+    let channel_rkey = legacy_ch.rkey;
+    let invite_link_id = legacy_ch
+        .invite_link_id
+        .expect("legacy OD-1A channel carries inviteLinkId");
+    let raw_secret_b64 = legacy_ch
+        .invite_secret
+        .expect("legacy OD-1A channel carries inviteSecret");
+
+    // 1. Bob with OD-1C enabled joins a legacy `inviteLinkAccess` channel record via
+    //    `WorkspaceClient::join_channel`: MUST proactively attach a fresh `delegationToken`
+    //    on `redeemInviteLink` and record the proactive ~4.5m lease!
+    bob.set_od1c_enforcement_enabled(true).unwrap();
+    let ws_bob = WorkspaceClient::with_mls_client(bob.clone()).with_od1c_enforcement(true);
+    let res1 = ws_bob
+        .join_channel(JoinChannelInput {
+            group_did: WS_GROUP_DID.into(),
+            host_origin: WS_HOST_ORIGIN.into(),
+            host_did: WS_HOST_DID.into(),
+            channel_space_uri: channel_space_uri.clone(),
+            channel_rkey: channel_rkey.clone(),
+            conversation_id: cid.clone(),
+            sequencer_did: DS_DID.into(),
+            invite_link_id: invite_link_id.clone(),
+            invite_secret: raw_secret_b64.clone(),
+        })
+        .unwrap();
+    assert_eq!(res1.outcome, RedeemInviteLinkOutcomeDto::JoinedAwaitingLeaf);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.redeem_calls.len(), 1);
+        assert!(
+            st.redeem_calls[0]["delegationToken"].as_str().is_some(),
+            "OD-1C enabled legacy inviteLinkAccess join MUST attach delegationToken proactively"
+        );
+    }
+    assert!(
+        bob.get_channel_delegation_lease(&channel_space_uri)
+            .unwrap()
+            .is_some(),
+        "verified legacy-join delegationToken must warm local proactive lease"
+    );
+
+    // 2. Transition client (`od1c_enabled == false`) hits Wave 4 `mls-ds` returning
+    //    `400 ChannelAuthorizationRequired` on attempt 1 -> reactively mints 1 fresh
+    //    delegationToken and retries ONCE with `delegationToken` attached -> succeeds!
+    state.lock().unwrap().redeem_require_delegation_once = true;
+    let ws_bob_trans = WorkspaceClient::with_mls_client(bob_transition.clone());
+    let res2 = ws_bob_trans
+        .join_channel(JoinChannelInput {
+            group_did: WS_GROUP_DID.into(),
+            host_origin: WS_HOST_ORIGIN.into(),
+            host_did: WS_HOST_DID.into(),
+            channel_space_uri,
+            channel_rkey,
+            conversation_id: cid,
+            sequencer_did: DS_DID.into(),
+            invite_link_id,
+            invite_secret: raw_secret_b64,
+        })
+        .unwrap();
+    assert_eq!(res2.outcome, RedeemInviteLinkOutcomeDto::JoinedAwaitingLeaf);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.redeem_calls.len(),
+            3,
+            "transition client should send initial attempt + 1 reactive retry"
+        );
+        assert!(
+            st.redeem_calls[1].get("delegationToken").is_none(),
+            "transition attempt 1 omitted token before server challenge"
+        );
+        assert!(
+            st.redeem_calls[2]["delegationToken"].as_str().is_some(),
+            "reactive retry MUST attach freshly minted delegationToken"
+        );
+    }
+
+    // 3. `WorkspaceClient::join_channel` with empty invite_link_id/invite_secret inspects the
+    //    target Space record and respects `DelegationAccess { approval_required: Some(true) }`!
+    let approval_cid = uuid::Uuid::new_v4().hyphenated().to_string();
+    let approval_rkey = "3m4od1cappr01".to_owned();
+    let approval_space = channels_space_uri(WS_GROUP_DID, DEFAULT_CHANNELS_SKEY);
+    let approval_rec = ChannelRecord {
+        record_type: CHANNEL_COLLECTION.into(),
+        channel_mode: "mls".into(),
+        conversation_id: approval_cid.clone(),
+        sequencer_did: DS_DID.into(),
+        category_rkey: None,
+        name: "gated-default".into(),
+        topic: None,
+        order: 400,
+        history_visibility: ChannelHistoryVisibilityRecord::Shared { rolling_days: None },
+        post_policy: ChannelPostPolicy::AllMembers,
+        join_access: Some(ChannelJoinAccessRecord::DelegationAccess {
+            approval_required: Some(true),
+        }),
+        archived: Some(false),
+        created_at: "2026-12-29T00:00:00.000Z".into(),
+    };
+    state
+        .lock()
+        .unwrap()
+        .space_records
+        .entry(approval_space.clone())
+        .or_default()
+        .insert(
+            (CHANNEL_COLLECTION.into(), approval_rkey.clone()),
+            serde_json::to_value(&approval_rec).unwrap(),
+        );
+    let knock = ws_bob
+        .join_channel(JoinChannelInput {
+            group_did: WS_GROUP_DID.into(),
+            host_origin: WS_HOST_ORIGIN.into(),
+            host_did: WS_HOST_DID.into(),
+            channel_space_uri: approval_space,
+            channel_rkey: approval_rkey,
+            conversation_id: approval_cid,
+            sequencer_did: DS_DID.into(),
+            invite_link_id: String::new(),
+            invite_secret: String::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        knock.outcome,
+        RedeemInviteLinkOutcomeDto::JoinRequested,
+        "join_channel must forward approvalRequired: true from DelegationAccess Space record"
+    );
+}
+
+#[test]
+fn test_od1c_regression_set_workspace_binding_discovery_and_drift_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_767_001_200_000);
+    let state = Arc::new(Mutex::new(Od1cMockState::new(clock.clone())));
+    let alice = open_enrolled_client(
+        ALICE_DID,
+        "11111111-1111-4111-8111-111111111132",
+        dir.path(),
+        Arc::new(MemKeyStore::new()),
+        state.clone(),
+        clock,
+        OpenMode::App,
+    );
+    let ws = WorkspaceClient::with_mls_client(alice.clone()).with_od1c_enforcement(true);
+
+    let cid = uuid::Uuid::new_v4().hyphenated().to_string();
+    let initial_binding = default_channel_binding("3m4od1cinit01");
+    alice
+        .create_channel_conversation(
+            &cid,
+            DS_DID,
+            vec![],
+            Some("general".into()),
+            None,
+            initial_binding,
+        )
+        .unwrap();
+
+    // Admin moves the channel binding to `channels/staff` + new rkey via `set_workspace_binding`.
+    let staff_space = channels_space_uri(WS_GROUP_DID, "staff");
+    let moved_rkey = "3m4od1cstaff1".to_owned();
+    let moved_binding = WorkspaceBinding {
+        group_did: WS_GROUP_DID.to_owned(),
+        channel_space_uri: staff_space.clone(),
+        channel_rkey: moved_rkey.clone(),
+        channel_mode: "mls".to_owned(),
+        history_policy: ChannelHistoryPolicy::Shared,
+        post_policy: ChannelPostPolicy::ModeratorsAndAdmins,
+        predecessor_conversation_id: None,
+    };
+    alice.set_workspace_binding(&cid, moved_binding).unwrap();
+
+    // Seed the new `channels/staff` Space + Space record on mock group-host.
+    {
+        let mut st = state.lock().unwrap();
+        st.spaces
+            .entry(WS_GROUP_DID.to_owned())
+            .or_default()
+            .insert(
+                staff_space.clone(),
+                WORKSPACE_CHANNELS_SPACE_TYPE.to_owned(),
+            );
+        let staff_policy =
+            build_channels_space_policy("staff", true, &["admin".into(), "member".into()], &[])
+                .unwrap();
+        st.space_records
+            .entry(staff_space.clone())
+            .or_default()
+            .insert(
+                (SPACE_POLICY_COLLECTION.to_owned(), "self".to_owned()),
+                serde_json::to_value(staff_policy).unwrap(),
+            );
+        let moved_rec = ChannelRecord {
+            record_type: CHANNEL_COLLECTION.into(),
+            channel_mode: "mls".into(),
+            conversation_id: cid.clone(),
+            sequencer_did: DS_DID.into(),
+            category_rkey: None,
+            name: "staff".into(),
+            topic: None,
+            order: 200,
+            history_visibility: ChannelHistoryVisibilityRecord::Shared { rolling_days: None },
+            post_policy: ChannelPostPolicy::ModeratorsAndAdmins,
+            join_access: Some(ChannelJoinAccessRecord::DelegationAccess {
+                approval_required: Some(true),
+            }),
+            archived: Some(false),
+            created_at: "2026-12-29T00:00:00.000Z".into(),
+        };
+        st.space_records
+            .entry(staff_space.clone())
+            .or_default()
+            .insert(
+                (CHANNEL_COLLECTION.to_owned(), moved_rkey.clone()),
+                serde_json::to_value(&moved_rec).unwrap(),
+            );
+    }
+
+    // Both `inspect_workspace_channel_drift` and `fetch_workspace_snapshot_dto` MUST observe
+    // the moved admin-signed binding as `Verified` (NOT stale `UnverifiedWorkspaceBinding`!).
+    let drift = ws
+        .inspect_workspace_channel_drift(
+            WS_GROUP_DID,
+            WS_HOST_ORIGIN,
+            WS_HOST_DID,
+            &staff_space,
+            &moved_rkey,
+            &cid,
+        )
+        .expect("drift inspection must resolve updated setWorkspaceBinding");
+    assert_eq!(drift.binding_status, WorkspaceBindingStatus::Verified);
+
+    let snapshot_dto = ws
+        .fetch_workspace_snapshot_dto(
+            WS_HOST_ORIGIN,
+            WS_HOST_DID,
+            WS_GROUP_DID,
+            std::slice::from_ref(&staff_space),
+        )
+        .unwrap();
+    let staff_channel = snapshot_dto
+        .channel_spaces
+        .iter()
+        .flat_map(|sp| sp.channels.iter())
+        .find(|ch| ch.conversation_id == cid)
+        .expect("moved channel present in snapshot");
+    assert_eq!(
+        staff_channel.binding_status,
+        WorkspaceBindingStatus::Verified,
+        "snapshot discovery must verify moved setWorkspaceBinding"
+    );
+}
+
+#[test]
+fn test_od1c_regression_space_created_before_create_conversation_and_leaf_recovery_force_mint() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_767_001_300_000);
+    let state = Arc::new(Mutex::new(Od1cMockState::new(clock.clone())));
+    state.lock().unwrap().require_space_before_create_convo = true;
+
+    let alice = open_enrolled_client(
+        ALICE_DID,
+        "11111111-1111-4111-8111-111111111133",
+        dir_a.path(),
+        Arc::new(MemKeyStore::new()),
+        state.clone(),
+        clock.clone(),
+        OpenMode::App,
+    );
+    alice.set_od1c_enforcement_enabled(true).unwrap();
+    let ws = WorkspaceClient::with_mls_client(alice).with_od1c_enforcement(true);
+
+    // 1a. `create_workspace` under OD-1C MUST create `channels/default` Space BEFORE calling
+    //     `createConversation` so `mls-ds`'s live pre-tx `authorizeSpaceSync` probe succeeds!
+    let created = ws
+        .create_workspace(CreateWorkspaceInput {
+            host_origin: WS_HOST_ORIGIN.into(),
+            host_did: WS_HOST_DID.into(),
+            handle: "ordered.groups.phase4.test".into(),
+            display_name: "Ordered Workspace".into(),
+            description: None,
+            join_policy: Some("open".into()),
+            meta_public_read: Some(false),
+            stewards: vec![],
+            admission_token: None,
+            default_sequencer_did: DS_DID.into(),
+            archive_indexer_did: None,
+            default_history_visibility: Some(ChannelHistoryPolicy::Shared),
+        })
+        .expect("create_workspace must succeed with strict Space-before-createConversation guard");
+    {
+        let st = state.lock().unwrap();
+        let space_pos = st
+            .request_trace
+            .iter()
+            .position(|e| e == "createSpace:blue.catbird.chat.channels/default")
+            .expect("createSpace(channels/default) recorded");
+        let convo_pos = st
+            .request_trace
+            .iter()
+            .position(|e| e.starts_with("createConversation:"))
+            .expect("createConversation recorded");
+        assert!(
+            space_pos < convo_pos,
+            "OD-1C create_workspace must create channels/default before createConversation: {:?}",
+            st.request_trace
+        );
+    }
+
+    // 1b. `enable_channels_for_group` under OD-1C MUST also create `channels/default` BEFORE
+    //     calling `createConversation`!
+    state.lock().unwrap().request_trace.clear();
+    let enabled = ws
+        .enable_channels_for_group(EnableChannelsInput {
+            group_did: WS_GROUP_DID.into(),
+            host_origin: WS_HOST_ORIGIN.into(),
+            host_did: WS_HOST_DID.into(),
+            default_sequencer_did: DS_DID.into(),
+            archive_indexer_did: None,
+            default_history_visibility: Some(ChannelHistoryPolicy::Shared),
+        })
+        .expect("enable_channels_for_group must succeed with strict Space-before-createConversation guard");
+    assert_eq!(enabled.channels.len(), 1);
+    {
+        let st = state.lock().unwrap();
+        let space_pos = st
+            .request_trace
+            .iter()
+            .position(|e| e == "createSpace:blue.catbird.chat.channels/default")
+            .expect("createSpace(channels/default) recorded for enable_channels_for_group");
+        let convo_pos = st
+            .request_trace
+            .iter()
+            .position(|e| e.starts_with("createConversation:"))
+            .expect("createConversation recorded for enable_channels_for_group");
+        assert!(
+            space_pos < convo_pos,
+            "OD-1C enable_channels_for_group must create channels/default before createConversation: {:?}",
+            st.request_trace
+        );
+    }
+
+    // 2. Unwelcomed device Bob has ONLY `expected_channel_binding:{cid}` persisted (no local MLS
+    //    conversation row yet!) AND already holds a WARM proactive ~4.5m lease in SQLCipher.
+    //    When `sync()` owes `requestLeafRecovery`, Bob MUST proactively force-mint and attach a
+    //    fresh single-use `delegationToken` on attempt 1 (matching `mls-ds` `authorize_join`)!
+    let bob = open_enrolled_client(
+        BOB_DID,
+        "22222222-2222-4222-8222-222222222233",
+        dir_b.path(),
+        Arc::new(MemKeyStore::new()),
+        state.clone(),
+        clock,
+        OpenMode::App,
+    );
+    bob.set_od1c_enforcement_enabled(true).unwrap();
+
+    let recovery_cid = created.channels[0].conversation_id.clone();
+    let recovery_space = channels_space_uri(&created.group_did, DEFAULT_CHANNELS_SKEY);
+    // Bob knocks via OD-1C (`JoinRequested`): persists `expected_channel_binding:{cid}` (with NO
+    // local MLS conversation row and NO `own_leaf_recovery` record) AND warms the proactive ~4.5m
+    // delegation lease in SQLCipher! Then simulate admin approval at sv=1 with Bob active zero-leaf.
+    let knock = bob
+        .join_channel_with_delegation(JoinChannelOd1cInput {
+            group_did: created.group_did.clone(),
+            host_origin: WS_HOST_ORIGIN.into(),
+            host_did: WS_HOST_DID.into(),
+            channel_space_uri: recovery_space.clone(),
+            channel_rkey: created.channels[0].rkey.clone(),
+            conversation_id: recovery_cid.clone(),
+            sequencer_did: DS_DID.into(),
+            approval_required: true,
+        })
+        .unwrap();
+    assert_eq!(knock.outcome, RedeemInviteLinkOutcomeDto::JoinRequested);
+    assert!(
+        bob.get_channel_delegation_lease(&recovery_space)
+            .unwrap()
+            .is_some(),
+        "knock must have warmed the proactive ~4.5m delegation lease"
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        let coords = json!({
+            "conversationId": recovery_cid,
+            "generation": 0,
+            "stateVersion": 1,
+            "groupId": { "$bytes": STANDARD.encode([7u8; 32]) },
+            "epoch": 0,
+            "groupContextHash": { "$bytes": STANDARD.encode([3u8; 32]) },
+            "confirmationTag": { "$bytes": STANDARD.encode([4u8; 32]) },
+            "lifecycle": "active",
+        });
+        st.conversations_for_sync.insert(
+            recovery_cid.clone(),
+            json!({
+                "conversationId": recovery_cid,
+                "conversationKind": "channel",
+                "sequencerDid": DS_DID,
+                "coordinates": coords,
+                "participants": [
+                    { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+                    { "userDid": BOB_DID, "role": "member", "status": "active" },
+                ],
+                "leaves": [
+                    { "userDid": ALICE_DID, "deviceId": "11111111-1111-4111-8111-111111111133" },
+                ],
+            }),
+        );
+    }
+
+    let del_before = state.lock().unwrap().delegation_calls.len();
+    bob.sync()
+        .expect("sync submitting requestLeafRecovery must succeed");
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.leaf_recovery_calls.len(),
+            1,
+            "unwelcomed active participant must submit 1 requestLeafRecovery"
+        );
+        assert_eq!(st.leaf_recovery_calls[0].0, recovery_cid);
+        assert!(
+            st.leaf_recovery_calls[0].1,
+            "requestLeafRecovery on OD-1C channel MUST proactively force-mint delegationToken even with warm lease"
+        );
+        assert_eq!(
+            st.delegation_calls.len(),
+            del_before + 1,
+            "force-mint must issue a fresh single-use delegation token"
+        );
+    }
+}
+
+#[test]
+fn test_od1c_regression_pds_429_retry_after_persists_backoff_and_prevents_spin() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_767_001_400_000);
+    let state = Arc::new(Mutex::new(Od1cMockState::new(clock.clone())));
+    let alice = open_enrolled_client(
+        ALICE_DID,
+        "11111111-1111-4111-8111-111111111134",
+        dir.path(),
+        Arc::new(MemKeyStore::new()),
+        state.clone(),
+        clock.clone(),
+        OpenMode::App,
+    );
+    alice.set_od1c_enforcement_enabled(true).unwrap();
+
+    let cid = uuid::Uuid::new_v4().hyphenated().to_string();
+    let binding = default_channel_binding("3m4od1cpds429");
+    alice
+        .create_channel_conversation(
+            &cid,
+            DS_DID,
+            vec![],
+            Some("general".into()),
+            None,
+            binding.clone(),
+        )
+        .unwrap();
+
+    // PDS itself returns HTTP 429 + Retry-After: 30 on `com.atproto.space.getDelegationToken`.
+    state.lock().unwrap().pds_behavior = MockPdsDelegationBehavior::RateLimited {
+        retry_after_secs: 30,
+    };
+    let m1 = uuid::Uuid::new_v4().hyphenated().to_string();
+    let err = alice.send_message(&cid, &m1, "pds throttled").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MLSError::ChannelAuthRateLimited {
+                retry_after_seconds: 30,
+                ..
+            }
+        ),
+        "PDS 429 must return typed ChannelAuthRateLimited(30), got: {err:?}"
+    );
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .pds_delegation_attempts
+            .load(Ordering::SeqCst),
+        1
+    );
+    let outage = alice.get_channel_auth_outage_state(&cid).unwrap();
+    assert!(
+        !outage.active,
+        "PDS 429 MUST NEVER activate stale-allow outage banner"
+    );
+    assert_eq!(outage.retry_after_seconds, Some(30));
+
+    // Follow-up `send_message` AND direct `mint_channel_delegation_token` within Retry-After
+    // window (+10s < 30s) MUST NOT hit the PDS again!
+    clock.advance_ms(10_000);
+    let err2 = alice.send_message(&cid, &m1, "pds throttled").unwrap_err();
+    assert!(matches!(err2, MLSError::ChannelAuthRateLimited { .. }));
+    let err3 = alice
+        .mint_channel_delegation_token(&binding.channel_space_uri, WS_GROUP_DID)
+        .unwrap_err();
+    assert!(matches!(err3, MLSError::ChannelAuthRateLimited { .. }));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .pds_delegation_attempts
+            .load(Ordering::SeqCst),
+        1,
+        "must honor persisted PDS Retry-After window without spinning PDS"
+    );
+
+    // Once 31s total elapse and PDS recovers, send succeeds cleanly and clears retry_after_seconds!
+    clock.advance_ms(21_000);
+    state.lock().unwrap().pds_behavior = MockPdsDelegationBehavior::Normal;
+    alice.send_message(&cid, &m1, "pds throttled").unwrap();
+    let outage_after = alice.get_channel_auth_outage_state(&cid).unwrap();
+    assert!(!outage_after.active);
+    assert_eq!(outage_after.retry_after_seconds, None);
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .pds_delegation_attempts
+            .load(Ordering::SeqCst),
+        2
+    );
 }
