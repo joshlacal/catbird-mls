@@ -575,6 +575,10 @@ pub(super) fn chat_response_error(
             "DeviceRevoked" => MLSError::DeviceRevoked {
                 reason: failure.error.into_owned(),
             },
+            "LastAdminCannotLeave" => MLSError::LastAdminCannotLeave,
+            "LastAdminRequired" => MLSError::LastAdminRequired {
+                reason: failure.error.into_owned(),
+            },
             _ => MLSError::InvalidState(failure.error.into_owned()),
         },
         Err(_) => {
@@ -10868,9 +10872,9 @@ impl CatbirdMlsClient {
             MLSError::InvalidState(format!("NotParticipant: {target_did} is not in {cid}"))
         })?;
         if target_row["status"].as_str() != Some("active") {
-            return Err(MLSError::InvalidState(format!(
-                "LastAdminRequired: target participant {target_did} is not active in {cid}"
-            )));
+            return Err(MLSError::LastAdminRequired {
+                reason: format!("target participant {target_did} is not active in {cid}"),
+            });
         }
         if role == MemberRole::Member && target_row["role"].as_str() == Some("admin") {
             let active_admin_count = roster_obj
@@ -10881,9 +10885,9 @@ impl CatbirdMlsClient {
                 })
                 .count();
             if active_admin_count <= 1 {
-                return Err(MLSError::InvalidState(
-                    "LastAdminRequired: cannot demote the last active admin".into(),
-                ));
+                return Err(MLSError::LastAdminRequired {
+                    reason: "cannot demote the last active admin".into(),
+                });
             }
         }
 
@@ -11134,7 +11138,7 @@ impl CatbirdMlsClient {
                     && p["role"].as_str() == Some("admin")
             });
             if !another_active_admin {
-                return Err(MLSError::InvalidState("LastAdminCannotLeave".into()));
+                return Err(MLSError::LastAdminCannotLeave);
             }
         }
 

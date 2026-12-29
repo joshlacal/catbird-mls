@@ -9326,6 +9326,222 @@ fn change_participant_role_enforces_active_admin_and_last_admin_guard() {
         .all(|m| m.role == MemberRole::Member && m.status == "active"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ffi_role_and_last_admin_errors_and_promote_then_leave() {
+    use crate::error::MlsFfiError;
+
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+    let (_group_id, coords) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID, 1);
+
+    // Seed Alice as sole active admin and Bob as active member.
+    client
+        .db
+        .write_tx(|tx| {
+            let roster = json!({
+                ALICE_DID: { "role": "admin", "status": "active" },
+                BOB_DID: { "role": "member", "status": "active" },
+            });
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(CONVO_ID),
+                &roster.to_string(),
+                100,
+            )
+        })
+        .unwrap();
+
+    // 1. ffi_list_members_with_roles returns accurate did, role, and status.
+    let initial = client
+        .ffi_list_members_with_roles(CONVO_ID.to_string())
+        .expect("ffi_list_members_with_roles");
+    assert_eq!(initial.len(), 2);
+    assert_eq!(
+        initial
+            .iter()
+            .find(|m| m.did == ALICE_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Admin, "active"))
+    );
+    assert_eq!(
+        initial
+            .iter()
+            .find(|m| m.did == BOB_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Member, "active"))
+    );
+
+    // 2. ffi_change_participant_role rejecting sole-admin demotion returns typed
+    //    MlsFfiError::LastAdminRequired (never MlsFfiError::Internal) with 0 HTTP calls.
+    state.lock().unwrap().seen_urls.clear();
+    let demote_err = client
+        .ffi_change_participant_role(
+            CONVO_ID.to_string(),
+            ALICE_DID.to_string(),
+            MemberRole::Member,
+        )
+        .expect_err("sole admin demotion must fail");
+    assert!(
+        matches!(demote_err, MlsFfiError::LastAdminRequired { .. }),
+        "expected MlsFfiError::LastAdminRequired, got: {demote_err:?}"
+    );
+    assert!(
+        state.lock().unwrap().seen_urls.is_empty(),
+        "sole admin demotion must fail locally before HTTP"
+    );
+
+    // Track dynamic server-side Bob role & coordinates so leave_conversation sees the promotion.
+    let bob_is_admin = Arc::new(Mutex::new(false));
+    let current_coords = Arc::new(Mutex::new(coords));
+    let next_seq = Arc::new(Mutex::new(2u64));
+    {
+        let mls_k = state.lock().unwrap().authority_mls_keys[SEQUENCER_DID].clone();
+        let pub_k = signer.public().to_vec();
+        let bob_admin_flag = bob_is_admin.clone();
+        let coords_state = current_coords.clone();
+        let seq_ctr = next_seq.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(move |_req| {
+                let bob_role = if *bob_admin_flag.lock().unwrap() {
+                    "admin"
+                } else {
+                    "member"
+                };
+                let c = coords_state.lock().unwrap().clone();
+                http_json(
+                    200,
+                    &json!({
+                        "state": {
+                            "conversationId": CONVO_ID,
+                            "conversationKind": "group",
+                            "coordinates": c,
+                            "participants": [
+                                {
+                                    "userDid": ALICE_DID,
+                                    "role": "admin",
+                                    "status": "active",
+                                    "leafCount": 1
+                                },
+                                {
+                                    "userDid": BOB_DID,
+                                    "role": bob_role,
+                                    "status": "active",
+                                    "leafCount": 1
+                                }
+                            ]
+                        }
+                    }),
+                )
+            }),
+        ));
+        let bob_admin_flag_promote = bob_is_admin.clone();
+        let coords_state_promote = current_coords.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.submitTransition".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let (vbody, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &wire["signedRequest"],
+                    SignedMutationKind::PolicyTransition,
+                    &pub_k,
+                )
+                .expect("policyTransitionBody must verify");
+                *bob_admin_flag_promote.lock().unwrap() = true;
+                *coords_state_promote.lock().unwrap() = vbody["next"].clone();
+                let tid = vbody["transitionId"].as_str().unwrap();
+                let seq = {
+                    let mut g = seq_ctr.lock().unwrap();
+                    let s = *g;
+                    *g += 1;
+                    s
+                };
+                let rcpt = sign_control_receipt(
+                    &mls_k,
+                    SEQUENCER_DID,
+                    CONVO_ID,
+                    &vbody["next"],
+                    seq,
+                    tid,
+                    ALICE_DID,
+                    DEV_A1,
+                    &digest,
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "coordinates": vbody["next"],
+                        "entry": {
+                            "$type": POLICY_ENTRY_KIND,
+                            "conversationId": CONVO_ID,
+                            "seq": seq,
+                            "entryId": tid,
+                            "signedRequest": wire["signedRequest"],
+                            "sequencerReceipt": rcpt,
+                        }
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.requestLeave".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let body = &wire["signedRequest"]["body"];
+                assert_eq!(
+                    body["signatureDomain"], "CATBIRD-CHAT-LEAVE-REQUEST\0",
+                    "leave after promotion must submit durable leave request, not close"
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "leaveRequestId": body["leaveRequestId"],
+                        "status": "pending",
+                    }),
+                )
+            }),
+        ));
+    }
+
+    // 3. ffi_leave_conversation as sole active admin in a multi-member group returns typed
+    //    MlsFfiError::LastAdminCannotLeave (never MlsFfiError::Internal).
+    let leave_err = client
+        .ffi_leave_conversation(CONVO_ID.to_string())
+        .expect_err("sole admin leave must fail");
+    assert_eq!(leave_err, MlsFfiError::LastAdminCannotLeave);
+
+    // 4. Promote Bob via ffi_change_participant_role, confirm ffi_list_members_with_roles reflects
+    //    Bob as Admin, and verify Alice can now leave cleanly via ffi_leave_conversation without
+    //    closing the group.
+    client
+        .ffi_change_participant_role(CONVO_ID.to_string(), BOB_DID.to_string(), MemberRole::Admin)
+        .expect("promote Bob via FFI");
+    let after_promote = client
+        .ffi_list_members_with_roles(CONVO_ID.to_string())
+        .expect("ffi_list_members_with_roles after promote");
+    assert_eq!(
+        after_promote
+            .iter()
+            .find(|m| m.did == BOB_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Admin, "active"))
+    );
+
+    let outcome = client
+        .ffi_leave_conversation(CONVO_ID.to_string())
+        .expect("Alice can leave once Bob is active admin");
+    assert!(!outcome.left_immediately);
+    assert!(outcome.leave_request_id.is_some());
+}
+
 #[test]
 fn update_group_metadata_rejects_non_admin_locally() {
     let (transport, state) = PlaneMockTransport::new();

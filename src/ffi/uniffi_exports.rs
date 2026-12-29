@@ -32,19 +32,19 @@ use crate::client::UploadedVoiceAttachment;
 use crate::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, parse_invite_link_url,
     wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig,
-    CreateInviteLinkInput, DeviceRevocationReport, DownloadedConversationAttachment,
-    EnrollmentReceipt, GeneratedRecoveryCode, HistoryGapRecord, InviteLinkInfo,
-    InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus, LabyrinthFlushReport,
-    LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence, LabyrinthRevocationOutcome,
-    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession,
-    OtcPairingCompletion, OtcPairingOffer, OtcPairingPollOutcome, OutgoingImageAttachment,
-    OutgoingMessagePayload, OutgoingReactionAction, OutgoingReplyReference,
-    OutgoingVoiceAttachment, OwnJoinRequestInfo, ParsedInviteLinkDto, PeerRepinProposalInfo,
-    PendingDirectRequestStatus, PendingGroupCreationStatus, PendingOtcSessionInfo,
-    PlatformChangeObserver, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
-    RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
-    SignedPushGatewayRegistration, SpacesEligibilityInput, SpacesEligibilityStatus,
-    UploadedConversationAttachment,
+    ConversationMemberInfo, CreateInviteLinkInput, DeviceRevocationReport,
+    DownloadedConversationAttachment, EnrollmentReceipt, GeneratedRecoveryCode, HistoryGapRecord,
+    InviteLinkInfo, InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus,
+    LabyrinthFlushReport, LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence,
+    LabyrinthRevocationOutcome, LeaveConversationOutcome, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion, OtcPairingOffer,
+    OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload, OutgoingReactionAction,
+    OutgoingReplyReference, OutgoingVoiceAttachment, OwnJoinRequestInfo, ParsedInviteLinkDto,
+    PeerRepinProposalInfo, PendingDirectRequestStatus, PendingGroupCreationStatus,
+    PendingOtcSessionInfo, PlatformChangeObserver, PreCutoverWipeReport,
+    QueuedLabyrinthArchivePayload, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    ResolveJoinRequestResult, SignedPushGatewayRegistration, SpacesEligibilityInput,
+    SpacesEligibilityStatus, UploadedConversationAttachment,
 };
 use crate::error::{MLSError, MlsFfiError};
 use crate::groups::lifecycle::MemberRole;
@@ -290,6 +290,26 @@ impl CatbirdMlsClient {
     #[uniffi::method(name = "list_members")]
     pub fn ffi_list_members(&self, conversation_id: String) -> Result<Vec<String>, MlsFfiError> {
         self.list_members(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_members_with_roles")]
+    pub fn ffi_list_members_with_roles(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<ConversationMemberInfo>, MlsFfiError> {
+        self.list_members_with_roles(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "change_participant_role")]
+    pub fn ffi_change_participant_role(
+        &self,
+        conversation_id: String,
+        target_did: String,
+        role: MemberRole,
+    ) -> Result<(), MlsFfiError> {
+        self.change_participant_role(&conversation_id, &target_did, role)
             .map_err(MlsFfiError::from)
     }
 

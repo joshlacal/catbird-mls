@@ -1930,7 +1930,7 @@ fn d5_flush_requires_signed_space_denial_jwt_fc07_group_leaves_and_attachment_pe
         .leave_conversation(&grp_cid)
         .expect_err("sole admin must not abandon multi-member group");
     assert!(
-        matches!(&last_admin_err, MLSError::InvalidState(code) if code == "LastAdminCannotLeave"),
+        matches!(last_admin_err, MLSError::LastAdminCannotLeave),
         "expected LastAdminCannotLeave, got {last_admin_err:?}"
     );
 
