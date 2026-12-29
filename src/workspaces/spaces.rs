@@ -616,35 +616,83 @@ impl WorkspaceHostTransport {
         Ok(parsed.token)
     }
 
-    /// Mint a Space delegation token from the user's personal PDS via `PlatformTransport`
-    /// (`com.atproto.space.getDelegationToken`).
+    /// Mint a dedicated single-use Space delegation token from the user's personal PDS via
+    /// `PlatformTransport` (`GET /xrpc/com.atproto.space.getDelegationToken?space=<spaceUri>`).
+    ///
+    /// Guarantees:
+    /// - Never deduplicated across concurrent or retried calls (`cache-control: no-store`,
+    ///   `pragma: no-cache`, unique `x-catbird-no-dedup` UUIDv4 header per request).
+    /// - Surfaces typed [`MLSError::SpacesUnsupportedByPds`] ONLY when a legacy third-party PDS
+    ///   returns HTTP `404` or XRPC `MethodNotFound` / `XRPCNotSupported` (NOT on `400 InvalidRequest`).
+    /// - Honors `429` `Retry-After` via [`MLSError::ChannelAuthRateLimited`].
+    /// - Locally validates the returned JWT (`typ`, `kid`, `iss == account_did`, `sub == space_uri`,
+    ///   `aud == expected_aud`, non-empty `jti`).
     pub fn mint_delegation_token(&self, space_uri: &str, aud: &str) -> Result<String, MLSError> {
         #[derive(Deserialize)]
         struct Output {
             token: String,
         }
+        let no_dedup_id = Uuid::new_v4().hyphenated().to_string();
         let url = format!(
-            "{}/xrpc/{GET_DELEGATION_TOKEN_NSID}?space={}&aud={}",
+            "{}/xrpc/{GET_DELEGATION_TOKEN_NSID}?space={}",
             self.pds_endpoint,
             encode_query(space_uri),
-            encode_query(aud)
         );
         let resp = self.transport.execute_http(PlatformHttpRequest {
             method: "GET".into(),
             url,
-            headers: vec![PlatformHttpHeader {
-                name: "accept".into(),
-                value: "application/json".into(),
-            }],
+            headers: vec![
+                PlatformHttpHeader {
+                    name: "accept".into(),
+                    value: "application/json".into(),
+                },
+                PlatformHttpHeader {
+                    name: "cache-control".into(),
+                    value: "no-store, no-cache, max-age=0".into(),
+                },
+                PlatformHttpHeader {
+                    name: "pragma".into(),
+                    value: "no-cache".into(),
+                },
+                PlatformHttpHeader {
+                    name: crate::workspaces::od1c::OD1C_NO_DEDUP_HEADER.into(),
+                    value: no_dedup_id,
+                },
+            ],
             body: None,
         })?;
         if !(200..300).contains(&resp.status) {
+            if crate::workspaces::od1c::is_legacy_pds_spaces_unsupported(resp.status, &resp.body) {
+                return Err(MLSError::SpacesUnsupportedByPds {
+                    pds_endpoint: self.pds_endpoint.clone(),
+                    reason: crate::workspaces::od1c::SPACES_UNSUPPORTED_BY_PDS_MESSAGE.to_owned(),
+                });
+            }
+            if let Some(kind) = crate::workspaces::od1c::classify_od1c_wire_error(&resp) {
+                return Err(crate::workspaces::od1c::od1c_error_to_mls_error(
+                    kind,
+                    space_uri,
+                    Some(&self.pds_endpoint),
+                    None,
+                ));
+            }
             return Err(map_http_error("getDelegationToken", &resp));
         }
         let parsed: Output = serde_json::from_slice(&resp.body).map_err(|e| {
             MLSError::InvalidState(format!("malformed getDelegationToken response: {e}"))
         })?;
         validate_compact_jwt(&parsed.token, "getDelegationToken")?;
+        let expected_aud = if aud.contains('#') {
+            aud.trim().to_owned()
+        } else {
+            crate::workspaces::od1c::delegation_token_audience(aud)?
+        };
+        let _jti = crate::workspaces::od1c::validate_delegation_jwt_claims(
+            &parsed.token,
+            &self.account_did,
+            space_uri,
+            &expected_aud,
+        )?;
         Ok(parsed.token)
     }
 

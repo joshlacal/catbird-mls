@@ -1646,7 +1646,30 @@ pub(crate) mod native_client {
             observer: Option<Arc<dyn PlatformChangeObserver>>,
             hooks: crate::sim_hooks::SimClientHooks,
         ) -> Result<Arc<Self>, MLSError> {
-            Self::open_internal(config, keystore, transport, observer, hooks, false)
+            Self::open_internal(
+                config,
+                keystore,
+                transport,
+                observer,
+                hooks,
+                false,
+                OpenMode::App,
+            )
+        }
+
+        /// Open with explicit [`OpenMode`] (`App` or `PushExtension`) and hooks, enabling
+        /// multi-process App-Group SQLCipher WAL coordination (e.g. iOS main app + Share Extension).
+        pub fn open_with_hooks_and_mode(
+            config: CatbirdMlsClientConfig,
+            keystore: Arc<dyn PlatformKeyStore>,
+            transport: Arc<dyn PlatformTransport>,
+            observer: Option<Arc<dyn PlatformChangeObserver>>,
+            hooks: crate::sim_hooks::SimClientHooks,
+            open_mode: OpenMode,
+        ) -> Result<Arc<Self>, MLSError> {
+            Self::open_internal(
+                config, keystore, transport, observer, hooks, false, open_mode,
+            )
         }
 
         /// Space-only test harness. Never available in production builds or selected by device ID.
@@ -1674,7 +1697,15 @@ pub(crate) mod native_client {
             observer: Option<Arc<dyn PlatformChangeObserver>>,
             hooks: crate::sim_hooks::SimClientHooks,
         ) -> Result<Arc<Self>, MLSError> {
-            Self::open_internal(config, keystore, transport, observer, hooks, true)
+            Self::open_internal(
+                config,
+                keystore,
+                transport,
+                observer,
+                hooks,
+                true,
+                OpenMode::App,
+            )
         }
 
         fn open_internal(
@@ -1684,6 +1715,7 @@ pub(crate) mod native_client {
             observer: Option<Arc<dyn PlatformChangeObserver>>,
             hooks: crate::sim_hooks::SimClientHooks,
             offline_archive_for_test: bool,
+            open_mode: OpenMode,
         ) -> Result<Arc<Self>, MLSError> {
             if !offline_archive_for_test {
                 let device = uuid::Uuid::parse_str(config.device_id.trim())
@@ -1709,11 +1741,7 @@ pub(crate) mod native_client {
                     )
                 })?);
 
-            let db = Arc::new(MlsAccountDb::open_native(
-                &db_path,
-                &db_key_32,
-                OpenMode::App,
-            )?);
+            let db = Arc::new(MlsAccountDb::open_native(&db_path, &db_key_32, open_mode)?);
             db.write_tx(|tx| {
                 super::live_sync::live_integrity::migrate_opening_deletions(tx, hooks.now_ms())
             })?;
@@ -3567,6 +3595,227 @@ pub(crate) mod native_client {
         ) -> Result<GroupMetadataRow, MLSError> {
             self.require_personal_session_for_mls_ops()?;
             self.update_channel_workspace_binding_live_or_offline(conversation_id, binding)
+        }
+
+        /// Enable or disable global Wave 4 OD-1C delegation-token enforcement on this account.
+        pub fn set_od1c_enforcement_enabled(&self, enabled: bool) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY,
+                    if enabled { "true" } else { "false" },
+                    now_ms,
+                )
+            })
+        }
+
+        /// Whether global Wave 4 OD-1C delegation-token enforcement is enabled on this account.
+        pub fn is_od1c_enforcement_enabled(&self) -> Result<bool, MLSError> {
+            self.db.read_tx(|tx| {
+                Ok(tx
+                    .get_account_meta(crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY)?
+                    .is_some_and(|v| v == "true"))
+            })
+        }
+
+        /// Enable or disable Wave 4 OD-1C delegation-token enforcement for a specific channel.
+        pub fn set_channel_od1c_enabled(
+            &self,
+            conversation_id: &str,
+            enabled: bool,
+        ) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &crate::workspaces::channel_od1c_enabled_meta_key(conversation_id),
+                    if enabled { "true" } else { "false" },
+                    now_ms,
+                )
+            })
+        }
+
+        /// Whether Wave 4 OD-1C delegation-token enforcement is enabled for `conversation_id`
+        /// (either globally or per-channel).
+        pub fn is_channel_od1c_enabled(&self, conversation_id: &str) -> Result<bool, MLSError> {
+            self.db.read_tx(|tx| {
+                if tx
+                    .get_account_meta(crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY)?
+                    .is_some_and(|v| v == "true")
+                {
+                    return Ok(true);
+                }
+                Ok(tx
+                    .get_account_meta(&crate::workspaces::channel_od1c_enabled_meta_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|v| v == "true"))
+            })
+        }
+
+        /// Submit admin-signed `setWorkspaceBinding` (`blue.catbird.chat.submitTransition`) to
+        /// register or update `mls-ds`'s server-side `workspaceBinding` for an OD-1C channel.
+        pub fn set_workspace_binding(
+            &self,
+            conversation_id: &str,
+            binding: crate::metadata::WorkspaceBinding,
+        ) -> Result<crate::workspaces::SetWorkspaceBindingResult, MLSError> {
+            self.set_workspace_binding_live(conversation_id, binding)
+        }
+
+        /// Mint a fresh dedicated single-use `atproto-space-delegation+jwt` for `channel_space_uri`
+        /// (`aud = "{groupDid}#atproto_pds"`). Never deduplicates or caches tokens across calls.
+        pub fn mint_channel_delegation_token(
+            &self,
+            channel_space_uri: &str,
+            group_did: &str,
+        ) -> Result<String, MLSError> {
+            self.require_personal_session_for_mls_ops()?;
+            let parsed_group = crate::workspaces::channel_space_group_did(channel_space_uri)?;
+            let bare_group = super::did_url::bare_did(group_did.trim());
+            if parsed_group != bare_group {
+                return Err(MLSError::invalid_input(format!(
+                    "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
+                )));
+            }
+            let host_transport = crate::workspaces::WorkspaceHostTransport::new(
+                Arc::clone(&self.transport),
+                self.normalized_did.clone(),
+                self.pds_base(),
+            );
+            let expected_aud = crate::workspaces::delegation_token_audience(bare_group)?;
+            host_transport.mint_delegation_token(channel_space_uri, &expected_aud)
+        }
+
+        /// Atomically coordinate cold-cache OAuth / delegation refresh across processes (e.g. iOS
+        /// main app and Share Extension over shared App Group SQLCipher `BEGIN IMMEDIATE`).
+        pub fn try_acquire_delegation_refresh_slot(
+            &self,
+            channel_space_uri: &str,
+            group_did: &str,
+            holder_id: &str,
+            slot_ttl_ms: Option<i64>,
+        ) -> Result<crate::workspaces::DelegationRefreshSlotAcquisition, MLSError> {
+            let parsed_group = crate::workspaces::channel_space_group_did(channel_space_uri)?;
+            let bare_group = super::did_url::bare_did(group_did.trim());
+            if parsed_group != bare_group {
+                return Err(MLSError::invalid_input(format!(
+                    "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
+                )));
+            }
+            if holder_id.trim().is_empty() {
+                return Err(MLSError::invalid_input("holder_id must not be empty"));
+            }
+            let now_ms = self.hooks.now_ms();
+            let ttl = slot_ttl_ms.unwrap_or(crate::workspaces::OD1C_REFRESH_SLOT_LEASE_MS);
+            self.db.write_tx(|tx| {
+                tx.try_acquire_delegation_refresh_slot(
+                    &self.normalized_did,
+                    channel_space_uri,
+                    bare_group,
+                    holder_id.trim(),
+                    now_ms,
+                    ttl,
+                )
+            })
+        }
+
+        /// Release an active multi-process delegation refresh slot held by `holder_id`.
+        pub fn release_delegation_refresh_slot(
+            &self,
+            channel_space_uri: &str,
+            holder_id: &str,
+        ) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.release_delegation_refresh_slot(
+                    &self.normalized_did,
+                    channel_space_uri,
+                    holder_id.trim(),
+                    now_ms,
+                )
+            })
+        }
+
+        /// Record a verified proactive ~4.5-minute positive delegation lease in shared SQLCipher
+        /// (clearing any stale-allow outage or expired retry-after and releasing any refresh slot).
+        pub fn record_delegation_lease(
+            &self,
+            channel_space_uri: &str,
+            group_did: &str,
+            lease_ttl_ms: Option<i64>,
+        ) -> Result<crate::workspaces::ChannelDelegationLeaseRecord, MLSError> {
+            let parsed_group = crate::workspaces::channel_space_group_did(channel_space_uri)?;
+            let bare_group = super::did_url::bare_did(group_did.trim());
+            if parsed_group != bare_group {
+                return Err(MLSError::invalid_input(format!(
+                    "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
+                )));
+            }
+            let now_ms = self.hooks.now_ms();
+            let ttl = lease_ttl_ms.unwrap_or(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS);
+            self.db.write_tx(|tx| {
+                tx.record_delegation_lease(
+                    &self.normalized_did,
+                    channel_space_uri,
+                    bare_group,
+                    now_ms,
+                    Some(ttl),
+                )
+            })
+        }
+
+        /// Read the persisted shared SQLCipher lease record for `(self.normalized_did, channel_space_uri)`.
+        pub fn get_channel_delegation_lease(
+            &self,
+            channel_space_uri: &str,
+        ) -> Result<Option<crate::workspaces::ChannelDelegationLeaseRecord>, MLSError> {
+            self.db.read_tx(|tx| {
+                tx.get_channel_delegation_lease(&self.normalized_did, channel_space_uri)
+            })
+        }
+
+        /// Read the UI-facing non-blocking workspace-host outage banner state for a channel Space URI.
+        pub fn get_space_auth_outage_state(
+            &self,
+            channel_space_uri: &str,
+        ) -> Result<crate::workspaces::ChannelAuthOutageState, MLSError> {
+            let now_ms = self.hooks.now_ms();
+            let lease = self.db.read_tx(|tx| {
+                tx.get_channel_delegation_lease(&self.normalized_did, channel_space_uri)
+            })?;
+            Ok(crate::workspaces::compute_channel_auth_outage_state(
+                lease.as_ref(),
+                now_ms,
+            ))
+        }
+
+        /// Read the UI-facing non-blocking workspace-host outage banner state for a channel
+        /// conversation ID (resolving its `channelSpaceUri` from its local binding).
+        pub fn get_channel_auth_outage_state(
+            &self,
+            conversation_id: &str,
+        ) -> Result<crate::workspaces::ChannelAuthOutageState, MLSError> {
+            let Some((binding, _)) = self.load_channel_od1c_binding_context(conversation_id)?
+            else {
+                return Ok(crate::workspaces::ChannelAuthOutageState::default());
+            };
+            self.get_space_auth_outage_state(&binding.channel_space_uri)
+        }
+
+        /// List all currently active non-blocking workspace-host stale-allow outage banners for
+        /// this account across all channel Spaces.
+        pub fn list_active_channel_auth_outages(
+            &self,
+        ) -> Result<Vec<crate::workspaces::ChannelAuthOutageState>, MLSError> {
+            let now_ms = self.hooks.now_ms();
+            let leases = self
+                .db
+                .read_tx(|tx| tx.list_channel_delegation_leases(&self.normalized_did))?;
+            Ok(leases
+                .iter()
+                .map(|row| crate::workspaces::compute_channel_auth_outage_state(Some(row), now_ms))
+                .filter(|state| state.active)
+                .collect())
         }
 
         /// Replace the signed-in user's locally cached Bluesky block list used for channel message

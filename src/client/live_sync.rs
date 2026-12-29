@@ -8348,11 +8348,12 @@ impl CatbirdMlsClient {
             if let Some(
                 kind @ (SignedMutationKind::PolicyTransition
                 | SignedMutationKind::MetadataTransition
+                | SignedMutationKind::SetWorkspaceBinding
                 | SignedMutationKind::ParticipantAcceptance
                 | SignedMutationKind::ZeroLeafLeave),
             ) = kind
             {
-                // Policy and metadata are signed by a current leaf; an acceptance or a zero-leaf
+                // Policy, metadata, and setWorkspaceBinding are signed by a current leaf; an acceptance or a zero-leaf
                 // leave by a participant device. An acceptance's invitation always verifies, a
                 // leave's whenever its DID holds no current leaf. Each steps `stateVersion` from
                 // this device's current coordinate (`chat_wire::steps_from_local`; an own
@@ -8373,7 +8374,9 @@ impl CatbirdMlsClient {
                 // device's history grants nothing.
                 let leaf_signed = matches!(
                     kind,
-                    SignedMutationKind::PolicyTransition | SignedMutationKind::MetadataTransition
+                    SignedMutationKind::PolicyTransition
+                        | SignedMutationKind::MetadataTransition
+                        | SignedMutationKind::SetWorkspaceBinding
                 );
                 let key = if leaf_signed {
                     self.participant_leaf_key(
@@ -8471,11 +8474,33 @@ impl CatbirdMlsClient {
                         }
                     }
                 }
-                if kind == SignedMutationKind::MetadataTransition && steps {
+                if matches!(
+                    kind,
+                    SignedMutationKind::MetadataTransition
+                        | SignedMutationKind::SetWorkspaceBinding
+                ) && steps
+                {
                     if let Some(roster) = self.db.read_tx(|tx| stored_roster(tx, cid))? {
                         chat_wire::require_active_admin(Some(&roster), actor_did, cid)?;
                     }
                 }
+                let set_binding_opt = if kind == SignedMutationKind::SetWorkspaceBinding && steps {
+                    let raw_wb = verified.get("workspaceBinding").ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "setWorkspaceBindingBody missing workspaceBinding".into(),
+                        )
+                    })?;
+                    let parsed_wb: crate::metadata::WorkspaceBinding =
+                        serde_json::from_value(raw_wb.clone()).map_err(|e| {
+                            MLSError::Cryptography(format!(
+                                "invalid setWorkspaceBindingBody.workspaceBinding: {e}"
+                            ))
+                        })?;
+                    crate::metadata::validate_workspace_binding(&parsed_wb)?;
+                    Some(parsed_wb)
+                } else {
+                    None
+                };
                 let authorization = match invitation_seq.filter(|_| is_acceptance) {
                     Some(invitation_seq) => {
                         let closed = self.db.read_tx(|tx| {
@@ -8561,6 +8586,46 @@ impl CatbirdMlsClient {
                                 now_ms,
                             )?;
                         }
+                    }
+                    if let Some(ref parsed_wb) = set_binding_opt {
+                        let prior_binding = tx
+                            .get_account_meta(
+                                &crate::workspaces::channel_workspace_binding_meta_key(cid),
+                            )?
+                            .and_then(|raw| {
+                                serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok()
+                            })
+                            .or_else(|| {
+                                tx.get_group_metadata(cid)
+                                    .ok()
+                                    .flatten()
+                                    .as_ref()
+                                    .map(chat_wire::group_metadata_v1_from_row)
+                                    .and_then(|prior| prior.workspace_binding)
+                            });
+                        crate::metadata::validate_workspace_binding_transition(
+                            prior_binding.as_ref(),
+                            Some(parsed_wb),
+                            "admin",
+                        )?;
+                        let wb_json = serde_json::to_string(parsed_wb)?;
+                        tx.put_account_meta(
+                            &crate::workspaces::channel_workspace_binding_meta_key(cid),
+                            &wb_json,
+                            now_ms,
+                        )?;
+                        tx.put_account_meta(
+                            &crate::workspaces::channel_od1c_enabled_meta_key(cid),
+                            "true",
+                            now_ms,
+                        )?;
+                        record_post_policy_in_timeline(
+                            tx,
+                            cid,
+                            entry_seq,
+                            parsed_wb.post_policy,
+                            now_ms,
+                        )?;
                     }
                     if steps {
                         tx.put_account_meta(&format!("conversation_coords:{cid}"), &next, now_ms)?;
@@ -8829,51 +8894,94 @@ impl CatbirdMlsClient {
                 let recovery = entry.get("recovery").ok_or_else(|| {
                     MLSError::Cryptography("inviteLinkRedemptionEntry missing recovery".into())
                 })?;
-                let invite_link_id = verified["inviteLinkId"].as_str().ok_or_else(|| {
-                    MLSError::Cryptography("inviteLinkRedemptionBody missing inviteLinkId".into())
-                })?;
+                let invite_link_id_opt = verified
+                    .get("inviteLinkId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
                 self.db.write_tx(|tx| {
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok(());
                     };
                     if steps {
                         let mut table = stored_invite_links(tx, cid)?;
-                        let link = table.active.get(invite_link_id).ok_or_else(|| {
-                            MLSError::Cryptography(format!(
-                                "O8: invite link {invite_link_id} is not active in local verified state"
-                            ))
-                        })?;
-                        let kp_ref = super::invite_link::verify_redemption_proof_against_link(
-                            cid,
-                            &convo.sequencer_did,
-                            &verified,
-                            link,
-                        )?;
-                        let already_pending = stored_roster(tx, cid)?
-                            .as_ref()
-                            .and_then(|r| r.get(actor_did))
-                            .is_some_and(|row| row["status"] == "pending");
-                        let expected_mode = if already_pending {
-                            None
+                        if let Some(invite_link_id) = invite_link_id_opt {
+                            let link = table.active.get(invite_link_id).ok_or_else(|| {
+                                MLSError::Cryptography(format!(
+                                    "O8: invite link {invite_link_id} is not active in local verified state"
+                                ))
+                            })?;
+                            let kp_ref = super::invite_link::verify_redemption_proof_against_link(
+                                cid,
+                                &convo.sequencer_did,
+                                &verified,
+                                link,
+                            )?;
+                            let already_pending = stored_roster(tx, cid)?
+                                .as_ref()
+                                .and_then(|r| r.get(actor_did))
+                                .is_some_and(|row| row["status"] == "pending");
+                            let expected_mode = if already_pending {
+                                None
+                            } else {
+                                Some(super::invite_link::InviteLinkMode::Open)
+                            };
+                            let auth = super::invite_link::verified_join_add_from_entry(
+                                cid,
+                                &verified,
+                                recovery,
+                                kp_ref,
+                                next_gen,
+                                None,
+                                entry_seq.max(0) as u64,
+                            )?;
+                            table.apply_verified_redemption(
+                                invite_link_id,
+                                expected_mode,
+                                actor_did,
+                                received_at,
+                                Some(auth),
+                            )?;
                         } else {
-                            Some(super::invite_link::InviteLinkMode::Open)
-                        };
-                        let auth = super::invite_link::verified_join_add_from_entry(
-                            cid,
-                            &verified,
-                            recovery,
-                            kp_ref,
-                            next_gen,
-                            None,
-                            entry_seq.max(0) as u64,
-                        )?;
-                        table.apply_verified_redemption(
-                            invite_link_id,
-                            expected_mode,
-                            actor_did,
-                            received_at,
-                            Some(auth),
-                        )?;
+                            let is_channel = tx
+                                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                                .is_some_and(|k| k == "channel");
+                            if !is_channel {
+                                return Err(MLSError::Cryptography(
+                                    "inviteLinkRedemptionBody missing inviteLinkId".into(),
+                                ));
+                            }
+                            if verified["conversationId"].as_str() != Some(cid)
+                                || verified["sequencerDid"].as_str()
+                                    != Some(convo.sequencer_did.as_str())
+                            {
+                                return Err(MLSError::Cryptography(
+                                    "O8: OD-1C inviteLinkRedemptionBody conversationId/sequencerDid mismatch".into(),
+                                ));
+                            }
+                            let kp_ref: [u8; 32] = chat_wire::json_bytes(
+                                verified.get("keyPackageRef").ok_or_else(|| {
+                                    MLSError::Cryptography(
+                                        "OD-1C redemption missing keyPackageRef".into(),
+                                    )
+                                })?,
+                            )?
+                            .try_into()
+                            .map_err(|_| {
+                                MLSError::Cryptography(
+                                    "OD-1C redemption keyPackageRef must be 32 bytes".into(),
+                                )
+                            })?;
+                            let auth = super::invite_link::verified_linkless_join_add_from_entry(
+                                cid,
+                                &verified,
+                                recovery,
+                                kp_ref,
+                                next_gen,
+                                None,
+                                entry_seq.max(0) as u64,
+                            )?;
+                            table.record_linkless_join_add(Some(auth));
+                        }
                         store_invite_links(tx, cid, &table, now_ms)?;
                         tx.put_account_meta(
                             &format!("conversation_coords:{cid}"),
@@ -8980,12 +9088,10 @@ impl CatbirdMlsClient {
                             "joinRequestApproveBody missing joinRequestId".into(),
                         )
                     })?;
-                let invite_link_id =
-                    verified_redemption["inviteLinkId"]
-                        .as_str()
-                        .ok_or_else(|| {
-                            MLSError::Cryptography("redemptionRequest missing inviteLinkId".into())
-                        })?;
+                let invite_link_id_opt = verified_redemption
+                    .get("inviteLinkId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
                 let recovery_opt = entry.get("recovery").filter(|v| !v.is_null());
                 let next_str = serde_json::to_string(&next)?;
                 self.db.write_tx(|tx| {
@@ -9012,46 +9118,89 @@ impl CatbirdMlsClient {
                             cid,
                         )?;
                         let mut table = stored_invite_links(tx, cid)?;
-                        let link = table.active.get(invite_link_id).ok_or_else(|| {
-                            MLSError::Cryptography(format!(
-                                "O8: invite link {invite_link_id} is not active in local verified state"
-                            ))
-                        })?;
-                        let kp_ref = super::invite_link::verify_redemption_proof_against_link(
-                            cid,
-                            &convo.sequencer_did,
-                            &verified_redemption,
-                            link,
-                        )?;
-                        let already_pending = stored_roster(tx, cid)?
-                            .as_ref()
-                            .and_then(|r| r.get(req_did))
-                            .is_some_and(|row| row["status"] == "pending");
-                        let expected_mode = if already_pending {
-                            None
+                        if let Some(invite_link_id) = invite_link_id_opt {
+                            let link = table.active.get(invite_link_id).ok_or_else(|| {
+                                MLSError::Cryptography(format!(
+                                    "O8: invite link {invite_link_id} is not active in local verified state"
+                                ))
+                            })?;
+                            let kp_ref = super::invite_link::verify_redemption_proof_against_link(
+                                cid,
+                                &convo.sequencer_did,
+                                &verified_redemption,
+                                link,
+                            )?;
+                            let already_pending = stored_roster(tx, cid)?
+                                .as_ref()
+                                .and_then(|r| r.get(req_did))
+                                .is_some_and(|row| row["status"] == "pending");
+                            let expected_mode = if already_pending {
+                                None
+                            } else {
+                                Some(super::invite_link::InviteLinkMode::ApprovalRequired)
+                            };
+                            let auth = recovery_opt
+                                .map(|recovery| {
+                                    super::invite_link::verified_join_add_from_entry(
+                                        cid,
+                                        &verified_redemption,
+                                        recovery,
+                                        kp_ref,
+                                        next_gen,
+                                        Some(join_request_id),
+                                        entry_seq.max(0) as u64,
+                                    )
+                                })
+                                .transpose()?;
+                            table.apply_verified_redemption(
+                                invite_link_id,
+                                expected_mode,
+                                req_did,
+                                received_at,
+                                auth,
+                            )?;
                         } else {
-                            Some(super::invite_link::InviteLinkMode::ApprovalRequired)
-                        };
-                        let auth = recovery_opt
-                            .map(|recovery| {
-                                super::invite_link::verified_join_add_from_entry(
-                                    cid,
-                                    &verified_redemption,
-                                    recovery,
-                                    kp_ref,
-                                    next_gen,
-                                    Some(join_request_id),
-                                    entry_seq.max(0) as u64,
+                            if kind_meta.as_deref() != Some("channel") {
+                                return Err(MLSError::Cryptography(
+                                    "redemptionRequest missing inviteLinkId".into(),
+                                ));
+                            }
+                            if verified_redemption["conversationId"].as_str() != Some(cid)
+                                || verified_redemption["sequencerDid"].as_str()
+                                    != Some(convo.sequencer_did.as_str())
+                            {
+                                return Err(MLSError::Cryptography(
+                                    "O8: OD-1C redemptionRequest conversationId/sequencerDid mismatch".into(),
+                                ));
+                            }
+                            let kp_ref: [u8; 32] = chat_wire::json_bytes(
+                                verified_redemption.get("keyPackageRef").ok_or_else(|| {
+                                    MLSError::Cryptography(
+                                        "OD-1C redemptionRequest missing keyPackageRef".into(),
+                                    )
+                                })?,
+                            )?
+                            .try_into()
+                            .map_err(|_| {
+                                MLSError::Cryptography(
+                                    "OD-1C redemptionRequest keyPackageRef must be 32 bytes".into(),
                                 )
-                            })
-                            .transpose()?;
-                        table.apply_verified_redemption(
-                            invite_link_id,
-                            expected_mode,
-                            req_did,
-                            received_at,
-                            auth,
-                        )?;
+                            })?;
+                            let auth = recovery_opt
+                                .map(|recovery| {
+                                    super::invite_link::verified_linkless_join_add_from_entry(
+                                        cid,
+                                        &verified_redemption,
+                                        recovery,
+                                        kp_ref,
+                                        next_gen,
+                                        Some(join_request_id),
+                                        entry_seq.max(0) as u64,
+                                    )
+                                })
+                                .transpose()?;
+                            table.record_linkless_join_add(auth);
+                        }
                         store_invite_links(tx, cid, &table, now_ms)?;
                         tx.put_account_meta(
                             &format!("conversation_coords:{cid}"),
@@ -12241,15 +12390,19 @@ impl CatbirdMlsClient {
                         MLSError::invalid_input("joinRequestEvent conversationId must be a UUIDv4")
                     })?
                     .to_string();
-                let raw_link_id = value
+                if let Some(raw_link_id) = value
                     .get("inviteLinkId")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        MLSError::invalid_input("joinRequestEvent missing inviteLinkId")
-                    })?;
-                let _ = crate::chat_v2::ids::CanonicalUuid::parse(raw_link_id.trim()).map_err(
-                    |_| MLSError::invalid_input("joinRequestEvent inviteLinkId must be a UUIDv4"),
-                )?;
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let _ = crate::chat_v2::ids::CanonicalUuid::parse(raw_link_id.trim()).map_err(
+                        |_| {
+                            MLSError::invalid_input(
+                                "joinRequestEvent inviteLinkId must be a UUIDv4",
+                            )
+                        },
+                    )?;
+                }
                 let raw_req_id = value
                     .get("joinRequestId")
                     .and_then(Value::as_str)

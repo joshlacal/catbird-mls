@@ -1810,6 +1810,7 @@ const LEAF_RECOVERY_REQUEST_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAF-RECOVERY
 const LEAF_RECOVERY_CANCEL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAF-RECOVERY-CANCEL\0";
 const LEAF_RECOVERY_FULFILL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\0";
 const BATCH_MEMBERSHIP_FULFILL_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0";
+const SET_WORKSPACE_BINDING_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-SET-WORKSPACE-BINDING\0";
 const CLOSE_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-CLOSE\0";
 const LEAVE_REQUEST_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-REQUEST\0";
 const LEAVE_ZERO_LEAF_SIGNATURE_DOMAIN: &str = "CATBIRD-CHAT-LEAVE-ZERO-LEAF\0";
@@ -1999,6 +2000,11 @@ fn signed_request_spec(
                 domain: BATCH_MEMBERSHIP_FULFILL_SIGNATURE_DOMAIN,
                 body_type: "blue.catbird.chat.defs#batchMembershipFulfillmentBody",
                 variant: Some("blue.catbird.chat.defs#signedBatchMembershipFulfillment"),
+            },
+            Some("blue.catbird.chat.defs#signedSetWorkspaceBinding") => SignedRequestSpec {
+                domain: SET_WORKSPACE_BINDING_SIGNATURE_DOMAIN,
+                body_type: "blue.catbird.chat.defs#setWorkspaceBindingBody",
+                variant: Some("blue.catbird.chat.defs#signedSetWorkspaceBinding"),
             },
             _ => {
                 return Err(TransportError::Serialization(
@@ -3584,6 +3590,9 @@ fn signed_spec_for_body(
             }
             "blue.catbird.chat.defs#batchMembershipFulfillmentBody" => {
                 "blue.catbird.chat.defs#signedBatchMembershipFulfillment"
+            }
+            "blue.catbird.chat.defs#setWorkspaceBindingBody" => {
+                "blue.catbird.chat.defs#signedSetWorkspaceBinding"
             }
             _ => {
                 return Err(TransportError::Serialization(

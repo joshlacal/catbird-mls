@@ -120,14 +120,19 @@ fn invite_link_domains_are_disjoint_from_every_other_vendored_fixture() {
     }
 
     // Together the three fixtures pin every pre-Wave-2 signing domain the crate has;
-    // BatchMembershipFulfillment is covered by dedicated Phase 2 contract & roundtrip tests.
+    // BatchMembershipFulfillment (Phase 2) and SetWorkspaceBinding (Phase 4) are covered by
+    // dedicated contract & roundtrip tests.
     let mut all = others;
     all.extend(invite);
     all.sort();
     all.dedup();
-    assert_eq!(all.len() + 1, SignedMutationKind::ALL.len());
+    assert_eq!(all.len() + 2, SignedMutationKind::ALL.len());
     for kind in SignedMutationKind::ALL {
-        if matches!(kind, SignedMutationKind::BatchMembershipFulfillment) {
+        if matches!(
+            kind,
+            SignedMutationKind::BatchMembershipFulfillment
+                | SignedMutationKind::SetWorkspaceBinding
+        ) {
             continue;
         }
         assert!(

@@ -221,6 +221,7 @@ fn every_control_fingerprint_vector_reproduces_exactly() {
                 | ControlEntryKind::InviteLinkRedemption
                 | ControlEntryKind::JoinRequestApproved
                 | ControlEntryKind::BatchMembershipFulfillment
+                | ControlEntryKind::SetWorkspaceBinding
         ) {
             continue;
         }
@@ -340,8 +341,9 @@ fn this_fixture_pins_fourteen_of_the_twenty_four_domains_and_names_the_rest() {
             "joinRequestRejectBody",
             "joinRequestWithdrawBody",
             "batchMembershipFulfillmentBody",
+            "setWorkspaceBindingBody",
         ],
-        "these eighteen are pinned by signing-domain vectors, device-approval tests, invite-link, or Phase 2 contract tests, not this legacy fixture"
+        "these nineteen are pinned by signing-domain vectors, device-approval tests, invite-link, Phase 2, or Phase 4 OD-1C contract tests, not this legacy fixture"
     );
     assert_eq!(
         pinned.len() + elsewhere.len(),
@@ -421,6 +423,7 @@ fn exactly_two_kinds_carry_server_fields_and_the_fixture_agrees() {
                 | ControlEntryKind::InviteLinkRedemption
                 | ControlEntryKind::JoinRequestApproved
                 | ControlEntryKind::BatchMembershipFulfillment
+                | ControlEntryKind::SetWorkspaceBinding
         ) {
             continue;
         }
@@ -556,7 +559,7 @@ fn control_type_ids_round_trip_and_fail_closed() {
         assert!(!seen.contains(&kind.type_id()), "duplicate type ID");
         seen.push(kind.type_id());
     }
-    assert_eq!(seen.len(), 18);
+    assert_eq!(seen.len(), 19);
     for unknown in [
         "blue.catbird.chat.defs#applicationEntry",
         "blue.catbird.mlsChat.defs#commitEntry",

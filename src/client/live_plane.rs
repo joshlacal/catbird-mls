@@ -21,7 +21,8 @@ use crate::chat_v2::transcript::SignedMutationKind;
 use crate::chat_v2::wire::{
     BATCH_MEMBERSHIP_FULFILLMENT_ENTRY_KIND, COMMIT_ENTRY_KIND, CONVERSATION_CLOSE_ENTRY_KIND,
     CREATION_ENTRY_KIND, LEAVE_COMMIT_FULFILLMENT_ENTRY_KIND, METADATA_ENTRY_KIND,
-    POLICY_ENTRY_KIND, RESET_ACTIVATION_ENTRY_KIND, ZERO_LEAF_LEAVE_ENTRY_KIND,
+    POLICY_ENTRY_KIND, RESET_ACTIVATION_ENTRY_KIND, SET_WORKSPACE_BINDING_ENTRY_KIND,
+    ZERO_LEAF_LEAVE_ENTRY_KIND,
 };
 use crate::client::channel_scaling::{
     self, ChannelNotificationMode, ChannelRosterLeaf, ChannelRosterParticipant, PaginatedRosterPage,
@@ -508,12 +509,16 @@ fn signed_request_body(wrapper: &[u8]) -> Vec<u8> {
 }
 
 /// Whether the DS will refuse these exact bytes again: a semantic 4xx. A transient failure
-/// ([`is_transient_wire_failure`], e.g. `503 CapacityUnavailable`, `429`) and every 5xx keep
-/// the journaled bytes for the identical retry.
+/// ([`is_transient_wire_failure`], e.g. `503 CapacityUnavailable`, `429`), OD-1C reactive
+/// `ChannelAuthorizationRequired` challenge, and every 5xx keep the journaled bytes for the
+/// identical retry.
 fn is_terminal_rejection(resp: &PlatformHttpResponse) -> bool {
     let failure = serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body).ok();
-    (400..500).contains(&resp.status)
-        && !is_transient_wire_failure(resp.status, failure.as_ref().map(|f| &*f.error))
+    let code = failure.as_ref().map(|f| &*f.error);
+    if matches!(code, Some("ChannelAuthorizationRequired")) {
+        return false;
+    }
+    (400..500).contains(&resp.status) && !is_transient_wire_failure(resp.status, code)
 }
 
 #[derive(Deserialize)]
@@ -536,6 +541,34 @@ pub(super) fn chat_response_error(
     context: impl std::fmt::Display,
     resp: &PlatformHttpResponse,
 ) -> MLSError {
+    chat_response_error_for_space(context, resp, None)
+}
+
+pub(super) fn chat_response_error_for_space(
+    context: impl std::fmt::Display,
+    resp: &PlatformHttpResponse,
+    channel_space_uri: Option<&str>,
+) -> MLSError {
+    if let Some(od1c_kind) = crate::workspaces::classify_od1c_wire_error(resp) {
+        // Keep generic non-channel 429 behavior unchanged when no OD-1C space context is attached
+        // unless it is one of the explicit OD-1C channel error codes.
+        if channel_space_uri.is_some()
+            || !matches!(
+                od1c_kind,
+                crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded { .. }
+            )
+        {
+            let detail = serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned));
+            return crate::workspaces::od1c_error_to_mls_error(
+                od1c_kind,
+                channel_space_uri.unwrap_or_default(),
+                None,
+                detail.as_deref(),
+            );
+        }
+    }
     match serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body) {
         Ok(failure) => match failure.error.as_ref() {
             "DevicePendingApproval" => MLSError::PendingDeviceAccess {
@@ -926,18 +959,205 @@ impl CatbirdMlsClient {
         }
     }
 
-    fn execute_json_post_with_pending_commit(
+    /// Load `(workspaceBinding, od1c_active)` for `conversation_id` when it is a workspace
+    /// channel carrying a binding in either `channel_workspace_binding:{cid}` (server-registered
+    /// OD-1C binding) or `GroupMetadataV1.workspace_binding`.
+    pub(crate) fn load_channel_od1c_binding_context(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<(crate::metadata::WorkspaceBinding, bool)>, MLSError> {
+        self.db.read_tx(|tx| {
+            let binding_from_meta = tx
+                .get_account_meta(&crate::workspaces::channel_workspace_binding_meta_key(
+                    conversation_id,
+                ))?
+                .and_then(|raw| {
+                    serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok()
+                });
+            let binding = match binding_from_meta {
+                Some(b) => Some(b),
+                None => tx
+                    .get_group_metadata(conversation_id)?
+                    .as_ref()
+                    .map(chat_wire::group_metadata_v1_from_row)
+                    .and_then(|m| m.workspace_binding),
+            };
+            let Some(binding) = binding else {
+                return Ok(None);
+            };
+            let global_od1c = tx
+                .get_account_meta(crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY)?
+                .is_some_and(|v| v == "true");
+            let channel_od1c = tx
+                .get_account_meta(&crate::workspaces::channel_od1c_enabled_meta_key(
+                    conversation_id,
+                ))?
+                .is_some_and(|v| v == "true");
+            Ok(Some((binding, global_od1c || channel_od1c)))
+        })
+    }
+
+    /// Enforce any active SQLCipher `429 Retry-After` backoff window for `(self.normalized_did,
+    /// channel_space_uri)` before hitting the PDS or `mls-ds` (prevents spinning and never grants
+    /// stale-allow).
+    pub(crate) fn enforce_channel_auth_retry_after_window(
+        &self,
+        channel_space_uri: &str,
+    ) -> Result<(), MLSError> {
+        let now_ms = self.hooks.now_ms();
+        let lease = self.db.read_tx(|tx| {
+            tx.get_channel_delegation_lease(&self.normalized_did, channel_space_uri)
+        })?;
+        if let Some(row) = lease {
+            if let Some(until) = row.retry_after_until_ms.filter(|u| *u > now_ms) {
+                let remaining_secs = ((until.saturating_sub(now_ms) + 999) / 1_000).max(1) as u64;
+                return Err(MLSError::ChannelAuthRateLimited {
+                    channel_space_uri: channel_space_uri.to_owned(),
+                    retry_after_seconds: remaining_secs,
+                    reason: format!(
+                        "RateLimitExceeded: honoring Retry-After ({remaining_secs}s remaining)"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare an optional single-use OD-1C delegation token for an outbound channel call:
+    /// - Always enforces any active `429 Retry-After` window first (zero network traffic).
+    /// - When `!force_mint`: returns `Ok(None)` if `!od1c_enabled` OR if the shared SQLCipher
+    ///   proactive ~4.5-minute lease (`lease_expires_at_ms > now_ms`) is warm.
+    /// - Otherwise mints one fresh, non-deduplicated single-use delegation token from the PDS.
+    pub(crate) fn prepare_channel_delegation_token_for_send(
+        &self,
+        binding: &crate::metadata::WorkspaceBinding,
+        od1c_enabled: bool,
+        force_mint: bool,
+    ) -> Result<Option<String>, MLSError> {
+        self.enforce_channel_auth_retry_after_window(&binding.channel_space_uri)?;
+        let now_ms = self.hooks.now_ms();
+        if !force_mint {
+            if !od1c_enabled {
+                return Ok(None);
+            }
+            let warm = self.db.read_tx(|tx| {
+                Ok(tx
+                    .get_channel_delegation_lease(&self.normalized_did, &binding.channel_space_uri)?
+                    .is_some_and(|row| row.lease_expires_at_ms > now_ms))
+            })?;
+            if warm {
+                return Ok(None);
+            }
+        }
+        let token =
+            self.mint_channel_delegation_token(&binding.channel_space_uri, &binding.group_did)?;
+        Ok(Some(token))
+    }
+
+    fn execute_json_post_with_pending_commit_and_od1c(
         &self,
         url: String,
         body: Vec<u8>,
         pending_transition_id: Option<&str>,
+        od1c_ctx: Option<(&crate::metadata::WorkspaceBinding, bool)>,
     ) -> Result<PlatformHttpResponse, MLSError> {
-        let resp = self.post_json_raw(&url, body)?;
+        let mut attached_token = false;
+        let wire_body = if let Some((binding, od1c_enabled)) = od1c_ctx {
+            if let Some(tok) =
+                self.prepare_channel_delegation_token_for_send(binding, od1c_enabled, false)?
+            {
+                attached_token = true;
+                crate::workspaces::inject_delegation_token_into_request_json(&body, &tok)?
+            } else {
+                body.clone()
+            }
+        } else {
+            body.clone()
+        };
+
+        let mut resp = self.post_json_raw(&url, wire_body)?;
+        // Reactive single-retry on `ChannelAuthorizationRequired` for OD-1C channels.
+        if resp.status >= 400 {
+            if let Some((binding, _)) = od1c_ctx {
+                if matches!(
+                    crate::workspaces::classify_od1c_wire_error(&resp),
+                    Some(
+                        crate::workspaces::ChannelDelegationErrorKind::ChannelAuthorizationRequired
+                    )
+                ) {
+                    let now_ms = self.hooks.now_ms();
+                    let _ = self.db.write_tx(|tx| {
+                        tx.invalidate_channel_delegation_lease(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            &binding.group_did,
+                            now_ms,
+                        )
+                    });
+                    if let Some(fresh_tok) =
+                        self.prepare_channel_delegation_token_for_send(binding, true, true)?
+                    {
+                        attached_token = true;
+                        let retry_body =
+                            crate::workspaces::inject_delegation_token_into_request_json(
+                                &body, &fresh_tok,
+                            )?;
+                        resp = self.post_json_raw(&url, retry_body)?;
+                    }
+                }
+            }
+        }
+
         if resp.status >= 400 {
             if serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body)
                 .is_ok_and(|failure| failure.error == "StaleCoordinates")
             {
                 return Err(MLSError::InvalidState("StaleCoordinates".into()));
+            }
+            if let Some((binding, _)) = od1c_ctx {
+                let now_ms = self.hooks.now_ms();
+                if let Some(kind) = crate::workspaces::classify_od1c_wire_error(&resp) {
+                    match kind {
+                        crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded {
+                            retry_after_seconds,
+                        } => {
+                            let _ = self.db.write_tx(|tx| {
+                                tx.record_channel_auth_rate_limited(
+                                    &self.normalized_did,
+                                    &binding.channel_space_uri,
+                                    &binding.group_did,
+                                    now_ms,
+                                    retry_after_seconds,
+                                )
+                            });
+                        }
+                        crate::workspaces::ChannelDelegationErrorKind::ChannelAccessDenied
+                        | crate::workspaces::ChannelDelegationErrorKind::DelegationTokenRejected => {
+                            let _ = self.db.write_tx(|tx| {
+                                tx.invalidate_channel_delegation_lease(
+                                    &self.normalized_did,
+                                    &binding.channel_space_uri,
+                                    &binding.group_did,
+                                    now_ms,
+                                )
+                            });
+                        }
+                        _ => {}
+                    }
+                    if is_terminal_rejection(&resp) {
+                        if let Some(transition_id) = pending_transition_id {
+                            self.db.write_tx(|tx| {
+                                tx.delete_pending_op("commit_transition", transition_id)?;
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    return Err(chat_response_error_for_space(
+                        format_args!("POST {url}"),
+                        &resp,
+                        Some(&binding.channel_space_uri),
+                    ));
+                }
             }
             // A terminal refusal deterministically rejects this attempt and must not retain
             // epoch keys; a transient one (e.g. `503 CapacityUnavailable`) keeps them.
@@ -949,9 +1169,56 @@ impl CatbirdMlsClient {
                     })?;
                 }
             }
-            return Err(chat_response_error(format_args!("POST {url}"), &resp));
+            return Err(chat_response_error_for_space(
+                format_args!("POST {url}"),
+                &resp,
+                od1c_ctx.map(|(b, _)| b.channel_space_uri.as_str()),
+            ));
+        }
+
+        if let Some((binding, _)) = od1c_ctx {
+            let now_ms = self.hooks.now_ms();
+            let parsed_body = serde_json::from_slice::<Value>(&resp.body).ok();
+            if crate::workspaces::parse_stale_allow_signal(&resp.headers, parsed_body.as_ref()) {
+                let _ = self.db.write_tx(|tx| {
+                    tx.record_channel_auth_stale_allow(
+                        &self.normalized_did,
+                        &binding.channel_space_uri,
+                        &binding.group_did,
+                        now_ms,
+                        None,
+                    )
+                });
+            } else if attached_token {
+                let _ = self.db.write_tx(|tx| {
+                    tx.record_delegation_lease(
+                        &self.normalized_did,
+                        &binding.channel_space_uri,
+                        &binding.group_did,
+                        now_ms,
+                        Some(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS),
+                    )
+                });
+            } else {
+                let _ = self.db.write_tx(|tx| {
+                    tx.clear_channel_auth_outage_if_active(
+                        &self.normalized_did,
+                        &binding.channel_space_uri,
+                        now_ms,
+                    )
+                });
+            }
         }
         Ok(resp)
+    }
+
+    fn execute_json_post_with_pending_commit(
+        &self,
+        url: String,
+        body: Vec<u8>,
+        pending_transition_id: Option<&str>,
+    ) -> Result<PlatformHttpResponse, MLSError> {
+        self.execute_json_post_with_pending_commit_and_od1c(url, body, pending_transition_id, None)
     }
 
     pub(crate) fn submit_signed_chat_op(
@@ -1084,10 +1351,31 @@ impl CatbirdMlsClient {
         } else {
             None
         };
-        let resp = self.execute_json_post_with_pending_commit(
+        let od1c_ctx = if matches!(
+            operation,
+            CanonicalOperation::SubmitTransition
+                | CanonicalOperation::RequestLeafRecovery
+                | CanonicalOperation::PublishTyping
+        ) {
+            let cid = body_value
+                .get("prior")
+                .or_else(|| body_value.get("boundCoordinate"))
+                .or_else(|| body_value.get("next"))
+                .and_then(|c| c.get("conversationId"))
+                .and_then(Value::as_str)
+                .or_else(|| body_value.get("conversationId").and_then(Value::as_str));
+            match cid {
+                Some(cid) => self.load_channel_od1c_binding_context(cid)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let resp = self.execute_json_post_with_pending_commit_and_od1c(
             url,
             prepared.body.unwrap_or_default(),
             pending_transition_id,
+            od1c_ctx.as_ref().map(|(b, e)| (b, *e)),
         )?;
         if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(MLSError::Internal(format!(
@@ -5023,7 +5311,7 @@ impl CatbirdMlsClient {
             "lifecycle": "active",
         });
 
-        let create_body = json!({
+        let mut create_body = json!({
             "$type": "blue.catbird.chat.defs#creationBody",
             "signatureDomain": "CATBIRD-CHAT-CREATE\0",
             "conversationId": canonical_convo_id,
@@ -5053,6 +5341,14 @@ impl CatbirdMlsClient {
             "metadataSnapshot": meta_snap_json,
             "signedAt": self.hooks.now_rfc3339_millis(),
         });
+        if conversation_kind == "channel" {
+            if let Some(ref wb) = workspace_binding {
+                if self.is_od1c_enforcement_enabled()? {
+                    create_body["workspaceBinding"] =
+                        crate::workspaces::workspace_binding_to_wire_json(wb)?;
+                }
+            }
+        }
         if crate::planted::is_planted_bug_active(
             crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
         ) {
@@ -5779,6 +6075,22 @@ impl CatbirdMlsClient {
                         binding.post_policy,
                         now_ms,
                     )?;
+                    if attempt.body.get("workspaceBinding").is_some() {
+                        if let Ok(binding_json) = serde_json::to_string(binding) {
+                            tx.put_account_meta(
+                                &crate::workspaces::channel_workspace_binding_meta_key(
+                                    conversation_id,
+                                ),
+                                &binding_json,
+                                now_ms,
+                            )?;
+                        }
+                        tx.put_account_meta(
+                            &crate::workspaces::channel_od1c_enabled_meta_key(conversation_id),
+                            "true",
+                            now_ms,
+                        )?;
+                    }
                 }
             }
             let row = ConversationRow {
@@ -5936,6 +6248,24 @@ impl CatbirdMlsClient {
                 );
                 latest_code = code.unwrap_or_else(|| "GroupCreationRefused".into());
                 latest_retry_after = response.header("retry-after").map(str::to_owned);
+                if latest_code == "PublicReadSpaceForbidden"
+                    && pending.retry_count == 0
+                    && attempts.len() == 1
+                    && !saw_transport_error
+                {
+                    let channel_space_uri = pending
+                        .workspace_binding
+                        .as_ref()
+                        .map(|b| b.channel_space_uri.clone())
+                        .unwrap_or_default();
+                    self.delete_pending_group_creation(&journal_id, &payload)?;
+                    return Err(MLSError::PublicReadSpaceForbidden {
+                        channel_space_uri,
+                        reason:
+                            "Channel Space has publicRead: true and cannot be bound under OD-1C"
+                                .into(),
+                    });
+                }
                 if chat_wire::group_creation_refusal_is_rate_limited(
                     response.status,
                     Some(latest_code.as_str()),
@@ -6709,6 +7039,7 @@ impl CatbirdMlsClient {
         };
         // Strictly outside `write_tx` (`I6`); retries reuse the journal's exact signed body.
         // The boolean on an error says whether a semantic 4xx definitively refused these bytes.
+        let od1c_ctx = self.load_channel_od1c_binding_context(&canonical_convo_id)?;
         let submit = |signer: &SignatureKeyPair,
                       auth_generation,
                       pending: &PendingApplicationSend|
@@ -6725,7 +7056,7 @@ impl CatbirdMlsClient {
             let operation = prepared.operation;
             let url = format!("{}{}", self.ds_base(), prepared.path);
             let base_body = prepared.body.unwrap_or_default();
-            let (wire_body, attached_ack) =
+            let (mut req_body, attached_ack) =
                 if let Some((ack_seq, ack_gen)) = pending.piggybacked_ack {
                     let ack_val = chat_wire::build_piggybacked_entry_ack_value(
                         &canonical_convo_id,
@@ -6750,10 +7081,30 @@ impl CatbirdMlsClient {
                 } else {
                     (base_body.clone(), false)
                 };
+            let mut attached_token = false;
+            let mut active_token: Option<String> = None;
+            if let Some((ref binding, od1c_active)) = od1c_ctx {
+                if let Some(tok) = self
+                    .prepare_channel_delegation_token_for_send(binding, od1c_active, false)
+                    .map_err(|error| (error, false))?
+                {
+                    req_body = crate::workspaces::inject_delegation_token_into_request_json(
+                        &req_body, &tok,
+                    )
+                    .map_err(|error| (error, false))?;
+                    attached_token = true;
+                    active_token = Some(tok);
+                }
+            }
             let mut response = self
-                .post_json_raw(&url, wire_body)
+                .post_json_raw(&url, req_body.clone())
                 .map_err(|error| (error, false))?;
             // Graceful fallback if talking to an older strict server that rejects unknown field `acknowledge`.
+            let mut active_base_without_token = if attached_ack {
+                base_body.clone()
+            } else {
+                req_body.clone()
+            };
             if attached_ack
                 && response.status == 400
                 && serde_json::from_slice::<Value>(&response.body).is_ok_and(|body| {
@@ -6770,14 +7121,125 @@ impl CatbirdMlsClient {
                         })
                 })
             {
+                let fallback_body = if let Some(ref tok) = active_token {
+                    crate::workspaces::inject_delegation_token_into_request_json(&base_body, tok)
+                        .map_err(|error| (error, false))?
+                } else {
+                    base_body.clone()
+                };
+                active_base_without_token = base_body.clone();
                 response = self
-                    .post_json_raw(&url, base_body)
+                    .post_json_raw(&url, fallback_body)
                     .map_err(|error| (error, false))?;
+            } else if attached_ack {
+                // Keep acknowledge if it wasn't rejected; rebuild clean envelope without old token on retry.
+                active_base_without_token = if active_token.is_some() {
+                    if let Ok(mut v) = serde_json::from_slice::<Value>(&req_body) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.remove("delegationToken");
+                        }
+                        serde_json::to_vec(&v).unwrap_or_else(|_| base_body.clone())
+                    } else {
+                        base_body.clone()
+                    }
+                } else {
+                    req_body.clone()
+                };
+            } else if active_token.is_some() {
+                active_base_without_token = base_body.clone();
             }
+
+            // Wave 4 OD-1C reactive single-retry on `ChannelAuthorizationRequired`.
             if response.status >= 400 {
+                if let Some((ref binding, _)) = od1c_ctx {
+                    if matches!(
+                        crate::workspaces::classify_od1c_wire_error(&response),
+                        Some(crate::workspaces::ChannelDelegationErrorKind::ChannelAuthorizationRequired)
+                    ) {
+                        let now_ms = self.hooks.now_ms();
+                        let _ = self.db.write_tx(|tx| {
+                            tx.invalidate_channel_delegation_lease(
+                                &self.normalized_did,
+                                &binding.channel_space_uri,
+                                &binding.group_did,
+                                now_ms,
+                            )
+                        });
+                        let fresh_tok = self
+                            .prepare_channel_delegation_token_for_send(binding, true, true)
+                            .map_err(|error| (error, false))?;
+                        if let Some(tok) = fresh_tok {
+                            attached_token = true;
+                            let retry_body =
+                                crate::workspaces::inject_delegation_token_into_request_json(
+                                    &active_base_without_token,
+                                    &tok,
+                                )
+                                .map_err(|error| (error, false))?;
+                            response = self
+                                .post_json_raw(&url, retry_body)
+                                .map_err(|error| (error, false))?;
+                        }
+                    }
+                }
+            }
+
+            if response.status >= 400 {
+                if let Some((ref binding, _)) = od1c_ctx {
+                    let now_ms = self.hooks.now_ms();
+                    if let Some(kind) = crate::workspaces::classify_od1c_wire_error(&response) {
+                        match kind {
+                            crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded {
+                                retry_after_seconds,
+                            } => {
+                                let _ = self.db.write_tx(|tx| {
+                                    tx.record_channel_auth_rate_limited(
+                                        &self.normalized_did,
+                                        &binding.channel_space_uri,
+                                        &binding.group_did,
+                                        now_ms,
+                                        retry_after_seconds,
+                                    )
+                                });
+                                return Err((
+                                    chat_response_error_for_space(
+                                        format_args!("POST {url}"),
+                                        &response,
+                                        Some(&binding.channel_space_uri),
+                                    ),
+                                    false,
+                                ));
+                            }
+                            crate::workspaces::ChannelDelegationErrorKind::ChannelAccessDenied
+                            | crate::workspaces::ChannelDelegationErrorKind::DelegationTokenRejected => {
+                                let _ = self.db.write_tx(|tx| {
+                                    tx.invalidate_channel_delegation_lease(
+                                        &self.normalized_did,
+                                        &binding.channel_space_uri,
+                                        &binding.group_did,
+                                        now_ms,
+                                    )
+                                });
+                                return Err((
+                                    chat_response_error_for_space(
+                                        format_args!("POST {url}"),
+                                        &response,
+                                        Some(&binding.channel_space_uri),
+                                    ),
+                                    true,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let terminal = is_terminal_rejection(&response);
                 return Err((
-                    chat_response_error(format_args!("POST {url}"), &response),
+                    chat_response_error_for_space(
+                        format_args!("POST {url}"),
+                        &response,
+                        od1c_ctx.as_ref().map(|(b, _)| b.channel_space_uri.as_str()),
+                    ),
                     terminal,
                 ));
             }
@@ -6790,12 +7252,45 @@ impl CatbirdMlsClient {
                     false,
                 ));
             }
-            serde_json::from_slice(&response.body).map_err(|error| {
+            let resp_val: Value = serde_json::from_slice(&response.body).map_err(|error| {
                 (
                     MLSError::Internal(format!("parse {operation:?} JSON response: {error}")),
                     false,
                 )
-            })
+            })?;
+            if let Some((ref binding, _)) = od1c_ctx {
+                let now_ms = self.hooks.now_ms();
+                if crate::workspaces::parse_stale_allow_signal(&response.headers, Some(&resp_val)) {
+                    let _ = self.db.write_tx(|tx| {
+                        tx.record_channel_auth_stale_allow(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            &binding.group_did,
+                            now_ms,
+                            None,
+                        )
+                    });
+                } else if attached_token {
+                    let _ = self.db.write_tx(|tx| {
+                        tx.record_delegation_lease(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            &binding.group_did,
+                            now_ms,
+                            Some(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS),
+                        )
+                    });
+                } else {
+                    let _ = self.db.write_tx(|tx| {
+                        tx.clear_channel_auth_outage_if_active(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            now_ms,
+                        )
+                    });
+                }
+            }
+            Ok(resp_val)
         };
         let mut active_msg_uuid = msg_uuid;
         let mut active_msg_id = active_msg_uuid.hyphenated().to_string();
@@ -8977,6 +9472,175 @@ impl CatbirdMlsClient {
         binding: crate::metadata::WorkspaceBinding,
     ) -> Result<GroupMetadataRow, MLSError> {
         self.update_group_metadata_inner(conversation_id, None, None, None, Some(binding))
+    }
+
+    /// Submit an admin-signed `#setWorkspaceBindingBody` (`blue.catbird.chat.submitTransition`)
+    /// registering or updating the server-side OD-1C `workspaceBinding` on `mls-ds`.
+    ///
+    /// Enforces admin authority and immutable `groupDid` locally before any network call, and
+    /// surfaces [`MLSError::PublicReadSpaceForbidden`] without mutating local state if `mls-ds`
+    /// rejects a `publicRead: true` Space.
+    pub(crate) fn set_workspace_binding_live(
+        &self,
+        conversation_id: &str,
+        binding: crate::metadata::WorkspaceBinding,
+    ) -> Result<crate::workspaces::SetWorkspaceBindingResult, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        crate::metadata::validate_workspace_binding(&binding)?;
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let canonical_dev_id = self.live_device_id()?;
+
+        let (signer, auth_generation, sequencer_did, prior, prior_sv) = self.db.read_tx(|tx| {
+            let convo = tx
+                .get_conversation(&cid)?
+                .ok_or_else(|| MLSError::group_not_found(&cid))?;
+            let stored_roster = super::live_sync::stored_roster(tx, &cid)?;
+            chat_wire::require_active_admin(stored_roster.as_ref(), &self.normalized_did, &cid)?;
+
+            // Enforce immutable `groupDid` against any existing binding (server-registered or
+            // encrypted `GroupMetadataV1`) BEFORE sending any HTTP request.
+            let prior_binding = tx
+                .get_account_meta(&crate::workspaces::channel_workspace_binding_meta_key(&cid))?
+                .and_then(|raw| {
+                    serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok()
+                })
+                .or_else(|| {
+                    tx.get_group_metadata(&cid)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .map(chat_wire::group_metadata_v1_from_row)
+                        .and_then(|m| m.workspace_binding)
+                });
+            crate::metadata::validate_workspace_binding_transition(
+                prior_binding.as_ref(),
+                Some(&binding),
+                "admin",
+            )?;
+
+            let signer = Self::enrolled_signer_in(tx)?;
+            let auth_gen = tx
+                .get_account_meta("auth_generation")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1)
+                .max(1);
+            let prior = super::live_sync::stored_coordinate(tx, &cid)?.ok_or_else(|| {
+                MLSError::InvalidState(format!("conversation {cid} missing local coordinates"))
+            })?;
+            let prior_sv = prior["stateVersion"].as_i64().ok_or_else(|| {
+                MLSError::Cryptography("prior coordinate missing stateVersion".into())
+            })?;
+            let seq_did =
+                tx.effective_conversation_sequencer(&cid, convo.generation, &convo.sequencer_did)?;
+            Ok((signer, auth_gen, seq_did, prior, prior_sv))
+        })?;
+
+        let mut next = prior.clone();
+        let next_sv = prior_sv + 1;
+        next["stateVersion"] = json!(next_sv);
+        let transition_id = self.hooks.uuid_v4().to_string();
+        let signed_at = self.hooks.now_rfc3339_millis();
+        let body = crate::workspaces::build_set_workspace_binding_body(
+            &transition_id,
+            &self.normalized_did,
+            &canonical_dev_id,
+            &derive_key_id(signer.public()),
+            auth_generation,
+            &prior,
+            &next,
+            &binding,
+            &signed_at,
+        )?;
+
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            &self.normalized_did,
+            &canonical_dev_id,
+            Some(auth_generation),
+            CanonicalOperation::SubmitTransition,
+            &body,
+            &signer,
+        )?;
+        let sent_json: Value =
+            serde_json::from_slice(prepared.body.as_deref().unwrap_or_default())?;
+        let signed_request = &sent_json["signedRequest"];
+        let (verified_body, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+            signed_request,
+            SignedMutationKind::SetWorkspaceBinding,
+            signer.public(),
+        )?;
+
+        let url = format!("{}{}", self.ds_base(), prepared.path);
+        // Attach OD-1C context using the target binding so `PublicReadSpaceForbidden` carries the
+        // exact offending `channel_space_uri`.
+        let od1c_active =
+            self.is_od1c_enforcement_enabled()? || self.is_channel_od1c_enabled(&cid)?;
+        let resp = self.execute_json_post_with_pending_commit_and_od1c(
+            url,
+            prepared.body.unwrap_or_default(),
+            Some(&transition_id),
+            Some((&binding, od1c_active)),
+        )?;
+        let answer: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| MLSError::Internal(format!("parse setWorkspaceBinding response: {e}")))?;
+
+        let seq = verify_own_answer(
+            &answer,
+            signed_request,
+            &cid,
+            SET_WORKSPACE_BINDING_ENTRY_KIND,
+        )?;
+        let response_root = answer.get("result").unwrap_or(&answer);
+        let entry = response_root.get("entry").ok_or_else(|| {
+            MLSError::Cryptography("setWorkspaceBinding answer missing entry".into())
+        })?;
+        let verified_ctrl = self.verify_control_entry_receipt(
+            &sequencer_did,
+            &cid,
+            entry,
+            seq,
+            &verified_body,
+            &request_digest,
+        )?;
+
+        let next_str = serde_json::to_string(&next)?;
+        let binding_str = serde_json::to_string(&binding)?;
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            let Some(mut c) = tx.get_conversation(&cid)? else {
+                return Err(MLSError::group_not_found(&cid));
+            };
+            tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
+            tx.put_account_meta(
+                &crate::workspaces::channel_workspace_binding_meta_key(&cid),
+                &binding_str,
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                &crate::workspaces::channel_od1c_enabled_meta_key(&cid),
+                "true",
+                now_ms,
+            )?;
+            super::live_sync::record_post_policy_in_timeline(
+                tx,
+                &cid,
+                seq,
+                binding.post_policy,
+                now_ms,
+            )?;
+            c.last_seq = c.last_seq.max(seq);
+            c.updated_at_ms = now_ms;
+            tx.upsert_conversation(&c)?;
+            self.enqueue_control_marker_in_tx(tx, &cid, verified_ctrl.as_ref(), now_ms);
+            Ok(())
+        })?;
+        self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+        Ok(crate::workspaces::SetWorkspaceBindingResult {
+            conversation_id: cid,
+            seq,
+            state_version: next_sv,
+            binding,
+        })
     }
 
     fn update_group_metadata_inner(

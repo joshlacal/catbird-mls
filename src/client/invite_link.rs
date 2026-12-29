@@ -1403,6 +1403,15 @@ impl VerifiedInviteLinkTable {
         Ok(())
     }
 
+    /// Register a verified linkless OD-1C channel `joinAdd` authorization (without requiring an
+    /// active static invite link entry).
+    pub fn record_linkless_join_add(&mut self, auth: Option<VerifiedJoinAddAuthorization>) {
+        if let Some(auth) = auth {
+            self.pending_join_adds
+                .insert(auth.recovery_request_id.clone(), auth);
+        }
+    }
+
     /// Mark a `joinAdd` authorization consumed (after verified fulfillment or removal/leave).
     pub fn consume_join_add(&mut self, recovery_request_id: &str) {
         self.pending_join_adds.remove(recovery_request_id);
@@ -1624,7 +1633,149 @@ pub fn verify_join_request_view_binding(
     Ok(())
 }
 
-/// `account_meta` key storing a conversation's [`VerifiedInviteLinkTable`].
+/// Build and strictly validate a linkless OD-1C channel [`VerifiedJoinAddAuthorization`] from a
+/// verified `#inviteLinkRedemptionBody` (omitting `inviteLinkId` & `linkProofSignature`) and its
+/// `#leafRecoveryView`.
+#[allow(clippy::too_many_arguments)]
+pub fn verified_linkless_join_add_from_entry(
+    cid: &str,
+    verified_redemption: &serde_json::Value,
+    recovery: &serde_json::Value,
+    key_package_ref: [u8; 32],
+    expected_generation: i64,
+    expected_join_request_id: Option<&str>,
+    admitted_seq: u64,
+) -> Result<VerifiedJoinAddAuthorization, MLSError> {
+    let refused = |what: &str| MLSError::Cryptography(format!("O8 OD-1C joinAdd recovery: {what}"));
+    let actor_did = verified_redemption["actorDid"]
+        .as_str()
+        .ok_or_else(|| refused("missing actorDid"))?;
+    let actor_device_id = verified_redemption["actorDeviceId"]
+        .as_str()
+        .ok_or_else(|| refused("missing actorDeviceId"))?;
+    let recovery_request_id = verified_redemption["recoveryRequestId"]
+        .as_str()
+        .ok_or_else(|| refused("missing recoveryRequestId"))?;
+    let transition_id = verified_redemption["transitionId"]
+        .as_str()
+        .ok_or_else(|| refused("missing transitionId"))?;
+    let key_id = verified_redemption["keyId"]
+        .as_str()
+        .ok_or_else(|| refused("missing keyId"))?;
+    let auth_generation = verified_redemption["authGeneration"]
+        .as_i64()
+        .ok_or_else(|| refused("missing authGeneration"))?;
+
+    if verified_redemption
+        .get("inviteLinkId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(refused("linkless OD-1C redemption must omit inviteLinkId"));
+    }
+
+    if recovery["conversationId"].as_str() != Some(cid)
+        || recovery["recoveryKind"].as_str() != Some("joinAdd")
+        || recovery["requesterDid"].as_str() != Some(actor_did)
+        || recovery["requesterDeviceId"].as_str() != Some(actor_device_id)
+        || recovery["recoveryRequestId"].as_str() != Some(recovery_request_id)
+    {
+        return Err(refused("view fields do not match verified redemption"));
+    }
+    if recovery["boundCoordinate"]["generation"].as_i64() != Some(expected_generation) {
+        return Err(refused("boundCoordinate generation mismatch"));
+    }
+    if let Some(bg) = recovery
+        .get("boundGeneration")
+        .and_then(serde_json::Value::as_i64)
+    {
+        if bg != expected_generation {
+            return Err(refused("boundGeneration mismatch"));
+        }
+    }
+    if let Some(jrid) = expected_join_request_id {
+        if recovery["joinRequestId"].as_str() != Some(jrid) {
+            return Err(refused("joinRequestId mismatch"));
+        }
+    }
+    let res_kp_ref = crate::client::chat_wire::json_bytes(
+        recovery
+            .pointer("/reservation/keyPackageRef")
+            .ok_or_else(|| refused("missing reservation.keyPackageRef"))?,
+    )?;
+    if res_kp_ref.as_slice() != key_package_ref {
+        return Err(refused(
+            "reservation keyPackageRef differs from signed redemption",
+        ));
+    }
+    Ok(VerifiedJoinAddAuthorization {
+        recovery_request_id: recovery_request_id.to_owned(),
+        requester_did: actor_did.to_owned(),
+        requester_device_id: actor_device_id.to_owned(),
+        key_id: key_id.to_owned(),
+        auth_generation,
+        key_package_ref,
+        bound_generation: expected_generation,
+        invite_link_id: String::new(),
+        transition_id: transition_id.to_owned(),
+        admitted_seq,
+    })
+}
+
+/// Bind every outer `joinRequestView` field strictly to a linkless OD-1C channel
+/// `signedRedemption.body` keyed by `(conversationId, requesterDid)` (`Task W4-2`).
+pub fn verify_linkless_join_request_view_binding(
+    cid: &str,
+    view: &serde_json::Value,
+    verified_redemption: &serde_json::Value,
+    expected_kp_ref: [u8; 32],
+) -> Result<(), MLSError> {
+    let refused = |what: &str| MLSError::Cryptography(format!("O8 OD-1C joinRequestView: {what}"));
+    let body_cid = verified_redemption["conversationId"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing conversationId"))?;
+    let body_actor_did = verified_redemption["actorDid"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing actorDid"))?;
+    let body_actor_dev = verified_redemption["actorDeviceId"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing actorDeviceId"))?;
+    let body_recovery_id = verified_redemption["recoveryRequestId"]
+        .as_str()
+        .ok_or_else(|| refused("verified redemption missing recoveryRequestId"))?;
+
+    if verified_redemption
+        .get("inviteLinkId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        || view
+            .get("inviteLinkId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err(refused(
+            "linkless OD-1C join request must not carry conflicting inviteLinkId",
+        ));
+    }
+
+    if body_cid != cid
+        || view["conversationId"].as_str() != Some(cid)
+        || view["requesterDid"].as_str() != Some(body_actor_did)
+        || view["requesterDeviceId"].as_str() != Some(body_actor_dev)
+        || view["recoveryRequestId"].as_str() != Some(body_recovery_id)
+    {
+        return Err(refused("outer view fields do not match signedRedemption"));
+    }
+    if let Some(raw_kp) = view.get("keyPackageRef").filter(|v| !v.is_null()) {
+        let view_kp = crate::client::chat_wire::json_bytes(raw_kp)?;
+        if view_kp.as_slice() != expected_kp_ref {
+            return Err(refused("keyPackageRef does not match signedRedemption"));
+        }
+    } else {
+        return Err(refused("missing keyPackageRef"));
+    }
+    Ok(())
+}
 pub fn verified_invite_links_key(cid: &str) -> String {
     format!("verified_invite_links:{cid}")
 }

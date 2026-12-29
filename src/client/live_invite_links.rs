@@ -226,9 +226,10 @@ fn parse_join_request_view(
         .as_str()
         .ok_or_else(|| MLSError::Cryptography("joinRequestView missing conversationId".into()))?
         .to_owned();
-    let invite_link_id = view["inviteLinkId"]
-        .as_str()
-        .ok_or_else(|| MLSError::Cryptography("joinRequestView missing inviteLinkId".into()))?
+    let invite_link_id = view
+        .get("inviteLinkId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
         .to_owned();
     let requester_did = view["requesterDid"]
         .as_str()
@@ -291,9 +292,10 @@ fn parse_own_join_request_view(view: &Value) -> Result<OwnJoinRequestInfo, MLSEr
         .as_str()
         .ok_or_else(|| MLSError::Cryptography("ownJoinRequestView missing sequencerDid".into()))?
         .to_owned();
-    let invite_link_id = view["inviteLinkId"]
-        .as_str()
-        .ok_or_else(|| MLSError::Cryptography("ownJoinRequestView missing inviteLinkId".into()))?
+    let invite_link_id = view
+        .get("inviteLinkId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
         .to_owned();
     let status = view["status"]
         .as_str()
@@ -1106,6 +1108,268 @@ impl CatbirdMlsClient {
         self.redeem_invite_link(&url)
     }
 
+    /// Join an OD-1C workspace channel (or submit an `approvalRequired` knock keyed by
+    /// `(conversationId, requesterDid)` without requiring `inviteLinkId` or `inviteSecret`,
+    /// `Spec §5.2`, `§11 Phase 4`).
+    pub fn join_channel_with_delegation(
+        &self,
+        input: crate::workspaces::JoinChannelOd1cInput,
+    ) -> Result<RedeemInviteLinkResult, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let (canonical_dev_id, signer, auth_generation) = self.require_active_enrolled_device()?;
+        let cid = CanonicalUuid::parse(input.conversation_id.trim())
+            .map_err(|e| MLSError::invalid_input(format!("invalid conversationId: {e}")))?
+            .to_string();
+        let bare_seq = BareDid::parse(chat_wire::bare_sequencer_did(input.sequencer_did.trim()))
+            .map_err(|e| MLSError::invalid_input(format!("invalid sequencerDid: {e}")))?
+            .to_string();
+        let parsed_group_did =
+            crate::workspaces::channel_space_group_did(&input.channel_space_uri)?;
+        let bare_group_did = crate::client::did_url::bare_did(input.group_did.trim()).to_owned();
+        if parsed_group_did != bare_group_did {
+            return Err(MLSError::invalid_input(format!(
+                "channelSpaceUri authority `{parsed_group_did}` does not match groupDid `{bare_group_did}`"
+            )));
+        }
+
+        // Record expected two-way binding so spoofed Welcomes fail closed upon admission.
+        self.record_expected_channel_binding(
+            &cid,
+            &bare_group_did,
+            &input.channel_space_uri,
+            &input.channel_rkey,
+            &bare_seq,
+        )?;
+
+        // Honor any active `429 Retry-After` window in SQLCipher before calling PDS or `mls-ds`
+        // (never spin, never grant stale-allow on joins).
+        self.enforce_channel_auth_retry_after_window(&input.channel_space_uri)?;
+
+        // Always mint a fresh dedicated single-use delegation token for join/knock.
+        let delegation_token =
+            self.mint_channel_delegation_token(&input.channel_space_uri, &bare_group_did)?;
+
+        // Mint one dedicated fresh KeyPackage and persist its private material in SQLCipher.
+        let (kp_ref, kp_artifact) = self.db.write_tx(|tx| {
+            let now_secs = self.hooks.now_secs();
+            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+            let provider = self.hooks.openmls_provider(storage);
+            let scoped_id = format!("{}#{}", self.normalized_did, canonical_dev_id);
+            let cred_with_key = CredentialWithKey {
+                credential: BasicCredential::new(scoped_id.into_bytes()).into(),
+                signature_key: signer.public().into(),
+            };
+            let own_partridge_ext = self.own_partridge_leaf_ext_for_emission(tx)?;
+            let bundle = super::partridge_leaf_ext::apply_partridge_leaf_ext_to_kp_builder(
+                KeyPackage::builder().key_package_lifetime(Lifetime::init(
+                    now_secs.saturating_sub(60),
+                    now_secs + INVITE_JOIN_KP_LIFETIME_SECS,
+                )),
+                own_partridge_ext.as_ref(),
+            )?
+            .build(CIPHERSUITE, &provider, &signer, cred_with_key)
+            .map_err(|e| MLSError::Cryptography(format!("build OD-1C channel-join KP: {e:?}")))?;
+            let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .map_err(|e| {
+                    MLSError::Internal(format!("serialize OD-1C channel-join KP: {e:?}"))
+                })?;
+            let kp_ref_vec = bundle
+                .key_package()
+                .hash_ref(provider.crypto())
+                .map_err(|e| {
+                    MLSError::Cryptography(format!("OD-1C channel-join KP hash_ref: {e:?}"))
+                })?
+                .as_slice()
+                .to_vec();
+            let kp_ref: [u8; 32] = kp_ref_vec
+                .try_into()
+                .map_err(|_| MLSError::Cryptography("keyPackageRef must be 32 bytes".into()))?;
+            let sha_b64 = STANDARD.encode(Sha256::digest(&kp_bytes));
+            let artifact = json!({
+                "framing": "mlsMessage",
+                "contentType": "keyPackage",
+                "bytes": { "$bytes": STANDARD.encode(&kp_bytes) },
+                "sha256": { "$bytes": sha_b64 },
+                "keyPackageRef": { "$bytes": STANDARD.encode(kp_ref) },
+            });
+            Ok((kp_ref, artifact))
+        })?;
+
+        let transition_id = self.hooks.uuid_v4().to_string();
+        let recovery_request_id = self.hooks.uuid_v4().to_string();
+        let signed_at = self.hooks.now_rfc3339_millis();
+        let body = crate::workspaces::build_linkless_channel_redemption_body(
+            &cid,
+            &bare_seq,
+            &transition_id,
+            &self.normalized_did,
+            &canonical_dev_id,
+            &derive_key_id(signer.public()),
+            auth_generation,
+            &recovery_request_id,
+            &STANDARD.encode(kp_ref),
+            &signed_at,
+        );
+        let signed_request = chat_wire::sign_clean_chat_wrapper(
+            &self.normalized_did,
+            &canonical_dev_id,
+            Some(auth_generation),
+            CanonicalOperation::RedeemInviteLink,
+            &body,
+            &signer,
+        )?;
+        let (verified_body, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+            &signed_request,
+            SignedMutationKind::InviteLinkRedemption,
+            signer.public(),
+        )?;
+
+        let mut outer = serde_json::Map::new();
+        outer.insert("signedRequest".to_owned(), signed_request.clone());
+        outer.insert("keyPackage".to_owned(), kp_artifact);
+        outer.insert("delegationToken".to_owned(), json!(delegation_token));
+        if input.approval_required {
+            outer.insert("approvalRequired".to_owned(), json!(true));
+        }
+        let wire_body = serde_json::to_vec(&Value::Object(outer)).map_err(|e| {
+            MLSError::Internal(format!("serialize OD-1C redeemInviteLink body: {e}"))
+        })?;
+
+        let url = format!("{}/xrpc/blue.catbird.chat.redeemInviteLink", self.ds_base());
+        let resp = self.post_json_raw(&url, wire_body)?;
+        if resp.status >= 400 {
+            let now_ms = self.hooks.now_ms();
+            if let Some(kind) = crate::workspaces::classify_od1c_wire_error(&resp) {
+                match kind {
+                    crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded {
+                        retry_after_seconds,
+                    } => {
+                        let _ = self.db.write_tx(|tx| {
+                            tx.record_channel_auth_rate_limited(
+                                &self.normalized_did,
+                                &input.channel_space_uri,
+                                &bare_group_did,
+                                now_ms,
+                                retry_after_seconds,
+                            )
+                        });
+                    }
+                    crate::workspaces::ChannelDelegationErrorKind::ChannelAccessDenied
+                    | crate::workspaces::ChannelDelegationErrorKind::DelegationTokenRejected => {
+                        let _ = self.db.write_tx(|tx| {
+                            tx.invalidate_channel_delegation_lease(
+                                &self.normalized_did,
+                                &input.channel_space_uri,
+                                &bare_group_did,
+                                now_ms,
+                            )
+                        });
+                    }
+                    _ => {}
+                }
+                return Err(crate::workspaces::od1c_error_to_mls_error(
+                    kind,
+                    &input.channel_space_uri,
+                    None,
+                    None,
+                ));
+            }
+            return Err(super::live_plane::chat_response_error(
+                format_args!("POST {url}"),
+                &resp,
+            ));
+        }
+        let answer: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| MLSError::Internal(format!("parse redeemInviteLink response: {e}")))?;
+
+        // Verified delegation join/knock populates the proactive ~4.5m Space lease in SQLCipher.
+        let _ = self.record_delegation_lease(
+            &input.channel_space_uri,
+            &bare_group_did,
+            Some(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS),
+        );
+
+        let outcome_str = answer["outcome"]
+            .as_str()
+            .ok_or_else(|| MLSError::Cryptography("redeemInviteLink missing outcome".into()))?;
+        match outcome_str {
+            "joinedAwaitingLeaf" => {
+                let seq = verify_own_answer(
+                    &answer,
+                    &signed_request,
+                    &cid,
+                    INVITE_LINK_REDEMPTION_ENTRY_KIND,
+                )?;
+                self.verify_control_entry_receipt(
+                    &bare_seq,
+                    &cid,
+                    &answer["entry"],
+                    seq,
+                    &verified_body,
+                    &request_digest,
+                )?;
+                let recovery_view = answer.get("recovery").ok_or_else(|| {
+                    MLSError::Cryptography("joinedAwaitingLeaf answer missing recovery".into())
+                })?;
+                let record = chat_wire::own_leaf_recovery_record(
+                    recovery_view,
+                    &cid,
+                    &self.normalized_did,
+                    &canonical_dev_id,
+                )?;
+                if record["recoveryRequestId"].as_str() != Some(recovery_request_id.as_str()) {
+                    return Err(MLSError::Cryptography(
+                        "redeemInviteLink recovery view recoveryRequestId mismatch".into(),
+                    ));
+                }
+                let now_ms = self.hooks.now_ms();
+                self.db.write_tx(|tx| {
+                    tx.put_account_meta(
+                        &chat_wire::own_leaf_recovery_key(&cid),
+                        &record.to_string(),
+                        now_ms,
+                    )
+                })?;
+                Ok(RedeemInviteLinkResult {
+                    outcome: RedeemInviteLinkOutcomeDto::JoinedAwaitingLeaf,
+                    conversation_id: cid,
+                    sequencer_did: bare_seq,
+                    invite_link_id: String::new(),
+                    recovery_request_id: Some(recovery_request_id),
+                    join_request: None,
+                })
+            }
+            "joinRequested" => {
+                let jr = parse_join_request_view(&answer["joinRequest"], true)?;
+                self.notify_change(PlatformChangeEvent::JoinRequestsUpdated {
+                    conversation_id: cid.clone(),
+                    join_request_id: jr.join_request_id.clone(),
+                    kind: "requested".to_owned(),
+                });
+                Ok(RedeemInviteLinkResult {
+                    outcome: RedeemInviteLinkOutcomeDto::JoinRequested,
+                    conversation_id: cid,
+                    sequencer_did: bare_seq,
+                    invite_link_id: String::new(),
+                    recovery_request_id: None,
+                    join_request: Some(jr),
+                })
+            }
+            "alreadyParticipant" => Ok(RedeemInviteLinkResult {
+                outcome: RedeemInviteLinkOutcomeDto::AlreadyParticipant,
+                conversation_id: cid,
+                sequencer_did: bare_seq,
+                invite_link_id: String::new(),
+                recovery_request_id: None,
+                join_request: None,
+            }),
+            other => Err(MLSError::Cryptography(format!(
+                "unknown redeemInviteLink outcome: {other}"
+            ))),
+        }
+    }
+
     pub fn redeem_invite_link(
         &self,
         raw_url_or_fragment: &str,
@@ -1421,41 +1685,80 @@ impl CatbirdMlsClient {
             ));
         }
 
-        let invite_link_id = verified_redemption["inviteLinkId"]
-            .as_str()
-            .ok_or_else(|| {
-                MLSError::Cryptography("signedRedemption missing inviteLinkId".into())
-            })?;
+        let invite_link_id_opt = verified_redemption
+            .get("inviteLinkId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let kp_ref = self.db.read_tx(|tx| {
-            let table = stored_invite_links(tx, cid)?;
-            let link = table.active.get(invite_link_id).ok_or_else(|| {
-                MLSError::Cryptography(format!(
-                    "O8: invite link {invite_link_id} is not active in local verified state"
-                ))
-            })?;
-            let kp_ref = invite_link::verify_redemption_proof_against_link(
-                cid,
-                &sequencer_did,
-                &verified_redemption,
-                link,
-            )?;
-            invite_link::verify_join_request_view_binding(
-                cid,
-                target_req,
-                &verified_redemption,
-                kp_ref,
-            )?;
-            let already_pending = stored_roster(tx, cid)?
-                .as_ref()
-                .and_then(|r| r.get(req_did))
-                .is_some_and(|row| row["status"] == "pending");
-            let expected_mode = if already_pending {
-                None
+            if let Some(invite_link_id) = invite_link_id_opt {
+                let table = stored_invite_links(tx, cid)?;
+                let link = table.active.get(invite_link_id).ok_or_else(|| {
+                    MLSError::Cryptography(format!(
+                        "O8: invite link {invite_link_id} is not active in local verified state"
+                    ))
+                })?;
+                let kp_ref = invite_link::verify_redemption_proof_against_link(
+                    cid,
+                    &sequencer_did,
+                    &verified_redemption,
+                    link,
+                )?;
+                invite_link::verify_join_request_view_binding(
+                    cid,
+                    target_req,
+                    &verified_redemption,
+                    kp_ref,
+                )?;
+                let already_pending = stored_roster(tx, cid)?
+                    .as_ref()
+                    .and_then(|r| r.get(req_did))
+                    .is_some_and(|row| row["status"] == "pending");
+                let expected_mode = if already_pending {
+                    None
+                } else {
+                    Some(InviteLinkMode::ApprovalRequired)
+                };
+                link.check_redemption_policy(req_did, &signed_at, expected_mode)?;
+                Ok(kp_ref)
             } else {
-                Some(InviteLinkMode::ApprovalRequired)
-            };
-            link.check_redemption_policy(req_did, &signed_at, expected_mode)?;
-            Ok(kp_ref)
+                // Linkless OD-1C channel `approvalRequired` knock keyed by `(conversationId, requesterDid)`.
+                // Strictly forbidden on non-channel conversations!
+                let is_channel = tx
+                    .get_account_meta(&format!("conversation_kind:{cid}"))?
+                    .is_some_and(|k| k == "channel");
+                if !is_channel {
+                    return Err(MLSError::Cryptography(
+                        "signedRedemption missing inviteLinkId on non-channel conversation".into(),
+                    ));
+                }
+                if verified_redemption["conversationId"].as_str() != Some(cid)
+                    || verified_redemption["sequencerDid"].as_str() != Some(sequencer_did.as_str())
+                {
+                    return Err(MLSError::Cryptography(
+                        "O8: OD-1C signedRedemption conversationId/sequencerDid mismatch".into(),
+                    ));
+                }
+                let kp_ref: [u8; 32] = chat_wire::json_bytes(
+                    verified_redemption.get("keyPackageRef").ok_or_else(|| {
+                        MLSError::Cryptography(
+                            "OD-1C signedRedemption missing keyPackageRef".into(),
+                        )
+                    })?,
+                )?
+                .try_into()
+                .map_err(|_| {
+                    MLSError::Cryptography(
+                        "OD-1C signedRedemption keyPackageRef must be 32 bytes".into(),
+                    )
+                })?;
+                invite_link::verify_linkless_join_request_view_binding(
+                    cid,
+                    target_req,
+                    &verified_redemption,
+                    kp_ref,
+                )?;
+                Ok(kp_ref)
+            }
         })?;
 
         let prior_sv = prior["stateVersion"].as_i64().ok_or_else(|| {
@@ -1500,15 +1803,27 @@ impl CatbirdMlsClient {
             .or_else(|| answer["entry"].get("recovery"))
             .filter(|v| !v.is_null())
             .map(|recovery| {
-                invite_link::verified_join_add_from_entry(
-                    cid,
-                    &verified_redemption,
-                    recovery,
-                    kp_ref,
-                    next_gen,
-                    Some(&jr_id),
-                    seq.max(0) as u64,
-                )
+                if invite_link_id_opt.is_some() {
+                    invite_link::verified_join_add_from_entry(
+                        cid,
+                        &verified_redemption,
+                        recovery,
+                        kp_ref,
+                        next_gen,
+                        Some(&jr_id),
+                        seq.max(0) as u64,
+                    )
+                } else {
+                    invite_link::verified_linkless_join_add_from_entry(
+                        cid,
+                        &verified_redemption,
+                        recovery,
+                        kp_ref,
+                        next_gen,
+                        Some(&jr_id),
+                        seq.max(0) as u64,
+                    )
+                }
             })
             .transpose()?;
         let recovery_request_id = authorization
@@ -1523,22 +1838,26 @@ impl CatbirdMlsClient {
                 return Ok(None);
             };
             let mut table = stored_invite_links(tx, cid)?;
-            let already_pending = stored_roster(tx, cid)?
-                .as_ref()
-                .and_then(|r| r.get(req_did))
-                .is_some_and(|row| row["status"] == "pending");
-            let expected_mode = if already_pending {
-                None
+            if let Some(invite_link_id) = invite_link_id_opt {
+                let already_pending = stored_roster(tx, cid)?
+                    .as_ref()
+                    .and_then(|r| r.get(req_did))
+                    .is_some_and(|row| row["status"] == "pending");
+                let expected_mode = if already_pending {
+                    None
+                } else {
+                    Some(InviteLinkMode::ApprovalRequired)
+                };
+                table.apply_verified_redemption(
+                    invite_link_id,
+                    expected_mode,
+                    req_did,
+                    received_at,
+                    authorization,
+                )?;
             } else {
-                Some(InviteLinkMode::ApprovalRequired)
-            };
-            table.apply_verified_redemption(
-                invite_link_id,
-                expected_mode,
-                req_did,
-                received_at,
-                authorization,
-            )?;
+                table.record_linkless_join_add(authorization);
+            }
             store_invite_links(tx, cid, &table, now_ms)?;
             tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
             apply_verified_invite_admission(tx, cid, req_did, seq, now_ms)?;
@@ -1669,9 +1988,14 @@ impl CatbirdMlsClient {
         let requests = resp["requests"].as_array().ok_or_else(|| {
             MLSError::Cryptography("listJoinRequests missing requests array".into())
         })?;
-        let (table, roster) = self
-            .db
-            .read_tx(|tx| Ok((stored_invite_links(tx, &cid)?, stored_roster(tx, &cid)?)))?;
+        let (table, roster, is_channel) = self.db.read_tx(|tx| {
+            Ok((
+                stored_invite_links(tx, &cid)?,
+                stored_roster(tx, &cid)?,
+                tx.get_account_meta(&format!("conversation_kind:{cid}"))?
+                    .is_some_and(|k| k == "channel"),
+            ))
+        })?;
         let now_rfc3339 = self.hooks.now_rfc3339_millis();
         let empty_keys = BTreeMap::new();
         let mut out = Vec::with_capacity(requests.len());
@@ -1698,30 +2022,65 @@ impl CatbirdMlsClient {
                 if view_digest.as_slice() != digest {
                     return Err(MLSError::Cryptography("redemptionDigest mismatch".into()));
                 }
-                let link_id = verified_body["inviteLinkId"]
-                    .as_str()
-                    .ok_or_else(|| MLSError::Cryptography("missing inviteLinkId".into()))?;
-                let link = table
-                    .active
-                    .get(link_id)
-                    .ok_or_else(|| MLSError::Cryptography("invite link not active".into()))?;
-                let kp_ref = invite_link::verify_redemption_proof_against_link(
-                    &cid,
-                    &sequencer_did,
-                    &verified_body,
-                    link,
-                )?;
-                invite_link::verify_join_request_view_binding(&cid, view, &verified_body, kp_ref)?;
-                let already_pending = roster
-                    .as_ref()
-                    .and_then(|r| r.get(req_did))
-                    .is_some_and(|row| row["status"] == "pending");
-                let expected_mode = if already_pending {
-                    None
+                if let Some(link_id) = verified_body
+                    .get("inviteLinkId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let link = table
+                        .active
+                        .get(link_id)
+                        .ok_or_else(|| MLSError::Cryptography("invite link not active".into()))?;
+                    let kp_ref = invite_link::verify_redemption_proof_against_link(
+                        &cid,
+                        &sequencer_did,
+                        &verified_body,
+                        link,
+                    )?;
+                    invite_link::verify_join_request_view_binding(
+                        &cid,
+                        view,
+                        &verified_body,
+                        kp_ref,
+                    )?;
+                    let already_pending = roster
+                        .as_ref()
+                        .and_then(|r| r.get(req_did))
+                        .is_some_and(|row| row["status"] == "pending");
+                    let expected_mode = if already_pending {
+                        None
+                    } else {
+                        Some(InviteLinkMode::ApprovalRequired)
+                    };
+                    link.check_redemption_policy(req_did, &now_rfc3339, expected_mode)?;
+                } else if is_channel {
+                    if verified_body["conversationId"].as_str() != Some(cid.as_str())
+                        || verified_body["sequencerDid"].as_str() != Some(sequencer_did.as_str())
+                    {
+                        return Err(MLSError::Cryptography(
+                            "OD-1C redemption conversationId/sequencerDid mismatch".into(),
+                        ));
+                    }
+                    let kp_ref: [u8; 32] = chat_wire::json_bytes(
+                        verified_body.get("keyPackageRef").ok_or_else(|| {
+                            MLSError::Cryptography("OD-1C redemption missing keyPackageRef".into())
+                        })?,
+                    )?
+                    .try_into()
+                    .map_err(|_| {
+                        MLSError::Cryptography(
+                            "OD-1C redemption keyPackageRef must be 32 bytes".into(),
+                        )
+                    })?;
+                    invite_link::verify_linkless_join_request_view_binding(
+                        &cid,
+                        view,
+                        &verified_body,
+                        kp_ref,
+                    )?;
                 } else {
-                    Some(InviteLinkMode::ApprovalRequired)
-                };
-                link.check_redemption_policy(req_did, &now_rfc3339, expected_mode)?;
+                    return Err(MLSError::Cryptography("missing inviteLinkId".into()));
+                }
                 Ok(())
             })()
             .is_ok();

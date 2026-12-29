@@ -7,15 +7,35 @@
 
 #![forbid(unsafe_code)]
 
+pub mod od1c;
 pub mod reconciler;
 pub mod spaces;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
+
+pub use od1c::{
+    build_channel_join_access_for_od1c, build_linkless_channel_redemption_body,
+    build_set_workspace_binding_body, channel_od1c_enabled_meta_key, channel_space_group_did,
+    channel_workspace_binding_meta_key, classify_od1c_wire_error,
+    compute_channel_auth_outage_state, compute_stale_grace_expires_at, delegation_token_audience,
+    evaluate_delegation_refresh_slot, inject_delegation_token_into_request_json,
+    is_legacy_pds_spaces_unsupported, od1c_error_to_mls_error, parse_stale_allow_signal,
+    strip_static_invite_secret_from_channel_record, validate_delegation_jwt_claims,
+    workspace_binding_to_wire_json, ChannelAuthOutageState, ChannelDelegationErrorKind,
+    ChannelDelegationLeaseRecord, DelegationRefreshSlotAcquisition, JoinChannelOd1cInput,
+    SetWorkspaceBindingResult, CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE,
+    OD1C_GLOBAL_ENABLED_META_KEY, OD1C_NO_DEDUP_HEADER, OD1C_PROACTIVE_LEASE_TTL_MS,
+    OD1C_REFRESH_SLOT_LEASE_MS, OD1C_STALE_ALLOW_GRACE_MS, SET_WORKSPACE_BINDING_BODY_TYPE,
+    SET_WORKSPACE_BINDING_SIGNATURE_DOMAIN, SIGNED_SET_WORKSPACE_BINDING_TYPE,
+    SPACES_UNSUPPORTED_BY_PDS_MESSAGE, WORKSPACE_HOST_STALE_ALLOW_FIELD,
+    WORKSPACE_HOST_STALE_ALLOW_HEADER,
+};
 
 pub use reconciler::{
     channel_post_policy_rejections_key, channel_role_timeline_key, is_post_allowed,
@@ -499,6 +519,7 @@ pub struct LocalChannelBindingInfo {
 pub struct WorkspaceClient {
     host_transport: WorkspaceHostTransport,
     reconciler: GroupRosterReconciler,
+    od1c_enabled: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
     mls_client: Option<Arc<crate::client::CatbirdMlsClient>>,
 }
@@ -508,6 +529,7 @@ impl std::fmt::Debug for WorkspaceClient {
         f.debug_struct("WorkspaceClient")
             .field("host_transport", &self.host_transport)
             .field("reconciler", &self.reconciler)
+            .field("od1c_enabled", &self.od1c_enabled.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -523,6 +545,7 @@ impl WorkspaceClient {
         Self {
             host_transport: WorkspaceHostTransport::new(transport, account_did, pds_endpoint),
             reconciler: GroupRosterReconciler::new(),
+            od1c_enabled: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             mls_client: None,
         }
@@ -536,9 +559,11 @@ impl WorkspaceClient {
             mls_client.account_did().to_owned(),
             mls_client.pds_base(),
         );
+        let initial_od1c = mls_client.is_od1c_enforcement_enabled().unwrap_or(false);
         Self {
             host_transport,
             reconciler: GroupRosterReconciler::new(),
+            od1c_enabled: AtomicBool::new(initial_od1c),
             mls_client: Some(mls_client),
         }
     }
@@ -546,6 +571,104 @@ impl WorkspaceClient {
     pub fn with_reconciler_faults(mut self, faults: ReconcilerFaultConfig) -> Self {
         self.reconciler = GroupRosterReconciler::with_faults(faults);
         self
+    }
+
+    /// Enable or disable Wave 4 OD-1C delegation-token mode (`inviteSecret`-free channel records
+    /// and server-side `workspaceBinding` registration).
+    pub fn with_od1c_enforcement(self, enabled: bool) -> Self {
+        self.set_od1c_enforcement(enabled);
+        self
+    }
+
+    /// Toggle Wave 4 OD-1C delegation-token mode on this [`WorkspaceClient`] (and synchronize to
+    /// the attached native [`crate::client::CatbirdMlsClient`] when present).
+    pub fn set_od1c_enforcement(&self, enabled: bool) {
+        self.od1c_enabled.store(enabled, Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref client) = self.mls_client {
+            let _ = client.set_od1c_enforcement_enabled(enabled);
+        }
+    }
+
+    /// Whether Wave 4 OD-1C delegation-token mode is enabled on this client.
+    pub fn is_od1c_enforcement_enabled(&self) -> bool {
+        if self.od1c_enabled.load(Ordering::Relaxed) {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref client) = self.mls_client {
+            if client.is_od1c_enforcement_enabled().unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Mint a fresh dedicated single-use `atproto-space-delegation+jwt` from the user's PDS
+    /// (`GET /xrpc/com.atproto.space.getDelegationToken?space=<channelSpaceUri>`).
+    ///
+    /// Never deduplicates or caches tokens across concurrent or retried calls. Surfaces
+    /// [`MLSError::SpacesUnsupportedByPds`] ONLY on HTTP 404 / `MethodNotFound` / `XRPCNotSupported`.
+    pub fn mint_channel_delegation_token(
+        &self,
+        channel_space_uri: &str,
+        group_did: &str,
+    ) -> Result<String, MLSError> {
+        let parsed_group = channel_space_group_did(channel_space_uri)?;
+        let bare_group = crate::client::did_url::bare_did(group_did.trim());
+        if parsed_group != bare_group {
+            return Err(MLSError::invalid_input(format!(
+                "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
+            )));
+        }
+        let expected_aud = delegation_token_audience(bare_group)?;
+        self.host_transport
+            .mint_delegation_token(channel_space_uri, &expected_aud)
+    }
+
+    /// Strip any legacy static `inviteSecret` from a `blue.catbird.chat.channel` Space record
+    /// under OD-1C, migrating its `joinAccess` to `blue.catbird.chat.channel#delegationAccess`
+    /// while preserving `approvalRequired` semantics.
+    pub fn strip_channel_invite_secret(
+        &self,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_space_uri: &str,
+        channel_rkey: &str,
+    ) -> Result<ChannelRecordDto, MLSError> {
+        let mut rec = self
+            .host_transport
+            .read_channels_in_space(host_origin, host_did, group_did, channel_space_uri)?
+            .into_iter()
+            .find(|(rk, _)| rk == channel_rkey)
+            .map(|(_, r)| r)
+            .ok_or_else(|| {
+                MLSError::InvalidState(format!(
+                    "channel `{channel_rkey}` not found in `{channel_space_uri}`"
+                ))
+            })?;
+        if strip_static_invite_secret_from_channel_record(&mut rec, true) {
+            let grant = self.host_transport.get_group_auth(
+                host_origin,
+                host_did,
+                group_did,
+                channel_space_uri,
+            )?;
+            let _ = self.host_transport.put_space_record_as_group(
+                &grant,
+                channel_space_uri,
+                CHANNEL_COLLECTION,
+                channel_rkey,
+                &serde_json::to_value(&rec)?,
+            )?;
+        }
+        Ok(ChannelRecordDto::from_record(
+            channel_rkey.to_owned(),
+            channel_space_uri.to_owned(),
+            rec,
+            WorkspaceBindingStatus::Verified,
+        ))
     }
 
     pub fn host_transport(&self) -> &WorkspaceHostTransport {
@@ -1028,6 +1151,20 @@ impl WorkspaceClient {
         if let Some(order) = input.order {
             updated.order = order;
         }
+        let strip_od1c = self.is_od1c_enforcement_enabled() || {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.mls_client.as_ref().is_some_and(|c| {
+                    c.is_channel_od1c_enabled(&updated.conversation_id)
+                        .unwrap_or(false)
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                false
+            }
+        };
+        let _ = strip_static_invite_secret_from_channel_record(&mut updated, strip_od1c);
         let grant = self.host_transport.get_group_auth(
             &input.host_origin,
             &input.host_did,
@@ -1181,6 +1318,7 @@ impl WorkspaceClient {
             post_policy: ChannelPostPolicy::AllMembers,
             predecessor_conversation_id: None,
         };
+        let od1c_enabled = self.is_od1c_enforcement_enabled();
         let _ = client.create_channel_conversation(
             &general_convo_id,
             &input.default_sequencer_did,
@@ -1189,19 +1327,23 @@ impl WorkspaceClient {
             Some("General workspace chat".to_owned()),
             binding,
         )?;
-        let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
-            &general_convo_id,
-            crate::client::InviteLinkModeDto::Open,
-            None,
-            Some("general".to_owned()),
-            Some("General workspace chat".to_owned()),
-        )?;
-
-        let join_access = Some(ChannelJoinAccessRecord::InviteLinkAccess {
-            invite_link_id: link_info.invite_link_id,
-            invite_secret: Some(raw_secret_b64),
-            mode: Some("open".to_owned()),
-        });
+        let join_access = if od1c_enabled {
+            // Wave 4 OD-1C: NEVER populate static `inviteSecret` on new channel records.
+            Some(build_channel_join_access_for_od1c(false))
+        } else {
+            let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
+                &general_convo_id,
+                crate::client::InviteLinkModeDto::Open,
+                None,
+                Some("general".to_owned()),
+                Some("General workspace chat".to_owned()),
+            )?;
+            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                invite_link_id: link_info.invite_link_id,
+                invite_secret: Some(raw_secret_b64),
+                mode: Some("open".to_owned()),
+            })
+        };
 
         let (config, category, channel) = self.initialize_workspace_spaces(
             &input.host_origin,
@@ -1276,6 +1418,7 @@ impl WorkspaceClient {
             post_policy: ChannelPostPolicy::AllMembers,
             predecessor_conversation_id: None,
         };
+        let od1c_enabled = self.is_od1c_enforcement_enabled();
         let _ = client.create_channel_conversation(
             &general_convo_id,
             &input.default_sequencer_did,
@@ -1284,18 +1427,22 @@ impl WorkspaceClient {
             Some("General workspace chat".to_owned()),
             binding,
         )?;
-        let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
-            &general_convo_id,
-            crate::client::InviteLinkModeDto::Open,
-            None,
-            Some("general".to_owned()),
-            Some("General workspace chat".to_owned()),
-        )?;
-        let join_access = Some(ChannelJoinAccessRecord::InviteLinkAccess {
-            invite_link_id: link_info.invite_link_id,
-            invite_secret: Some(raw_secret_b64),
-            mode: Some("open".to_owned()),
-        });
+        let join_access = if od1c_enabled {
+            Some(build_channel_join_access_for_od1c(false))
+        } else {
+            let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
+                &general_convo_id,
+                crate::client::InviteLinkModeDto::Open,
+                None,
+                Some("general".to_owned()),
+                Some("General workspace chat".to_owned()),
+            )?;
+            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                invite_link_id: link_info.invite_link_id,
+                invite_secret: Some(raw_secret_b64),
+                mode: Some("open".to_owned()),
+            })
+        };
 
         let (config, category, channel) = self.initialize_workspace_spaces(
             &input.host_origin,
@@ -1408,18 +1555,33 @@ impl WorkspaceClient {
 
         // Per OQ-3: unlisted/role-gated Spaces default to `approvalRequired`, `channels/default` to `open`.
         let approval_required = input.approval_required.unwrap_or(is_private_tier);
-        let link_mode = if approval_required {
-            crate::client::InviteLinkModeDto::ApprovalRequired
+        let od1c_enabled = self.is_od1c_enforcement_enabled();
+        let join_access = if od1c_enabled {
+            // Wave 4 OD-1C: NEVER populate static `inviteSecret` on new channel records.
+            Some(build_channel_join_access_for_od1c(approval_required))
         } else {
-            crate::client::InviteLinkModeDto::Open
+            let link_mode = if approval_required {
+                crate::client::InviteLinkModeDto::ApprovalRequired
+            } else {
+                crate::client::InviteLinkModeDto::Open
+            };
+            let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
+                &conversation_id,
+                link_mode,
+                None,
+                Some(input.name.clone()),
+                input.topic.clone(),
+            )?;
+            Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                invite_link_id: link_info.invite_link_id,
+                invite_secret: Some(raw_secret_b64),
+                mode: Some(if approval_required {
+                    "approvalRequired".to_owned()
+                } else {
+                    "open".to_owned()
+                }),
+            })
         };
-        let (link_info, raw_secret_b64) = client.create_channel_invite_link_raw(
-            &conversation_id,
-            link_mode,
-            None,
-            Some(input.name.clone()),
-            input.topic.clone(),
-        )?;
 
         let created_at = now_rfc3339_millis();
         let rec = ChannelRecord {
@@ -1436,15 +1598,7 @@ impl WorkspaceClient {
                 input.rolling_days,
             ),
             post_policy: input.post_policy,
-            join_access: Some(ChannelJoinAccessRecord::InviteLinkAccess {
-                invite_link_id: link_info.invite_link_id,
-                invite_secret: Some(raw_secret_b64),
-                mode: Some(if approval_required {
-                    "approvalRequired".to_owned()
-                } else {
-                    "open".to_owned()
-                }),
-            }),
+            join_access,
             archived: Some(false),
             created_at,
         };
@@ -1473,12 +1627,25 @@ impl WorkspaceClient {
 
     /// Join a workspace channel using raw `{ inviteLinkId, inviteSecret }` from its
     /// `blue.catbird.chat.channel` Space record (never requiring a `#fragment` URL, `Spec §5.2`),
+    /// or via OD-1C delegation token when `invite_link_id` and `invite_secret` are empty,
     /// enforcing the group-session guard and recording the expected workspace binding so spoofed
     /// rooms fail closed on Welcome join.
     pub fn join_channel(
         &self,
         input: JoinChannelInput,
     ) -> Result<crate::client::RedeemInviteLinkResult, MLSError> {
+        if input.invite_link_id.trim().is_empty() && input.invite_secret.trim().is_empty() {
+            return self.join_channel_od1c(JoinChannelOd1cInput {
+                group_did: input.group_did,
+                host_origin: input.host_origin,
+                host_did: input.host_did,
+                channel_space_uri: input.channel_space_uri,
+                channel_rkey: input.channel_rkey,
+                conversation_id: input.conversation_id,
+                sequencer_did: input.sequencer_did,
+                approval_required: false,
+            });
+        }
         let client = self.require_mls_client()?;
         client.require_personal_session_for_mls_ops()?;
         client.record_expected_channel_binding(
@@ -1493,6 +1660,27 @@ impl WorkspaceClient {
             &input.invite_secret,
             &input.sequencer_did,
         )
+    }
+
+    /// Join an OD-1C workspace channel (or submit an `approvalRequired` knock keyed by
+    /// `(conversationId, requesterDid)` without requiring `inviteLinkId` or `inviteSecret`).
+    pub fn join_channel_od1c(
+        &self,
+        input: JoinChannelOd1cInput,
+    ) -> Result<crate::client::RedeemInviteLinkResult, MLSError> {
+        let client = self.require_mls_client()?;
+        client.join_channel_with_delegation(input)
+    }
+
+    /// Admin-signed `setWorkspaceBinding` (`blue.catbird.chat.submitTransition`) registering or
+    /// updating `mls-ds`'s server-side `workspaceBinding` for a channel (`Spec §5.2`, `§11 Phase 4`).
+    pub fn set_channel_workspace_binding(
+        &self,
+        conversation_id: &str,
+        binding: WorkspaceBinding,
+    ) -> Result<SetWorkspaceBindingResult, MLSError> {
+        let client = self.require_mls_client()?;
+        client.set_workspace_binding(conversation_id, binding)
     }
 
     /// Read-only drift inspection for one workspace channel (`org.atgrp.members` +
@@ -1815,6 +2003,31 @@ impl WorkspaceClient {
                     "channel `{channel_rkey}` missing from `{channel_space_uri}`"
                 ))
             })?;
+
+        let od1c_channel = self.is_od1c_enforcement_enabled()
+            || client
+                .is_channel_od1c_enabled(conversation_id)
+                .unwrap_or(false);
+        if od1c_channel {
+            let mut updated = existing;
+            let changed = strip_static_invite_secret_from_channel_record(&mut updated, true);
+            if changed {
+                let grant = self.host_transport.get_group_auth(
+                    host_origin,
+                    host_did,
+                    group_did,
+                    channel_space_uri,
+                )?;
+                let _ = self.host_transport.put_space_record_as_group(
+                    &grant,
+                    channel_space_uri,
+                    CHANNEL_COLLECTION,
+                    channel_rkey,
+                    &json!(updated),
+                )?;
+            }
+            return Ok((String::new(), changed));
+        }
 
         let (replace_id, mode_dto, mode_str) = match existing.join_access.as_ref() {
             Some(ChannelJoinAccessRecord::InviteLinkAccess {

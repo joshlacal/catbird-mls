@@ -37,9 +37,14 @@ use super::queries::{
     PairCoordinatorPin, RequestRow, RoutingCacheRow,
 };
 use super::schema::{
-    CHAT_DATA_GENERATION, CHAT_DATA_GENERATION_KEY, KV_CODEC_KEY, KV_CODEC_VERSION,
-    LOCAL_STATE_FORMAT_KEY, LOCAL_STATE_FORMAT_VERSION, NATIVE_INDEXES_DDL,
-    NATIVE_MESSAGE_TABLES_DDL, UNIFIED_SCHEMA_DDL, UNIFIED_SCHEMA_TABLES,
+    BASE_UNIFIED_SCHEMA_TABLE_COUNT, CHANNEL_DELEGATION_LEASES_DDL, CHAT_DATA_GENERATION,
+    CHAT_DATA_GENERATION_KEY, KV_CODEC_KEY, KV_CODEC_VERSION, LOCAL_STATE_FORMAT_KEY,
+    LOCAL_STATE_FORMAT_VERSION, NATIVE_INDEXES_DDL, NATIVE_MESSAGE_TABLES_DDL, UNIFIED_SCHEMA_DDL,
+};
+use crate::workspaces::od1c::{
+    compute_stale_grace_expires_at, evaluate_delegation_refresh_slot, ChannelDelegationLeaseRecord,
+    DelegationRefreshSlotAcquisition, CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE,
+    OD1C_PROACTIVE_LEASE_TTL_MS,
 };
 
 const SQLCIPHER_SALT_HKDF_INFO: &[u8] = b"catbird-mls-sqlcipher-salt-v1";
@@ -261,7 +266,7 @@ fn record_kv_codec(conn: &Connection) -> Result<(), MLSError> {
 /// Bring an already-initialized database up to the current native indexes, additive columns, and
 /// `kv_codec` declaration. Read-only when all are present, so steady-state opens issue no writes.
 fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSError> {
-    let present: (i64, i64, i64, i64) = conn
+    let present: (i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT \
                (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
@@ -274,12 +279,22 @@ fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSEr
                (SELECT COUNT(*) FROM pragma_table_info('conversations') \
                   WHERE name = 'peer_home_ds_did'), \
                (SELECT COUNT(*) FROM pragma_table_info('messages') \
-                  WHERE name = 'is_displayable')",
+                  WHERE name = 'is_displayable'), \
+               (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+                  AND name = 'channel_delegation_leases')",
             [KV_CODEC_KEY],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .map_err(|e| map_rusqlite_err("native index / kv_codec / column check", &e))?;
-    if present == (3, 1, 1, 1) {
+    if present == (3, 1, 1, 1, 1) {
         return Ok(());
     }
     let tx = conn
@@ -287,6 +302,8 @@ fn ensure_native_indexes_and_kv_codec(conn: &mut Connection) -> Result<(), MLSEr
         .map_err(|e| map_rusqlite_err("native index BEGIN", &e))?;
     tx.execute_batch(NATIVE_INDEXES_DDL)
         .map_err(|e| map_rusqlite_err("native index CREATE", &e))?;
+    tx.execute_batch(CHANNEL_DELEGATION_LEASES_DDL)
+        .map_err(|e| map_rusqlite_err("channel_delegation_leases CREATE", &e))?;
     let has_peer_home_col: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = 'peer_home_ds_did'",
@@ -380,7 +397,7 @@ fn enforce_local_state_format(
         }
     }
 
-    let (found, generation) = if existing_unified_tables == UNIFIED_SCHEMA_TABLES.len() {
+    let (found, generation) = if existing_unified_tables == BASE_UNIFIED_SCHEMA_TABLE_COUNT {
         let found = conn
             .query_row(
                 "SELECT value_json FROM account_meta WHERE key = ?1",
@@ -2542,6 +2559,50 @@ impl<'a> SqlReadTx<'a> {
             .map_err(|e| map_rusqlite_err("get_routing_cache", &e))
     }
 
+    pub fn get_channel_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+    ) -> Result<Option<ChannelDelegationLeaseRecord>, MLSError> {
+        self.conn
+            .prepare_cached(
+                "SELECT member_did, channel_space_uri, group_did, last_verified_at_ms, \
+                        lease_expires_at_ms, stale_allow_active, stale_grace_expires_at_ms, \
+                        retry_after_until_ms, retry_after_seconds, outage_message, \
+                        refresh_holder_id, refresh_slot_expires_at_ms, updated_at_ms \
+                 FROM channel_delegation_leases \
+                 WHERE member_did = ?1 AND channel_space_uri = ?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([member_did, channel_space_uri], map_delegation_lease_row)
+                    .optional()
+            })
+            .map_err(|e| map_rusqlite_err("get_channel_delegation_lease", &e))
+    }
+
+    pub fn list_channel_delegation_leases(
+        &self,
+        member_did: &str,
+    ) -> Result<Vec<ChannelDelegationLeaseRecord>, MLSError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT member_did, channel_space_uri, group_did, last_verified_at_ms, \
+                        lease_expires_at_ms, stale_allow_active, stale_grace_expires_at_ms, \
+                        retry_after_until_ms, retry_after_seconds, outage_message, \
+                        refresh_holder_id, refresh_slot_expires_at_ms, updated_at_ms \
+                 FROM channel_delegation_leases \
+                 WHERE member_did = ?1 \
+                 ORDER BY updated_at_ms DESC, channel_space_uri ASC",
+            )
+            .map_err(|e| map_rusqlite_err("list_channel_delegation_leases.prepare", &e))?;
+        let rows = stmt
+            .query_map([member_did], map_delegation_lease_row)
+            .map_err(|e| map_rusqlite_err("list_channel_delegation_leases.query", &e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_rusqlite_err("list_channel_delegation_leases.collect", &e))
+    }
+
     pub fn get_labyrinth_state(&self, state_key: &str) -> Result<Option<Vec<u8>>, MLSError> {
         self.conn
             .prepare_cached("SELECT value_bytes FROM labyrinth_state WHERE state_key = ?1")
@@ -3290,6 +3351,304 @@ impl<'a> SqlTx<'a> {
         Ok(())
     }
 
+    pub fn upsert_channel_delegation_lease(
+        &self,
+        row: &ChannelDelegationLeaseRecord,
+    ) -> Result<(), MLSError> {
+        self.read
+            .conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO channel_delegation_leases ( \
+                     member_did, channel_space_uri, group_did, last_verified_at_ms, \
+                     lease_expires_at_ms, stale_allow_active, stale_grace_expires_at_ms, \
+                     retry_after_until_ms, retry_after_seconds, outage_message, \
+                     refresh_holder_id, refresh_slot_expires_at_ms, updated_at_ms \
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    row.member_did,
+                    row.channel_space_uri,
+                    row.group_did,
+                    row.last_verified_at_ms,
+                    row.lease_expires_at_ms,
+                    i64::from(row.stale_allow_active),
+                    row.stale_grace_expires_at_ms,
+                    row.retry_after_until_ms,
+                    row.retry_after_seconds.map(|s| s as i64),
+                    row.outage_message,
+                    row.refresh_holder_id,
+                    row.refresh_slot_expires_at_ms,
+                    row.updated_at_ms,
+                ])
+            })
+            .map_err(|e| map_rusqlite_err("upsert_channel_delegation_lease", &e))?;
+        Ok(())
+    }
+
+    pub fn delete_channel_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+    ) -> Result<(), MLSError> {
+        self.read
+            .conn
+            .prepare_cached(
+                "DELETE FROM channel_delegation_leases \
+                 WHERE member_did = ?1 AND channel_space_uri = ?2",
+            )
+            .and_then(|mut stmt| stmt.execute([member_did, channel_space_uri]))
+            .map_err(|e| map_rusqlite_err("delete_channel_delegation_lease", &e))?;
+        Ok(())
+    }
+
+    /// Atomically acquire (inside SQLCipher `BEGIN IMMEDIATE`) the per-`(member_did, channel_space_uri)`
+    /// cold-cache delegation refresh slot for cross-process coordination (e.g. main iOS app +
+    /// iOS Share Extension over shared App Group SQLCipher WAL).
+    pub fn try_acquire_delegation_refresh_slot(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        holder_id: &str,
+        now_ms: i64,
+        slot_ttl_ms: i64,
+    ) -> Result<DelegationRefreshSlotAcquisition, MLSError> {
+        let existing = self
+            .read
+            .get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let decision =
+            evaluate_delegation_refresh_slot(existing.as_ref(), holder_id, now_ms, slot_ttl_ms);
+        if decision.acquired {
+            let mut next = existing.unwrap_or_else(|| ChannelDelegationLeaseRecord {
+                member_did: member_did.to_owned(),
+                channel_space_uri: channel_space_uri.to_owned(),
+                group_did: group_did.to_owned(),
+                last_verified_at_ms: 0,
+                lease_expires_at_ms: 0,
+                stale_allow_active: false,
+                stale_grace_expires_at_ms: None,
+                retry_after_until_ms: None,
+                retry_after_seconds: None,
+                outage_message: None,
+                refresh_holder_id: None,
+                refresh_slot_expires_at_ms: None,
+                updated_at_ms: now_ms,
+            });
+            next.group_did = group_did.to_owned();
+            next.refresh_holder_id = Some(decision.holder_id.clone());
+            next.refresh_slot_expires_at_ms = Some(decision.slot_expires_at_ms);
+            next.updated_at_ms = now_ms;
+            self.upsert_channel_delegation_lease(&next)?;
+        }
+        Ok(decision)
+    }
+
+    /// Release a previously acquired delegation refresh slot if still held by `holder_id`.
+    pub fn release_delegation_refresh_slot(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        holder_id: &str,
+        now_ms: i64,
+    ) -> Result<(), MLSError> {
+        let Some(mut row) = self
+            .read
+            .get_channel_delegation_lease(member_did, channel_space_uri)?
+        else {
+            return Ok(());
+        };
+        if row.refresh_holder_id.as_deref() == Some(holder_id) {
+            row.refresh_holder_id = None;
+            row.refresh_slot_expires_at_ms = None;
+            row.updated_at_ms = now_ms;
+            self.upsert_channel_delegation_lease(&row)?;
+        }
+        Ok(())
+    }
+
+    /// Record a freshly verified OD-1C delegation lease (`~4.5m` proactive hint), clearing any
+    /// stale-allow outage banner, `429 Retry-After` backoff, and active refresh slot.
+    pub fn record_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+        lease_ttl_ms: Option<i64>,
+    ) -> Result<ChannelDelegationLeaseRecord, MLSError> {
+        let ttl = lease_ttl_ms
+            .unwrap_or(OD1C_PROACTIVE_LEASE_TTL_MS)
+            .max(1_000);
+        let row = ChannelDelegationLeaseRecord {
+            member_did: member_did.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            group_did: group_did.to_owned(),
+            last_verified_at_ms: now_ms,
+            lease_expires_at_ms: now_ms.saturating_add(ttl),
+            stale_allow_active: false,
+            stale_grace_expires_at_ms: None,
+            retry_after_until_ms: None,
+            retry_after_seconds: None,
+            outage_message: None,
+            refresh_holder_id: None,
+            refresh_slot_expires_at_ms: None,
+            updated_at_ms: now_ms,
+        };
+        self.upsert_channel_delegation_lease(&row)?;
+        Ok(row)
+    }
+
+    /// Record a Policy B stale-allow outage response on `sendMessage` (without extending the
+    /// positive proactive lease).
+    pub fn record_channel_auth_stale_allow(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+        message: Option<&str>,
+    ) -> Result<ChannelDelegationLeaseRecord, MLSError> {
+        let existing = self
+            .read
+            .get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let last_verified = existing
+            .as_ref()
+            .map(|r| r.last_verified_at_ms)
+            .unwrap_or(0);
+        let grace_expires_at = existing
+            .as_ref()
+            .filter(|r| r.stale_allow_active)
+            .and_then(|r| r.stale_grace_expires_at_ms)
+            .unwrap_or_else(|| compute_stale_grace_expires_at(last_verified, now_ms));
+        let row = ChannelDelegationLeaseRecord {
+            member_did: member_did.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            group_did: group_did.to_owned(),
+            last_verified_at_ms: last_verified,
+            lease_expires_at_ms: existing
+                .as_ref()
+                .map(|r| r.lease_expires_at_ms)
+                .unwrap_or(0),
+            stale_allow_active: true,
+            stale_grace_expires_at_ms: Some(grace_expires_at),
+            retry_after_until_ms: None,
+            retry_after_seconds: None,
+            outage_message: Some(
+                message
+                    .unwrap_or(CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE)
+                    .to_owned(),
+            ),
+            refresh_holder_id: None,
+            refresh_slot_expires_at_ms: None,
+            updated_at_ms: now_ms,
+        };
+        self.upsert_channel_delegation_lease(&row)?;
+        Ok(row)
+    }
+
+    /// Clear an active stale-allow outage banner after a healthy non-stale-allow response.
+    pub fn clear_channel_auth_outage_if_active(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        now_ms: i64,
+    ) -> Result<(), MLSError> {
+        let Some(mut row) = self
+            .read
+            .get_channel_delegation_lease(member_did, channel_space_uri)?
+        else {
+            return Ok(());
+        };
+        if row.stale_allow_active
+            || row.stale_grace_expires_at_ms.is_some()
+            || row.retry_after_until_ms.is_some()
+        {
+            row.stale_allow_active = false;
+            row.stale_grace_expires_at_ms = None;
+            row.retry_after_until_ms = None;
+            row.retry_after_seconds = None;
+            row.outage_message = None;
+            row.updated_at_ms = now_ms;
+            self.upsert_channel_delegation_lease(&row)?;
+        }
+        Ok(())
+    }
+
+    /// Record a `429 RateLimitExceeded` / `RateLimited` backoff respecting `Retry-After`
+    /// (NEVER activates stale-allow!).
+    pub fn record_channel_auth_rate_limited(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+        retry_after_secs: u64,
+    ) -> Result<ChannelDelegationLeaseRecord, MLSError> {
+        let clamped_secs = retry_after_secs.max(1);
+        let existing = self
+            .read
+            .get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let row = ChannelDelegationLeaseRecord {
+            member_did: member_did.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            group_did: group_did.to_owned(),
+            last_verified_at_ms: existing
+                .as_ref()
+                .map(|r| r.last_verified_at_ms)
+                .unwrap_or(0),
+            lease_expires_at_ms: 0,
+            stale_allow_active: false,
+            stale_grace_expires_at_ms: None,
+            retry_after_until_ms: Some(
+                now_ms.saturating_add((clamped_secs as i64).saturating_mul(1_000)),
+            ),
+            retry_after_seconds: Some(clamped_secs),
+            outage_message: None,
+            refresh_holder_id: None,
+            refresh_slot_expires_at_ms: None,
+            updated_at_ms: now_ms,
+        };
+        self.upsert_channel_delegation_lease(&row)?;
+        Ok(row)
+    }
+
+    /// Invalidate a local proactive lease on `ChannelAuthorizationRequired`,
+    /// `ChannelAccessDenied`, or `DelegationTokenRejected`.
+    pub fn invalidate_channel_delegation_lease(
+        &self,
+        member_did: &str,
+        channel_space_uri: &str,
+        group_did: &str,
+        now_ms: i64,
+    ) -> Result<(), MLSError> {
+        let existing = self
+            .read
+            .get_channel_delegation_lease(member_did, channel_space_uri)?;
+        let row = ChannelDelegationLeaseRecord {
+            member_did: member_did.to_owned(),
+            channel_space_uri: channel_space_uri.to_owned(),
+            group_did: existing
+                .as_ref()
+                .map(|r| r.group_did.clone())
+                .unwrap_or_else(|| group_did.to_owned()),
+            last_verified_at_ms: existing
+                .as_ref()
+                .map(|r| r.last_verified_at_ms)
+                .unwrap_or(0),
+            lease_expires_at_ms: 0,
+            stale_allow_active: false,
+            stale_grace_expires_at_ms: None,
+            retry_after_until_ms: None,
+            retry_after_seconds: None,
+            outage_message: None,
+            refresh_holder_id: None,
+            refresh_slot_expires_at_ms: None,
+            updated_at_ms: now_ms,
+        };
+        self.upsert_channel_delegation_lease(&row)
+    }
+
     pub fn put_labyrinth_state(
         &self,
         state_key: &str,
@@ -3372,6 +3731,28 @@ impl<'a> SqlTx<'a> {
             .and_then(|mut stmt| stmt.execute(rusqlite::params![conversation_id, sender_did]))
             .map_err(|e| map_rusqlite_err("purge_labyrinth_queue_from_sender", &e))
     }
+}
+
+fn map_delegation_lease_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<ChannelDelegationLeaseRecord, rusqlite::Error> {
+    Ok(ChannelDelegationLeaseRecord {
+        member_did: row.get(0)?,
+        channel_space_uri: row.get(1)?,
+        group_did: row.get(2)?,
+        last_verified_at_ms: row.get(3)?,
+        lease_expires_at_ms: row.get(4)?,
+        stale_allow_active: row.get::<_, i64>(5)? != 0,
+        stale_grace_expires_at_ms: row.get(6)?,
+        retry_after_until_ms: row.get(7)?,
+        retry_after_seconds: row
+            .get::<_, Option<i64>>(8)?
+            .and_then(|v| (v >= 0).then_some(v as u64)),
+        outage_message: row.get(9)?,
+        refresh_holder_id: row.get(10)?,
+        refresh_slot_expires_at_ms: row.get(11)?,
+        updated_at_ms: row.get(12)?,
+    })
 }
 
 /// Rust-internal [`EpochSecretStorage`] backed directly by the `epoch_secrets` table in [`MlsAccountDb`].

@@ -270,6 +270,56 @@ pub enum MLSError {
     /// Emitted only by the local enrollment checks, never by mapping a protocol code.
     #[error("Invalid state: EnrollmentDeviceIdentityMismatch")]
     EnrollmentDeviceIdentityMismatch,
+
+    /// Legacy third-party PDS returned `MethodNotFound` / `XRPCNotSupported` / HTTP 404 for
+    /// `com.atproto.space.getDelegationToken` (OD-1C workspace channels require an ATProto
+    /// Spaces-capable PDS).
+    #[error("SpacesUnsupportedByPds ({pds_endpoint}): {reason}")]
+    SpacesUnsupportedByPds {
+        pds_endpoint: String,
+        reason: String,
+    },
+
+    /// `mls-ds` requires a fresh single-use ATProto Space delegation token for this channel.
+    #[error("ChannelAuthorizationRequired ({channel_space_uri}): {reason}")]
+    ChannelAuthorizationRequired {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// `mls-ds` or `group-host` rejected the presented delegation token (`DelegationTokenRejected`).
+    #[error("DelegationTokenRejected ({channel_space_uri}): {reason}")]
+    DelegationTokenRejected {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// Workspace host explicitly denied access to this channel Space (`ChannelAccessDenied`).
+    #[error("ChannelAccessDenied ({channel_space_uri}): {reason}")]
+    ChannelAccessDenied {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// Target workspace channel Space has `publicRead: true` and is forbidden under OD-1C
+    /// (`PublicReadSpaceForbidden`).
+    #[error("PublicReadSpaceForbidden ({channel_space_uri}): {reason}")]
+    PublicReadSpaceForbidden {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// Channel delegation-token redemption or send was rate-limited (`429 RateLimitExceeded` /
+    /// `RateLimited`). Clients MUST honor `retry_after_seconds` without spinning or granting
+    /// stale-allow.
+    #[error(
+        "ChannelAuthRateLimited ({channel_space_uri}, retry_after={retry_after_seconds}s): {reason}"
+    )]
+    ChannelAuthRateLimited {
+        channel_space_uri: String,
+        retry_after_seconds: u64,
+        reason: String,
+    },
 }
 
 /// One conversation `sync` could not finish, and why.
@@ -492,6 +542,9 @@ pub enum SyncFailureCode {
     InvalidInput,
     Cryptography,
     Internal,
+    SpacesUnsupportedByPds,
+    ChannelAccessDenied,
+    ChannelAuthRateLimited,
 }
 
 /// Non-recursive per-conversation sync failure record exported across UniFFI.
@@ -509,7 +562,15 @@ pub struct ConversationSyncFailureItem {
 impl From<&MLSError> for SyncFailureCode {
     fn from(err: &MLSError) -> Self {
         match err {
-            MLSError::AuthRequired { .. } | MLSError::NotAuthorized { .. } => Self::AuthRequired,
+            MLSError::AuthRequired { .. }
+            | MLSError::NotAuthorized { .. }
+            | MLSError::ChannelAuthorizationRequired { .. }
+            | MLSError::DelegationTokenRejected { .. } => Self::AuthRequired,
+            MLSError::SpacesUnsupportedByPds { .. } => Self::SpacesUnsupportedByPds,
+            MLSError::ChannelAccessDenied { .. } | MLSError::PublicReadSpaceForbidden { .. } => {
+                Self::ChannelAccessDenied
+            }
+            MLSError::ChannelAuthRateLimited { .. } => Self::ChannelAuthRateLimited,
             MLSError::InsufficientPermissions { .. } => Self::InsufficientPermissions,
             MLSError::DeviceRevoked { .. } => Self::DeviceRevoked,
             MLSError::DeviceNotRegistered { .. } => Self::DeviceNotRegistered,
@@ -700,6 +761,51 @@ pub enum MlsFfiError {
     /// error string with the same spelling does not constitute this result.
     #[error("EnrollmentDeviceIdentityMismatch")]
     EnrollmentDeviceIdentityMismatch,
+
+    /// Legacy third-party PDS does not support `com.atproto.space.getDelegationToken`.
+    #[error("Spaces unsupported by PDS ({pds_endpoint}): {reason}")]
+    SpacesUnsupportedByPds {
+        pds_endpoint: String,
+        reason: String,
+    },
+
+    /// `mls-ds` requires a fresh single-use Space delegation token for this channel.
+    #[error("Channel authorization required ({channel_space_uri}): {reason}")]
+    ChannelAuthorizationRequired {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// Presented Space delegation token was rejected (`DelegationTokenRejected`).
+    #[error("Delegation token rejected ({channel_space_uri}): {reason}")]
+    DelegationTokenRejected {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// Workspace host denied channel access (`ChannelAccessDenied`).
+    #[error("Channel access denied ({channel_space_uri}): {reason}")]
+    ChannelAccessDenied {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// Target workspace channel Space has `publicRead: true` (`PublicReadSpaceForbidden`).
+    #[error("Public-read channel Space forbidden ({channel_space_uri}): {reason}")]
+    PublicReadSpaceForbidden {
+        channel_space_uri: String,
+        reason: String,
+    },
+
+    /// Channel delegation-token redemption or send was rate-limited (`429`, honors `Retry-After`).
+    #[error(
+        "Channel auth rate limited ({channel_space_uri}, retry_after={retry_after_seconds}s): {reason}"
+    )]
+    ChannelAuthRateLimited {
+        channel_space_uri: String,
+        retry_after_seconds: u64,
+        reason: String,
+    },
 }
 
 impl From<MLSError> for MlsFfiError {
@@ -712,6 +818,50 @@ impl From<MLSError> for MlsFfiError {
                 Self::InsufficientPermissions { operation }
             }
             MLSError::EnrollmentDeviceIdentityMismatch => Self::EnrollmentDeviceIdentityMismatch,
+            MLSError::SpacesUnsupportedByPds {
+                pds_endpoint,
+                reason,
+            } => Self::SpacesUnsupportedByPds {
+                pds_endpoint,
+                reason,
+            },
+            MLSError::ChannelAuthorizationRequired {
+                channel_space_uri,
+                reason,
+            } => Self::ChannelAuthorizationRequired {
+                channel_space_uri,
+                reason,
+            },
+            MLSError::DelegationTokenRejected {
+                channel_space_uri,
+                reason,
+            } => Self::DelegationTokenRejected {
+                channel_space_uri,
+                reason,
+            },
+            MLSError::ChannelAccessDenied {
+                channel_space_uri,
+                reason,
+            } => Self::ChannelAccessDenied {
+                channel_space_uri,
+                reason,
+            },
+            MLSError::PublicReadSpaceForbidden {
+                channel_space_uri,
+                reason,
+            } => Self::PublicReadSpaceForbidden {
+                channel_space_uri,
+                reason,
+            },
+            MLSError::ChannelAuthRateLimited {
+                channel_space_uri,
+                retry_after_seconds,
+                reason,
+            } => Self::ChannelAuthRateLimited {
+                channel_space_uri,
+                retry_after_seconds,
+                reason,
+            },
             MLSError::DeviceRevoked { reason } => Self::DeviceRevoked { reason },
             MLSError::DeviceNotRegistered { reason } => Self::DeviceNotRegistered { reason },
             MLSError::DeviceKeyMismatch { reason } | MLSError::InvalidSignature { reason } => {

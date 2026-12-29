@@ -22,11 +22,15 @@ use crate::error::{MLSError, MlsFfiError};
 use crate::metadata::{validate_workspace_binding, WorkspaceBinding};
 use crate::storage::{ConversationRow, GroupMetadataRow};
 use crate::workspaces::{
+    channel_space_group_did, compute_channel_auth_outage_state, delegation_token_audience,
+    evaluate_delegation_refresh_slot, is_legacy_pds_spaces_unsupported,
     require_personal_mls_identity, resolve_mls_actor_identity, CategoryRecordDto,
-    ChannelMessageRow, ChannelReconciliationOutcome, ChannelRecordDto, CreateChannelInput,
-    CreateWorkspaceInput, EnableChannelsInput, InitializeWorkspaceSpacesInput,
-    InitializedWorkspaceSpaces, JoinChannelInput, JoinedGroupWithoutChannels, MlsSessionRouting,
-    PostPolicyRejectionRecord, SessionIdentityContext, UpdateChannelCategoryInput, WorkspaceClient,
+    ChannelAuthOutageState, ChannelDelegationLeaseRecord, ChannelMessageRow,
+    ChannelReconciliationOutcome, ChannelRecordDto, CreateChannelInput, CreateWorkspaceInput,
+    DelegationRefreshSlotAcquisition, EnableChannelsInput, InitializeWorkspaceSpacesInput,
+    InitializedWorkspaceSpaces, JoinChannelInput, JoinChannelOd1cInput, JoinedGroupWithoutChannels,
+    MlsSessionRouting, PostPolicyRejectionRecord, SessionIdentityContext,
+    SetWorkspaceBindingResult, UpdateChannelCategoryInput, WorkspaceClient,
     WorkspaceDiscoveryResult, WorkspaceDriftReport, WorkspaceSnapshotDto, WorkspaceSummary,
 };
 
@@ -61,6 +65,45 @@ pub fn ffi_verify_partridge_v2_golden_vectors(
     vectors_json: String,
 ) -> Result<PartridgeV2GoldenVectorReport, MlsFfiError> {
     crate::client::verify_partridge_v2_golden_vectors_json(&vectors_json).map_err(MlsFfiError::from)
+}
+
+/// Canonical OD-1C delegation token audience `"{groupDid}#atproto_pds"` (`Wave 4`).
+#[uniffi::export(name = "delegation_token_audience")]
+pub fn ffi_delegation_token_audience(group_did: String) -> Result<String, MlsFfiError> {
+    delegation_token_audience(&group_did).map_err(MlsFfiError::from)
+}
+
+/// Extract canonical `<groupDid>` authority from a channel Space URI (`Wave 4`).
+#[uniffi::export(name = "channel_space_group_did")]
+pub fn ffi_channel_space_group_did(channel_space_uri: String) -> Result<String, MlsFfiError> {
+    channel_space_group_did(&channel_space_uri).map_err(MlsFfiError::from)
+}
+
+/// Return `true` ONLY when a legacy third-party PDS indicates `com.atproto.space.getDelegationToken`
+/// is unsupported (HTTP 404 / `MethodNotFound` / `XRPCNotSupported`). Never matches `400 InvalidRequest`.
+#[uniffi::export(name = "is_legacy_pds_spaces_unsupported")]
+pub fn ffi_is_legacy_pds_spaces_unsupported(status: u16, body: Vec<u8>) -> bool {
+    is_legacy_pds_spaces_unsupported(status, &body)
+}
+
+/// Project a persisted [`ChannelDelegationLeaseRecord`] onto the UI-facing [`ChannelAuthOutageState`].
+#[uniffi::export(name = "compute_channel_auth_outage_state")]
+pub fn ffi_compute_channel_auth_outage_state(
+    lease: Option<ChannelDelegationLeaseRecord>,
+    now_ms: i64,
+) -> ChannelAuthOutageState {
+    compute_channel_auth_outage_state(lease.as_ref(), now_ms)
+}
+
+/// Evaluate multi-process cold-cache refresh-slot coordination state (`Wave 4`).
+#[uniffi::export(name = "evaluate_delegation_refresh_slot")]
+pub fn ffi_evaluate_delegation_refresh_slot(
+    existing: Option<ChannelDelegationLeaseRecord>,
+    holder_id: String,
+    now_ms: i64,
+    slot_ttl_ms: i64,
+) -> DelegationRefreshSlotAcquisition {
+    evaluate_delegation_refresh_slot(existing.as_ref(), &holder_id, now_ms, slot_ttl_ms)
 }
 
 /// Atmosphere Groups & MLS Channels methods on [`CatbirdMlsClient`].
@@ -436,6 +479,139 @@ impl CatbirdMlsClient {
         self.fetch_channel_scrollback_page(&conversation_id, before_seq, after_seq, era_id, limit)
             .map_err(MlsFfiError::from)
     }
+
+    #[uniffi::method(name = "set_od1c_enforcement_enabled")]
+    pub fn ffi_set_od1c_enforcement_enabled(&self, enabled: bool) -> Result<(), MlsFfiError> {
+        self.set_od1c_enforcement_enabled(enabled)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "is_od1c_enforcement_enabled")]
+    pub fn ffi_is_od1c_enforcement_enabled(&self) -> Result<bool, MlsFfiError> {
+        self.is_od1c_enforcement_enabled()
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "set_channel_od1c_enabled")]
+    pub fn ffi_set_channel_od1c_enabled(
+        &self,
+        conversation_id: String,
+        enabled: bool,
+    ) -> Result<(), MlsFfiError> {
+        self.set_channel_od1c_enabled(&conversation_id, enabled)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "is_channel_od1c_enabled")]
+    pub fn ffi_is_channel_od1c_enabled(
+        &self,
+        conversation_id: String,
+    ) -> Result<bool, MlsFfiError> {
+        self.is_channel_od1c_enabled(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "set_workspace_binding")]
+    pub fn ffi_set_workspace_binding(
+        &self,
+        conversation_id: String,
+        binding: WorkspaceBinding,
+    ) -> Result<SetWorkspaceBindingResult, MlsFfiError> {
+        self.set_workspace_binding(&conversation_id, binding)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "join_channel_with_delegation")]
+    pub fn ffi_join_channel_with_delegation(
+        &self,
+        input: JoinChannelOd1cInput,
+    ) -> Result<RedeemInviteLinkResult, MlsFfiError> {
+        self.join_channel_with_delegation(input)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "mint_channel_delegation_token")]
+    pub fn ffi_mint_channel_delegation_token(
+        &self,
+        channel_space_uri: String,
+        group_did: String,
+    ) -> Result<String, MlsFfiError> {
+        self.mint_channel_delegation_token(&channel_space_uri, &group_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "try_acquire_delegation_refresh_slot")]
+    pub fn ffi_try_acquire_delegation_refresh_slot(
+        &self,
+        channel_space_uri: String,
+        group_did: String,
+        holder_id: String,
+        slot_ttl_ms: Option<i64>,
+    ) -> Result<DelegationRefreshSlotAcquisition, MlsFfiError> {
+        self.try_acquire_delegation_refresh_slot(
+            &channel_space_uri,
+            &group_did,
+            &holder_id,
+            slot_ttl_ms,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "release_delegation_refresh_slot")]
+    pub fn ffi_release_delegation_refresh_slot(
+        &self,
+        channel_space_uri: String,
+        holder_id: String,
+    ) -> Result<(), MlsFfiError> {
+        self.release_delegation_refresh_slot(&channel_space_uri, &holder_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "record_delegation_lease")]
+    pub fn ffi_record_delegation_lease(
+        &self,
+        channel_space_uri: String,
+        group_did: String,
+        lease_ttl_ms: Option<i64>,
+    ) -> Result<ChannelDelegationLeaseRecord, MlsFfiError> {
+        self.record_delegation_lease(&channel_space_uri, &group_did, lease_ttl_ms)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "get_channel_delegation_lease")]
+    pub fn ffi_get_channel_delegation_lease(
+        &self,
+        channel_space_uri: String,
+    ) -> Result<Option<ChannelDelegationLeaseRecord>, MlsFfiError> {
+        self.get_channel_delegation_lease(&channel_space_uri)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "get_space_auth_outage_state")]
+    pub fn ffi_get_space_auth_outage_state(
+        &self,
+        channel_space_uri: String,
+    ) -> Result<ChannelAuthOutageState, MlsFfiError> {
+        self.get_space_auth_outage_state(&channel_space_uri)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "get_channel_auth_outage_state")]
+    pub fn ffi_get_channel_auth_outage_state(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelAuthOutageState, MlsFfiError> {
+        self.get_channel_auth_outage_state(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_active_channel_auth_outages")]
+    pub fn ffi_list_active_channel_auth_outages(
+        &self,
+    ) -> Result<Vec<ChannelAuthOutageState>, MlsFfiError> {
+        self.list_active_channel_auth_outages()
+            .map_err(MlsFfiError::from)
+    }
 }
 
 /// UniFFI exports for [`WorkspaceClient`].
@@ -624,6 +800,63 @@ impl WorkspaceClient {
             ejected_prior_roles.as_deref(),
         )
         .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "set_od1c_enforcement")]
+    pub fn ffi_set_od1c_enforcement(&self, enabled: bool) {
+        self.set_od1c_enforcement(enabled);
+    }
+
+    #[uniffi::method(name = "is_od1c_enforcement_enabled")]
+    pub fn ffi_is_od1c_enforcement_enabled(&self) -> bool {
+        self.is_od1c_enforcement_enabled()
+    }
+
+    #[uniffi::method(name = "mint_channel_delegation_token")]
+    pub fn ffi_mint_channel_delegation_token(
+        &self,
+        channel_space_uri: String,
+        group_did: String,
+    ) -> Result<String, MlsFfiError> {
+        self.mint_channel_delegation_token(&channel_space_uri, &group_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "strip_channel_invite_secret")]
+    pub fn ffi_strip_channel_invite_secret(
+        &self,
+        group_did: String,
+        host_origin: String,
+        host_did: String,
+        channel_space_uri: String,
+        channel_rkey: String,
+    ) -> Result<ChannelRecordDto, MlsFfiError> {
+        self.strip_channel_invite_secret(
+            &group_did,
+            &host_origin,
+            &host_did,
+            &channel_space_uri,
+            &channel_rkey,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "set_channel_workspace_binding")]
+    pub fn ffi_set_channel_workspace_binding(
+        &self,
+        conversation_id: String,
+        binding: WorkspaceBinding,
+    ) -> Result<SetWorkspaceBindingResult, MlsFfiError> {
+        self.set_channel_workspace_binding(&conversation_id, binding)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "join_channel_od1c")]
+    pub fn ffi_join_channel_od1c(
+        &self,
+        input: JoinChannelOd1cInput,
+    ) -> Result<RedeemInviteLinkResult, MlsFfiError> {
+        self.join_channel_od1c(input).map_err(MlsFfiError::from)
     }
 }
 
@@ -885,5 +1118,105 @@ mod tests {
             ffi_verify_partridge_v2_golden_vectors(tampered_raw).is_err(),
             "tampered golden vector MUST fail closed"
         );
+    }
+
+    #[test]
+    fn ffi_wave4_od1c_helpers_and_client_methods_round_trip() {
+        let group_did = "did:plc:groupodtc123456789012345".to_owned();
+        let space_uri =
+            "at:space/did:plc:groupodtc123456789012345/blue.catbird.chat.channels/default"
+                .to_owned();
+        assert_eq!(
+            ffi_delegation_token_audience(group_did.clone()).expect("aud"),
+            "did:plc:groupodtc123456789012345#atproto_pds"
+        );
+        assert_eq!(
+            ffi_channel_space_group_did(space_uri.clone()).expect("group_did"),
+            group_did
+        );
+        assert!(ffi_is_legacy_pds_spaces_unsupported(
+            404,
+            b"{\"error\":\"NotFound\"}".to_vec()
+        ));
+        assert!(ffi_is_legacy_pds_spaces_unsupported(
+            400,
+            b"{\"error\":\"MethodNotFound\"}".to_vec()
+        ));
+        assert!(!ffi_is_legacy_pds_spaces_unsupported(
+            400,
+            b"{\"error\":\"InvalidRequest\"}".to_vec()
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = CatbirdMlsClientConfig {
+            account_did: "did:plc:aliceodtc123456789012345".into(),
+            device_id: "11111111-1111-4111-8111-111111111199".into(),
+            storage_root: dir.path().to_string_lossy().into_owned(),
+            home_ds_did: "did:web:chat.catbird.blue".into(),
+            home_ds_endpoint: "https://chat.catbird.blue".into(),
+            pds_endpoint: "https://pds.example".into(),
+        };
+        let client = CatbirdMlsClient::ffi_open_for_session(
+            cfg,
+            None,
+            Arc::new(TestKeyStore),
+            Arc::new(RejectingTransport),
+            None,
+        )
+        .expect("open personal session");
+
+        assert!(!client.ffi_is_od1c_enforcement_enabled().expect("od1c flag"));
+        client
+            .ffi_set_od1c_enforcement_enabled(true)
+            .expect("enable od1c");
+        assert!(client.ffi_is_od1c_enforcement_enabled().expect("od1c flag"));
+
+        let slot = client
+            .ffi_try_acquire_delegation_refresh_slot(
+                space_uri.clone(),
+                group_did.clone(),
+                "ios-main".into(),
+                Some(15_000),
+            )
+            .expect("acquire slot");
+        assert!(slot.acquired);
+        assert!(!slot.existing_lease_valid);
+
+        let lease = client
+            .ffi_record_delegation_lease(space_uri.clone(), group_did.clone(), None)
+            .expect("record lease");
+        assert!(lease.lease_expires_at_ms > lease.last_verified_at_ms);
+
+        let fetched = client
+            .ffi_get_channel_delegation_lease(space_uri.clone())
+            .expect("get lease")
+            .expect("lease exists");
+        assert_eq!(fetched.channel_space_uri, space_uri);
+
+        let evaluated = ffi_evaluate_delegation_refresh_slot(
+            Some(fetched.clone()),
+            "ios-share-ext".into(),
+            fetched.last_verified_at_ms + 1_000,
+            15_000,
+        );
+        assert!(evaluated.existing_lease_valid);
+        assert!(!evaluated.acquired);
+
+        let outage = client
+            .ffi_get_space_auth_outage_state(space_uri.clone())
+            .expect("outage state");
+        assert!(!outage.active);
+        let projected =
+            ffi_compute_channel_auth_outage_state(Some(fetched), lease.last_verified_at_ms + 1_000);
+        assert!(!projected.active);
+        assert!(client
+            .ffi_list_active_channel_auth_outages()
+            .expect("active outages")
+            .is_empty());
+
+        let ws = Arc::clone(&client).ffi_workspace_client();
+        assert!(ws.ffi_is_od1c_enforcement_enabled());
+        ws.ffi_set_od1c_enforcement(false);
+        assert!(!ws.ffi_is_od1c_enforcement_enabled());
     }
 }

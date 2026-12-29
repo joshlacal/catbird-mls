@@ -268,6 +268,11 @@ signed_mutation_kinds!(
         "batchMembershipFulfillmentBody",
         "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0"
     ),
+    (
+        SetWorkspaceBinding,
+        "setWorkspaceBindingBody",
+        "CATBIRD-CHAT-SET-WORKSPACE-BINDING\0"
+    ),
 );
 
 /// Why a transcript could not be built.

@@ -299,7 +299,7 @@ fn every_domain_is_nul_terminated_and_unique() {
         );
         seen.push(domain);
     }
-    assert_eq!(seen.len(), 32, "the closed set is thirty-two kinds");
+    assert_eq!(seen.len(), 33, "the closed set is thirty-three kinds");
 }
 
 #[test]

@@ -162,6 +162,13 @@ control_entry_kinds!(
         &[],
         true
     ),
+    (
+        SetWorkspaceBinding,
+        "setWorkspaceBindingEntry",
+        None,
+        &[],
+        true
+    ),
 );
 
 /// Why a fingerprint could not be computed.
