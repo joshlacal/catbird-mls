@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths-ignore: ['docs/**', '**/*.md']
   pull_request:
-    paths-ignore: ['docs/**', '**/*.md']
   workflow_dispatch:
     inputs:
       use_self_hosted_linux:
@@ -25,10 +24,45 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Evaluate changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          python3 .github/scripts/check-changed-paths.py \
+            --base "origin/${BASE_REF}" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --ignore 'docs/**' \
+            --ignore '**/*.md'
+
   fmt-clippy:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
         && inputs.use_self_hosted_linux
         && fromJSON('["self-hosted", "linux"]')
         || 'ubuntu-24.04'
@@ -42,6 +76,10 @@ jobs:
         run: python3 .github/scripts/check-sibling-pins.py
       - name: Test sibling checkout helpers
         run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Test changed-path filter and rust gate script
+        run: python3 .github/scripts/test-changed-paths.py
+      - name: Test self-hosted runner opt-in guards
+        run: python3 .github/scripts/test-runner-selection.py
       - name: Check archive policy direct enqueues
         run: bash scripts/check_archive_policy_enqueues.sh
       - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
@@ -77,9 +115,14 @@ jobs:
         run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
 
   unit-and-core-tests:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
         && inputs.use_self_hosted_linux
         && fromJSON('["self-hosted", "linux"]')
         || 'ubuntu-24.04'
@@ -130,9 +173,14 @@ jobs:
         run: cargo nextest run --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
 
   integration-tests:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
         && inputs.use_self_hosted_linux
         && fromJSON('["self-hosted", "linux"]')
         || 'ubuntu-24.04'
@@ -171,9 +219,14 @@ jobs:
             --test wave2_unified_client
 
   sim-and-shuttle:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
         && inputs.use_self_hosted_linux
         && fromJSON('["self-hosted", "linux"]')
         || 'ubuntu-24.04'
@@ -208,17 +261,46 @@ jobs:
         run: cargo nextest run --locked --features shuttle --test shuttle_sync_and_circles_cas
 
   rust:
-    needs: [fmt-clippy, unit-and-core-tests, integration-tests, sim-and-shuttle]
+    needs: [changes, fmt-clippy, unit-and-core-tests, integration-tests, sim-and-shuttle]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every Rust job to pass
+      - name: Require every Rust job to pass when code changed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          FMT_CLIPPY_RESULT: ${{ needs.fmt-clippy.result }}
+          UNIT_RESULT: ${{ needs.unit-and-core-tests.result }}
+          INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
+          SIM_RESULT: ${{ needs.sim-and-shuttle.result }}
         run: |
           set -euo pipefail
-          echo "Results: ${RESULTS}"
-          for result in ${RESULTS}; do
-            [ "${result}" = success ] || exit 1
-          done
+          RESULTS=("${FMT_CLIPPY_RESULT}" "${UNIT_RESULT}" "${INTEGRATION_RESULT}" "${SIM_RESULT}")
+          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} results=${RESULTS[*]}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
+            exit 1
+          fi
+          case "${CODE_CHANGED}" in
+            true)
+              for result in "${RESULTS[@]}"; do
+                if [ "${result}" != "success" ]; then
+                  echo "Expected all Rust jobs to succeed when code=true, got: ${RESULTS[*]}" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            false)
+              for result in "${RESULTS[@]}"; do
+                if [ "${result}" != "skipped" ] && [ "${result}" != "success" ]; then
+                  echo "Unexpected Rust job result when code=false: '${result}'" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            *)
+              echo "Invalid or empty code output from changes job: '${CODE_CHANGED}'" >&2
+              exit 1
+              ;;
+          esac
