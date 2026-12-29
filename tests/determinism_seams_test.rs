@@ -1151,7 +1151,7 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // migrating from `atproto-spaces` to `petrel-spaces` changes the minted Space delegation and
     // credential JWT bytes (`aud` is the bare authority DID rather than `{authority}#atproto_pds`,
     // and `JwtHeader` serializes `alg` before `typ`) on top of `labyrinth@8c92039b`
-    // (#55/#73/#76/#78/#89/#90/#91/#93/#94) + `catbird-atproto@a194bd48`. The HTTP request count,
+    // (#55/#73/#76/#78/#89/#90/#91/#93/#94) + `catbird-atproto@6ad1c928`. The HTTP request count,
     // order, URLs, canonical `at:space/...` URIs, and write/read-back parity are unchanged.
     assert_eq!(
         hash_recorded_calls(&t1),
