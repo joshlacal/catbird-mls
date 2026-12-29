@@ -489,9 +489,41 @@ pub fn build_staged_welcome_with_extension_at<P: openmls::storage::OpenMlsProvid
     now_secs: u64,
     extension_type: Option<u16>,
 ) -> Result<(StagedWelcome, Option<Vec<u8>>), WelcomeError<P::StorageError>> {
+    let (staged, first, _) = build_staged_welcome_with_extensions_at(
+        provider,
+        join_config,
+        welcome,
+        ratchet_tree,
+        now_secs,
+        extension_type,
+        None,
+    )?;
+    Ok((staged, first))
+}
+
+/// [`build_staged_welcome_at`] returning up to two private-use GroupInfo extensions (e.g.
+/// `0xFF01` attestation + `0xFF03` `history_keyring_transfer`), both covered by the verified
+/// Welcome GroupInfo signature.
+pub fn build_staged_welcome_with_extensions_at<P: openmls::storage::OpenMlsProvider>(
+    provider: &P,
+    join_config: &MlsGroupJoinConfig,
+    welcome: Welcome,
+    ratchet_tree: Option<RatchetTreeIn>,
+    now_secs: u64,
+    first_extension_type: Option<u16>,
+    second_extension_type: Option<u16>,
+) -> Result<(StagedWelcome, Option<Vec<u8>>, Option<Vec<u8>>), WelcomeError<P::StorageError>> {
     let sim_time = sim_unix_system_time(now_secs);
     let mut builder = StagedWelcome::build_from_welcome(provider, join_config, welcome)?;
-    let extension = extension_type.and_then(|extension_type| {
+    let first_ext = first_extension_type.and_then(|extension_type| {
+        builder
+            .processed_welcome()
+            .unverified_group_info()
+            .extensions()
+            .unknown(extension_type)
+            .map(|extension| extension.0.clone())
+    });
+    let second_ext = second_extension_type.and_then(|extension_type| {
         builder
             .processed_welcome()
             .unverified_group_info()
@@ -511,7 +543,7 @@ pub fn build_staged_welcome_with_extension_at<P: openmls::storage::OpenMlsProvid
             .validate_with_time(sim_time)
             .map_err(LeafNodeValidationError::Lifetime)?;
     }
-    Ok((staged, extension))
+    Ok((staged, first_ext, second_ext))
 }
 
 /// Shareable probe allowing `SimTransport::execute_http` to assert that no SQLite

@@ -51,7 +51,7 @@ pub(in crate::client) fn retain_retired_device_key(
 /// The keys of devices that were enrolled and are now revoked, each with its cutoff. A key
 /// authorizes only an entry the sequencer's signed receipt times strictly before that cutoff.
 #[derive(Default)]
-pub(super) struct RetiredDeviceKeys(Vec<(AuthorizedPeerDeviceKey, u64)>);
+pub(crate) struct RetiredDeviceKeys(Vec<(AuthorizedPeerDeviceKey, u64)>);
 
 impl RetiredDeviceKeys {
     /// The retired keys `entry` may still verify under.
@@ -123,6 +123,31 @@ impl RetiredDeviceKeys {
                 && key.signature_public_key == signature_key
         })
     }
+
+    /// Whether a revoked device held `signature_key` strictly before `issued_at_ms`
+    /// (for verifying historical archived channel items under `D-1`, `O12`).
+    pub(crate) fn holds_leaf_before_or_unbounded(
+        &self,
+        did: &str,
+        device_id: &str,
+        signature_key: &[u8],
+        issued_at_ms: i64,
+    ) -> bool {
+        let issued = u64::try_from(issued_at_ms).unwrap_or(0);
+        self.0.iter().any(|(key, cutoff_ms)| {
+            key.did == did
+                && key.device_id == device_id
+                && key.signature_public_key == signature_key
+                && issued < *cutoff_ms
+        })
+    }
+
+    /// Whether any retired device of `did` held `signature_key`.
+    pub(crate) fn holds_key_for_did(&self, did: &str, signature_key: &[u8]) -> bool {
+        self.0
+            .iter()
+            .any(|(key, _)| key.did == did && key.signature_public_key == signature_key)
+    }
 }
 
 /// Verify one member leaf of a group this device is joining: under its account's current keys,
@@ -143,7 +168,7 @@ pub(super) fn verify_joined_leaf(
 
 impl CatbirdMlsClient {
     /// The retained keys of the revoked devices of `dids`.
-    pub(super) fn retired_device_keys<'a>(
+    pub(crate) fn retired_device_keys<'a>(
         &self,
         dids: impl IntoIterator<Item = &'a str>,
     ) -> Result<RetiredDeviceKeys, MLSError> {

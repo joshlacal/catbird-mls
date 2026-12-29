@@ -679,6 +679,8 @@ pub struct HistoryPage {
     /// Authenticated records whose MEK was not addressed to this account,
     /// as expected for history outside its membership interval.
     pub not_recipient: usize,
+    /// Owner records whose GGM slot key was explicitly punctured via Hard Shred compaction.
+    pub shredded: usize,
     /// Witness copies Labyrinth rejected because they contradict an accepted copy (ruling 3).
     pub rejected: usize,
     /// False if the Space refused the conversation's sender records; only the owner archive is included.
@@ -2533,10 +2535,17 @@ impl LabyrinthSession {
         finished: Option<SessionRotationReport>,
     ) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.hard_shred_compaction_cut_with_report(table).await {
+        let plan = labyrinth::client::RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self
+            .lab
+            .hard_shred_compaction_cut_with_plan_and_report(table, &plan)
+            .await
+        {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
-                    self.lab.hard_shred_compaction_cut_with_report(table).await
+                    self.lab
+                        .hard_shred_compaction_cut_with_plan_and_report(table, &plan)
+                        .await
                 } else {
                     Err(labyrinth::Error::EpochSquatted { seq, reason })
                 }
@@ -2977,10 +2986,17 @@ impl LabyrinthSession {
         finished: Option<SessionRotationReport>,
     ) -> Result<Vec<SessionRotationReport>> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.revoke_chat_device(&chat_key).await {
+        let plan = labyrinth::client::RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self
+            .lab
+            .revoke_chat_device_with_plan(&chat_key, &plan)
+            .await
+        {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
-                    self.lab.revoke_chat_device(&chat_key).await
+                    self.lab
+                        .revoke_chat_device_with_plan(&chat_key, &plan)
+                        .await
                 } else {
                     Err(labyrinth::Error::EpochSquatted { seq, reason })
                 }
@@ -3109,11 +3125,12 @@ impl LabyrinthSession {
 
     async fn finish_pending_removals_only(&mut self) -> Result<Option<SessionRotationReport>> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.finish_pending_revocations().await {
+        let plan = labyrinth::client::RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self.lab.finish_pending_revocations_with_plan(&plan).await {
             Err(labyrinth::Error::EpochSquatted { seq, reason: _ })
                 if self.try_heal_squat(seq).await =>
             {
-                self.lab.finish_pending_revocations().await
+                self.lab.finish_pending_revocations_with_plan(&plan).await
             }
             other => other,
         };
@@ -3534,6 +3551,52 @@ impl LabyrinthSession {
         let raw = async {
             self.sync_epochs_healing_squats().await?;
             self.lab.unsend(conversation_id, message_id).await
+        }
+        .await;
+        self.try_finish(raw)
+    }
+
+    /// Merge Partridge v2 `channelKeyring` entries into sharded `OwnerMailbox` records
+    /// (`rkey = <conversationId>-<generation>-<chunk4>`, max 256 entries/shard) via CAS.
+    pub async fn upsert_channel_keyring_entries(
+        &mut self,
+        conversation_id: &str,
+        generation: u64,
+        incoming: Vec<labyrinth::channel_archive::ChannelKeyringEntry>,
+    ) -> Result<labyrinth::Result<Vec<labyrinth::records::ChannelKeyringRecord>>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab
+                .upsert_channel_keyring_entries(conversation_id, generation, incoming)
+                .await
+        }
+        .await;
+        self.try_finish(raw)
+    }
+
+    /// Fetch and decrypt all `OwnerMailbox` `channelKeyring` entries for `(conversation_id, generation)`.
+    pub async fn get_channel_keyring(
+        &mut self,
+        conversation_id: &str,
+        generation: u64,
+    ) -> Result<labyrinth::Result<Vec<labyrinth::channel_archive::ChannelKeyringEntry>>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab
+                .get_channel_keyring(conversation_id, generation)
+                .await
+        }
+        .await;
+        self.try_finish(raw)
+    }
+
+    /// List and decrypt every `OwnerMailbox` `channelKeyring` shard across all channels.
+    pub async fn list_channel_keyrings(
+        &mut self,
+    ) -> Result<labyrinth::Result<Vec<labyrinth::channel_archive::ChannelKeyringChunk>>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab.list_channel_keyrings().await
         }
         .await;
         self.try_finish(raw)
@@ -3962,6 +4025,7 @@ impl LabyrinthSession {
         Ok(HistoryPage {
             undecryptable,
             not_recipient,
+            shredded: history.shredded.len(),
             rejected: history.rejected.len(),
             space_readable: history.space_readable,
             messages: history.messages,
@@ -4014,6 +4078,7 @@ impl LabyrinthSession {
         Ok(HistoryPage {
             undecryptable,
             not_recipient,
+            shredded: h.shredded.len(),
             rejected: h.rejected.len(),
             space_readable: h.space_readable,
             messages: h.messages,
@@ -4055,6 +4120,7 @@ impl LabyrinthSession {
             HistoryPage {
                 undecryptable,
                 not_recipient,
+                shredded: p.history.shredded.len(),
                 rejected: p.history.rejected.len(),
                 space_readable: p.history.space_readable,
                 messages: p.history.messages,
@@ -4099,10 +4165,17 @@ impl LabyrinthSession {
 
     async fn revoke_device_only(&mut self, device_key: [u8; 32]) -> Result<SessionRotationReport> {
         let recovery_methods = self.lab.list_recovery_methods().await.unwrap_or_default();
-        let out = match self.lab.revoke_device(&XVerifyingKey(device_key)).await {
+        let plan = labyrinth::client::RecoveryRekeyPlan::single_code_with_receipt();
+        let out = match self
+            .lab
+            .revoke_device_with_plan(&XVerifyingKey(device_key), &plan)
+            .await
+        {
             Err(labyrinth::Error::EpochSquatted { seq, reason }) => {
                 if self.try_heal_squat(seq).await {
-                    self.lab.revoke_device(&XVerifyingKey(device_key)).await
+                    self.lab
+                        .revoke_device_with_plan(&XVerifyingKey(device_key), &plan)
+                        .await
                 } else {
                     Err(labyrinth::Error::EpochSquatted { seq, reason })
                 }
@@ -4989,6 +5062,9 @@ mod history_error_tests {
             ],
             invalidated_recovery_methods: Vec::new(),
             rekeyed_recovery: None,
+            rekeyed_recoveries: Vec::new(),
+            staged_passkey_recovery: None,
+            unreplaced_recovery_methods: Vec::new(),
         };
         let methods = [labyrinth::client::RecoveryMethod {
             vdevice_id: [4; 16],

@@ -156,6 +156,8 @@ pub struct OwnerSpaceAuthConfig {
     pub writer_did: String,
     pub conversation_id: String,
     pub generation: u64,
+    /// Optional Partridge v2 channel archive era ID (`None` for v1 `direct`/`group` shards).
+    pub era_id: Option<u64>,
     pub gen_secret: Zeroizing<Vec<u8>>,
     pub space_uri: String,
     pub host_did: String,
@@ -2187,7 +2189,7 @@ impl CatbirdMlsClient {
         Ok(())
     }
 
-    fn native_archive_run<F: Future + Send>(&self, future: F) -> F::Output
+    pub(crate) fn native_archive_run<F: Future + Send>(&self, future: F) -> F::Output
     where
         F::Output: Send,
     {
@@ -2199,6 +2201,12 @@ impl CatbirdMlsClient {
         &self,
     ) -> Result<(crate::labyrinth::SessionDeps, Arc<NativeArchiveGateway>), MLSError> {
         self.native_archive_deps_with_gateway_preverified(std::collections::BTreeMap::new())
+    }
+
+    pub(crate) fn native_archive_session_deps(
+        &self,
+    ) -> Result<crate::labyrinth::SessionDeps, MLSError> {
+        Ok(self.native_archive_deps_with_gateway()?.0)
     }
 
     fn native_archive_deps_with_gateway_preverified(
@@ -4207,6 +4215,26 @@ impl CatbirdMlsClient {
                 }
             }
             for cid in conversations {
+                // Route Partridge v2 `channel` conversations strictly through per-era owner shards
+                // + Archive Indexer (zero `blue.catbird.partridge.mek` records!), leaving
+                // Partridge v1 (`direct` / `group`) 100% untouched (`Spec §7.1–§7.2`).
+                let is_channel_convo = self
+                    .db
+                    .read_tx(|tx| tx.get_account_meta(&format!("conversation_kind:{cid}")))?
+                    .as_deref()
+                    == Some("channel");
+                if is_channel_convo {
+                    match self.flush_channel_archive_v2(&cid) {
+                        Ok(report) => count += report.items_archived,
+                        Err(error) => {
+                            tracing::warn!(cid = %cid, %error, "Partridge v2 channel archive flush deferred");
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let result: Result<u32, MLSError> = async {
                     self.pin_native_conversation(&cid)?;
                     let local_members = match self.list_members(&cid) {

@@ -2420,6 +2420,18 @@ pub fn metadata_snapshot_role_at_origin(snapshot_json: &Value) -> Option<&str> {
 /// MLS-authenticated state attestation ([`recovery_attestation_extension`]).
 pub const ROSTER_ATTESTATION_EXTENSION_TYPE: u16 = 0xff01;
 
+/// Private-use (`RFC 9420` §17.3) GroupInfo extension type carrying a bounded canonical DAG-CBOR
+/// Partridge v2 `history_keyring_transfer` (`Spec §7.1`, `joinAdd` channel Welcomes only).
+pub const HISTORY_KEYRING_TRANSFER_EXTENSION_TYPE: u16 = 0xff03;
+
+/// Wrap canonical DAG-CBOR `0xFF03` `history_keyring_transfer` bytes as an OpenMLS `Extension`.
+pub fn history_keyring_transfer_extension(cbor_bytes: Vec<u8>) -> Extension {
+    Extension::Unknown(
+        HISTORY_KEYRING_TRANSFER_EXTENSION_TYPE,
+        UnknownExtension(cbor_bytes),
+    )
+}
+
 /// The state a fulfiller puts in the GroupInfo of its recovery Welcome: `cid`, joined
 /// `generation`, its effective history-backup policy, its verified roster when available, and
 /// optionally its verified `activeInviteLinks` snapshot (`Spec §5.5`, `O8` late-joiner guard).
@@ -2470,15 +2482,35 @@ pub fn recovery_attestation_extension_with_invite_links(
     ))
 }
 
-/// Compact `0xff01` GroupInfo attestation for `channel` Welcomes (`Spec §6.2 #2`):
-/// replaces the full inline `roster` map with the 32-byte canonical `rosterHash` (standard base64),
-/// verified by the joiner against paginated `blue.catbird.chat.getConversationRoster`.
+/// Compact `0xff01` GroupInfo attestation for `channel` Welcomes (`Spec §6.2 #2`, `§7.1`):
+/// replaces the full inline `roster` map with the 32-byte canonical `rosterHash` (standard base64)
+/// and optionally embeds the Partridge v2 `channelEra` attestation.
 pub fn recovery_attestation_extension_compact(
     cid: &str,
     generation: i64,
     roster_hash: &[u8; 32],
     history_backup: bool,
     active_invite_links: Option<&[crate::client::invite_link::VerifiedActiveInviteLink]>,
+) -> Result<Extension, MLSError> {
+    recovery_attestation_extension_compact_with_channel_era(
+        cid,
+        generation,
+        roster_hash,
+        history_backup,
+        active_invite_links,
+        None,
+    )
+}
+
+/// Compact `0xff01` GroupInfo attestation for `channel` Welcomes with optional Partridge v2
+/// `channelEra` JSON object (`Spec §7.1`).
+pub fn recovery_attestation_extension_compact_with_channel_era(
+    cid: &str,
+    generation: i64,
+    roster_hash: &[u8; 32],
+    history_backup: bool,
+    active_invite_links: Option<&[crate::client::invite_link::VerifiedActiveInviteLink]>,
+    channel_era_json: Option<Value>,
 ) -> Result<Extension, MLSError> {
     let mut attestation = json!({
         "conversationId": cid,
@@ -2496,10 +2528,32 @@ pub fn recovery_attestation_extension_compact(
             .collect::<Result<Vec<_>, _>>()?;
         attestation["activeInviteLinks"] = Value::Array(encoded);
     }
+    if let Some(era_val) = channel_era_json {
+        attestation["channelEra"] = era_val;
+    }
     Ok(Extension::Unknown(
         ROSTER_ATTESTATION_EXTENSION_TYPE,
         UnknownExtension(serde_json::to_vec(&attestation)?),
     ))
+}
+
+/// Extract the attested Partridge v2 `channelEra` ([`labyrinth::channel_archive::ChannelEraAttestation`])
+/// from a verified `0xff01` GroupInfo attestation when present (`Spec §7.1`).
+#[cfg(feature = "labyrinth")]
+pub fn attested_channel_era(
+    attestation: &[u8],
+    cid: &str,
+    generation: i64,
+) -> Result<Option<labyrinth::channel_archive::ChannelEraAttestation>, MLSError> {
+    let attestation = recovery_attestation_value(attestation, cid, generation)?;
+    let Some(raw_era) = attestation.get("channelEra") else {
+        return Ok(None);
+    };
+    let parsed: labyrinth::channel_archive::ChannelEraAttestation =
+        serde_json::from_value(raw_era.clone()).map_err(|e| {
+            MLSError::Cryptography(format!("recovery attestation: invalid channelEra: {e}"))
+        })?;
+    Ok(Some(parsed))
 }
 
 /// Extract the attested 32-byte `rosterHash` from a compact `0xff01` GroupInfo extension when

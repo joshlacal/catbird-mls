@@ -5750,6 +5750,17 @@ impl CatbirdMlsClient {
                 now_ms,
             )?;
             if effective_kind == "channel" || pending.workspace_binding.is_some() {
+                #[cfg(feature = "labyrinth")]
+                super::channel_archive::init_channel_genesis_era_tx(
+                    tx,
+                    &group,
+                    &provider,
+                    conversation_id,
+                    generation.max(0) as u64,
+                    pending.workspace_binding.as_ref().map(|b| b.history_policy),
+                    &self.normalized_did,
+                    now_ms,
+                )?;
                 super::live_sync::record_roster_roles_in_timeline(
                     tx,
                     conversation_id,
@@ -7454,6 +7465,20 @@ impl CatbirdMlsClient {
                     if tx.get_account_meta(&path_key)?.is_none() {
                         tx.put_account_meta(&path_key, &now.to_string(), now)?;
                     }
+                    #[cfg(feature = "labyrinth")]
+                    if let Some(convo_for_lookback) =
+                        tx.get_conversation(&queued.conversation_id)?
+                    {
+                        let _ = super::channel_archive::evaluate_and_record_channel_witness_tx(
+                            tx,
+                            &self.normalized_did,
+                            &queued.conversation_id,
+                            convo_for_lookback.generation.max(0) as u64,
+                            seq.max(0) as u64,
+                            &self.normalized_did,
+                            now,
+                        )?;
+                    }
                 }
                 tx.put_labyrinth_state(
                     &format!(
@@ -7626,6 +7651,24 @@ impl CatbirdMlsClient {
         Ok(())
     }
 
+    /// Author an explicit signed `eraRoll: true` self-update Commit on a `channel` (`Spec §7.1`).
+    #[cfg(feature = "labyrinth")]
+    pub(crate) fn commit_channel_explicit_era_roll(
+        &self,
+        conversation_id: &str,
+    ) -> Result<bool, MLSError> {
+        let canonical_dev_id = self.live_device_id()?;
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        let canonical_cid = convo_uuid.hyphenated().to_string();
+        self.commit_generic_transition_with_era_roll(
+            &canonical_cid,
+            &canonical_dev_id,
+            &convo_uuid,
+            GenericCommitOp::SelfUpdate,
+            true,
+        )
+    }
+
     /// Stage, journal, submit, and apply one generic `#commitTransitionBody` Commit.
     /// Returns `false` without any network call when there is nothing to commit (no target
     /// leaves, or no enrolled signer).
@@ -7636,6 +7679,24 @@ impl CatbirdMlsClient {
         canonical_dev_id: &str,
         convo_uuid: &uuid::Uuid,
         op: GenericCommitOp<'_>,
+    ) -> Result<bool, MLSError> {
+        self.commit_generic_transition_with_era_roll(
+            conversation_id,
+            canonical_dev_id,
+            convo_uuid,
+            op,
+            false,
+        )
+    }
+
+    #[cfg_attr(not(feature = "sim"), allow(clippy::never_loop))]
+    fn commit_generic_transition_with_era_roll(
+        &self,
+        conversation_id: &str,
+        canonical_dev_id: &str,
+        convo_uuid: &uuid::Uuid,
+        op: GenericCommitOp<'_>,
+        explicit_era_roll: bool,
     ) -> Result<bool, MLSError> {
         let now_ms = self.hooks.now_ms();
         let convo = self
@@ -7865,7 +7926,31 @@ impl CatbirdMlsClient {
                 "lifecycle": "active",
             });
             let commit_sha256: [u8; 32] = Sha256::digest(&commit_bytes).into();
-            let body = json!({
+            let is_channel_commit = self
+                .db
+                .read_tx(|tx| tx.get_account_meta(&format!("conversation_kind:{conversation_id}")))?
+                .as_deref()
+                == Some("channel");
+            #[cfg(feature = "labyrinth")]
+            let set_era_roll_flag = if is_channel_commit {
+                explicit_era_roll
+                    || matches!(op, GenericCommitOp::RemoveLeaves { .. })
+                    || (matches!(op, GenericCommitOp::SelfUpdate)
+                        && self.db.read_tx(|tx| {
+                            super::channel_archive::committer_advisory_era_roll_read(
+                                tx,
+                                conversation_id,
+                                prior_gen.max(0) as u64,
+                                prior_epoch,
+                                now_ms,
+                            )
+                        })?)
+            } else {
+                false
+            };
+            #[cfg(not(feature = "labyrinth"))]
+            let set_era_roll_flag = is_channel_commit && explicit_era_roll;
+            let mut body = json!({
                 "$type": "blue.catbird.chat.defs#commitTransitionBody",
                 "signatureDomain": "CATBIRD-CHAT-COMMIT\0",
                 "transitionId": transition_id,
@@ -7890,6 +7975,9 @@ impl CatbirdMlsClient {
                 },
                 "metadataSnapshot": carried_snap,
             });
+            if set_era_roll_flag {
+                body["eraRoll"] = json!(true);
+            }
             let removed_participant_did = match op {
                 GenericCommitOp::RemoveLeaves { target_did } => Some(target_did.to_string()),
                 GenericCommitOp::RemoveSpecificDevice { .. } | GenericCommitOp::SelfUpdate => None,
@@ -8046,6 +8134,36 @@ impl CatbirdMlsClient {
                         conversation_id,
                         prior_gen,
                     ))?;
+                    #[cfg(feature = "labyrinth")]
+                    {
+                        let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                        let provider = self.hooks.openmls_provider(storage);
+                        if let Some(group) = MlsGroup::load(
+                            provider.storage(),
+                            &GroupId::from_slice(&convo.group_id),
+                        )
+                        .map_err(|e| MLSError::Internal(format!("load channel group: {e:?}")))?
+                        {
+                            let mut factors = super::channel_archive::extract_commit_era_factors(
+                                SignedMutationKind::CommitTransition,
+                                &body,
+                                false,
+                            );
+                            if matches!(op, GenericCommitOp::RemoveLeaves { .. }) {
+                                factors.has_remove_participant = true;
+                            }
+                            let _ = super::channel_archive::apply_channel_commit_era_tx(
+                                tx,
+                                &group,
+                                &provider,
+                                conversation_id,
+                                prior_gen.max(0) as u64,
+                                &factors,
+                                &self.normalized_did,
+                                now_ms,
+                            )?;
+                        }
+                    }
                 }
                 Ok(false)
             })?;
@@ -11588,6 +11706,31 @@ impl CatbirdMlsClient {
                 next_epoch as i64,
                 false,
             )?;
+            #[cfg(feature = "labyrinth")]
+            if is_channel {
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                let provider = self.hooks.openmls_provider(storage);
+                if let Some(group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load channel group: {e:?}")))?
+                {
+                    let factors = super::channel_archive::extract_commit_era_factors(
+                        SignedMutationKind::LeaveCommitFulfillment,
+                        &body,
+                        false,
+                    );
+                    let _ = super::channel_archive::apply_channel_commit_era_tx(
+                        tx,
+                        &group,
+                        &provider,
+                        conversation_id,
+                        prior_gen.max(0) as u64,
+                        &factors,
+                        &self.normalized_did,
+                        now_ms,
+                    )?;
+                }
+            }
             Ok(false)
         })?;
         if needs_gap_sync {

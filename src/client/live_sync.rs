@@ -1967,6 +1967,32 @@ impl CatbirdMlsClient {
             }
             convo.updated_at_ms = now_ms;
             tx.upsert_conversation(&convo)?;
+            #[cfg(feature = "labyrinth")]
+            if tx
+                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                .as_deref()
+                == Some("channel")
+            {
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                let provider = self.hooks.openmls_provider(storage);
+                if let Some(group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| {
+                            MLSError::Internal(format!("load reset channel group: {e:?}"))
+                        })?
+                {
+                    super::channel_archive::init_channel_genesis_era_tx(
+                        tx,
+                        &group,
+                        &provider,
+                        cid,
+                        generation.max(0) as u64,
+                        None,
+                        &self.normalized_did,
+                        now_ms,
+                    )?;
+                }
+            }
             if is_direct || prior_pin.is_some() {
                 let (peer_home_ds_did, peer_did) = prior_pin
                     .as_ref()
@@ -2493,9 +2519,7 @@ impl CatbirdMlsClient {
                         MLSError::Cryptography(format!("retained archive payload: {e}"))
                     })?;
                 super::archive_policy::observe_frame(tx, &archive)?;
-                if message.sender_did != self.normalized_did {
-                    super::live_plane::enqueue_labyrinth_archive(tx, &archive)?;
-                }
+                self.maybe_enqueue_witness_archive_tx(tx, &convo, &archive, now_ms)?;
             }
             tx.delete_message_pending_op(NATIVE_ARCHIVE_RECEIPT_OP, cid, message_id)?;
             tx.conn()
@@ -2508,6 +2532,50 @@ impl CatbirdMlsClient {
             convo.updated_at_ms = now_ms;
             tx.upsert_conversation(&convo)
         })
+    }
+
+    /// Route received-message witness enqueueing:
+    /// - Partridge v1 (`direct`, `group`): unchanged unconditional witnessing for `sender != self`.
+    /// - Partridge v2 (`channel`): deterministic `k=2` recent-sender sampling over the preceding
+    ///   64-entry lookback window (`Spec §7.3`), recording every sequenced application entry so
+    ///   all members maintain identical windows.
+    fn maybe_enqueue_witness_archive_tx(
+        &self,
+        tx: &crate::storage::SqlTx<'_>,
+        convo: &ConversationRow,
+        archive: &QueuedLabyrinthArchivePayload,
+        now_ms: i64,
+    ) -> Result<(), MLSError> {
+        let is_channel = tx
+            .get_account_meta(&format!("conversation_kind:{}", convo.conversation_id))?
+            .as_deref()
+            == Some("channel");
+        if !is_channel {
+            if archive.sender_did != self.normalized_did {
+                super::live_plane::enqueue_labyrinth_archive(tx, archive)?;
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "labyrinth")]
+        {
+            let should_witness = super::channel_archive::evaluate_and_record_channel_witness_tx(
+                tx,
+                &self.normalized_did,
+                &convo.conversation_id,
+                convo.generation.max(0) as u64,
+                archive.seq.max(0) as u64,
+                &archive.sender_did,
+                now_ms,
+            )?;
+            if archive.sender_did != self.normalized_did && should_witness {
+                super::live_plane::enqueue_labyrinth_archive(tx, archive)?;
+            }
+        }
+        #[cfg(not(feature = "labyrinth"))]
+        {
+            let _ = (archive, now_ms);
+        }
+        Ok(())
     }
 
     /// Record a sequenced application entry this device can never decrypt: durable evidence and a
@@ -4735,15 +4803,17 @@ impl CatbirdMlsClient {
                         .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
                 }
             }
-            let (staged, attestation) = crate::sim_hooks::build_staged_welcome_with_extension_at(
-                &provider,
-                &build_join_config(),
-                welcome,
-                oob_ratchet_tree.clone(),
-                (now_ms.max(0) as u64) / 1_000,
-                Some(chat_wire::ROSTER_ATTESTATION_EXTENSION_TYPE),
-            )
-            .map_err(|e| MLSError::Cryptography(format!("stage Welcome: {e:?}")))?;
+            let (staged, attestation, history_keyring_transfer_ext) =
+                crate::sim_hooks::build_staged_welcome_with_extensions_at(
+                    &provider,
+                    &build_join_config(),
+                    welcome,
+                    oob_ratchet_tree.clone(),
+                    (now_ms.max(0) as u64) / 1_000,
+                    Some(chat_wire::ROSTER_ATTESTATION_EXTENSION_TYPE),
+                    Some(chat_wire::HISTORY_KEYRING_TRANSFER_EXTENSION_TYPE),
+                )
+                .map_err(|e| MLSError::Cryptography(format!("stage Welcome: {e:?}")))?;
             let mut member_dids = Vec::new();
             let mut member_leaves = Vec::new();
             let mut fulfiller_key = None;
@@ -4831,6 +4901,10 @@ impl CatbirdMlsClient {
                 answers_no_request = true;
                 return Ok(None);
             }
+            let own_recovery_kind = own
+                .as_ref()
+                .and_then(|o| o.get("recoveryKind").and_then(Value::as_str))
+                .map(str::to_owned);
             if let Some(own) = own {
                 // A joinAdd (and channel add/replace) binds its generation (`Spec §5.5`, `§6.3 #2`).
                 if chat_wire::own_recovery_welcome_conflicts_for_kind(
@@ -4858,6 +4932,8 @@ impl CatbirdMlsClient {
                     && sender.signature_key().as_slice() == key.as_slice()
             });
             let attestation = attestation.filter(|_| from_fulfiller);
+            let history_keyring_transfer_ext =
+                history_keyring_transfer_ext.filter(|_| from_fulfiller);
             let history_backup = attestation.as_deref().and_then(|attestation| {
                 chat_wire::attested_history_backup(attestation, cid, generation)
                     .ok()
@@ -4868,6 +4944,32 @@ impl CatbirdMlsClient {
                     .ok()
                     .flatten()
             });
+            #[cfg(feature = "labyrinth")]
+            let channel_era_attestation = attestation
+                .as_deref()
+                .map(|att| chat_wire::attested_channel_era(att, cid, generation))
+                .transpose()?
+                .flatten();
+            #[cfg(not(feature = "labyrinth"))]
+            let channel_era_attestation: Option<()> = None;
+            let has_remove_leaf_for_added = body
+                .pointer("/manifest/leafChanges")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|l| {
+                        l.get("$type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.ends_with("#removeLeaf"))
+                    })
+                });
+            let own_had_prior_sibling_leaf = member_leaves
+                .iter()
+                .any(|(d, dev, _)| d == &self.normalized_did && dev != canonical_dev_id);
+            let welcome_has_sibling_add_or_replace =
+                matches!(own_recovery_kind.as_deref(), Some("add" | "replace"))
+                    || has_remove_leaf_for_added
+                    || own_had_prior_sibling_leaf;
+            let welcome_has_join_add = !welcome_has_sibling_add_or_replace;
             let roster_baseline = match attestation.as_deref() {
                 Some(att) => match chat_wire::attested_roster_hash(att, cid, generation) {
                     Ok(Some(hash)) => AttestedRosterBaseline::CompactHash(hash),
@@ -4899,6 +5001,10 @@ impl CatbirdMlsClient {
                 roster_baseline,
                 history_backup,
                 active_invite_links,
+                channel_era_attestation,
+                history_keyring_transfer_ext,
+                welcome_has_join_add,
+                welcome_has_sibling_add_or_replace,
                 key,
             )))
         })?;
@@ -4911,6 +5017,10 @@ impl CatbirdMlsClient {
             roster_baseline,
             attested_history_backup,
             attested_invite_links,
+            attested_channel_era,
+            attested_ff03_bytes,
+            welcome_has_join_add,
+            welcome_has_sibling_add_or_replace,
             fulfiller_key,
         )) = verified
         else {
@@ -5393,6 +5503,29 @@ impl CatbirdMlsClient {
                 tx.put_account_meta(
                     &channel_scaling::channel_last_path_update_ms_key(cid),
                     &now_ms.to_string(),
+                    now_ms,
+                )?;
+                #[cfg(not(feature = "labyrinth"))]
+                let _ = (
+                    &attested_channel_era,
+                    &attested_ff03_bytes,
+                    welcome_has_join_add,
+                    welcome_has_sibling_add_or_replace,
+                );
+                #[cfg(feature = "labyrinth")]
+                super::channel_archive::ingest_channel_welcome_archive_state_tx(
+                    tx,
+                    &group,
+                    &provider,
+                    cid,
+                    generation.max(0) as u64,
+                    transition_seq,
+                    decrypted_binding.as_ref().map(|b| b.history_policy),
+                    welcome_has_join_add,
+                    welcome_has_sibling_add_or_replace,
+                    attested_channel_era.as_ref(),
+                    attested_ff03_bytes.as_deref(),
+                    &self.normalized_did,
                     now_ms,
                 )?;
             }
@@ -6516,18 +6649,42 @@ impl CatbirdMlsClient {
                     .unwrap_or(0);
                 let omit_ratchet_tree = is_channel
                     || tree_len > channel_scaling::OUT_OF_BAND_RATCHET_TREE_THRESHOLD_BYTES;
+                #[cfg(feature = "labyrinth")]
+                let (channel_era_json, ff03_cbor_opt) = if is_channel {
+                    let is_join_add = authorization["recoveryKind"].as_str() == Some("joinAdd");
+                    let (era_att, ff03) =
+                        super::channel_archive::build_channel_welcome_extensions_read(
+                            tx,
+                            cid,
+                            prior_gen.max(0) as u64,
+                            prior_epoch.saturating_add(1),
+                            is_join_add,
+                            !is_join_add,
+                            now_ms.max(0) as u64,
+                        )?;
+                    let era_json = era_att.map(serde_json::to_value).transpose()?;
+                    (era_json, ff03)
+                } else {
+                    (None, None)
+                };
+                #[cfg(not(feature = "labyrinth"))]
+                let (channel_era_json, ff03_cbor_opt): (
+                    Option<Value>,
+                    Option<Vec<u8>>,
+                ) = (None, None);
                 let attestation = if is_channel {
                     if let Some(ref verified_roster) = roster {
                         let roster_hash =
                             channel_scaling::compute_canonical_roster_hash_from_roster_value(
                                 verified_roster,
                             )?;
-                        chat_wire::recovery_attestation_extension_compact(
+                        chat_wire::recovery_attestation_extension_compact_with_channel_era(
                             cid,
                             prior_gen,
                             &roster_hash,
                             super::archive_policy::current_enabled(tx, cid)?,
                             Some(&active_invite_links),
+                            channel_era_json,
                         )?
                     } else {
                         chat_wire::recovery_attestation_extension_with_invite_links(
@@ -6557,8 +6714,12 @@ impl CatbirdMlsClient {
                     .load_psks(provider.storage())
                     .map_err(|e| MLSError::Cryptography(format!("recovery commit: {e:?}")))?
                     .use_ratchet_tree_extension(!omit_ratchet_tree);
+                let mut group_info_exts = vec![attestation];
+                if let Some(ff03_cbor) = ff03_cbor_opt {
+                    group_info_exts.push(chat_wire::history_keyring_transfer_extension(ff03_cbor));
+                }
                 builder = builder
-                    .create_group_info_with_extensions([attestation])
+                    .create_group_info_with_extensions(group_info_exts)
                     .map_err(|e| MLSError::Cryptography(format!("recovery attestation: {e:?}")))?;
                 let bundle = builder
                     .build(provider.rand(), provider.crypto(), signer, |_| true)
@@ -6806,6 +6967,28 @@ impl CatbirdMlsClient {
                                 &super::send_counter::group_leaf_devices(&group),
                                 now_ms,
                             )?;
+                            #[cfg(feature = "labyrinth")]
+                            if tx
+                                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                                .as_deref()
+                                == Some("channel")
+                            {
+                                let factors = super::channel_archive::extract_commit_era_factors(
+                                    SignedMutationKind::LeafRecoveryFulfillment,
+                                    &fulfill_body,
+                                    false,
+                                );
+                                let _ = super::channel_archive::apply_channel_commit_era_tx(
+                                    tx,
+                                    &group,
+                                    &provider,
+                                    cid,
+                                    c.generation.max(0) as u64,
+                                    &factors,
+                                    &self.normalized_did,
+                                    now_ms,
+                                )?;
+                            }
                         }
                     }
                     c.epoch = next_epoch as i64;
@@ -6884,7 +7067,9 @@ impl CatbirdMlsClient {
             if !is_active {
                 return Ok(AutoSelfUpdatePlan::Skip);
             }
-            if check_partridge_refresh {
+            let conv_kind = tx.get_account_meta(&format!("conversation_kind:{cid}"))?;
+            // Partridge v2 `channel` conversations never gate on `0xFF02` (`Spec §7.2`).
+            if check_partridge_refresh && conv_kind.as_deref() != Some("channel") {
                 let key = super::partridge_leaf_ext::partridge_leaf_refresh_needed_key(cid);
                 if tx.get_account_meta(&key)?.is_some()
                     && tx.get_account_meta("enrolled_signer_json")?.is_some()
@@ -6892,7 +7077,6 @@ impl CatbirdMlsClient {
                     return Ok(AutoSelfUpdatePlan::SelfUpdate);
                 }
             }
-            let conv_kind = tx.get_account_meta(&format!("conversation_kind:{cid}"))?;
             let now_ms = self.hooks.now_ms();
 
             // Channel scaling path (`Spec §6.3 #4–#5`): 24h jittered join self-update, >128-ct
@@ -9711,6 +9895,42 @@ impl CatbirdMlsClient {
                                 &super::send_counter::group_leaf_devices(&group),
                                 now_ms,
                             )?;
+                            #[cfg(feature = "labyrinth")]
+                            if is_channel_entry_sync {
+                                let removed_revoked_leaf = body
+                                    .pointer("/manifest/leafChanges")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|l| {
+                                            l.get("$type")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|t| t.ends_with("#removeLeaf"))
+                                                && l.get("userDid")
+                                                    .and_then(Value::as_str)
+                                                    .zip(
+                                                        l.get("deviceId").and_then(Value::as_str),
+                                                    )
+                                                    .is_some_and(|(u, d)| {
+                                                        retired_keys.holds(u, d)
+                                                    })
+                                        })
+                                    });
+                                let factors = super::channel_archive::extract_commit_era_factors(
+                                    kind,
+                                    body,
+                                    removed_revoked_leaf,
+                                );
+                                let _ = super::channel_archive::apply_channel_commit_era_tx(
+                                    tx,
+                                    &group,
+                                    &provider,
+                                    cid,
+                                    c.generation.max(0) as u64,
+                                    &factors,
+                                    &self.normalized_did,
+                                    now_ms,
+                                )?;
+                            }
                         }
                     }
                     // Epoch-key erasure is atomic with accepted MLS state and its cursor.
@@ -10728,11 +10948,9 @@ impl CatbirdMlsClient {
                         b"1",
                         now_ms,
                     )?;
-                    // Witness copy: pre-removal history must not depend on its sender flushing.
-                    // An own-account message stays the sending device's archive duty.
-                    if sender_did != self.normalized_did {
-                        super::live_plane::enqueue_labyrinth_archive(tx, &archive)?;
-                    }
+                    // Witness copy: Partridge v1 (`direct`/`group`) witnesses unconditionally;
+                    // Partridge v2 (`channel`) uses deterministic `k=2` recent-sender sampling.
+                    self.maybe_enqueue_witness_archive_tx(tx, &c, &archive, now_ms)?;
 
                     tx.insert_message(&MessageRow {
                         message_id: msg_id.to_string(),
@@ -11579,9 +11797,7 @@ impl CatbirdMlsClient {
                         b"1",
                         now_ms,
                     )?;
-                    if sender_did != self.normalized_did {
-                        super::live_plane::enqueue_labyrinth_archive(tx, &archive)?;
-                    }
+                    self.maybe_enqueue_witness_archive_tx(tx, &entry_c, &archive, now_ms)?;
                     tx.insert_message(&MessageRow {
                         message_id: prep.msg_id.to_string(),
                         conversation_id: cid.to_string(),
@@ -13618,16 +13834,47 @@ impl CatbirdMlsClient {
             }
             let active_invite_links = stored_invite_links(tx, cid)?.active_sorted();
             let has_adds = !add_kps.is_empty();
+            let batch_has_join_add = batch
+                .recoveries
+                .iter()
+                .any(|r| r.recovery_kind == BatchRecoveryKind::JoinAdd);
+            let batch_has_sibling_or_replace = batch.recoveries.iter().any(|r| {
+                matches!(
+                    r.recovery_kind,
+                    BatchRecoveryKind::Add | BatchRecoveryKind::Replace
+                )
+            });
+            let batch_has_leaves = !fulfilled_leave_ids.is_empty();
+            #[cfg(feature = "labyrinth")]
+            let (batch_era_json, batch_ff03_cbor) = if has_adds && !batch_has_leaves {
+                let (era_att, ff03) =
+                    super::channel_archive::build_channel_welcome_extensions_read(
+                        tx,
+                        cid,
+                        prior_gen.max(0) as u64,
+                        prior_epoch.saturating_add(1),
+                        batch_has_join_add,
+                        batch_has_sibling_or_replace,
+                        now_ms.max(0) as u64,
+                    )?;
+                let era_json = era_att.map(serde_json::to_value).transpose()?;
+                (era_json, ff03)
+            } else {
+                (None, None)
+            };
+            #[cfg(not(feature = "labyrinth"))]
+            let (batch_era_json, batch_ff03_cbor): (Option<Value>, Option<Vec<u8>>) = (None, None);
             let attestation = if let Some(ref verified_roster) = post_roster {
                 let roster_hash = channel_scaling::compute_canonical_roster_hash_from_roster_value(
                     verified_roster,
                 )?;
-                chat_wire::recovery_attestation_extension_compact(
+                chat_wire::recovery_attestation_extension_compact_with_channel_era(
                     cid,
                     prior_gen,
                     &roster_hash,
                     super::archive_policy::current_enabled(tx, cid)?,
                     Some(&active_invite_links),
+                    batch_era_json,
                 )?
             } else {
                 chat_wire::recovery_attestation_extension_with_invite_links(
@@ -13650,8 +13897,12 @@ impl CatbirdMlsClient {
                 .map_err(|e| MLSError::Cryptography(format!("batch commit: {e:?}")))?
                 .use_ratchet_tree_extension(false);
             if has_adds {
+                let mut group_info_exts = vec![attestation];
+                if let Some(ff03_cbor) = batch_ff03_cbor {
+                    group_info_exts.push(chat_wire::history_keyring_transfer_extension(ff03_cbor));
+                }
                 builder = builder
-                    .create_group_info_with_extensions([attestation])
+                    .create_group_info_with_extensions(group_info_exts)
                     .map_err(|e| MLSError::Cryptography(format!("batch attestation: {e:?}")))?;
             }
             let bundle = builder
@@ -13942,6 +14193,24 @@ impl CatbirdMlsClient {
                             &live_leaves.len().to_string(),
                             now_ms,
                         )?;
+                        #[cfg(feature = "labyrinth")]
+                        {
+                            let factors = super::channel_archive::extract_commit_era_factors(
+                                SignedMutationKind::BatchMembershipFulfillment,
+                                &fulfill_body,
+                                false,
+                            );
+                            let _ = super::channel_archive::apply_channel_commit_era_tx(
+                                tx,
+                                &group,
+                                &provider,
+                                cid,
+                                c.generation.max(0) as u64,
+                                &factors,
+                                &self.normalized_did,
+                                now_ms,
+                            )?;
+                        }
                     }
                 }
                 c.epoch = next_epoch as i64;

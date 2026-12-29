@@ -12,9 +12,11 @@ use super::callbacks::{
     adapt_platform_keystore, adapt_platform_transport, PlatformKeyStore, PlatformTransport,
 };
 use crate::client::{
-    CatbirdMlsClient, CatbirdMlsClientConfig, ChannelD1QuarantineRecord, ChannelNotificationMode,
-    ChannelRosterLeaf, ChannelVerificationProgress, InviteLinkInfo, PaginatedRosterPage,
-    PlatformChangeObserver, RedeemInviteLinkResult,
+    CachedChannelArchiveToken, CatbirdMlsClient, CatbirdMlsClientConfig, ChannelArchiveFlushReport,
+    ChannelArchiveIndexerConfig, ChannelD1QuarantineRecord, ChannelEraStateDto,
+    ChannelHistoryVisibilityDto, ChannelNotificationMode, ChannelRosterLeaf, ChannelScrollbackPage,
+    ChannelVerificationProgress, InviteLinkInfo, PaginatedRosterPage,
+    PartridgeV2GoldenVectorReport, PlatformChangeObserver, RedeemInviteLinkResult,
 };
 use crate::error::{MLSError, MlsFfiError};
 use crate::metadata::{validate_workspace_binding, WorkspaceBinding};
@@ -50,6 +52,15 @@ pub fn ffi_validate_workspace_binding(binding: WorkspaceBinding) -> Result<(), M
     validate_workspace_binding(&binding)
         .map_err(MLSError::from)
         .map_err(MlsFfiError::from)
+}
+
+/// Cross-language verification of `labyrinth/vectors/partridge_v2_channel_eras.json` (`Wave 3`).
+#[cfg(feature = "labyrinth")]
+#[uniffi::export(name = "verify_partridge_v2_golden_vectors")]
+pub fn ffi_verify_partridge_v2_golden_vectors(
+    vectors_json: String,
+) -> Result<PartridgeV2GoldenVectorReport, MlsFfiError> {
+    crate::client::verify_partridge_v2_golden_vectors_json(&vectors_json).map_err(MlsFfiError::from)
 }
 
 /// Atmosphere Groups & MLS Channels methods on [`CatbirdMlsClient`].
@@ -299,6 +310,130 @@ impl CatbirdMlsClient {
         conversation_id: String,
     ) -> Result<u64, MlsFfiError> {
         self.committer_fulfillment_delay_ms(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "get_channel_era_state")]
+    pub fn ffi_get_channel_era_state(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelEraStateDto, MlsFfiError> {
+        self.get_channel_era_state(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "set_channel_history_visibility")]
+    pub fn ffi_set_channel_history_visibility(
+        &self,
+        conversation_id: String,
+        visibility: ChannelHistoryVisibilityDto,
+    ) -> Result<ChannelEraStateDto, MlsFfiError> {
+        self.set_channel_history_visibility(&conversation_id, visibility)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "get_channel_history_visibility")]
+    pub fn ffi_get_channel_history_visibility(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelHistoryVisibilityDto, MlsFfiError> {
+        self.get_channel_history_visibility(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "set_channel_archive_indexer_config")]
+    pub fn ffi_set_channel_archive_indexer_config(
+        &self,
+        conversation_id: String,
+        archive_indexer_did: Option<String>,
+        archive_indexer_endpoint: Option<String>,
+    ) -> Result<(), MlsFfiError> {
+        self.set_channel_archive_indexer_config(
+            &conversation_id,
+            archive_indexer_did,
+            archive_indexer_endpoint,
+        )
+        .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "get_channel_archive_indexer_config")]
+    pub fn ffi_get_channel_archive_indexer_config(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelArchiveIndexerConfig, MlsFfiError> {
+        self.get_channel_archive_indexer_config(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "request_channel_era_roll")]
+    pub fn ffi_request_channel_era_roll(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelEraStateDto, MlsFfiError> {
+        self.request_channel_era_roll(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "get_channel_archive_token")]
+    pub fn ffi_get_channel_archive_token(
+        &self,
+        conversation_id: String,
+        generation: u64,
+        archive_indexer_did: Option<String>,
+    ) -> Result<CachedChannelArchiveToken, MlsFfiError> {
+        self.get_channel_archive_token(&conversation_id, generation, archive_indexer_did.as_deref())
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "flush_channel_archive_v2")]
+    pub fn ffi_flush_channel_archive_v2(
+        &self,
+        conversation_id: String,
+    ) -> Result<ChannelArchiveFlushReport, MlsFfiError> {
+        self.flush_channel_archive_v2(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "flush_channel_keyring_to_mailbox")]
+    pub fn ffi_flush_channel_keyring_to_mailbox(
+        &self,
+        conversation_id: String,
+        force: bool,
+    ) -> Result<u32, MlsFfiError> {
+        self.flush_channel_keyring_to_mailbox(&conversation_id, force)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "restore_channel_keyring_from_mailbox")]
+    pub fn ffi_restore_channel_keyring_from_mailbox(
+        &self,
+        conversation_id: String,
+    ) -> Result<u32, MlsFfiError> {
+        self.restore_channel_keyring_from_mailbox(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[uniffi::method(name = "fetch_channel_scrollback_page")]
+    pub fn ffi_fetch_channel_scrollback_page(
+        &self,
+        conversation_id: String,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+        era_id: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<ChannelScrollbackPage, MlsFfiError> {
+        self.fetch_channel_scrollback_page(&conversation_id, before_seq, after_seq, era_id, limit)
             .map_err(MlsFfiError::from)
     }
 }
@@ -721,5 +856,34 @@ mod tests {
                 "22222222-2222-4222-8222-222222222222".into(),
             )
             .is_err());
+    }
+
+    #[cfg(feature = "labyrinth")]
+    #[test]
+    fn ffi_verify_partridge_v2_golden_vectors_matches_labyrinth_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../labyrinth/vectors/partridge_v2_channel_eras.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read golden vectors {}: {e}", path.display()));
+        let report = ffi_verify_partridge_v2_golden_vectors(raw.clone())
+            .expect("golden vectors must pass via UniFFI helper");
+        assert!(report.checks_passed >= 15);
+        assert_eq!(report.schema_version, 1);
+
+        // Negative non-vacuous check: tamper 1 hex character in shardCapability.ed25519PubkeyHex.
+        let mut doc: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        let orig = doc["shardCapability"]["ed25519PubkeyHex"]
+            .as_str()
+            .expect("shardCapability.ed25519PubkeyHex")
+            .to_owned();
+        let mut tampered = orig.into_bytes();
+        tampered[0] = if tampered[0] == b'0' { b'1' } else { b'0' };
+        doc["shardCapability"]["ed25519PubkeyHex"] =
+            serde_json::Value::String(String::from_utf8(tampered).unwrap());
+        let tampered_raw = serde_json::to_string(&doc).unwrap();
+        assert!(
+            ffi_verify_partridge_v2_golden_vectors(tampered_raw).is_err(),
+            "tampered golden vector MUST fail closed"
+        );
     }
 }

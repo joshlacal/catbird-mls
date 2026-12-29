@@ -482,8 +482,10 @@ fn build_deps(
         signature: Vec::new(),
     };
     binding
-        .sign(&signer.signing)
-        .expect("sign custodian binding");
+        .validate_structure()
+        .expect("valid custodian binding");
+    let msg = binding.canonical_signable_bytes();
+    binding.signature = signer.signing.sign(&msg).to_bytes().to_vec();
     super::recovery_shares::verify_and_pin_custodian_binding(
         placements.as_ref(),
         &binding,
@@ -1010,10 +1012,12 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
     let recovery_code = alice_s1
         .create_recovery_code()
         .await
-        .expect("create_recovery_code at genesis epoch 0");
-    assert_eq!(alice_s1.latest_epoch(), 0);
+        .expect("create_recovery_code");
+    let before_squat = alice_s1.latest_epoch();
+    let squat_seq = before_squat + 1;
+    let squat_rkey = format!("{squat_seq:012}");
 
-    // Inject an unanchored squatted `epoch/000000000001` into Alice's personal mailbox Space
+    // Inject an unanchored squatted next epoch into Alice's personal mailbox Space
     // (simulating an aborted rotation or rogue unanchored write `[CB-40]`).
     let mailbox_space = labyrinth::store::space::SpaceRef::mailbox(alice);
     let mut squatted_val = space_host
@@ -1024,7 +1028,7 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
             "000000000000",
         )
         .expect("genesis epoch 0 present");
-    squatted_val["epochNumber"] = serde_json::json!(1);
+    squatted_val["epochNumber"] = serde_json::json!(squat_seq);
     squatted_val["signatureDeviceId"] = serde_json::json!("rogue000000000000000000000000000");
     space_host
         .client(alice)
@@ -1036,16 +1040,16 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
                 "writes": [{
                     "$type": "com.atproto.space.applyWrites#create",
                     "collection": labyrinth::records::nsid::EPOCH,
-                    "rkey": "000000000001",
+                    "rkey": squat_rkey,
                     "value": squatted_val
                 }]
             }))
             .unwrap(),
         )
         .await
-        .expect("inject squatted epoch 1");
+        .expect("inject squatted next epoch");
 
-    // Restoring `alice_d2` automatically heals the unanchored squat at epoch 1 and rotates cleanly!
+    // Restoring `alice_d2` automatically heals the unanchored squat and rotates cleanly!
     let alice_d2 = build_deps(
         alice,
         "dev-a2",
@@ -1058,8 +1062,8 @@ async fn fault_line_3_session_heals_unanchored_squatted_epoch_and_preserves_anch
     let mut alice_s2 = alice_d2
         .restore_with_recovery_code(&recovery_code)
         .await
-        .expect("restore_with_recovery_code heals squatted epoch 1 and rotates cleanly");
-    assert!(alice_s2.latest_epoch() >= 1);
+        .expect("restore_with_recovery_code heals squatted epoch and rotates cleanly");
+    assert!(alice_s2.latest_epoch() >= squat_seq);
 
     // Now legitimately revoke `alice_d1` from `alice_s2` (anchoring the new epoch in PDS + DS).
     let d1_key = alice_s1.device_key_pub();
@@ -2848,39 +2852,44 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
         "surviving slot 0 key must remain computable"
     );
 
+    let prior_epoch = alice_s.latest_epoch();
     let report = alice_s
         .hard_shred_partridge_vault(&table)
         .await
         .expect("explicit hard_shred_partridge_vault");
-    assert_eq!(report.new_epoch, 1);
+    let cut_epoch = report.new_epoch;
+    assert_eq!(cut_epoch, prior_epoch + 1);
     let new_code = report
         .rekeyed_recovery_code
         .clone()
         .expect("V3 recovery code re-targeted on Hard Shred");
     assert_ne!(new_code, old_code);
 
-    // Inspect Epoch 1 record in the personal Space: compaction_cut = true, encrypted_prev_root = None.
+    // Inspect compaction cut epoch record in personal Space: compaction_cut = true, encrypted_prev_root = None.
     let space_mailbox = labyrinth::store::space::SpaceMailboxStore::new(
         space_host.client(alice),
         labyrinth::store::space::SpaceRef::mailbox(alice),
         alice.to_owned(),
     );
-    let ep1 = space_mailbox
-        .get_epoch(1)
+    let ep_cut = space_mailbox
+        .get_epoch(cut_epoch)
         .await
-        .expect("get epoch 1")
-        .expect("epoch 1 exists")
+        .expect("get cut epoch")
+        .expect("cut epoch exists")
         .value
         .to_record()
-        .expect("decode epoch 1");
-    assert!(ep1.compaction_cut, "epoch 1 must be marked compaction_cut");
+        .expect("decode cut epoch");
     assert!(
-        ep1.encrypted_prev_root.is_none(),
+        ep_cut.compaction_cut,
+        "cut epoch must be marked compaction_cut"
+    );
+    assert!(
+        ep_cut.encrypted_prev_root.is_none(),
         "Hard Shred Compaction Cut MUST sever encrypted_prev_root"
     );
     assert!(
-        ep1.compacted_key_table.is_some(),
-        "epoch 1 must carry sealed compactedKeyTable"
+        ep_cut.compacted_key_table.is_some(),
+        "cut epoch must carry sealed compactedKeyTable"
     );
 
     // Authenticate and reload VaultKeyTable via session.
@@ -2927,9 +2936,86 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
     assert_eq!(owner_history.messages[0].frame, b"keep-this-msg");
     assert_eq!(owner_history.undecryptable, 0);
     assert!(
-        owner_history.not_recipient >= 1,
-        "punctured slot 1 ciphertext must remain permanently uncomputable (NotRecipient)"
+        owner_history.shredded >= 1 || owner_history.not_recipient >= 1,
+        "punctured slot 1 ciphertext must remain permanently uncomputable (shredded/NotRecipient)"
     );
+}
+
+#[tokio::test]
+async fn labyrinth_session_channel_keyring_sharding_and_fresh_device_restore() {
+    let alice = "did:plc:alicekeyringaaaaaaaaaa";
+    let cid = "11111111-2222-4333-8444-555555555555";
+    let ds_state = Arc::new(Mutex::new(MockDsState::default()));
+    let space_host = MemorySpaceHost::new();
+    let pds_host = MemoryPublicRepoHost::new();
+
+    let deps1 = build_deps(
+        alice,
+        "alice-dev-1",
+        51,
+        Arc::clone(&ds_state),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let mut s1 = deps1.enable().await.expect("enable alice device 1");
+    let code = s1
+        .create_recovery_code()
+        .await
+        .expect("create recovery code");
+
+    // Upsert 300 channelKeyring entries -> sharded into 2 chunks (`-0000` = 256, `-0001` = 44).
+    let mut entries = Vec::with_capacity(300);
+    for era in 0..300u64 {
+        let mut root_bytes = [0u8; 32];
+        root_bytes[0..8].copy_from_slice(&era.to_le_bytes());
+        let root = labyrinth::channel_archive::EraRoot::from_bytes(root_bytes);
+        let rs = labyrinth::channel_archive::derive_era_read_secret(&root);
+        entries.push(labyrinth::channel_archive::ChannelKeyringEntry::Era {
+            generation: 0,
+            era_id: era,
+            opening_epoch: era * 4,
+            key_material: labyrinth::channel_archive::EraKeyMaterial::EraRoot { era_root: root },
+            era_read_secret: rs,
+            opened_at: "2026-12-28T00:00:00.000Z".into(),
+        });
+    }
+    let recs = s1
+        .upsert_channel_keyring_entries(cid, 0, entries.clone())
+        .await
+        .expect("upsert outer")
+        .expect("upsert inner");
+    assert_eq!(recs.len(), 2, "300 entries MUST span 2 OwnerMailbox shards");
+
+    // Fresh sibling device restores from recovery code and reads all 300 entries back.
+    let deps2 = build_deps(
+        alice,
+        "alice-dev-2",
+        52,
+        ds_state,
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let mut s2 = deps2
+        .restore_with_recovery_code(&code)
+        .await
+        .expect("fresh device restores mailbox");
+    let loaded = s2
+        .get_channel_keyring(cid, 0)
+        .await
+        .expect("get outer")
+        .expect("get inner");
+    assert_eq!(loaded.len(), 300);
+    assert_eq!(loaded[0], entries[0]);
+    assert_eq!(loaded[299], entries[299]);
+
+    let all_chunks = s2
+        .list_channel_keyrings()
+        .await
+        .expect("list outer")
+        .expect("list inner");
+    assert_eq!(all_chunks.len(), 2);
 }
 
 #[path = "stuck_revocation_tests.rs"]

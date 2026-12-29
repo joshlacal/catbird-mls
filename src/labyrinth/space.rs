@@ -577,6 +577,45 @@ impl MailboxStore for SpaceMailbox {
     ) -> labyrinth::Result<Vec<(String, CircleOwnerStateRecord, Option<String>, u64)>> {
         self.space.list_circle_owner_states_versioned().await
     }
+    async fn get_channel_keyring(
+        &self,
+        rkey: &str,
+    ) -> labyrinth::Result<Option<(labyrinth::records::ChannelKeyringRecord, Option<String>)>> {
+        self.space.get_channel_keyring(rkey).await
+    }
+    async fn put_channel_keyring(
+        &self,
+        rkey: &str,
+        record: &labyrinth::records::ChannelKeyringRecord,
+        expected_cid: Option<&str>,
+    ) -> labyrinth::Result<String> {
+        self.space
+            .put_channel_keyring(rkey, record, expected_cid)
+            .await
+    }
+    async fn list_channel_keyrings(
+        &self,
+    ) -> labyrinth::Result<
+        Vec<(
+            String,
+            labyrinth::records::ChannelKeyringRecord,
+            Option<String>,
+        )>,
+    > {
+        self.space.list_channel_keyrings().await
+    }
+    async fn list_channel_keyrings_versioned(
+        &self,
+    ) -> labyrinth::Result<
+        Vec<(
+            String,
+            labyrinth::records::ChannelKeyringRecord,
+            Option<String>,
+            u64,
+        )>,
+    > {
+        self.space.list_channel_keyrings_versioned().await
+    }
     fn seed_owner_state_version_floors(
         &self,
         floors: &std::collections::BTreeMap<(String, String), u64>,

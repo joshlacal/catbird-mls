@@ -452,6 +452,7 @@ plant_p17 = ["sim"]
 plant_mutation_journal_roll_forward = ["sim"]
 plant_oversized_inline_push = ["sim"]
 plant_admit_ejected_workspace_member = ["sim"]
+plant_reuse_pre_kick_space_read_cap = ["sim"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util", "process", "rt-multi-thread", "macros"] }

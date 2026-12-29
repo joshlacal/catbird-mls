@@ -3098,8 +3098,10 @@ pub async fn rotate_recovery_custodian(
         signature: Vec::new(),
     };
     next_binding
-        .sign(device_signing_key)
+        .validate_structure()
         .map_err(|_| Error::BadSignature)?;
+    let msg = next_binding.canonical_signable_bytes();
+    next_binding.signature = device_signing_key.sign(&msg).to_bytes().to_vec();
 
     let witnessed = match witness.publish_custodian_binding(&next_binding).await {
         Err(stale) if is_stale_epoch(&stale) => {
@@ -3112,8 +3114,10 @@ pub async fn rotate_recovery_custodian(
             }
             next_binding.epoch_number = epoch;
             next_binding
-                .sign(device_signing_key)
+                .validate_structure()
                 .map_err(|_| Error::BadSignature)?;
+            let retry_msg = next_binding.canonical_signable_bytes();
+            next_binding.signature = device_signing_key.sign(&retry_msg).to_bytes().to_vec();
             witness.publish_custodian_binding(&next_binding).await?
         }
         other => other?,

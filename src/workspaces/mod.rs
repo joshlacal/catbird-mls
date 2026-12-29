@@ -1384,6 +1384,27 @@ impl WorkspaceClient {
             input.topic.clone(),
             binding,
         )?;
+        #[cfg(feature = "labyrinth")]
+        {
+            let vis_dto = crate::client::ChannelHistoryVisibilityDto::from_history_policy(
+                input.history_policy,
+                input.rolling_days,
+            );
+            let _ = client.set_channel_history_visibility(&conversation_id, vis_dto);
+            if let Ok(Some(ws_cfg)) = self.host_transport.read_workspace_config(
+                &input.host_origin,
+                &input.host_did,
+                &input.group_did,
+            ) {
+                if ws_cfg.archive_indexer_did.is_some() {
+                    let _ = client.set_channel_archive_indexer_config(
+                        &conversation_id,
+                        ws_cfg.archive_indexer_did,
+                        None,
+                    );
+                }
+            }
+        }
 
         // Per OQ-3: unlisted/role-gated Spaces default to `approvalRequired`, `channels/default` to `open`.
         let approval_required = input.approval_required.unwrap_or(is_private_tier);

@@ -9,6 +9,7 @@ pub(crate) mod archive_policy;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod caches;
+pub mod channel_archive;
 pub mod channel_scaling;
 pub mod chat_wire;
 pub mod config;
@@ -46,6 +47,26 @@ use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
+pub use channel_archive::{
+    build_get_channel_archive_page_query, channel_archive_writer_key_id,
+    channel_archive_writer_signing_bytes, detect_scrollback_seq_gaps,
+    should_clear_shard_records_on_voluntary_leave, CachedChannelArchiveToken,
+    ChannelArchiveFlushReport, ChannelArchiveIndexerConfig, ChannelEraShardFaultConfig,
+    ChannelEraStateDto, ChannelHistoryVisibilityDto, ChannelScrollbackPage,
+    ChannelScrollbackSource, IndexedEraLinkWire, ParsedIndexedEraLink,
+    PartridgeV2GoldenVectorReport, VerifiedChannelArchiveMessage,
+    CHANNEL_ARCHIVE_DEFAULT_PAGE_LIMIT, CHANNEL_ARCHIVE_ITEMS_HASH_DOMAIN_V1,
+    CHANNEL_ARCHIVE_MAX_PAGE_LIMIT, CHANNEL_ARCHIVE_TOKEN_MAX_TTL_SECS,
+    CHANNEL_ARCHIVE_WRITER_SIG_DOMAIN_V1,
+};
+#[cfg(feature = "labyrinth")]
+pub use channel_archive::{
+    build_put_channel_archive_batch_json, compute_channel_archive_batch_sha256,
+    extract_commit_era_factors, parse_get_channel_archive_page_response,
+    sealed_message_from_atproto_json, sealed_message_to_atproto_json,
+    verify_and_open_channel_archive_item, verify_partridge_v2_golden_vectors_json,
+    ParsedChannelArchivePageWire, ParsedIndexedArchiveEntry,
+};
 pub use channel_scaling::{
     compute_canonical_roster_hash, compute_canonical_roster_hash_from_roster_value,
     compute_committer_jitter_delay_ms, compute_join_self_update_delay_ms,
@@ -1497,6 +1518,8 @@ pub(crate) mod native_client {
         pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
         #[cfg(feature = "labyrinth")]
         pub(super) space_auth_cache: Arc<NativeSpaceAuthCache>,
+        pub(crate) channel_era_shard_fault:
+            Mutex<super::channel_archive::ChannelEraShardFaultConfig>,
         /// Verified PDS device directories reused for 60 seconds by archive and Circle checks
         /// and by `list_devices`. Every fresh `I4` directory read refreshes its entry.
         pub(super) verified_device_directories:
@@ -1833,6 +1856,9 @@ pub(crate) mod native_client {
                 pending_otc_initiator: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
                 space_auth_cache,
+                channel_era_shard_fault: Mutex::new(
+                    super::channel_archive::ChannelEraShardFaultConfig::default(),
+                ),
                 verified_device_directories,
                 reported_unrecognized_own_devices: Mutex::new(std::collections::BTreeSet::new()),
                 handled_welcomes: Mutex::new(std::collections::BTreeSet::new()),
@@ -2305,6 +2331,14 @@ pub(crate) mod native_client {
             let mut entries = Vec::new();
             for convo in convos {
                 let cid = &convo.conversation_id;
+                // Partridge v2 `channel` conversations never gate on `0xFF02` (`Spec §7.2`).
+                if tx
+                    .get_account_meta(&format!("conversation_kind:{cid}"))?
+                    .as_deref()
+                    == Some("channel")
+                {
+                    continue;
+                }
                 if tx
                     .get_account_meta(&format!("retired_conversation:{cid}"))?
                     .is_some()
