@@ -254,6 +254,9 @@ pub(crate) enum GenericCommitOp<'a> {
     RemoveSpecificDevice {
         target_did: &'a str,
         target_device_id: &'a str,
+        /// `true` when removing a revoked/retired device leaf (triggers channel era roll per
+        /// `Spec §7.1`); `false` for dormant still-registered leaf pruning.
+        is_revoked_device_leaf: bool,
     },
     #[cfg_attr(not(feature = "sim"), allow(dead_code))]
     SelfUpdate,
@@ -7778,6 +7781,7 @@ impl CatbirdMlsClient {
                         GenericCommitOp::RemoveSpecificDevice {
                             target_did,
                             target_device_id,
+                            ..
                         } => {
                             let expected_scoped = format!("{target_did}#{target_device_id}");
                             for member in group.members() {
@@ -7931,10 +7935,18 @@ impl CatbirdMlsClient {
                 .read_tx(|tx| tx.get_account_meta(&format!("conversation_kind:{conversation_id}")))?
                 .as_deref()
                 == Some("channel");
+            let is_revoked_leaf_removal = matches!(
+                op,
+                GenericCommitOp::RemoveSpecificDevice {
+                    is_revoked_device_leaf: true,
+                    ..
+                }
+            );
             #[cfg(feature = "labyrinth")]
             let set_era_roll_flag = if is_channel_commit {
                 explicit_era_roll
                     || matches!(op, GenericCommitOp::RemoveLeaves { .. })
+                    || is_revoked_leaf_removal
                     || (matches!(op, GenericCommitOp::SelfUpdate)
                         && self.db.read_tx(|tx| {
                             super::channel_archive::committer_advisory_era_roll_read(
@@ -7949,7 +7961,8 @@ impl CatbirdMlsClient {
                 false
             };
             #[cfg(not(feature = "labyrinth"))]
-            let set_era_roll_flag = is_channel_commit && explicit_era_roll;
+            let set_era_roll_flag =
+                is_channel_commit && (explicit_era_roll || is_revoked_leaf_removal);
             let mut body = json!({
                 "$type": "blue.catbird.chat.defs#commitTransitionBody",
                 "signatureDomain": "CATBIRD-CHAT-COMMIT\0",
@@ -8147,7 +8160,7 @@ impl CatbirdMlsClient {
                             let mut factors = super::channel_archive::extract_commit_era_factors(
                                 SignedMutationKind::CommitTransition,
                                 &body,
-                                false,
+                                is_revoked_leaf_removal,
                             );
                             if matches!(op, GenericCommitOp::RemoveLeaves { .. }) {
                                 factors.has_remove_participant = true;
@@ -10999,6 +11012,7 @@ impl CatbirdMlsClient {
                 GenericCommitOp::RemoveSpecificDevice {
                     target_did: &self.normalized_did,
                     target_device_id,
+                    is_revoked_device_leaf: true,
                 },
             ) {
                 Ok(true) => removed = removed.saturating_add(1),

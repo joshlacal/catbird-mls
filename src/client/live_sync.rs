@@ -4945,11 +4945,11 @@ impl CatbirdMlsClient {
                     .flatten()
             });
             #[cfg(feature = "labyrinth")]
-            let channel_era_attestation = attestation
-                .as_deref()
-                .map(|att| chat_wire::attested_channel_era(att, cid, generation))
-                .transpose()?
-                .flatten();
+            let channel_era_attestation = attestation.as_deref().and_then(|att| {
+                chat_wire::attested_channel_era(att, cid, generation)
+                    .ok()
+                    .flatten()
+            });
             #[cfg(not(feature = "labyrinth"))]
             let channel_era_attestation: Option<()> = None;
             let has_remove_leaf_for_added = body
@@ -4962,9 +4962,25 @@ impl CatbirdMlsClient {
                             .is_some_and(|t| t.ends_with("#removeLeaf"))
                     })
                 });
-            let own_had_prior_sibling_leaf = member_leaves
-                .iter()
-                .any(|(d, dev, _)| d == &self.normalized_did && dev != canonical_dev_id);
+            let same_batch_added_own_devices: std::collections::BTreeSet<&str> = body
+                .pointer("/manifest/leafChanges")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|l| {
+                    l.get("$type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.ends_with("#addLeafByRecovery"))
+                        && l.get("userDid").and_then(Value::as_str)
+                            == Some(self.normalized_did.as_str())
+                })
+                .filter_map(|l| l.get("deviceId").and_then(Value::as_str))
+                .collect();
+            let own_had_prior_sibling_leaf = member_leaves.iter().any(|(d, dev, _)| {
+                d == &self.normalized_did
+                    && dev != canonical_dev_id
+                    && !same_batch_added_own_devices.contains(dev.as_str())
+            });
             let welcome_has_sibling_add_or_replace =
                 matches!(own_recovery_kind.as_deref(), Some("add" | "replace"))
                     || has_remove_leaf_for_added

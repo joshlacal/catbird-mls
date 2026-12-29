@@ -809,63 +809,51 @@ pub fn plan_membership_fulfillment_batches(
         }
     }
 
-    // 2. Emit `add`/`replace`/`leave`/admin-removal batches (chunked to `cap`), never mixed with `joinAdd`.
-    let mut cur_recoveries = Vec::new();
+    // 2. Emit era-rolling maintenance batches (`leaves` + `admin_removals`, zero Welcomes)
+    //    STRICTLY separated from Welcome-producing `add`/`replace` batches so a Welcome never
+    //    rides an era-rolling Commit (where `eraRoot(E+1)` cannot be pre-computed for `0xFF01`).
+    //    Running leaves/removals before sibling adds also evicts departing members prior to
+    //    welcoming new sibling leaves.
     let mut cur_leaves = Vec::new();
     let mut cur_removals = Vec::new();
-    let flush = |recs: &mut Vec<PendingRecoveryCandidate>,
-                 lvs: &mut Vec<PendingLeaveCandidate>,
-                 rems: &mut Vec<AdminRemovalCandidate>,
-                 out: &mut Vec<PlannedMembershipBatch>| {
-        if !recs.is_empty() || !lvs.is_empty() || !rems.is_empty() {
+    let flush_maintenance = |lvs: &mut Vec<PendingLeaveCandidate>,
+                             rems: &mut Vec<AdminRemovalCandidate>,
+                             out: &mut Vec<PlannedMembershipBatch>| {
+        if !lvs.is_empty() || !rems.is_empty() {
             out.push(PlannedMembershipBatch {
                 kind: PlannedBatchKind::SiblingAndMaintenance,
-                recoveries: std::mem::take(recs),
+                recoveries: Vec::new(),
                 leaves: std::mem::take(lvs),
                 admin_removals: std::mem::take(rems),
             });
         }
     };
-
-    for rec in non_join_adds {
-        if cur_recoveries.len() + cur_leaves.len() + cur_removals.len() >= cap {
-            flush(
-                &mut cur_recoveries,
-                &mut cur_leaves,
-                &mut cur_removals,
-                &mut batches,
-            );
-        }
-        cur_recoveries.push(rec);
-    }
     for leave in leaves {
-        if cur_recoveries.len() + cur_leaves.len() + cur_removals.len() >= cap {
-            flush(
-                &mut cur_recoveries,
-                &mut cur_leaves,
-                &mut cur_removals,
-                &mut batches,
-            );
+        if cur_leaves.len() + cur_removals.len() >= cap {
+            flush_maintenance(&mut cur_leaves, &mut cur_removals, &mut batches);
         }
         cur_leaves.push(leave);
     }
     for rem in admin_removals {
-        if cur_recoveries.len() + cur_leaves.len() + cur_removals.len() >= cap {
-            flush(
-                &mut cur_recoveries,
-                &mut cur_leaves,
-                &mut cur_removals,
-                &mut batches,
-            );
+        if cur_leaves.len() + cur_removals.len() >= cap {
+            flush_maintenance(&mut cur_leaves, &mut cur_removals, &mut batches);
         }
         cur_removals.push(rem);
     }
-    flush(
-        &mut cur_recoveries,
-        &mut cur_leaves,
-        &mut cur_removals,
-        &mut batches,
-    );
+    flush_maintenance(&mut cur_leaves, &mut cur_removals, &mut batches);
+
+    // 3. Emit sibling `add`/`replace` Welcome batches (chunked to `cap`, never mixed with
+    //    `joinAdd` or era-rolling leaves/removals).
+    for chunk in non_join_adds.chunks(cap) {
+        if !chunk.is_empty() {
+            batches.push(PlannedMembershipBatch {
+                kind: PlannedBatchKind::SiblingAndMaintenance,
+                recoveries: chunk.to_vec(),
+                leaves: Vec::new(),
+                admin_removals: Vec::new(),
+            });
+        }
+    }
 
     batches
 }

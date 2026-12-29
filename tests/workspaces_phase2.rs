@@ -2343,13 +2343,18 @@ fn test_batch_membership_fulfillment_strict_split_component_hashes_and_generatio
         vec![],
         64,
     );
-    assert_eq!(planned.len(), 2);
+    assert_eq!(planned.len(), 3);
     assert_eq!(planned[0].kind, PlannedBatchKind::JoinAddOnly);
     assert_eq!(planned[0].recoveries.len(), 2);
     assert!(planned[0].leaves.is_empty());
+    // Era-rolling leaves are strictly partitioned from Welcome-producing sibling `Add`/`Replace`
+    // batches so no Welcome rides an era-rolling Commit (`Spec §7.1`).
     assert_eq!(planned[1].kind, PlannedBatchKind::SiblingAndMaintenance);
-    assert_eq!(planned[1].recoveries.len(), 1);
+    assert!(planned[1].recoveries.is_empty());
     assert_eq!(planned[1].leaves.len(), 1);
+    assert_eq!(planned[2].kind, PlannedBatchKind::SiblingAndMaintenance);
+    assert_eq!(planned[2].recoveries.len(), 1);
+    assert!(planned[2].leaves.is_empty());
 
     // 3b. Live multi-recipient batch + rebuilt Welcome component hash tamper check +
     //     generation-scoped leave fulfillment on `channel`!

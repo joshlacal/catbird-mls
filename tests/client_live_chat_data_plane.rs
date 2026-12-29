@@ -17483,7 +17483,10 @@ fn archive_reaches_a_contact_whose_new_epoch_was_opened_by_a_device_linked_momen
 
     let bob2 = enrolled(&f.tmp, &f.ds, "bob-two", BOB_DID, &new_id());
     let restored = bob2.restore_with_recovery_code(&code).expect("restore");
-    assert_eq!(restored.epoch_seq, 1, "the new device opened an epoch");
+    assert_eq!(
+        restored.epoch_seq, 2,
+        "the new device opened a new epoch after recovery-code setup rotated 0 -> 1"
+    );
 
     let second = new_id();
     alice.send_message(cid, &second, "two").expect("send");

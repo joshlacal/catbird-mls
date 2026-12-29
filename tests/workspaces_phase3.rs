@@ -219,6 +219,8 @@ struct Phase3State {
     pds_records: BTreeMap<(String, String, String), Value>,
     dr_keys: BTreeMap<String, Vec<(String, Value, Value)>>,
     device_keys: BTreeMap<(String, String), [u8; 32]>,
+    revoked_devices: BTreeSet<(String, String)>,
+    labyrinth_epochs: BTreeMap<String, Vec<Value>>,
     convo_kps: BTreeMap<(String, String), Vec<Value>>,
     conversations: BTreeMap<String, Value>,
     entries: BTreeMap<String, Vec<Value>>,
@@ -287,6 +289,8 @@ impl Phase3Network {
                 pds_records: BTreeMap::new(),
                 dr_keys: BTreeMap::new(),
                 device_keys: BTreeMap::new(),
+                revoked_devices: BTreeSet::new(),
+                labyrinth_epochs: BTreeMap::new(),
                 convo_kps: BTreeMap::new(),
                 conversations: BTreeMap::new(),
                 entries: BTreeMap::new(),
@@ -979,12 +983,17 @@ impl Phase3Network {
                 .iter()
                 .filter(|((owner, _), _)| owner == account)
                 .map(|((owner, dev), key)| {
+                    let status = if g.revoked_devices.contains(&(owner.clone(), dev.clone())) {
+                        "revoked"
+                    } else {
+                        "active"
+                    };
                     json!({ "device": {
                         "deviceId": dev,
                         "keyId": derive_key_id(key),
                         "signaturePublicKey": { "$bytes": STANDARD.encode(key) },
                         "authGeneration": 1,
-                        "status": "active",
+                        "status": status,
                         "verificationTier": "verified",
                         "createdAt": "2026-12-28T00:00:00.000Z",
                         "updatedAt": "2026-12-28T00:00:00.000Z",
@@ -1172,7 +1181,68 @@ impl Phase3Network {
         }
 
         if url.contains("/xrpc/blue.catbird.partridge.getEpochHead") {
-            return xrpc_error(404, "EpochHeadNotFound", "no archive epoch head");
+            let did = q.get("did").cloned().unwrap_or_default();
+            let chain = g.labyrinth_epochs.get(&did).cloned().unwrap_or_default();
+            let end = match q.get("epochNumber") {
+                Some(n) => n.parse::<u64>().ok().and_then(|n| {
+                    chain
+                        .iter()
+                        .position(|e| e["epochNumber"].as_u64() == Some(n))
+                }),
+                None => chain.len().checked_sub(1),
+            };
+            let Some(end) = end else {
+                return xrpc_error(404, "EpochNotFound", "no archive epoch head");
+            };
+            let slice = &chain[..=end];
+            return ok_json(json!({
+                "epoch": slice[end],
+                "chain": slice,
+                "floorSeq": slice[0]["epochNumber"],
+            }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.partridge.publishEpochHead") {
+            let epoch_json = body_json["epoch"].clone();
+            let chain = g.labyrinth_epochs.entry(account.to_owned()).or_default();
+            if !chain
+                .iter()
+                .any(|e| e["epochNumber"] == epoch_json["epochNumber"])
+            {
+                chain.push(epoch_json);
+            }
+            return ok_json(json!({}));
+        }
+
+        if url.contains("/xrpc/blue.catbird.partridge.getChatDeviceKeys") {
+            let did = q.get("did").cloned().unwrap_or_default();
+            let items: Vec<Value> = g
+                .device_keys
+                .iter()
+                .filter(|((owner, _), _)| *owner == did)
+                .map(|((owner, dev), key)| {
+                    let status = if g.revoked_devices.contains(&(owner.clone(), dev.clone())) {
+                        "revoked"
+                    } else {
+                        "active"
+                    };
+                    json!({
+                        "deviceId": dev,
+                        "keyId": derive_key_id(key),
+                        "signingPublicKey": { "$bytes": STANDARD.encode(key) },
+                        "createdAt": "2026-12-28T00:00:00.000Z",
+                        "status": status,
+                        "verificationTier": "verified",
+                    })
+                })
+                .collect();
+            return ok_json(json!({ "items": items }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.partridge.getRecoveryShareCapabilities") {
+            return ok_json(json!({
+                "supported": false,
+            }));
         }
 
         if url.contains("/xrpc/blue.catbird.chat.redeemInviteLink") {
@@ -1260,6 +1330,60 @@ impl Phase3Network {
                 "recovery": recovery_view,
                 "entry": entry,
             }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.revokeDevice") {
+            let b = &body_json["signedRequest"]["body"];
+            let did = b["actorDid"].as_str().unwrap_or_default().to_owned();
+            let target_dev = b["targetDeviceId"].as_str().unwrap_or_default().to_owned();
+            g.revoked_devices.insert((did, target_dev));
+            return ok_json(json!({ "revoked": true }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.requestLeafRecovery") {
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["prior"]["conversationId"].as_str().unwrap().to_owned();
+            let did = b["actorDid"].as_str().unwrap().to_owned();
+            let dev = b["actorDeviceId"].as_str().unwrap().to_owned();
+            let Some(kp) = g
+                .convo_kps
+                .get_mut(&(did.clone(), dev.clone()))
+                .and_then(Vec::pop)
+            else {
+                return xrpc_error(400, "KeyPackageUnavailable", "no KP");
+            };
+            let view = json!({
+                "conversationId": cid,
+                "recoveryRequestId": b["recoveryRequestId"],
+                "requesterDid": did,
+                "requesterDeviceId": dev,
+                "recoveryKind": b["recoveryKind"],
+                "boundCoordinate": b["prior"],
+                "boundGeneration": b["prior"]["generation"],
+                "status": "open",
+                "requestedAt": b["signedAt"],
+                "expiresAt": "2099-01-01T00:00:00.000Z",
+                "reservation": {
+                    "conversationId": cid,
+                    "recoveryRequestId": b["recoveryRequestId"],
+                    "boundGeneration": b["prior"]["generation"],
+                    "boundCoordinate": b["prior"],
+                    "requesterDid": did,
+                    "requesterDeviceId": dev,
+                    "requesterKeyId": b["keyId"],
+                    "requesterAuthGeneration": b["authGeneration"],
+                    "keyPackageRef": kp["keyPackageRef"],
+                    "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
+                    "purpose": "leafRecovery",
+                    "status": "active",
+                    "expiresAt": "2099-01-01T00:00:00.000Z",
+                    "keyPackage": kp,
+                },
+                "signedRequest": sr,
+            });
+            g.leaf_recoveries.entry(cid).or_default().push(view.clone());
+            return ok_json(json!({ "recovery": view }));
         }
 
         if url.contains("/xrpc/blue.catbird.chat.requestLeave") {
@@ -1613,6 +1737,9 @@ impl Phase3Network {
                         "conversationKind": st["conversationKind"],
                         "sequencerDid": DS_DID,
                         "coordinates": st["coordinates"],
+                        "participants": st["participants"],
+                        "leaves": st["leaves"],
+                        "metadataSnapshot": st["metadataSnapshot"],
                     })
                 })
                 .collect();
@@ -1801,19 +1928,30 @@ struct Phase3Transport {
 
 impl PlatformTransport for Phase3Transport {
     fn execute_http(&self, req: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        let is_channel_shard_space = req.url.contains("blue.catbird.partridge.conversation")
+            || req
+                .body
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .and_then(|v| {
+                    v.get("space")
+                        .and_then(Value::as_str)
+                        .map(|s| s.contains("blue.catbird.partridge.conversation"))
+                })
+                .unwrap_or(false);
         if req.url.starts_with(WS_HOST_ORIGIN)
             || req.url.starts_with(INDEXER_URL)
-            || req
-                .url
-                .contains("/xrpc/com.atproto.space.registerCapability")
-            || req
-                .url
-                .contains("/xrpc/com.atproto.space.authorizeSpaceSync")
-            || req.url.contains("/xrpc/com.atproto.space.applyWrites")
-            || req.url.contains("/xrpc/com.atproto.space.clearRecords")
-            || req.url.contains("/xrpc/com.atproto.space.deleteRecord")
-            || (req.url.contains("/xrpc/com.atproto.space.listRecords")
-                && req.url.contains("blue.catbird.partridge.conversation"))
+            || (is_channel_shard_space
+                && (req
+                    .url
+                    .contains("/xrpc/com.atproto.space.registerCapability")
+                    || req
+                        .url
+                        .contains("/xrpc/com.atproto.space.authorizeSpaceSync")
+                    || req.url.contains("/xrpc/com.atproto.space.applyWrites")
+                    || req.url.contains("/xrpc/com.atproto.space.clearRecords")
+                    || req.url.contains("/xrpc/com.atproto.space.deleteRecord")
+                    || req.url.contains("/xrpc/com.atproto.space.listRecords")))
         {
             return self.net.execute(&self.account_did, req);
         }
@@ -3515,4 +3653,354 @@ fn test_k2_deterministic_witness_recovery_when_sender_offline_and_ff02_non_gatin
         floor_from_channel_only.is_none(),
         "0xFF02 MUST ignore channel ratchet trees"
     );
+}
+
+// ============================================================================
+// 9. Regression (Defect #3): Revoked-Device Leaf Removal Rolls Era In Lockstep
+// ============================================================================
+#[test]
+fn test_revoked_device_leaf_removal_rolls_era_in_lockstep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_766_900_000_000);
+    let net = Phase3Network::new(Arc::clone(&clock));
+    let hooks = SimClientHooks::new(
+        Arc::clone(&clock) as Arc<dyn SimClock>,
+        Arc::new(OsSimEntropy),
+    );
+
+    let alice1_dev = "11111111-1111-4111-8111-111111111109";
+    let alice2_dev = "11111111-1111-4111-8111-111111111209";
+    let bob_dev = "22222222-2222-4222-8222-222222222209";
+    let alice1 = open_enrolled_client(&tmp, "alice1", ALICE_DID, alice1_dev, &net, hooks.clone());
+    let alice2 = open_enrolled_client(&tmp, "alice2", ALICE_DID, alice2_dev, &net, hooks.clone());
+    let bob = open_enrolled_client(&tmp, "bob", BOB_DID, bob_dev, &net, hooks);
+
+    let (cid, link_id, secret_b64) = create_bound_channel(
+        &alice1,
+        &net,
+        "chan-revoke-leaf",
+        "Revoked Device Era Roll",
+        ChannelHistoryVisibilityDto::Shared,
+    );
+    join_via_invite(
+        &bob,
+        &alice1,
+        &cid,
+        "chan-revoke-leaf",
+        &link_id,
+        &secret_b64,
+    );
+
+    // Enable personal Labyrinth archive on `alice1` so `revoke_device` exercises the full
+    // unified flow (DS revoke + MLS channel leaf removal w/ `eraRoll: true` + Labyrinth rotation).
+    alice1
+        .prepare_labyrinth_archive()
+        .expect("alice1 prepare labyrinth archive");
+
+    // Add Alice's second device (`alice2`) via verified `#siblingLeafApproval` `add` recovery at Era 0.
+    let alice2_pk = net
+        .inner
+        .lock()
+        .unwrap()
+        .device_keys
+        .get(&(ALICE_DID.to_owned(), alice2_dev.to_owned()))
+        .copied()
+        .expect("alice2 enrolled key");
+    let alice2_approval = alice1
+        .sign_sibling_leaf_approval(alice2_dev, &alice2_pk, 1)
+        .expect("alice1 signs siblingLeafApproval for alice2");
+    alice2
+        .store_own_admission_proof(&alice2_approval)
+        .expect("alice2 stores siblingLeafApproval");
+    alice2.sync().expect("alice2 requests sibling add");
+    alice1.sync().expect("alice1 fulfills alice2 sibling add");
+    alice2.sync().expect("alice2 ingests sibling Welcome");
+    bob.sync().expect("bob merges alice2 add commit");
+    assert_eq!(alice1.get_channel_era_state(&cid).unwrap().era_id, 0);
+    assert_eq!(
+        alice2.get_channel_era_state(&cid).unwrap().era_id,
+        0,
+        "alice2 MUST hold an active MLS leaf at Era 0 prior to revocation"
+    );
+    assert_eq!(bob.get_channel_era_state(&cid).unwrap().era_id, 0);
+
+    // Alice1 revokes `alice2` -> `remove_specific_device_from_active_groups` sets `eraRoll: true`
+    // AND passes `is_revoked_device_leaf = true`, rolling BOTH committer (`alice1`) and peer
+    // (`bob`) to Era 1 in lockstep!
+    let report = alice1
+        .revoke_device(alice2_dev)
+        .expect("alice1 revokes alice2");
+    assert!(
+        report.groups_updated >= 1,
+        "revoke_device MUST remove alice2's leaf from the channel"
+    );
+    bob.sync().expect("bob merges revoked-leaf removal commit");
+
+    let sa = alice1.get_channel_era_state(&cid).unwrap();
+    let sb = bob.get_channel_era_state(&cid).unwrap();
+    assert_eq!(
+        sa.era_id, 1,
+        "committer MUST roll to Era 1 on revoked-device leaf removal"
+    );
+    assert_eq!(
+        sb.era_id, 1,
+        "peer MUST roll to Era 1 in lockstep on revoked-device leaf removal"
+    );
+    assert_eq!(sa.opening_epoch, sb.opening_epoch);
+
+    let ka = alice1
+        .channel_era_epoch_archive_key(&cid, 0, 1, sa.opening_epoch)
+        .unwrap();
+    let kb = bob
+        .channel_era_epoch_archive_key(&cid, 0, 1, sb.opening_epoch)
+        .unwrap();
+    assert_eq!(ka.as_bytes(), kb.as_bytes());
+    let link_a = alice1
+        .channel_persisted_era_link_ciphertext(&cid, 0, 1)
+        .unwrap()
+        .expect("alice1 eraLink(1)");
+    let link_b = bob
+        .channel_persisted_era_link_ciphertext(&cid, 0, 1)
+        .unwrap()
+        .expect("bob eraLink(1)");
+    assert_eq!(link_a, link_b);
+}
+
+// ============================================================================
+// 10. Regression (Defect #4): Mixed Sibling `Add` + Voluntary `Leave`
+//     Partitions Batches & Keeps Sibling at Lockstep Era
+// ============================================================================
+#[test]
+fn test_mixed_sibling_add_and_voluntary_leave_partitions_batches_and_preserves_lockstep_era() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_766_900_000_000);
+    let net = Phase3Network::new(Arc::clone(&clock));
+    let hooks = SimClientHooks::new(
+        Arc::clone(&clock) as Arc<dyn SimClock>,
+        Arc::new(OsSimEntropy),
+    );
+
+    let alice = open_enrolled_client(
+        &tmp,
+        "alice",
+        ALICE_DID,
+        "11111111-1111-4111-8111-111111111110",
+        &net,
+        hooks.clone(),
+    );
+    let bob1 = open_enrolled_client(
+        &tmp,
+        "bob1",
+        BOB_DID,
+        "22222222-2222-4222-8222-222222222110",
+        &net,
+        hooks.clone(),
+    );
+    let bob2 = open_enrolled_client(
+        &tmp,
+        "bob2",
+        BOB_DID,
+        "22222222-2222-4222-8222-222222222210",
+        &net,
+        hooks.clone(),
+    );
+    let carol = open_enrolled_client(
+        &tmp,
+        "carol",
+        CAROL_DID,
+        "33333333-3333-4333-8333-333333333110",
+        &net,
+        hooks,
+    );
+
+    let (cid, link_id, secret_b64) = create_bound_channel(
+        &alice,
+        &net,
+        "chan-mixed-batch",
+        "Mixed Sibling Add + Leave",
+        ChannelHistoryVisibilityDto::Shared,
+    );
+    join_via_invite(
+        &bob1,
+        &alice,
+        &cid,
+        "chan-mixed-batch",
+        &link_id,
+        &secret_b64,
+    );
+    join_via_invite(
+        &carol,
+        &alice,
+        &cid,
+        "chan-mixed-batch",
+        &link_id,
+        &secret_b64,
+    );
+    bob1.sync().unwrap();
+
+    // Issue `#siblingLeafApproval` from `bob1` for `bob2`, then queue BOTH Carol's voluntary
+    // leave AND Bob's sibling device `Add` BEFORE Alice syncs!
+    let bob2_dev = "22222222-2222-4222-8222-222222222210";
+    let bob2_pk = net
+        .inner
+        .lock()
+        .unwrap()
+        .device_keys
+        .get(&(BOB_DID.to_owned(), bob2_dev.to_owned()))
+        .copied()
+        .expect("bob2 enrolled key");
+    let bob2_approval = bob1
+        .sign_sibling_leaf_approval(bob2_dev, &bob2_pk, 1)
+        .expect("bob1 signs siblingLeafApproval for bob2");
+    bob2.store_own_admission_proof(&bob2_approval)
+        .expect("bob2 stores siblingLeafApproval");
+    carol
+        .leave_conversation(&cid)
+        .expect("carol requests voluntary leave");
+    bob2.sync().expect("bob2 requests sibling add");
+
+    // Batch 1 fulfills Carol's voluntary leave (rolling Era 0 -> Era 1 with zero Welcomes);
+    // Batch 2 fulfills `bob2`'s sibling `Add` Welcome with `0xFF01` `channelEra` at Era 1!
+    alice.sync().expect("alice sync batch 1 (leave -> Era 1)");
+    assert_eq!(
+        alice.get_channel_era_state(&cid).unwrap().era_id,
+        1,
+        "batch 1 MUST fulfill Carol's leave and roll to Era 1"
+    );
+    assert!(
+        net.inner
+            .lock()
+            .unwrap()
+            .leaf_recoveries
+            .get(&cid)
+            .is_some_and(|rs| rs
+                .iter()
+                .any(|r| r["requesterDeviceId"] == bob2_dev && r["status"] == "open")),
+        "batch 1 MUST partition out bob2's sibling Add rather than mixing it with Carol's leave"
+    );
+    alice
+        .sync()
+        .expect("alice sync batch 2 (sibling add at Era 1)");
+    bob1.sync().expect("bob1 sync");
+    bob2.sync().expect("bob2 ingests sibling Welcome at Era 1");
+
+    let sa = alice.get_channel_era_state(&cid).unwrap();
+    let sb1 = bob1.get_channel_era_state(&cid).unwrap();
+    let sb2 = bob2.get_channel_era_state(&cid).unwrap();
+    assert_eq!(sa.era_id, 1);
+    assert_eq!((sb1.era_id, sb1.opening_epoch), (1, sa.opening_epoch));
+    assert_eq!(
+        (sb2.era_id, sb2.opening_epoch),
+        (1, sa.opening_epoch),
+        "sibling device added alongside pending voluntary leave MUST join at lockstep Era 1"
+    );
+
+    // Alice sends a message in Era 1 and flushes -> `bob2` reads & decrypts it cleanly!
+    let m1 = uuid::Uuid::new_v4().hyphenated().to_string();
+    alice
+        .send_message(&cid, &m1, "Era 1 message readable by sibling bob2")
+        .unwrap();
+    alice.flush_channel_archive_v2(&cid).unwrap();
+    let page = bob2
+        .fetch_channel_scrollback_page(&cid, None, None, Some(1), Some(20))
+        .expect("bob2 reads Era 1 shard");
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.messages[0]
+        .plaintext_json
+        .contains("Era 1 message readable by sibling bob2"));
+}
+
+// ============================================================================
+// 11. Regression (Defect #5): Same-Batch Multi-Device `JoinAddOnly` Accepts `0xFF03`
+// ============================================================================
+#[test]
+fn test_same_batch_multi_device_join_add_accepts_ff03_without_false_o13() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_766_900_000_000);
+    let net = Phase3Network::new(Arc::clone(&clock));
+    let hooks = SimClientHooks::new(
+        Arc::clone(&clock) as Arc<dyn SimClock>,
+        Arc::new(OsSimEntropy),
+    );
+
+    let alice = open_enrolled_client(
+        &tmp,
+        "alice",
+        ALICE_DID,
+        "11111111-1111-4111-8111-111111111111",
+        &net,
+        hooks.clone(),
+    );
+    let carol1 = open_enrolled_client(
+        &tmp,
+        "carol1",
+        CAROL_DID,
+        "33333333-3333-4333-8333-333333333111",
+        &net,
+        hooks.clone(),
+    );
+    let carol2 = open_enrolled_client(
+        &tmp,
+        "carol2",
+        CAROL_DID,
+        "33333333-3333-4333-8333-333333333211",
+        &net,
+        hooks,
+    );
+
+    let (cid, link_id, secret_b64) = create_bound_channel(
+        &alice,
+        &net,
+        "chan-multi-join",
+        "Multi-Device JoinAdd",
+        ChannelHistoryVisibilityDto::Shared,
+    );
+    let m0 = uuid::Uuid::new_v4().hyphenated().to_string();
+    alice
+        .send_message(&cid, &m0, "Historical Era 0 message for multi-device Carol")
+        .unwrap();
+    alice.flush_channel_archive_v2(&cid).unwrap();
+
+    // Brand-new member Carol redeems the invite link from TWO devices BEFORE Alice syncs, so
+    // both devices land in the SAME `JoinAddOnly` fulfillment batch!
+    for dev in [&carol1, &carol2] {
+        dev.workspace_client()
+            .join_channel(JoinChannelInput {
+                group_did: WS_GROUP_DID.to_owned(),
+                host_origin: WS_HOST_ORIGIN.to_owned(),
+                host_did: WS_HOST_DID.to_owned(),
+                channel_space_uri: channels_space_uri(WS_GROUP_DID, DEFAULT_CHANNELS_SKEY),
+                channel_rkey: "chan-multi-join".to_owned(),
+                conversation_id: cid.clone(),
+                sequencer_did: DS_DID.to_owned(),
+                invite_link_id: link_id.clone(),
+                invite_secret: secret_b64.clone(),
+            })
+            .expect("carol device redeem");
+    }
+
+    // Single fulfillment pass bundles both Carol devices into one `JoinAddOnly` batch with 0xFF03.
+    alice
+        .sync()
+        .expect("alice fulfills both Carol devices in one JoinAddOnly batch");
+    carol1
+        .sync()
+        .expect("carol1 MUST accept valid 0xFF03 Welcome without false O13/D-2 rejection");
+    carol2
+        .sync()
+        .expect("carol2 MUST accept valid 0xFF03 Welcome without false O13/D-2 rejection");
+
+    // Both devices decrypt Era 0 history via the 0xFF03-delivered Era 0 key!
+    for (label, dev) in [("carol1", &carol1), ("carol2", &carol2)] {
+        let state = dev.get_channel_era_state(&cid).unwrap();
+        assert_eq!(state.era_id, 0);
+        assert!(state.known_era_count >= 1);
+        let page = dev
+            .fetch_channel_scrollback_page(&cid, None, None, None, Some(20))
+            .unwrap_or_else(|e| panic!("{label} scrollback failed: {e}"));
+        assert_eq!(page.messages.len(), 1);
+        assert!(page.messages[0]
+            .plaintext_json
+            .contains("Historical Era 0 message for multi-device Carol"));
+    }
 }
