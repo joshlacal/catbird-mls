@@ -14,7 +14,7 @@ runs:
       shell: bash
       env:
         INCLUDE_MLS_DS: ${{ inputs.include-mls-ds }}
-      run: |
+      run: | # zizmor: ignore[github-env] (values are runner-controlled mktemp and GITHUB_WORKSPACE paths)
         set -euo pipefail
         ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-ci.XXXXXX")"
         cp -a . "${ws}/catbird-mls"
