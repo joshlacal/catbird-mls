@@ -248,7 +248,7 @@ mod recovery_e2e_harness;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod runtime_tests {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
 
@@ -332,6 +332,7 @@ mod runtime_tests {
             .args([
                 "req",
                 "-x509",
+                "-sha256",
                 "-newkey",
                 "ec",
                 "-pkeyopt",
@@ -362,6 +363,7 @@ mod runtime_tests {
         let csr_status = Command::new("openssl")
             .args([
                 "req",
+                "-sha256",
                 "-newkey",
                 "ec",
                 "-pkeyopt",
@@ -387,6 +389,7 @@ mod runtime_tests {
             .args([
                 "x509",
                 "-req",
+                "-sha256",
                 "-in",
                 leaf_csr_path.to_str().expect("leaf csr path utf-8"),
                 "-CA",
@@ -466,16 +469,25 @@ while req_count < 2:
             .expect("spawn local HTTPS keep-alive test server");
 
         let stdout = child.stdout.take().expect("capture server stdout");
-        let _guard = ChildGuard(child);
+        let mut stderr = child.stderr.take().expect("capture server stderr");
+        let mut guard = ChildGuard(child);
         let mut reader = BufReader::new(stdout);
         let mut port_line = String::new();
         reader
             .read_line(&mut port_line)
             .expect("read bound port from HTTPS test server");
-        let port: u16 = port_line
-            .trim()
-            .parse()
-            .expect("parse bound port from HTTPS test server");
+        let trimmed_port = port_line.trim();
+        let port: u16 = trimmed_port.parse().unwrap_or_else(|err| {
+            if !trimmed_port.is_empty() {
+                let _ = guard.0.kill();
+            }
+            let _ = guard.0.wait();
+            let mut stderr_output = String::new();
+            let _ = stderr.read_to_string(&mut stderr_output);
+            panic!(
+                "parse bound port from HTTPS test server (stdout={trimmed_port:?}): {err}; stderr:\n{stderr_output}"
+            );
+        });
 
         let ca_cert_pem = std::fs::read(&ca_cert_path).expect("read generated CA cert PEM");
         let root_cert = reqwest::Certificate::from_pem(&ca_cert_pem).expect("parse CA cert PEM");
