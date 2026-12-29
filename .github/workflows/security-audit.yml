@@ -11,7 +11,11 @@ on:
       - '**/Cargo.lock'
       - 'deny.toml'
       - 'osv-scanner.toml'
+      - 'rust-toolchain.toml'
+      - '**/rust-toolchain.toml'
+      - '.cargo/config.toml'
       - '.github/sibling-pins.json'
+      - '.github/scripts/checkout-siblings.sh'
       - '.github/workflows/security-audit.yml'
   schedule:
     - cron: '0 9 * * 1'
