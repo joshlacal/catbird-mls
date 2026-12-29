@@ -1948,6 +1948,26 @@ fn read_join_restores(raw: Option<String>) -> std::collections::BTreeMap<String,
         .unwrap_or_default()
 }
 
+/// Derive a `did:web` identifier from a validated witness endpoint URL.
+fn witness_did_from_endpoint(validated_endpoint: &str) -> Result<String, MLSError> {
+    let url = reqwest::Url::parse(validated_endpoint)
+        .map_err(|_| MLSError::invalid_input("invalid witness endpoint URL"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| MLSError::invalid_input("witness endpoint missing host"))?;
+    let mut did = match url.port() {
+        Some(port) => format!("did:web:{host}%3A{port}"),
+        None => format!("did:web:{host}"),
+    };
+    if let Some(segments) = url.path_segments() {
+        for seg in segments.filter(|s| !s.is_empty()) {
+            did.push(':');
+            did.push_str(seg);
+        }
+    }
+    Ok(did)
+}
+
 enum RetiringDeviceDsState {
     Active(serde_json::Value),
     ConfirmedInactive(Option<serde_json::Value>),
@@ -2011,6 +2031,13 @@ impl CatbirdMlsClient {
     }
 
     fn ensure_recovery_share_home_service_pin(&self) -> Result<(), MLSError> {
+        self.ensure_recovery_share_home_service_pin_with_http(None)
+    }
+
+    fn ensure_recovery_share_home_service_pin_with_http(
+        &self,
+        http_override: Option<Arc<dyn crate::labyrinth::decoupled::HttpTransport>>,
+    ) -> Result<(), MLSError> {
         let placements = NativeArchiveVault {
             db: self.db.clone(),
             namespace: "native.placements",
@@ -2057,9 +2084,13 @@ impl CatbirdMlsClient {
                                 }
                             }
                         }
+                        if id.ends_with("#labyrinth_witness") || stype == "LabyrinthWitness" {
+                            if let Some(ep) = svc["serviceEndpoint"].as_str() {
+                                witness_endpoint = Some(ep.trim_end_matches('/').to_owned());
+                            }
+                        }
                     }
                 }
-                witness_endpoint = extract_validated_witness_endpoint(&doc_val);
             }
         }
 
@@ -2076,27 +2107,77 @@ impl CatbirdMlsClient {
             .unwrap_or_else(|| self.config.device_id.clone());
 
         if let Some(ep) = witness_endpoint {
-            let witness_client = crate::labyrinth::decoupled::WitnessDirectoryClient::new(
-                self.normalized_did.clone(),
-                "did:web:labyrinth-witness",
-                ep,
-                None,
-                Arc::new(crate::labyrinth::service_auth::PdsServiceAuth::new(
-                    self.transport.clone(),
-                    self.config.pds_endpoint.clone(),
-                )),
-            );
-            if let Ok(Some(witnessed)) =
-                self.native_archive_run(witness_client.get_custodian_binding(&self.normalized_did))
-            {
-                crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
-                    &placements,
-                    &witnessed.binding,
-                    &signer_vk,
-                    Some(&witnessed),
+            let validated_ep = crate::client::witness::validate_witness_endpoint(&ep)?;
+            let witness_did = witness_did_from_endpoint(&validated_ep)?;
+            if let Ok(Some(witness_doc_bytes)) =
+                crate::client::did_resolution::resolve_did_document_strict(
+                    &self.db,
+                    self.transport.as_ref(),
+                    now_ms,
+                    &witness_did,
                 )
-                .map_err(|error| native_archive_error(crate::labyrinth::map_error(error)))?;
-                return Ok(());
+            {
+                let witness_vk = crate::labyrinth::decoupled::parse_did_doc_ed25519_key(
+                    &witness_doc_bytes,
+                    Some(&witness_did),
+                    Some("#labyrinth-witness-1"),
+                )
+                .or_else(|_| {
+                    crate::labyrinth::decoupled::parse_did_doc_ed25519_key(
+                        &witness_doc_bytes,
+                        Some(&witness_did),
+                        None,
+                    )
+                });
+                if let Ok(witness_vk) = witness_vk {
+                    let auth = Arc::new(crate::labyrinth::service_auth::PdsServiceAuth::new(
+                        self.transport.clone(),
+                        self.config.pds_endpoint.clone(),
+                    ));
+                    let witness_client = match http_override {
+                        Some(http) => {
+                            crate::labyrinth::decoupled::WitnessDirectoryClient::with_transport(
+                                self.normalized_did.clone(),
+                                witness_did,
+                                validated_ep,
+                                witness_vk,
+                                http,
+                                auth,
+                            )
+                        }
+                        None => crate::labyrinth::decoupled::WitnessDirectoryClient::new(
+                            self.normalized_did.clone(),
+                            witness_did,
+                            validated_ep,
+                            witness_vk,
+                            auth,
+                        ),
+                    }
+                    .with_witness_did_document(witness_doc_bytes);
+                    match self.native_archive_run(
+                        witness_client.get_custodian_binding(&self.normalized_did),
+                    ) {
+                        Ok(Some(witnessed)) => {
+                            crate::labyrinth::recovery_shares::verify_and_pin_custodian_binding(
+                                &placements,
+                                &witnessed.binding,
+                                &signer_vk,
+                                Some(&witnessed),
+                            )
+                            .map_err(|error| {
+                                native_archive_error(crate::labyrinth::map_error(error))
+                            })?;
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(labyrinth::Error::BadSignature | labyrinth::Error::BadPublicKey) => {
+                            return Err(MLSError::Cryptography(
+                                "witness custodian binding signature verification failed".into(),
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
         }
 
@@ -6218,6 +6299,7 @@ impl CatbirdMlsClient {
                             page.redacted,
                             page.deleted_for_me,
                             page.control_seqs,
+                            page.missing_receipt_seqs,
                         )
                     })
                     .map_err(native_archive_error);
@@ -6234,6 +6316,7 @@ impl CatbirdMlsClient {
                         page.redacted,
                         page.deleted_for_me,
                         page.control_seqs,
+                        page.missing_receipt_seqs,
                     ));
                 }
                 let owner = page.messages;
@@ -6280,9 +6363,17 @@ impl CatbirdMlsClient {
                 history.redacted,
                 history.deleted_for_me,
                 history.control_seqs,
+                history.missing_receipt_seqs,
             ))
         })?;
-        let (mut history, rejected, redacted, deleted_for_me, control_seqs) = restored;
+        let (
+            mut history,
+            rejected,
+            redacted,
+            deleted_for_me,
+            control_seqs,
+            missing_receipt_seqs,
+        ) = restored;
         self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         if rejected > 0 {
@@ -6320,7 +6411,7 @@ impl CatbirdMlsClient {
             );
         }
         let copies = native_restore_copies(conversation_id, &self.normalized_did, history)?;
-        let (count, skipped) = self.db.write_tx(|tx| {
+        let (count, skipped, gaps_changed) = self.db.write_tx(|tx| {
             // Erased on this device: a restore never brings back a copy its marker covers.
             let copies = retain_unerased_copies(tx, conversation_id, &copies)?;
             let mut chosen = Vec::new();
@@ -6375,8 +6466,11 @@ impl CatbirdMlsClient {
                     .then_with(|| a.message_id.cmp(&b.message_id))
             });
             let mut count: u32 = 0;
+            let mut resolved_message_ids = std::collections::BTreeSet::new();
             for ((row, evidence, _), write, gap_key, replaced_placeholder_id) in &chosen {
+                resolved_message_ids.insert(row.message_id.clone());
                 if let Some(placeholder_id) = replaced_placeholder_id {
+                    resolved_message_ids.insert(placeholder_id.clone());
                     tx.conn()
                         .execute(
                             "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
@@ -6428,7 +6522,15 @@ impl CatbirdMlsClient {
                     })?;
                 }
             }
-            Ok((count, skipped))
+            let gaps_changed = super::history_gaps::reconcile_archive_restore(
+                tx,
+                conversation_id,
+                &missing_receipt_seqs,
+                &accounted_seqs,
+                &resolved_message_ids,
+                self.hooks.now_ms(),
+            )?;
+            Ok((count, skipped, gaps_changed))
         })?;
         if skipped > 0 {
             tracing::warn!(
@@ -6437,16 +6539,27 @@ impl CatbirdMlsClient {
                 "labyrinth restore: skipped message ids whose archive copies disagree"
             );
         }
-        if count > 0 {
-            self.notify(PlatformChangeEvent::ConversationsUpdated);
-            self.notify(PlatformChangeEvent::MessagesUpdated {
-                conversation_id: conversation_id.into(),
-            });
-        }
+        self.notify_archive_restore_changes(conversation_id, count, gaps_changed);
         Ok(RestoredHistory {
             count,
             accounted_seqs,
         })
+    }
+
+    fn notify_archive_restore_changes(
+        &self,
+        conversation_id: &str,
+        restored_count: u32,
+        gaps_changed: bool,
+    ) {
+        if restored_count > 0 {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
+        if restored_count > 0 || gaps_changed {
+            self.notify(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: conversation_id.into(),
+            });
+        }
     }
 
     fn verify_restored_v6_bindings_against_local_conversation(
@@ -7807,13 +7920,35 @@ impl CatbirdMlsClient {
                     "labyrinth reindex: missing I13 receipt sequence gaps detected"
                 );
             }
-            Ok::<_, MLSError>((page.messages, page.redacted, page.deleted_for_me))
+            Ok::<_, MLSError>((
+                page.messages,
+                page.redacted,
+                page.deleted_for_me,
+                page.control_seqs,
+                page.missing_receipt_seqs,
+            ))
         })?;
-        let (mut history, redacted, deleted_for_me) = history;
+        let (mut history, redacted, deleted_for_me, control_seqs, missing_receipt_seqs) = history;
         self.verify_restored_v6_bindings_against_local_conversation(conversation_id, &history)?;
         self.apply_history_erasures(conversation_id, &redacted, &deleted_for_me)?;
         let tombstoned_dids =
             self.apply_listed_account_deletions(conversation_id, &history, prefetched_state)?;
+        let accounted_seqs = self.db.read_tx(|tx| {
+            super::missed_history::accounted_seqs(
+                tx,
+                conversation_id,
+                history.iter().filter_map(|message| {
+                    let receipt = &message.archived_receipt.as_ref()?.signed.payload;
+                    Some(super::missed_history::ArchivedAs {
+                        sender: message.sender.as_deref(),
+                        seq: receipt.seq,
+                        issued_at_ms: receipt.issued_at_ms,
+                    })
+                }),
+                control_seqs,
+                &tombstoned_dids,
+            )
+        })?;
         Self::hide_deleted_accounts(&self.db, conversation_id, &tombstoned_dids, &mut history)?;
         let copies = native_restore_copies(conversation_id, &self.normalized_did, history)?;
         let verified = self.db.write_tx(|tx| {
@@ -7940,10 +8075,13 @@ impl CatbirdMlsClient {
                 }
             }
             let mut count = 0u32;
+            let mut resolved_message_ids = std::collections::BTreeSet::new();
             for ((row, evidence, evidence_receipt), gap_key, replaced_placeholder_id) in
                 chosen_by_id.into_values()
             {
+                resolved_message_ids.insert(row.message_id.clone());
                 if let Some(placeholder_id) = replaced_placeholder_id {
+                    resolved_message_ids.insert(placeholder_id.clone());
                     tx.conn()
                         .execute(
                             "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
@@ -7978,6 +8116,14 @@ impl CatbirdMlsClient {
                 )?;
                 count = count.saturating_add(1);
             }
+            let _ = super::history_gaps::reconcile_archive_restore(
+                tx,
+                conversation_id,
+                &missing_receipt_seqs,
+                &accounted_seqs,
+                &resolved_message_ids,
+                self.hooks.now_ms(),
+            )?;
             Ok(count)
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
@@ -10825,6 +10971,899 @@ mod native_restore_tests {
         assert_eq!(visible(&db, &mut bob, CONVERSATION, true).unwrap(), ["b1"]);
     }
 
+    fn encode_ed25519_multikey(vk: &ed25519_dalek::VerifyingKey) -> String {
+        let mut raw = Vec::with_capacity(34);
+        raw.extend_from_slice(&[0xed, 0x01]);
+        raw.extend_from_slice(vk.as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, raw)
+    }
+
+    struct MockWitnessHttp {
+        calls: std::sync::Mutex<Vec<String>>,
+        response: std::sync::Mutex<crate::labyrinth::decoupled::HttpResponse>,
+    }
+
+    impl MockWitnessHttp {
+        fn new(status: u16, body: serde_json::Value) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                response: std::sync::Mutex::new(crate::labyrinth::decoupled::HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                }),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::labyrinth::decoupled::HttpTransport for MockWitnessHttp {
+        async fn send(
+            &self,
+            req: crate::labyrinth::decoupled::HttpRequest,
+        ) -> Result<crate::labyrinth::decoupled::HttpResponse, String> {
+            self.calls.lock().unwrap().push(req.url);
+            Ok(self.response.lock().unwrap().clone())
+        }
+    }
+
+    fn seed_cached_account_did_doc(
+        client: &super::CatbirdMlsClient,
+        witness_endpoint: &str,
+        recovery_endpoint: Option<&str>,
+    ) {
+        let now_ms = client.hooks.now_ms();
+        let mut services = vec![serde_json::json!({
+            "id": "#labyrinth_witness",
+            "type": "LabyrinthWitness",
+            "serviceEndpoint": witness_endpoint,
+        })];
+        if let Some(rec) = recovery_endpoint {
+            services.push(serde_json::json!({
+                "id": "#labyrinth_recovery",
+                "type": "LabyrinthRecoveryCustodian",
+                "serviceEndpoint": rec,
+            }));
+        }
+        let doc = serde_json::json!({
+            "id": client.normalized_did,
+            "service": services,
+        });
+        let meta = serde_json::json!({
+            "fetchedAtMs": now_ms,
+            "source": crate::client::did_resolution::DID_DOC_CACHE_SOURCE,
+        });
+        let doc_key = crate::client::did_resolution::did_doc_cache_key(&client.normalized_did);
+        let meta_key = crate::client::did_resolution::did_doc_meta_key(&client.normalized_did);
+        let kp = openmls_basic_credential::SignatureKeyPair::new(
+            openmls::prelude::SignatureScheme::ED25519,
+        )
+        .unwrap();
+        let kp_json = serde_json::to_string(&kp).unwrap();
+        client
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta("enrolled_signer_json", &kp_json, now_ms)?;
+                tx.put_account_meta(&doc_key, &doc.to_string(), now_ms)?;
+                tx.put_account_meta(&meta_key, &meta.to_string(), now_ms)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ensure_recovery_share_home_service_pin_rejects_invalid_witness_endpoints() {
+        use crate::client::did_resolution::identity_unit_tests::{
+            open_client, IdentityMockTransport,
+        };
+
+        for bad_endpoint in [
+            "http://witness.example.com",
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://[::1]",
+            "https://singlelabel",
+            "https://witness.local",
+            "https://witness.internal",
+            "https://localhost",
+        ] {
+            let transport = IdentityMockTransport::new();
+            let (_dir, client) = open_client(transport.clone());
+            seed_cached_account_did_doc(&client, bad_endpoint, Some("https://rec.example.com"));
+            let mock_http = MockWitnessHttp::new(200, serde_json::json!({}));
+
+            let err = client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect_err(&format!("must reject invalid witness endpoint {bad_endpoint}"));
+            assert!(
+                matches!(err, super::MLSError::InvalidInput { .. }),
+                "expected InvalidInput for {bad_endpoint}, got {err:?}"
+            );
+            assert_eq!(
+                mock_http.call_count(),
+                0,
+                "must not send witness request for invalid endpoint {bad_endpoint}"
+            );
+            assert!(
+                transport.urls().is_empty(),
+                "must not fetch DID doc for invalid endpoint {bad_endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_recovery_share_home_service_pin_resolves_witness_did_key_and_pins_binding() {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use base64::Engine as _;
+        use crate::client::did_resolution::identity_unit_tests::{
+            json_response, open_client, IdentityMockTransport,
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        const WITNESS_URL: &str = "https://witness.example.com";
+        const WITNESS_DID: &str = "did:web:witness.example.com";
+        const WITNESS_DOC_URL: &str = "https://witness.example.com/.well-known/did.json";
+
+        let other_sk = SigningKey::from_bytes(&[0x10; 32]);
+        let witness_sk_1 = SigningKey::from_bytes(&[0x21; 32]);
+        let witness_sk_2 = SigningKey::from_bytes(&[0x22; 32]);
+        let fake_payload_sk = SigningKey::from_bytes(&[0x99; 32]);
+
+        let witness_did_doc = serde_json::json!({
+            "id": WITNESS_DID,
+            "verificationMethod": [
+                {
+                    "id": format!("{WITNESS_DID}#atproto"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&other_sk.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_1.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_2.verifying_key()),
+                }
+            ]
+        });
+
+        // Case 1: Default `#labyrinth-witness-1` key selected from multi-key DID doc,
+        // and untrusted `witnessVerifyingKey` in JSON payload is ignored.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport.clone());
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:rec2.example.com".into(),
+                share_generation: 2,
+                prev_custodian_did: Some("did:web:rec1.example.com".into()),
+                epoch_number: 2,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let sig = witness_sk_1
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                    "witnessVerifyingKey": fake_payload_sk.verifying_key().to_bytes().to_vec(),
+                }),
+            );
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("valid witnessed binding must pin");
+            assert_eq!(mock_http.call_count(), 1);
+            assert!(transport.urls().iter().any(|u| u == WITNESS_DOC_URL));
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("pinned custodian binding");
+            assert_eq!(pinned.custodian_did, "did:web:rec2.example.com");
+            assert_eq!(pinned.share_generation, 2);
+        }
+
+        // Case 2: Multi-key DID doc selects `#labyrinth-witness-2` via `witnessKeyId`.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:rec3.example.com".into(),
+                share_generation: 3,
+                prev_custodian_did: Some("did:web:rec2.example.com".into()),
+                epoch_number: 3,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let sig = witness_sk_2
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                }),
+            );
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http))
+                .expect("witnessKeyId #labyrinth-witness-2 must verify and pin");
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("pinned custodian binding");
+            assert_eq!(pinned.custodian_did, "did:web:rec3.example.com");
+            assert_eq!(pinned.share_generation, 3);
+        }
+
+        // Case 3: Forged witness signature fails closed and never pins.
+        {
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+            let archive_signer = super::NativeArchiveSigner(signer);
+            let mut binding = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                account_did: client.normalized_did.clone(),
+                custodian_did: "did:web:evil.example.com".into(),
+                share_generation: 4,
+                prev_custodian_did: Some("did:web:rec3.example.com".into()),
+                epoch_number: 4,
+                signer_device_id: client.config.device_id.clone(),
+                signature: Vec::new(),
+            };
+            binding.signature = crate::labyrinth::ChatKeySigner::sign(
+                &archive_signer,
+                &binding.canonical_signable_bytes(),
+            )
+            .unwrap()
+            .to_vec();
+            let forged_sig = fake_payload_sk
+                .sign(&crate::labyrinth::recovery_shares::witness_custodian_signing_bytes(
+                    WITNESS_DID,
+                    &binding,
+                ))
+                .to_bytes();
+
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": binding,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(forged_sig),
+                    "witnessVerifyingKey": fake_payload_sk.verifying_key().to_bytes().to_vec(),
+                }),
+            );
+            let err = client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http))
+                .expect_err("forged witness signature must be rejected");
+            assert!(
+                matches!(err, super::MLSError::Cryptography(_)),
+                "expected Cryptography error, got {err:?}"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            assert!(
+                crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                    &placements,
+                    &client.normalized_did,
+                )
+                .unwrap()
+                .is_none(),
+                "forged witness response must never pin a custodian binding"
+            );
+        }
+
+        // Case 4: Witness DID document without an Ed25519 key never queries the witness.
+        {
+            let transport = IdentityMockTransport::new();
+            let no_key_doc = serde_json::json!({
+                "id": WITNESS_DID,
+                "verificationMethod": []
+            });
+            transport.queue(WITNESS_DOC_URL, json_response(200, &no_key_doc));
+            let (_dir, client) = open_client(transport);
+            seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec.example.com"));
+
+            let mock_http = MockWitnessHttp::new(200, serde_json::json!({}));
+            client
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("falls back cleanly to self-signed gen-1 custodian binding");
+            assert_eq!(
+                mock_http.call_count(),
+                0,
+                "must not query witness when DID document has no Ed25519 key"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: client.db.clone(),
+                namespace: "native.placements",
+                hooks: client.hooks.clone(),
+            };
+            let pinned = crate::labyrinth::recovery_shares::load_pinned_custodian_binding(
+                &placements,
+                &client.normalized_did,
+            )
+            .unwrap()
+            .expect("fallback gen-1 binding pinned");
+            assert_eq!(pinned.custodian_did, "did:web:rec.example.com");
+            assert_eq!(pinned.share_generation, 1);
+        }
+    }
+
+    #[test]
+    fn existing_configured_account_compatibility_across_store_reopen_and_multi_key_witness() {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use base64::Engine as _;
+        use crate::client::did_resolution::identity_unit_tests::{
+            json_response, IdentityMockTransport,
+        };
+        use crate::client::traits::PlatformKeyStore;
+        use crate::labyrinth::decoupled::{parse_did_doc_ed25519_key, WitnessDirectoryClient};
+        use crate::labyrinth::recovery_shares::{
+            load_pinned_custodian_binding, verify_and_pin_custodian_binding,
+            witness_custodian_signing_bytes, WitnessedCustodianBinding,
+        };
+        use crate::labyrinth::service_auth::PdsServiceAuth;
+        use crate::MLSError;
+        use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        const ACCOUNT_DID: &str = "did:plc:existingacctaaaaaaaaaaaa";
+        const DEVICE_ID: &str = "11111111-1111-4111-8111-111111111111";
+        const HOME_DS_DID: &str = "did:web:ds.example.net";
+        const HOME_DS_URL: &str = "https://ds.example.net";
+        const PDS_URL: &str = "https://pds.example.net";
+        const WITNESS_URL: &str = "https://witness.example.com";
+        const WITNESS_DID: &str = "did:web:witness.example.com";
+        const WITNESS_DOC_URL: &str = "https://witness.example.com/.well-known/did.json";
+
+        struct ReopenKeyStore(Mutex<HashMap<String, Vec<u8>>>);
+        impl PlatformKeyStore for ReopenKeyStore {
+            fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .entry(format!("db:{account_did_hash}"))
+                    .or_insert_with(|| vec![0x5a; 32])
+                    .clone())
+            }
+            fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+                Ok(self.0.lock().unwrap().get(&key_id).cloned())
+            }
+            fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+                self.0.lock().unwrap().insert(key_id, bytes);
+                Ok(())
+            }
+            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+                Ok(None)
+            }
+            fn store_cached_chat_dpop_token(&self, _: String, _: String, _: i64) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let open_existing_account = |dir: &tempfile::TempDir,
+                                     ks: Arc<ReopenKeyStore>,
+                                     transport: Arc<IdentityMockTransport>| {
+            let cfg = super::CatbirdMlsClientConfig {
+                account_did: ACCOUNT_DID.into(),
+                device_id: DEVICE_ID.into(),
+                storage_root: dir.path().to_string_lossy().into_owned(),
+                home_ds_did: HOME_DS_DID.into(),
+                home_ds_endpoint: HOME_DS_URL.into(),
+                pds_endpoint: PDS_URL.into(),
+            };
+            super::CatbirdMlsClient::open(cfg, ks, transport, None).expect("open existing account")
+        };
+
+        let witness_sk_1 = SigningKey::from_bytes(&[0x31; 32]);
+        let witness_sk_2 = SigningKey::from_bytes(&[0x32; 32]);
+        let forged_sk = SigningKey::from_bytes(&[0x99; 32]);
+        let witness_did_doc = serde_json::json!({
+            "id": WITNESS_DID,
+            "verificationMethod": [
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-1"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_1.verifying_key()),
+                },
+                {
+                    "id": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "type": "Multikey",
+                    "controller": WITNESS_DID,
+                    "publicKeyMultibase": encode_ed25519_multikey(&witness_sk_2.verifying_key()),
+                }
+            ]
+        });
+        let witness_did_doc_bytes = serde_json::to_vec(&witness_did_doc).unwrap();
+        let default_witness_vk = parse_did_doc_ed25519_key(
+            &witness_did_doc_bytes,
+            Some(WITNESS_DID),
+            Some("#labyrinth-witness-1"),
+        )
+        .expect("extract #labyrinth-witness-1");
+
+        // Phase A: Existing configured account with a pre-existing gen-1 custodian pin in SQLCipher.
+        // Reopening preserves the pin, and advancing gen-1 -> gen-2 through the updated
+        // WitnessDirectoryClient path requires the witness DID document for rotated multi-key
+        // responses while keeping all fail-closed checks enforced.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ks = Arc::new(ReopenKeyStore(Mutex::new(HashMap::new())));
+
+            let (signer_vk, archive_signer_bytes) = {
+                let transport = IdentityMockTransport::new();
+                let client = open_existing_account(&dir, ks.clone(), transport);
+                seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec1.example.com"));
+
+                let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+                let pub_bytes: [u8; 32] = signer.public().try_into().unwrap();
+                let signer_vk = VerifyingKey::from_bytes(&pub_bytes).unwrap();
+                let archive_signer = super::NativeArchiveSigner(signer);
+
+                // Seed a pre-1cb456e7 persisted gen-1 custodian pin in native.placements.
+                let mut gen1 = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                    account_did: client.normalized_did.clone(),
+                    custodian_did: "did:web:rec1.example.com".into(),
+                    share_generation: 1,
+                    prev_custodian_did: None,
+                    epoch_number: 1,
+                    signer_device_id: DEVICE_ID.into(),
+                    signature: Vec::new(),
+                };
+                gen1.signature = crate::labyrinth::ChatKeySigner::sign(
+                    &archive_signer,
+                    &gen1.canonical_signable_bytes(),
+                )
+                .unwrap()
+                .to_vec();
+                let placements = super::NativeArchiveVault {
+                    db: client.db.clone(),
+                    namespace: "native.placements",
+                    hooks: client.hooks.clone(),
+                };
+                verify_and_pin_custodian_binding(&placements, &gen1, &signer_vk, None)
+                    .expect("seed existing gen-1 pin");
+
+                // Prepare signed gen-2 rotation binding using the same enrolled account key.
+                let mut gen2 = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                    account_did: client.normalized_did.clone(),
+                    custodian_did: "did:web:rec2.example.com".into(),
+                    share_generation: 2,
+                    prev_custodian_did: Some("did:web:rec1.example.com".into()),
+                    epoch_number: 2,
+                    signer_device_id: DEVICE_ID.into(),
+                    signature: Vec::new(),
+                };
+                gen2.signature = crate::labyrinth::ChatKeySigner::sign(
+                    &archive_signer,
+                    &gen2.canonical_signable_bytes(),
+                )
+                .unwrap()
+                .to_vec();
+                (signer_vk, serde_json::to_vec(&gen2).unwrap())
+            };
+
+            // Reopen the existing configured account from disk.
+            let transport = IdentityMockTransport::new();
+            let reopened = open_existing_account(&dir, ks.clone(), transport.clone());
+            let unexpected_http = MockWitnessHttp::new(500, serde_json::json!({}));
+            reopened
+                .ensure_recovery_share_home_service_pin_with_http(Some(unexpected_http.clone()))
+                .expect("reopened existing account must preserve its existing custodian pin");
+            assert_eq!(
+                unexpected_http.call_count(),
+                0,
+                "existing pinned store must not overwrite or re-query witness on reopen"
+            );
+
+            let placements = super::NativeArchiveVault {
+                db: reopened.db.clone(),
+                namespace: "native.placements",
+                hooks: reopened.hooks.clone(),
+            };
+            let persisted = load_pinned_custodian_binding(&placements, &reopened.normalized_did)
+                .unwrap()
+                .expect("existing gen-1 pin still present");
+            assert_eq!(persisted.custodian_did, "did:web:rec1.example.com");
+            assert_eq!(persisted.share_generation, 1);
+
+            let gen2: labyrinth::protocol::bindings::RecoveryCustodianBinding =
+                serde_json::from_slice(&archive_signer_bytes).unwrap();
+            let gen2_witness_sig = witness_sk_2
+                .sign(&witness_custodian_signing_bytes(WITNESS_DID, &gen2))
+                .to_bytes();
+            let multi_key_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": gen2,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(gen2_witness_sig),
+                }),
+            );
+            let auth = Arc::new(PdsServiceAuth::new(
+                reopened.transport.clone(),
+                reopened.config.pds_endpoint.clone(),
+            ));
+
+            // Without `.with_witness_did_document(...)`, rotated `#labyrinth-witness-2` fails closed.
+            let single_key_client = WitnessDirectoryClient::with_transport(
+                reopened.normalized_did.clone(),
+                WITNESS_DID,
+                WITNESS_URL,
+                default_witness_vk,
+                multi_key_http.clone(),
+                auth.clone(),
+            );
+            assert!(
+                reopened
+                    .native_archive_run(
+                        single_key_client.get_custodian_binding(&reopened.normalized_did)
+                    )
+                    .is_err(),
+                "multi-key witness response must fail closed when witness DID doc is not supplied"
+            );
+
+            // With `.with_witness_did_document(...)`, rotated `#labyrinth-witness-2` verifies and
+            // advances the existing store's pin from gen-1 to gen-2.
+            let multi_key_client = WitnessDirectoryClient::with_transport(
+                reopened.normalized_did.clone(),
+                WITNESS_DID,
+                WITNESS_URL,
+                default_witness_vk,
+                multi_key_http,
+                auth,
+            )
+            .with_witness_did_document(witness_did_doc_bytes.clone());
+            let witnessed_gen2 = reopened
+                .native_archive_run(
+                    multi_key_client.get_custodian_binding(&reopened.normalized_did),
+                )
+                .expect("multi-key witness response with DID doc must verify")
+                .expect("witnessed gen-2 binding");
+            verify_and_pin_custodian_binding(
+                &placements,
+                &witnessed_gen2.binding,
+                &signer_vk,
+                Some(&witnessed_gen2),
+            )
+            .expect("existing store advances cleanly from gen-1 to gen-2");
+
+            let updated = load_pinned_custodian_binding(&placements, &reopened.normalized_did)
+                .unwrap()
+                .expect("gen-2 pin persisted");
+            assert_eq!(updated.custodian_did, "did:web:rec2.example.com");
+            assert_eq!(updated.share_generation, 2);
+
+            // Mandatory verification checks remain enforced on the upgraded store:
+            // unkeyed witness binding, forged witness signature, and rollback all fail closed.
+            let unkeyed = WitnessedCustodianBinding {
+                witness_verifying_key: None,
+                ..witnessed_gen2.clone()
+            };
+            assert!(
+                verify_and_pin_custodian_binding(&placements, &gen2, &signer_vk, Some(&unkeyed))
+                    .is_err()
+            );
+            let forged_sig = forged_sk
+                .sign(&witness_custodian_signing_bytes(WITNESS_DID, &gen2))
+                .to_bytes()
+                .to_vec();
+            let forged = WitnessedCustodianBinding {
+                witness_signature: forged_sig,
+                ..witnessed_gen2
+            };
+            assert!(
+                verify_and_pin_custodian_binding(&placements, &gen2, &signer_vk, Some(&forged))
+                    .is_err()
+            );
+            assert!(
+                verify_and_pin_custodian_binding(&placements, &persisted, &signer_vk, None).is_err(),
+                "rollback to gen-1 must remain rejected"
+            );
+        }
+
+        // Phase B: Existing configured account without a prior custodian pin reopens and pins
+        // through the updated `ensure_recovery_share_home_service_pin` multi-key DID-resolution path.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ks = Arc::new(ReopenKeyStore(Mutex::new(HashMap::new())));
+
+            let gen2_bytes = {
+                let transport = IdentityMockTransport::new();
+                let client = open_existing_account(&dir, ks.clone(), transport);
+                seed_cached_account_did_doc(&client, WITNESS_URL, Some("https://rec1.example.com"));
+                let (signer, _) = client.load_enrolled_signer_and_auth_gen().unwrap();
+                let archive_signer = super::NativeArchiveSigner(signer);
+                let mut gen2 = labyrinth::protocol::bindings::RecoveryCustodianBinding {
+                    account_did: client.normalized_did.clone(),
+                    custodian_did: "did:web:rec2.example.com".into(),
+                    share_generation: 2,
+                    prev_custodian_did: Some("did:web:rec1.example.com".into()),
+                    epoch_number: 2,
+                    signer_device_id: DEVICE_ID.into(),
+                    signature: Vec::new(),
+                };
+                gen2.signature = crate::labyrinth::ChatKeySigner::sign(
+                    &archive_signer,
+                    &gen2.canonical_signable_bytes(),
+                )
+                .unwrap()
+                .to_vec();
+                serde_json::to_vec(&gen2).unwrap()
+            };
+
+            let gen2: labyrinth::protocol::bindings::RecoveryCustodianBinding =
+                serde_json::from_slice(&gen2_bytes).unwrap();
+            let sig = witness_sk_2
+                .sign(&witness_custodian_signing_bytes(WITNESS_DID, &gen2))
+                .to_bytes();
+
+            let transport = IdentityMockTransport::new();
+            transport.queue(WITNESS_DOC_URL, json_response(200, &witness_did_doc));
+            let reopened = open_existing_account(&dir, ks.clone(), transport.clone());
+            let mock_http = MockWitnessHttp::new(
+                200,
+                serde_json::json!({
+                    "binding": gen2,
+                    "witnessDid": WITNESS_DID,
+                    "witnessKeyId": format!("{WITNESS_DID}#labyrinth-witness-2"),
+                    "witnessSignature": STANDARD_NO_PAD.encode(sig),
+                }),
+            );
+            reopened
+                .ensure_recovery_share_home_service_pin_with_http(Some(mock_http.clone()))
+                .expect("existing unpinned configured account must pin via updated multi-key path");
+            assert_eq!(mock_http.call_count(), 1);
+            assert!(transport.urls().iter().any(|u| u == WITNESS_DOC_URL));
+            drop(reopened);
+
+            // Reopen once more to confirm the newly pinned custodian survives restart.
+            let reopened_again =
+                open_existing_account(&dir, ks, IdentityMockTransport::new());
+            let placements = super::NativeArchiveVault {
+                db: reopened_again.db.clone(),
+                namespace: "native.placements",
+                hooks: reopened_again.hooks.clone(),
+            };
+            let pinned =
+                load_pinned_custodian_binding(&placements, &reopened_again.normalized_did)
+                    .unwrap()
+                    .expect("pinned binding must persist across reopen");
+            assert_eq!(pinned.custodian_did, "did:web:rec2.example.com");
+            assert_eq!(pinned.share_generation, 2);
+        }
+    }
+
+    #[test]
+    fn archive_restore_gap_mutation_emits_messages_updated_for_conversation() {
+        use crate::client::traits::{
+            PlatformChangeEvent, PlatformChangeObserver, PlatformHttpRequest, PlatformHttpResponse,
+            PlatformKeyStore, PlatformTransport,
+        };
+        use crate::client::{CatbirdMlsClient, CatbirdMlsClientConfig};
+        use crate::error::MLSError;
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct TestKeyStore(Mutex<Option<Vec<u8>>>);
+        impl PlatformKeyStore for TestKeyStore {
+            fn load_or_create_db_key(&self, _: String) -> Result<Vec<u8>, MLSError> {
+                let mut key = self.0.lock().unwrap();
+                Ok(key.get_or_insert_with(|| vec![0x42; 32]).clone())
+            }
+            fn load_signature_keypair(&self, _: String) -> Result<Option<Vec<u8>>, MLSError> {
+                Ok(None)
+            }
+            fn store_signature_keypair(&self, _: String, _: Vec<u8>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn delete_account_keys(&self, _: String) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn load_cached_chat_dpop_token(&self, _: String) -> Result<Option<String>, MLSError> {
+                Ok(None)
+            }
+            fn store_cached_chat_dpop_token(
+                &self,
+                _: String,
+                _: String,
+                _: i64,
+            ) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        struct NoopTransport;
+        impl PlatformTransport for NoopTransport {
+            fn execute_http(&self, _: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+                Err(MLSError::Internal("unused in test".into()))
+            }
+            fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+        impl PlatformChangeObserver for RecordingObserver {
+            fn on_change(&self, event: PlatformChangeEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        const CID_A: &str = "conv-archive-gap-a";
+        const CID_B: &str = "conv-archive-gap-b";
+
+        let dir = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::default());
+        let client = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                storage_root: dir.path().display().to_string(),
+                account_did: "did:plc:archivegaptestaaaaaaaaaa".to_owned(),
+                device_id: "00000000-0000-4000-8000-0000000000aa".to_owned(),
+                home_ds_did: "did:web:ds.example.test".to_owned(),
+                home_ds_endpoint: "https://ds.example.test".to_owned(),
+                pds_endpoint: "https://pds.example.test".to_owned(),
+            },
+            Arc::new(TestKeyStore::default()),
+            Arc::new(NoopTransport),
+            Some(observer.clone()),
+        )
+        .unwrap();
+
+        // Recording a gap with 0 restored messages must still trigger MessagesUpdated for CID_A.
+        let changed = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[4, 5],
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    1_000,
+                )
+            })
+            .unwrap();
+        assert!(changed);
+        client.notify_archive_restore_changes(CID_A, 0, changed);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![PlatformChangeEvent::MessagesUpdated {
+                conversation_id: CID_A.to_owned(),
+            }]
+        );
+
+        // No-op restore (0 messages, no gap change) must not emit any refresh.
+        observer.0.lock().unwrap().clear();
+        let changed_again = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[4, 5],
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    2_000,
+                )
+            })
+            .unwrap();
+        assert!(!changed_again);
+        client.notify_archive_restore_changes(CID_A, 0, changed_again);
+        assert!(observer.0.lock().unwrap().is_empty());
+
+        // Resolving the gap while restoring messages emits ConversationsUpdated + one MessagesUpdated.
+        let cleared = client
+            .db
+            .write_tx(|tx| {
+                super::super::history_gaps::reconcile_archive_restore(
+                    tx,
+                    CID_A,
+                    &[],
+                    &BTreeSet::from([4, 5]),
+                    &BTreeSet::new(),
+                    3_000,
+                )
+            })
+            .unwrap();
+        assert!(cleared);
+        client.notify_archive_restore_changes(CID_A, 2, cleared);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            vec![
+                PlatformChangeEvent::ConversationsUpdated,
+                PlatformChangeEvent::MessagesUpdated {
+                    conversation_id: CID_A.to_owned(),
+                },
+            ]
+        );
+        assert!(client.list_history_gaps(CID_A).unwrap().is_empty());
+        assert!(client.list_history_gaps(CID_B).unwrap().is_empty());
+    }
+
     #[test]
     fn invalid_labyrinth_witness_endpoints_are_ignored() {
         for bad in [
@@ -10871,6 +11910,7 @@ mod native_restore_tests {
 /// Extract and validate the `#labyrinth_witness` (`LabyrinthWitness`) `serviceEndpoint`
 /// from a DID document, ignoring any malformed or non-public URL before instantiating
 /// [`crate::labyrinth::decoupled::WitnessDirectoryClient`].
+#[cfg(test)]
 pub(crate) fn extract_validated_witness_endpoint(doc_val: &serde_json::Value) -> Option<String> {
     let services = doc_val["service"].as_array()?;
     let mut witness_endpoint = None;

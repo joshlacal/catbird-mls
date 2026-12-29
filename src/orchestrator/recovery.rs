@@ -1286,9 +1286,9 @@ where
         })?;
 
         let metadata = (|| -> Result<([u8; 12], Vec<u8>)> {
-            use rand::RngCore;
+            use rand::Rng;
             let mut nonce = [0u8; 12];
-            rand::thread_rng().fill_bytes(&mut nonce);
+            rand::rng().fill_bytes(&mut nonce);
             let metadata_key: [u8; 32] = self
                 .mls_context()
                 .export_metadata_key_from_pending(gid.clone(), target_epoch)?
@@ -2921,9 +2921,9 @@ where
         })?;
 
         let metadata = (|| -> Result<([u8; 12], Vec<u8>)> {
-            use rand::RngCore;
+            use rand::Rng;
             let mut nonce = [0u8; 12];
-            rand::thread_rng().fill_bytes(&mut nonce);
+            rand::rng().fill_bytes(&mut nonce);
             let metadata_key: [u8; 32] = self
                 .mls_context()
                 .export_metadata_key_from_pending(group_id_bytes.clone(), plan.target_epoch)?
@@ -5556,9 +5556,9 @@ where
         })?;
         let prior_generation = payload.reset_generation;
 
-        use rand::RngCore;
+        use rand::Rng;
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let metadata_plaintext = self.locally_known_metadata(convo_id).await?;
         let metadata_key: [u8; 32] = self
             .mls_context()

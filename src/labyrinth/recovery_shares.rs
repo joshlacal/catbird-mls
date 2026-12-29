@@ -16,10 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
-use ed25519_dalek::{
-    Signature as EdSignature, Signer as _, SigningKey as EdSigningKey,
-    VerifyingKey as EdVerifyingKey,
-};
+use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use labyrinth::protocol::bindings::RecoveryCustodianBinding;
 use labyrinth::protocol::transcripts::push_len_prefixed;
 use labyrinth::protocol::ProtocolError;
@@ -94,8 +91,9 @@ fn is_bare_did(did: &str) -> bool {
     (did.starts_with("did:plc:") || did.starts_with("did:web:")) && !did.contains('#')
 }
 
-/// Verify a witnessed custodian binding against `expected_binding` (and its witness signature
-/// whenever `witness_verifying_key` is populated).
+/// Verify a witnessed custodian binding against `expected_binding` and strictly verify its
+/// Ed25519 co-signature over [`witness_custodian_signing_bytes`]. Fails closed whenever
+/// `witness_verifying_key` is absent or the signature is missing or invalid.
 pub fn verify_witnessed_custodian_binding(
     expected_binding: &RecoveryCustodianBinding,
     witnessed: &WitnessedCustodianBinding,
@@ -106,20 +104,17 @@ pub fn verify_witnessed_custodian_binding(
     if witnessed.binding != *expected_binding {
         return Err(Error::BadSignature);
     }
-    if let Some(pk_bytes) = witnessed.witness_verifying_key {
-        let sig_bytes: [u8; 64] = witnessed
-            .witness_signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::BadSignature)?;
-        let vk = EdVerifyingKey::from_bytes(&pk_bytes).map_err(|_| Error::BadPublicKey)?;
-        let sig = EdSignature::from_bytes(&sig_bytes);
-        let msg = witness_custodian_signing_bytes(&witnessed.witness_did, &witnessed.binding);
-        vk.verify_strict(&msg, &sig)
-            .map_err(|_| Error::BadSignature)?;
-    } else if !witnessed.witness_signature.is_empty() && witnessed.witness_signature.len() != 64 {
-        return Err(Error::BadSignature);
-    }
+    let pk_bytes = witnessed.witness_verifying_key.ok_or(Error::BadPublicKey)?;
+    let sig_bytes: [u8; 64] = witnessed
+        .witness_signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::BadSignature)?;
+    let vk = EdVerifyingKey::from_bytes(&pk_bytes).map_err(|_| Error::BadPublicKey)?;
+    let sig = EdSignature::from_bytes(&sig_bytes);
+    let msg = witness_custodian_signing_bytes(&witnessed.witness_did, &witnessed.binding);
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| Error::BadSignature)?;
     Ok(())
 }
 
@@ -148,21 +143,6 @@ pub fn load_pinned_custodian_binding(
     Ok(Some(binding))
 }
 
-/// Sign a [`RecoveryCustodianBinding`] using the crate's `ed25519_dalek` `SigningKey`,
-/// populating `binding.signature` over its canonical signable bytes.
-pub fn sign_custodian_binding(
-    binding: &mut RecoveryCustodianBinding,
-    signing_key: &EdSigningKey,
-) -> Result<()> {
-    binding
-        .validate_structure()
-        .map_err(|_| Error::Malformed("invalid recovery custodian binding"))?;
-    let msg = binding.canonical_signable_bytes();
-    let sig = signing_key.sign(&msg);
-    binding.signature = sig.to_bytes().to_vec();
-    Ok(())
-}
-
 /// Verify an enrolled-device-signed [`RecoveryCustodianBinding`] (and optional `#labyrinth_witness`
 /// co-signed [`WitnessedCustodianBinding`]), enforce monotonic `share_generation` +
 /// `prev_custodian_did` chaining, and atomically pin it in `placements` (`CB-48`).
@@ -176,11 +156,14 @@ pub fn verify_and_pin_custodian_binding(
         .validate_structure()
         .map_err(|_| Error::Malformed("invalid recovery custodian binding"))?;
     binding
-        .verify_bytes(&signer_verifying_key.to_bytes())
+        .verify(signer_verifying_key)
         .map_err(|_| Error::BadSignature)?;
-    if let Some(witnessed) = witnessed_binding {
+    let witness_verified = if let Some(witnessed) = witnessed_binding {
         verify_witnessed_custodian_binding(binding, witnessed)?;
-    }
+        true
+    } else {
+        false
+    };
 
     let key = custodian_pin_key(&binding.account_did);
     let current_raw = placements
@@ -202,7 +185,7 @@ pub fn verify_and_pin_custodian_binding(
         return Ok(binding.clone());
     }
 
-    if current_binding.is_some() || witnessed_binding.is_none() {
+    if current_binding.is_some() || !witness_verified {
         RecoveryCustodianBinding::validate_transition(current_binding.as_ref(), binding).map_err(
             |err| match err {
                 ProtocolError::EpochRollback {
@@ -750,7 +733,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signer as _, SigningKey};
 
     use crate::labyrinth::signer::ChatKeySigner;
     use crate::labyrinth::LabyrinthRequest;
@@ -864,7 +847,7 @@ mod tests {
             signer_device_id: "device-a".to_owned(),
             signature: Vec::new(),
         };
-        sign_custodian_binding(&mut b, sk).unwrap();
+        b.sign(sk).unwrap();
         b
     }
 
@@ -1002,5 +985,184 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn verify_witnessed_custodian_binding_fails_closed_without_key_or_valid_signature() {
+        const DID: &str = "did:plc:recoverytest000000000000000";
+        const REC_1: &str = "did:web:recovery1.example";
+        const WITNESS_DID: &str = "did:web:witness.example";
+
+        let device_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let witness_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let wrong_witness_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let binding = signed_binding(&device_sk, DID, REC_1, 1, None);
+        let valid_sig = witness_sk
+            .sign(&witness_custodian_signing_bytes(WITNESS_DID, &binding))
+            .to_bytes()
+            .to_vec();
+
+        // Missing verifying key with empty signature -> error.
+        let missing_key_empty_sig = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: Vec::new(),
+            witness_verifying_key: None,
+        };
+        assert!(matches!(
+            verify_witnessed_custodian_binding(&binding, &missing_key_empty_sig),
+            Err(Error::BadPublicKey)
+        ));
+
+        // Missing verifying key with arbitrary 64-byte signature -> error.
+        let missing_key_dummy_sig = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: vec![0xAB; 64],
+            witness_verifying_key: None,
+        };
+        assert!(matches!(
+            verify_witnessed_custodian_binding(&binding, &missing_key_dummy_sig),
+            Err(Error::BadPublicKey)
+        ));
+
+        // Missing verifying key even with valid signature bytes -> error.
+        let missing_key_valid_sig = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: valid_sig.clone(),
+            witness_verifying_key: None,
+        };
+        assert!(matches!(
+            verify_witnessed_custodian_binding(&binding, &missing_key_valid_sig),
+            Err(Error::BadPublicKey)
+        ));
+
+        // Present verifying key with empty signature -> error.
+        let empty_sig = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: Vec::new(),
+            witness_verifying_key: Some(witness_sk.verifying_key().to_bytes()),
+        };
+        assert!(matches!(
+            verify_witnessed_custodian_binding(&binding, &empty_sig),
+            Err(Error::BadSignature)
+        ));
+
+        // Present verifying key with arbitrary 64-byte forged signature -> error.
+        let forged_sig = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: vec![0xCD; 64],
+            witness_verifying_key: Some(witness_sk.verifying_key().to_bytes()),
+        };
+        assert!(matches!(
+            verify_witnessed_custodian_binding(&binding, &forged_sig),
+            Err(Error::BadSignature)
+        ));
+
+        // Present verifying key mismatched against signing key -> error.
+        let wrong_key = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: valid_sig.clone(),
+            witness_verifying_key: Some(wrong_witness_sk.verifying_key().to_bytes()),
+        };
+        assert!(matches!(
+            verify_witnessed_custodian_binding(&binding, &wrong_key),
+            Err(Error::BadSignature)
+        ));
+
+        // Valid verifying key and valid signature -> succeeds.
+        let valid = WitnessedCustodianBinding {
+            binding: binding.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: valid_sig,
+            witness_verifying_key: Some(witness_sk.verifying_key().to_bytes()),
+        };
+        verify_witnessed_custodian_binding(&binding, &valid).unwrap();
+    }
+
+    #[test]
+    fn verify_and_pin_first_pin_gt_one_requires_verified_witness_signature() {
+        const DID: &str = "did:plc:recoverytest000000000000000";
+        const REC_1: &str = "did:web:recovery1.example";
+        const REC_2: &str = "did:web:recovery2.example";
+        const WITNESS_DID: &str = "did:web:witness.example";
+
+        let vault = Vault::default();
+        let device_sk = SigningKey::from_bytes(&[0x15; 32]);
+        let device_vk = device_sk.verifying_key();
+        let witness_sk = SigningKey::from_bytes(&[0x25; 32]);
+
+        // Generation 2 binding on a fresh device (first pin).
+        let gen2 = signed_binding(&device_sk, DID, REC_2, 2, Some(REC_1));
+
+        // Without witness -> rejected by validate_transition.
+        assert!(verify_and_pin_custodian_binding(&vault, &gen2, &device_vk, None).is_err());
+        assert!(load_pinned_custodian_binding(&vault, DID)
+            .unwrap()
+            .is_none());
+
+        // Unverified witness (witness_verifying_key: None) -> rejected, never pinned.
+        let unverified_no_key = WitnessedCustodianBinding {
+            binding: gen2.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: vec![0x99; 64],
+            witness_verifying_key: None,
+        };
+        assert!(verify_and_pin_custodian_binding(
+            &vault,
+            &gen2,
+            &device_vk,
+            Some(&unverified_no_key),
+        )
+        .is_err());
+        assert!(load_pinned_custodian_binding(&vault, DID)
+            .unwrap()
+            .is_none());
+
+        // Forged witness signature with real key -> rejected, never pinned.
+        let forged_witness = WitnessedCustodianBinding {
+            binding: gen2.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: vec![0x42; 64],
+            witness_verifying_key: Some(witness_sk.verifying_key().to_bytes()),
+        };
+        assert!(
+            verify_and_pin_custodian_binding(&vault, &gen2, &device_vk, Some(&forged_witness),)
+                .is_err()
+        );
+        assert!(load_pinned_custodian_binding(&vault, DID)
+            .unwrap()
+            .is_none());
+
+        // Properly signed by witness -> accepted and pinned on first pin.
+        let valid_sig = witness_sk
+            .sign(&witness_custodian_signing_bytes(WITNESS_DID, &gen2))
+            .to_bytes()
+            .to_vec();
+        let valid_witness = WitnessedCustodianBinding {
+            binding: gen2.clone(),
+            witness_did: WITNESS_DID.into(),
+            witness_key_id: Some(format!("{WITNESS_DID}#labyrinth-witness-1")),
+            witness_signature: valid_sig,
+            witness_verifying_key: Some(witness_sk.verifying_key().to_bytes()),
+        };
+        let pinned =
+            verify_and_pin_custodian_binding(&vault, &gen2, &device_vk, Some(&valid_witness))
+                .unwrap();
+        assert_eq!(pinned.share_generation, 2);
+        assert_eq!(pinned.custodian_did, REC_2);
     }
 }

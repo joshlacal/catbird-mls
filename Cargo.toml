@@ -387,12 +387,12 @@ serde_json = { version = "1", features = ["raw_value"] }
 ciborium = "0.2"
 url = "2"
 tls_codec = "=0.5.0"
-thiserror = "1.0"
+thiserror = "2"
 zeroize = { version = "1.7", features = ["derive"] }
-base64 = "0.22"
+base64 = "0.23"
 multibase = "0.9"
 hex = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 ed25519-dalek = "3"
 serde_ipld_dagcbor = "0.6"
 cid = "0.11"
@@ -400,7 +400,7 @@ ipld-core = "0.4"
 http = "1"
 unicode-segmentation = "1.13"
 unicode-normalization = "0.1"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 p256 = { version = "0.14", features = ["ecdsa"] }
 uuid = { version = "1.11", features = ["v4", "js"] }
 uniffi = { version = "0.28", features = ["cli"] }
@@ -409,14 +409,15 @@ chrono = { version = "0.4", features = ["serde", "wasmbind"] }
 web-time = "1.1"
 scopeguard = "1.2"
 tracing = "0.1"
-rand = "0.8"
-rand_chacha = "0.3"
+getrandom = "0.4"
+rand = "0.10"
+rand_chacha = "0.10"
 hpke-rs = { version = "0.8", features = ["hazmat", "serialization"] }
 hpke-rs-crypto = "0.8"
 hpke-rs-libcrux = { version = "0.8", features = ["draft-ietf-hpke-pq"] }
 libcrux-kem = "0.0.11"
-hkdf = "0.12"
-hmac = "0.12"
+hkdf = "0.13"
+hmac = "0.13"
 subtle = "2"
 
 # Optional: echo-bot binary
@@ -492,7 +493,7 @@ tokio = { version = "1", features = ["net", "io-util", "process", "rt-multi-thre
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 petrel = { path = "../Petrel/rust/petrel", default-features = false }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
 shuttle = { version = "0.8.1", optional = true }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
@@ -518,9 +519,9 @@ tokio = { version = "1", features = ["sync", "rt"] }
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["Window", "Performance", "console"] }
 # WASM-compatible getrandom feature unification across transitive semver lines.
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
-getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 # Optimize dependencies in dev and test builds so cryptographic primitives
 # (OpenMLS, libcrux-kem, p256, ed25519-dalek) and SQLCipher run near release

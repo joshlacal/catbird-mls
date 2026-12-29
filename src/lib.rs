@@ -68,8 +68,8 @@ mod types;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
 pub mod voice;
 
-// ATProto serde helpers (standalone, no external dependency)
-pub mod atproto_bytes;
+// ATProto `$bytes` serde helpers shared via `labyrinth-protocol`.
+pub use labyrinth_protocol::atproto_bytes;
 
 pub mod atproto;
 pub use client::{
@@ -79,16 +79,17 @@ pub use client::{
     merge_peer_partridge_epoch_floors, partridge_epoch_floor_extension,
     partridge_epoch_floor_extension_type, partridge_leaf_extensions, resolve_sequencer_precedence,
     ArchivedThreadList, ArchivedThreadSummary, CatbirdMlsClientConfig, DeviceRevocationReport,
-    DownloadedConversationAttachment, LabyrinthFlushReport, LabyrinthFlushState,
-    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession,
-    OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload, OutgoingPostAttachment,
-    OutgoingPostImage, OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment,
-    PartridgeEpochFloorExt, PartridgeFloorRollbackError, PartridgeLocalAnchor,
-    PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver,
-    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-    PlatformTransport, RegisteredDeviceInfo, ResetSequencerMigration, SequencerCandidate,
-    SequencerEquivocationAlert, SequencerPrecedenceDecision, UploadedConversationAttachment,
-    UploadedVoiceAttachment, PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+    DownloadedConversationAttachment, HistoryGapKind, HistoryGapRecord, HistoryGapStatus,
+    LabyrinthFlushReport, LabyrinthFlushState, LeaveConversationOutcome, MailboxReadStateRecord,
+    OtcInitiatedPairing, OtcInitiatedSession, OtcPairingPollOutcome, OutgoingImageAttachment,
+    OutgoingMessagePayload, OutgoingPostAttachment, OutgoingPostImage, OutgoingReactionAction,
+    OutgoingReplyReference, OutgoingVoiceAttachment, PartridgeEpochFloorExt,
+    PartridgeFloorRollbackError, PartridgeLocalAnchor, PeerRepinProposalInfo,
+    PendingOtcSessionInfo, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
+    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+    RegisteredDeviceInfo, ResetSequencerMigration, SequencerCandidate, SequencerEquivocationAlert,
+    SequencerPrecedenceDecision, UploadedConversationAttachment, UploadedVoiceAttachment,
+    PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
 };
 #[cfg(feature = "labyrinth")]
 pub use client::{

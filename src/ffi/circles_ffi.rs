@@ -876,10 +876,9 @@ pub async fn open_circle_post_for_session(
     // duplicate protocol fields still fail decoding.
     let mut wire: Value = parse_json("circle post record", &req.record_json)?;
     wire.sort_all_objects();
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, &wire)
-        .map_err(|_| malformed("could not fingerprint Circle post"))?;
-    let record_digest = digest.finalize().into();
+    let wire_bytes =
+        serde_json::to_vec(&wire).map_err(|_| malformed("could not fingerprint Circle post"))?;
+    let record_digest = Sha256::digest(&wire_bytes).into();
     match session
         .check_circle_post_attested(&req.author_did, &epoch, &req.post_uri, record_digest)
         .await?

@@ -39,7 +39,6 @@ use catbird_mls::storage::queries::{LabyrinthQueueRow, MessageRow};
 use labyrinth::mailbox::MailboxKeys;
 use labyrinth::mek::{Mek, MekProvenance};
 use labyrinth_protocol::receipt::verify_archived_item_commitment;
-use rand::RngCore;
 use rusqlite::Connection;
 use tracing::field::{Field, Visit};
 use tracing::span;
@@ -889,7 +888,7 @@ struct Canary {
 impl Canary {
     fn random(label: &'static str) -> Self {
         let mut raw = [0u8; 64];
-        rand::thread_rng().fill_bytes(&mut raw);
+        getrandom::fill(&mut raw).expect("OS CSPRNG");
         let hex_lower = hex::encode(raw);
         let hex_upper = hex_lower.to_uppercase();
         let b64_std = STANDARD.encode(raw);
@@ -960,7 +959,7 @@ fn sqlcipher_storage_canary_secure_delete_and_wal_checkpoint() {
     let post_plain = dir.path().join("post_delete_plaintext.db");
 
     let mut db_key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut db_key);
+    getrandom::fill(&mut db_key).expect("OS CSPRNG");
 
     let c_messages = Canary::random("messages");
     let c_openmls_kv = Canary::random("openmls_kv");
@@ -1287,9 +1286,9 @@ fn logging_debug_display_tracing_and_ffi_errors_never_leak_canaries() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let mut key_32 = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key_32);
+    getrandom::fill(&mut key_32).expect("OS CSPRNG");
     let mut db_key_32 = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut db_key_32);
+    getrandom::fill(&mut db_key_32).expect("OS CSPRNG");
     let dpop_canary =
         b"eyJhbGciOiJFUzI1NiIsInR5cCI6ImRwb3Arand0In0.CANARY_DPOP_TOKEN_SECRET_987654321";
     let plaintext_canary = b"CANARY_SECRET_MESSAGE_PLAINTEXT_ABCD1234EFGH5678";

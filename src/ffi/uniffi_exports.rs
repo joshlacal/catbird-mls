@@ -33,13 +33,14 @@ use crate::client::{
     account_did_hash_hex, evaluate_spaces_eligibility, parse_invite_link_url,
     wipe_pre_cutover_local_artifacts, ArchivedThreadList, CatbirdMlsClient, CatbirdMlsClientConfig,
     CreateInviteLinkInput, DeviceRevocationReport, DownloadedConversationAttachment,
-    EnrollmentReceipt, GeneratedRecoveryCode, InviteLinkInfo, InviteLinkPreviewInfo,
-    JoinRequestInfo, LabyrinthBackupStatus, LabyrinthFlushReport, LabyrinthRecoveryMethodInfo,
-    LabyrinthRecoveryPresence, LabyrinthRevocationOutcome, LeaveConversationOutcome,
-    MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession, OtcPairingCompletion,
-    OtcPairingOffer, OtcPairingPollOutcome, OutgoingImageAttachment, OutgoingMessagePayload,
-    OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment, OwnJoinRequestInfo,
-    ParsedInviteLinkDto, PeerRepinProposalInfo, PendingGroupCreationStatus, PendingOtcSessionInfo,
+    EnrollmentReceipt, GeneratedRecoveryCode, HistoryGapRecord, InviteLinkInfo,
+    InviteLinkPreviewInfo, JoinRequestInfo, LabyrinthBackupStatus, LabyrinthFlushReport,
+    LabyrinthRecoveryMethodInfo, LabyrinthRecoveryPresence, LabyrinthRevocationOutcome,
+    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession,
+    OtcPairingCompletion, OtcPairingOffer, OtcPairingPollOutcome, OutgoingImageAttachment,
+    OutgoingMessagePayload, OutgoingReactionAction, OutgoingReplyReference,
+    OutgoingVoiceAttachment, OwnJoinRequestInfo, ParsedInviteLinkDto, PeerRepinProposalInfo,
+    PendingDirectRequestStatus, PendingGroupCreationStatus, PendingOtcSessionInfo,
     PlatformChangeObserver, PreCutoverWipeReport, QueuedLabyrinthArchivePayload,
     RedeemInviteLinkResult, RegisteredDeviceInfo, ResolveJoinRequestResult,
     SignedPushGatewayRegistration, SpacesEligibilityInput, SpacesEligibilityStatus,
@@ -502,6 +503,48 @@ impl CatbirdMlsClient {
             .map_err(MlsFfiError::from)
     }
 
+    #[uniffi::method(name = "create_direct_request")]
+    pub fn ffi_create_direct_request(
+        &self,
+        conversation_id: String,
+        peer_did: String,
+        intro_text: String,
+    ) -> Result<ConversationRow, MlsFfiError> {
+        self.create_direct_request(&conversation_id, &peer_did, &intro_text)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "pending_direct_request_status")]
+    pub fn ffi_pending_direct_request_status(
+        &self,
+        peer_did: String,
+    ) -> Result<Option<PendingDirectRequestStatus>, MlsFfiError> {
+        self.pending_direct_request_status(&peer_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "pending_direct_requests")]
+    pub fn ffi_pending_direct_requests(
+        &self,
+    ) -> Result<Vec<PendingDirectRequestStatus>, MlsFfiError> {
+        self.pending_direct_requests().map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "retry_pending_direct_request")]
+    pub fn ffi_retry_pending_direct_request(
+        &self,
+        peer_did: String,
+    ) -> Result<Option<ConversationRow>, MlsFfiError> {
+        self.retry_pending_direct_request(&peer_did)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "cancel_pending_direct_request")]
+    pub fn ffi_cancel_pending_direct_request(&self, peer_did: String) -> Result<bool, MlsFfiError> {
+        self.cancel_pending_direct_request(&peer_did)
+            .map_err(MlsFfiError::from)
+    }
+
     #[uniffi::method(name = "accept_direct_request")]
     pub fn ffi_accept_direct_request(&self, request_id: String) -> Result<(), MlsFfiError> {
         self.accept_direct_request(&request_id)
@@ -952,6 +995,31 @@ impl CatbirdMlsClient {
         conversation_id: String,
     ) -> Result<u32, MlsFfiError> {
         self.verify_and_reindex_history(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "list_history_gaps")]
+    pub fn ffi_list_history_gaps(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<HistoryGapRecord>, MlsFfiError> {
+        self.list_history_gaps(&conversation_id)
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "has_unresolved_history_gaps")]
+    pub fn ffi_has_unresolved_history_gaps(&self) -> Result<bool, MlsFfiError> {
+        self.has_unresolved_history_gaps()
+            .map_err(MlsFfiError::from)
+    }
+
+    #[uniffi::method(name = "dismiss_history_gap")]
+    pub fn ffi_dismiss_history_gap(
+        &self,
+        conversation_id: String,
+        gap_id: String,
+    ) -> Result<bool, MlsFfiError> {
+        self.dismiss_history_gap(&conversation_id, &gap_id)
             .map_err(MlsFfiError::from)
     }
 

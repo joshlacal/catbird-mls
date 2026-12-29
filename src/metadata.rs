@@ -6,7 +6,7 @@
 //! context points to the blob by locator and integrity hash.
 
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use openmls::prelude::*;
@@ -367,7 +367,9 @@ pub fn unpad_metadata_bucket(padded: &[u8]) -> Result<Vec<u8>, MetadataError> {
 fn aead_encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, MetadataError> {
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|e| MetadataError::Encryption(format!("{e}")))?;
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let mut nonce_arr = [0u8; NONCE_SIZE];
+    getrandom::fill(&mut nonce_arr).map_err(|e| MetadataError::Encryption(format!("{e}")))?;
+    let nonce = Nonce::from(nonce_arr);
     let ciphertext = cipher
         .encrypt(
             &nonce,

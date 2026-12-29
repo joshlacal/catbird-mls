@@ -2297,7 +2297,7 @@ impl CatbirdMlsClient {
         receipt: &Value,
         receipt_key: &[u8],
         keys: &[AuthorizedPeerDeviceKey],
-    ) -> Result<(), MLSError> {
+    ) -> Result<bool, MLSError> {
         let cid = evidence.conversation_id.as_str();
         let aad = canonical_application_aad_bytes(signed_aad).map_err(|error| {
             MLSError::Cryptography(format!("invalid signed application AAD: {error}"))
@@ -2313,7 +2313,7 @@ impl CatbirdMlsClient {
         }
         let epoch = u64::try_from(evidence.epoch)
             .map_err(|_| MLSError::Cryptography("undecryptable entry epoch is negative".into()))?;
-        self.db.write_tx(|tx| {
+        let gaps_changed = self.db.write_tx(|tx| {
             let mut convo = tx
                 .get_conversation(cid)?
                 .ok_or_else(|| MLSError::group_not_found(cid))?;
@@ -2385,6 +2385,7 @@ impl CatbirdMlsClient {
                     evidence.recorded_at_ms,
                 )?;
             }
+            let mut gaps_changed = false;
             if tx
                 .get_conversation_message(cid, &evidence.message_id)?
                 .is_none()
@@ -2396,14 +2397,22 @@ impl CatbirdMlsClient {
                     &serde_json::to_vec(evidence)?,
                     evidence.recorded_at_ms,
                 )?;
+                gaps_changed = super::history_gaps::record_undecryptable_entry(tx, evidence)?;
                 if !is_own {
                     convo.unread_count = convo.unread_count.saturating_add(1);
                 }
             }
             convo.last_seq = convo.last_seq.max(evidence.seq);
             convo.updated_at_ms = evidence.recorded_at_ms;
-            tx.upsert_conversation(&convo)
-        })
+            tx.upsert_conversation(&convo)?;
+            Ok(gaps_changed)
+        })?;
+        if gaps_changed {
+            self.notify_change(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: cid.to_owned(),
+            });
+        }
+        Ok(gaps_changed)
     }
 
     /// Reconcile conversations, `C33` direct requests, pending `Welcome`s, ordered `getEntries`
@@ -4651,180 +4660,208 @@ impl CatbirdMlsClient {
         let next_str =
             serde_json::to_string(&next).map_err(|e| MLSError::Internal(e.to_string()))?;
 
-        let (had_tracked_recovery, unexpected_own_leaves) = self.db.write_tx(|tx| {
-            let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
-            let provider = self.hooks.openmls_provider(storage);
-            let msg_in = MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
-                .map_err(|e| MLSError::Cryptography(format!("deserialize Welcome: {e:?}")))?;
-            let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
-                return Err(MLSError::Cryptography("not Welcome".to_string()));
-            };
-            // Erase any inactive pre-kick `MlsGroup` and its epoch secrets atomically inside
-            // `write_tx` before OpenMLS stages the rejoin Welcome (`GroupAlreadyExists`), so
-            // failure still rolls back SQLite cleanly and no stale pre-kick state leaks across.
-            if let Some(old_row) = retired.as_ref() {
-                self.evict_cached_group(&old_row.group_id);
-                if let Some(mut old_group) =
-                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
-                        .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
-                {
-                    old_group
-                        .delete(provider.storage())
-                        .map_err(|e| MLSError::Internal(format!("delete retired group: {e:?}")))?;
+        let (had_tracked_recovery, unexpected_own_leaves, history_gaps_changed) =
+            self.db.write_tx(|tx| {
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                let provider = self.hooks.openmls_provider(storage);
+                let msg_in = MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
+                    .map_err(|e| MLSError::Cryptography(format!("deserialize Welcome: {e:?}")))?;
+                let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
+                    return Err(MLSError::Cryptography("not Welcome".to_string()));
+                };
+                // Erase any inactive pre-kick `MlsGroup` and its epoch secrets atomically inside
+                // `write_tx` before OpenMLS stages the rejoin Welcome (`GroupAlreadyExists`), so
+                // failure still rolls back SQLite cleanly and no stale pre-kick state leaks across.
+                if let Some(old_row) = retired.as_ref() {
+                    self.evict_cached_group(&old_row.group_id);
+                    if let Some(mut old_group) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&old_row.group_id))
+                            .map_err(|e| MLSError::Internal(format!("load retired group: {e:?}")))?
+                    {
+                        old_group.delete(provider.storage()).map_err(|e| {
+                            MLSError::Internal(format!("delete retired group: {e:?}"))
+                        })?;
+                    }
+                    tx.conn()
+                        .execute(
+                            "DELETE FROM epoch_secrets WHERE group_id_hex = ?1",
+                            [hex::encode(&old_row.group_id)],
+                        )
+                        .map_err(|e| map_rusqlite_err("erase retired epoch secrets", &e))?;
                 }
-                tx.conn()
-                    .execute(
-                        "DELETE FROM epoch_secrets WHERE group_id_hex = ?1",
-                        [hex::encode(&old_row.group_id)],
-                    )
-                    .map_err(|e| map_rusqlite_err("erase retired epoch secrets", &e))?;
-            }
-            let staged = crate::sim_hooks::build_staged_welcome_at(
-                &provider,
-                &build_join_config(),
-                welcome,
-                None,
-                (now_ms.max(0) as u64) / 1_000,
-            )
-            .map_err(|e| MLSError::Cryptography(format!("stage Welcome: {e:?}")))?;
-            let sender = staged
-                .welcome_sender()
-                .map_err(|e| MLSError::Cryptography(format!("welcome_sender: {e:?}")))?;
-            chat_wire::verify_leaf_slice_i4(
-                sender.credential().serialized_content(),
-                sender.signature_key().as_slice(),
-                &all_auth_keys,
-            )?;
-            let mut group = staged
-                .into_group(&provider)
-                .map_err(|e| MLSError::Cryptography(format!("into_group: {e:?}")))?;
-            self.evict_cached_group(group.group_id().as_slice());
-            // UI hint only: the sibling whose verified fulfillment admitted this device. It
-            // is not `recognized_own_device:{id}`, which would also widen admission.
-            if fulfiller_did == self.normalized_did && fulfiller_device != canonical_dev_id {
-                tx.put_account_meta(
-                    &super::own_device_trust::admitted_this_device_key(fulfiller_device),
-                    &hex::encode(fulfiller_key.as_slice()),
-                    now_ms,
+                let staged = crate::sim_hooks::build_staged_welcome_at(
+                    &provider,
+                    &build_join_config(),
+                    welcome,
+                    None,
+                    (now_ms.max(0) as u64) / 1_000,
+                )
+                .map_err(|e| MLSError::Cryptography(format!("stage Welcome: {e:?}")))?;
+                let sender = staged
+                    .welcome_sender()
+                    .map_err(|e| MLSError::Cryptography(format!("welcome_sender: {e:?}")))?;
+                chat_wire::verify_leaf_slice_i4(
+                    sender.credential().serialized_content(),
+                    sender.signature_key().as_slice(),
+                    &all_auth_keys,
                 )?;
-            }
-            let mut unexpected_own_leaves: Vec<String> = Vec::new();
-            for m in group.members() {
-                if verify_joined_leaf(&m, &all_auth_keys, &retired_keys)? {
-                    continue;
+                let mut group = staged
+                    .into_group(&provider)
+                    .map_err(|e| MLSError::Cryptography(format!("into_group: {e:?}")))?;
+                self.evict_cached_group(group.group_id().as_slice());
+                // UI hint only: the sibling whose verified fulfillment admitted this device. It
+                // is not `recognized_own_device:{id}`, which would also widen admission.
+                if fulfiller_did == self.normalized_did && fulfiller_device != canonical_dev_id {
+                    tx.put_account_meta(
+                        &super::own_device_trust::admitted_this_device_key(fulfiller_device),
+                        &hex::encode(fulfiller_key.as_slice()),
+                        now_ms,
+                    )?;
                 }
-                if let Ok((leaf_did, leaf_dev)) =
-                    crate::push::root_did_from_credential_bytes(m.credential.serialized_content())
-                {
-                    if leaf_did == self.normalized_did && leaf_dev != canonical_dev_id {
-                        let expected_hex = hex::encode(m.signature_key.as_slice());
-                        let recognized =
-                            tx.get_account_meta(&format!("recognized_own_device:{leaf_dev}"))?;
-                        // A sibling already in the account before this device enrolled, or
-                        // the one that admitted it, is expected in the groups it joins.
-                        let (predates, admitted) = super::own_device_trust::sibling_trust_hints(
-                            |key| tx.get_account_meta(key),
-                            &leaf_dev,
-                            &expected_hex,
-                        )?;
-                        if recognized.as_deref() != Some(expected_hex.as_str())
-                            && !predates
-                            && !admitted
-                        {
-                            unexpected_own_leaves.push(leaf_dev);
+                let mut unexpected_own_leaves: Vec<String> = Vec::new();
+                for m in group.members() {
+                    if verify_joined_leaf(&m, &all_auth_keys, &retired_keys)? {
+                        continue;
+                    }
+                    if let Ok((leaf_did, leaf_dev)) = crate::push::root_did_from_credential_bytes(
+                        m.credential.serialized_content(),
+                    ) {
+                        if leaf_did == self.normalized_did && leaf_dev != canonical_dev_id {
+                            let expected_hex = hex::encode(m.signature_key.as_slice());
+                            let recognized =
+                                tx.get_account_meta(&format!("recognized_own_device:{leaf_dev}"))?;
+                            // A sibling already in the account before this device enrolled, or
+                            // the one that admitted it, is expected in the groups it joins.
+                            let (predates, admitted) =
+                                super::own_device_trust::sibling_trust_hints(
+                                    |key| tx.get_account_meta(key),
+                                    &leaf_dev,
+                                    &expected_hex,
+                                )?;
+                            if recognized.as_deref() != Some(expected_hex.as_str())
+                                && !predates
+                                && !admitted
+                            {
+                                unexpected_own_leaves.push(leaf_dev);
+                            }
                         }
                     }
                 }
-            }
-            chat_wire::require_coordinate_names_group(&next, &group, &provider)?;
+                chat_wire::require_coordinate_names_group(&next, &group, &provider)?;
 
-            let mut decrypted_title: Option<String> = None;
-            if let Some(snap) = meta_snap_opt {
-                if let Some((m_epoch, m_ver, meta)) =
-                    chat_wire::try_decrypt_group_metadata_snapshot(&mut group, &provider, snap)
-                {
-                    let meta_row =
-                        chat_wire::group_metadata_row_from_v1(cid, m_ver, m_epoch, &meta, now_ms)?;
-                    decrypted_title = meta_row.title.clone();
-                    tx.upsert_group_metadata(&meta_row)?;
+                let mut decrypted_title: Option<String> = None;
+                if let Some(snap) = meta_snap_opt {
+                    if let Some((m_epoch, m_ver, meta)) =
+                        chat_wire::try_decrypt_group_metadata_snapshot(&mut group, &provider, snap)
+                    {
+                        let meta_row = chat_wire::group_metadata_row_from_v1(
+                            cid, m_ver, m_epoch, &meta, now_ms,
+                        )?;
+                        decrypted_title = meta_row.title.clone();
+                        tx.upsert_group_metadata(&meta_row)?;
+                    }
+                    if let Ok(snap_s) = serde_json::to_string(snap) {
+                        tx.put_account_meta(
+                            &format!("metadata_snapshot_json:{cid}"),
+                            &snap_s,
+                            now_ms,
+                        )?;
+                    }
                 }
-                if let Ok(snap_s) = serde_json::to_string(snap) {
-                    tx.put_account_meta(&format!("metadata_snapshot_json:{cid}"), &snap_s, now_ms)?;
-                }
-            }
-            super::archive_policy::accept_recovery_attestation(
-                tx,
-                cid,
-                transition_seq,
-                recovery_history_backup,
-                now_ms,
-            )?;
+                super::archive_policy::accept_recovery_attestation(
+                    tx,
+                    cid,
+                    transition_seq,
+                    recovery_history_backup,
+                    now_ms,
+                )?;
 
-            let generation = next["generation"].as_i64().unwrap_or(0);
-            // A retired row keeps its history, title, unread count and pinned sequencer.
-            let sequencer = sequencer.clone();
-            let row = ConversationRow {
-                conversation_id: cid.to_string(),
-                group_id: group.group_id().as_slice().to_vec(),
-                generation,
-                epoch: group.epoch().as_u64() as i64,
-                last_seq: transition_seq,
-                space_uri: Some(conversation_space_uri(&sequencer, cid, generation)),
-                sequencer_did: sequencer,
-                title: decrypted_title,
-                unread_count: retired.as_ref().map_or(0, |row| row.unread_count),
-                updated_at_ms: now_ms,
-            };
-            tx.upsert_conversation(&row)?;
-            if tx
-                .get_account_meta(&format!("conversation_kind:{cid}"))?
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"))
-                && !row.sequencer_did.is_empty()
-            {
-                let prev_pin = retired
-                    .as_ref()
-                    .map(|old| tx.get_pair_coordinator_pin(cid, old.generation))
-                    .transpose()?
-                    .flatten();
-                let (peer_home_ds_did, peer_did) = prev_pin
-                    .map(|p| (p.peer_home_ds_did, p.peer_did))
-                    .unwrap_or_default();
-                tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                let generation = next["generation"].as_i64().unwrap_or(0);
+                // A retired row keeps its history, title, unread count and pinned sequencer.
+                let sequencer = sequencer.clone();
+                let row = ConversationRow {
                     conversation_id: cid.to_string(),
-                    generation: row.generation,
-                    coordinator_did: row.sequencer_did.clone(),
-                    peer_home_ds_did,
-                    peer_did,
-                    pinned_at_ms: now_ms,
-                })?;
-            }
-            Self::prune_pending_commit_transitions(tx, cid, row.generation, row.epoch, false)?;
-            match &roster {
-                Some(roster) => store_roster(tx, cid, roster, now_ms)?,
-                None => clear_roster_baseline(tx, cid)?,
-            }
-            let invite_link_baseline = super::invite_link::VerifiedInviteLinkTable::from_baseline(
-                attested_invite_links.clone().unwrap_or_default(),
-            )?;
-            store_invite_links(tx, cid, &invite_link_baseline, now_ms)?;
-            // The fulfillment answered this device's own request.
-            let own_recovery_key = chat_wire::own_leaf_recovery_key(cid);
-            let had_tracked_recovery = tx.get_account_meta(&own_recovery_key)?.is_some();
-            tx.delete_account_meta(&own_recovery_key)?;
-            repair::clear_stalled_entry(tx, cid)?;
-            #[cfg(feature = "labyrinth")]
-            if let Some(stopped) = retired.as_ref().filter(|_| repairs) {
-                super::missed_history::record(tx, cid, stopped.last_seq, transition_seq, now_ms)?;
-            }
-            tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
-            self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
-            Ok((had_tracked_recovery, unexpected_own_leaves))
-        })?;
+                    group_id: group.group_id().as_slice().to_vec(),
+                    generation,
+                    epoch: group.epoch().as_u64() as i64,
+                    last_seq: transition_seq,
+                    space_uri: Some(conversation_space_uri(&sequencer, cid, generation)),
+                    sequencer_did: sequencer,
+                    title: decrypted_title,
+                    unread_count: retired.as_ref().map_or(0, |row| row.unread_count),
+                    updated_at_ms: now_ms,
+                };
+                tx.upsert_conversation(&row)?;
+                if tx
+                    .get_account_meta(&format!("conversation_kind:{cid}"))?
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"))
+                    && !row.sequencer_did.is_empty()
+                {
+                    let prev_pin = retired
+                        .as_ref()
+                        .map(|old| tx.get_pair_coordinator_pin(cid, old.generation))
+                        .transpose()?
+                        .flatten();
+                    let (peer_home_ds_did, peer_did) = prev_pin
+                        .map(|p| (p.peer_home_ds_did, p.peer_did))
+                        .unwrap_or_default();
+                    tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                        conversation_id: cid.to_string(),
+                        generation: row.generation,
+                        coordinator_did: row.sequencer_did.clone(),
+                        peer_home_ds_did,
+                        peer_did,
+                        pinned_at_ms: now_ms,
+                    })?;
+                }
+                Self::prune_pending_commit_transitions(tx, cid, row.generation, row.epoch, false)?;
+                match &roster {
+                    Some(roster) => store_roster(tx, cid, roster, now_ms)?,
+                    None => clear_roster_baseline(tx, cid)?,
+                }
+                let invite_link_baseline =
+                    super::invite_link::VerifiedInviteLinkTable::from_baseline(
+                        attested_invite_links.clone().unwrap_or_default(),
+                    )?;
+                store_invite_links(tx, cid, &invite_link_baseline, now_ms)?;
+                // The fulfillment answered this device's own request.
+                let own_recovery_key = chat_wire::own_leaf_recovery_key(cid);
+                let had_tracked_recovery = tx.get_account_meta(&own_recovery_key)?.is_some();
+                tx.delete_account_meta(&own_recovery_key)?;
+                repair::clear_stalled_entry(tx, cid)?;
+                #[cfg(feature = "labyrinth")]
+                let history_gaps_changed =
+                    if let Some(stopped) = retired.as_ref().filter(|_| repairs) {
+                        super::missed_history::record(
+                            tx,
+                            cid,
+                            stopped.last_seq,
+                            transition_seq,
+                            now_ms,
+                        )?
+                    } else {
+                        false
+                    };
+                #[cfg(not(feature = "labyrinth"))]
+                let history_gaps_changed = false;
+                tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
+                self.enqueue_control_marker_in_tx(tx, cid, verified_ctrl.as_ref(), now_ms);
+                Ok((
+                    had_tracked_recovery,
+                    unexpected_own_leaves,
+                    history_gaps_changed,
+                ))
+            })?;
 
         for unexpected_dev in unexpected_own_leaves {
             self.notify_change(PlatformChangeEvent::UnexpectedOwnLeafAdded {
                 conversation_id: cid.to_owned(),
                 device_id: unexpected_dev,
+            });
+        }
+        if history_gaps_changed {
+            self.notify_change(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: cid.to_owned(),
             });
         }
 
@@ -9485,7 +9522,7 @@ impl CatbirdMlsClient {
                         %error,
                         "recording permanently undecryptable application entry"
                     );
-                    self.record_undecryptable_entry(
+                    let notified = self.record_undecryptable_entry(
                         &chat_wire::UndecryptableEntryEvidence {
                             version: 1,
                             conversation_id: cid.to_owned(),
@@ -9509,9 +9546,11 @@ impl CatbirdMlsClient {
                         &rcpt_sec1,
                         &flat_auth_keys,
                     )?;
-                    self.notify_change(PlatformChangeEvent::MessagesUpdated {
-                        conversation_id: cid.to_string(),
-                    });
+                    if !notified {
+                        self.notify_change(PlatformChangeEvent::MessagesUpdated {
+                            conversation_id: cid.to_string(),
+                        });
+                    }
                     pass.max_seq = pass.max_seq.max(entry_seq);
                     pass.applied = pass.applied.saturating_add(1);
                     continue;

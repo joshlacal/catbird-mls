@@ -19,6 +19,7 @@ pub(crate) mod did_resolution;
 pub mod did_url;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod hardened_http;
+pub mod history_gaps;
 pub mod invite_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_invite_links;
@@ -47,7 +48,10 @@ use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
-pub use chat_wire::{PendingGroupCreationState, PendingGroupCreationStatus};
+pub use chat_wire::{
+    PendingDirectRequestState, PendingDirectRequestStatus, PendingGroupCreationState,
+    PendingGroupCreationStatus,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use live_plane::{verified_device_directory_digest, verified_device_directory_key};
 
@@ -57,6 +61,7 @@ pub use config::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClientConfig,
     PreCutoverWipeReport,
 };
+pub use history_gaps::{HistoryGapKind, HistoryGapRecord, HistoryGapStatus};
 pub use partridge_leaf_ext::{
     apply_partridge_leaf_ext_to_group_config_builder, apply_partridge_leaf_ext_to_kp_builder,
     clean_chat_capabilities, decode_partridge_genesis_id, decode_partridge_leaf_ext_snapshot,
@@ -3413,6 +3418,15 @@ pub(crate) mod native_client {
                 description,
                 space_avatar,
             )
+        }
+
+        pub fn create_direct_request(
+            &self,
+            conversation_id: &str,
+            peer_did: &str,
+            intro_text: &str,
+        ) -> Result<ConversationRow, MLSError> {
+            self.create_direct_request_live(conversation_id, peer_did, intro_text)
         }
 
         pub fn accept_direct_request(&self, request_id: &str) -> Result<(), MLSError> {

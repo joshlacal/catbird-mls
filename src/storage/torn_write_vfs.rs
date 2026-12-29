@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rusqlite::ffi;
 
@@ -479,9 +479,9 @@ unsafe extern "C" fn torn_x_write(
                     let mut rng = ChaCha20Rng::seed_from_u64(seed);
                     let prefix_len = if amt >= 2 {
                         let cap = amt.min(sector_bytes);
-                        let sub = rng.gen_range(1..cap);
+                        let sub = rng.random_range(1..cap);
                         let base_sec = if amt > sector_bytes {
-                            rng.gen_range(0..(amt / sector_bytes)) * sector_bytes
+                            rng.random_range(0..(amt / sector_bytes)) * sector_bytes
                         } else {
                             0
                         };
@@ -1085,15 +1085,15 @@ fn apply_reordered_subset(slot: &SlotImage, rng: &mut ChaCha20Rng) -> (Vec<u8>, 
     if n == 1 {
         return (img, 1);
     }
-    let drop_idx = rng.gen_range(0..(n - 1));
-    let keep_later_idx = rng.gen_range((drop_idx + 1)..n);
+    let drop_idx = rng.random_range(0..(n - 1));
+    let keep_later_idx = rng.random_range((drop_idx + 1)..n);
     for (idx, w) in slot.pending_writes.iter().enumerate() {
         let keep = if idx == drop_idx {
             false
         } else if idx == keep_later_idx {
             true
         } else {
-            rng.gen_bool(0.5)
+            rng.random_bool(0.5)
         };
         if keep {
             let end = w.offset + w.data.len();
@@ -1131,7 +1131,7 @@ fn apply_torn_subsector_wal(
     let amt = target.data.len();
     if amt >= 2 {
         let cap = amt.min(sector_bytes);
-        let prefix = rng.gen_range(1..cap);
+        let prefix = rng.random_range(1..cap);
         let end = target.offset + amt;
         if img.len() < end {
             img.resize(end, 0);

@@ -104,13 +104,7 @@ impl Fixture {
             .expect("enroll stranger");
         let cid = new_id();
         stranger
-            .create_group(
-                &cid,
-                DS_DID,
-                vec![BOB_DID.to_string()],
-                None,
-                Some(format!("hello from {n}")),
-            )
+            .create_direct_request(&cid, BOB_DID, &format!("hello from {n}"))
             .expect("the DS still has a key for Bob");
         cid
     }

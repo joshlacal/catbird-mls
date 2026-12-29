@@ -1,7 +1,6 @@
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use sha2::Sha256;
 
 pub const PAYLOAD_VERSION_V1: u8 = 1;
@@ -65,7 +64,7 @@ pub fn encrypt_payload(
     let cipher = Aes256Gcm::new_from_slice(&*key_bytes)
         .map_err(|_| FieldEncryptionError::InvalidKeyLength(key_bytes.len()))?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    getrandom::fill(&mut nonce_bytes).map_err(|_| FieldEncryptionError::AuthFailed)?;
     let ciphertext = cipher
         .encrypt(&Nonce::from(nonce_bytes), plaintext)
         .map_err(|_| FieldEncryptionError::AuthFailed)?;
@@ -117,8 +116,7 @@ pub fn compute_entry_hmac(
         return Err(FieldEncryptionError::InvalidKeyLength(root_key.len()));
     }
     let hmac_key = zeroize::Zeroizing::new(derive_hmac_key(root_key, conversation_id)?);
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(&*hmac_key).expect("HMAC accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(&*hmac_key).expect("HMAC accepts any key length");
     let prev = prev_hmac.unwrap_or(&HMAC_SEED);
     mac.update(prev);
     mac.update(message_id.as_bytes());
