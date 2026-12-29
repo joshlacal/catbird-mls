@@ -259,10 +259,9 @@ pub fn evaluate_spaces_eligibility(input: &SpacesEligibilityInput) -> SpacesElig
             eligible: false,
             reason: SpacesUnavailableReason::PdsDoesNotSupportSpaces,
             bluesky_dms_available: true,
-            user_message: format!(
-                "End-to-end encrypted Catbird MLS chat requires ATProto Spaces (com.atproto.space.*) on your PDS ({}). Standard Bluesky DMs remain available.",
-                input.pds_endpoint
-            ),
+            user_message:
+                "Your server does not support encrypted chat yet. Standard Bluesky DMs remain available."
+                    .to_string(),
         };
     }
 
@@ -275,14 +274,11 @@ pub fn evaluate_spaces_eligibility(input: &SpacesEligibilityInput) -> SpacesElig
     if !missing_scopes.is_empty() {
         return SpacesEligibilityStatus {
             eligible: false,
-            reason: SpacesUnavailableReason::MissingOAuthScopes {
-                missing_scopes: missing_scopes.clone(),
-            },
+            reason: SpacesUnavailableReason::MissingOAuthScopes { missing_scopes },
             bluesky_dms_available: true,
-            user_message: format!(
-                "Re-authentication is required to grant ATProto Spaces backup permissions ({}). Standard Bluesky DMs remain available.",
-                missing_scopes.join(", ")
-            ),
+            user_message:
+                "Please sign in again to grant the permissions needed for encrypted chat. Standard Bluesky DMs remain available."
+                    .to_string(),
         };
     }
 
@@ -290,7 +286,7 @@ pub fn evaluate_spaces_eligibility(input: &SpacesEligibilityInput) -> SpacesElig
         eligible: true,
         reason: SpacesUnavailableReason::Available,
         bluesky_dms_available: true,
-        user_message: "ATProto Spaces and required backup scopes are available; archive operations still authenticate each Space credential.".to_string(),
+        user_message: "Encrypted chat is available on this account.".to_string(),
     }
 }
 
@@ -349,14 +345,29 @@ pub(crate) fn probe_pds_supports_spaces(
 
     // On an ATProto PDS implementing `com.atproto.space.*`, calling `getSpace` without params
     // returns 400 InvalidRequest / 401 AuthMissing (or 200), whereas a PDS without Spaces
-    // returns 404 / 501 XRPCNotSupported / MethodNotImplemented.
+    // returns 404 / 501 or an XRPCNotSupported / MethodNotImplemented error payload.
+    // Other 5xx responses (e.g. 500, 502, 503, 504) indicate a transient PDS outage and must
+    // surface as a retryable transport error rather than a false unsupported-server result.
     let error = serde_json::from_slice::<serde_json::Value>(&response.body).ok();
     let not_implemented = matches!(response.status, 404 | 501)
         || matches!(
             error.as_ref().and_then(|value| value["error"].as_str()),
             Some("XRPCNotSupported" | "MethodNotImplemented")
         );
-    Ok(!not_implemented && response.status < 500)
+    if not_implemented {
+        return Ok(false);
+    }
+    if response.status >= 500 {
+        return Err(MLSError::Transport {
+            status: Some(response.status),
+            retryable: true,
+            message: format!(
+                "PDS Spaces capability probe returned HTTP {} (transient server error)",
+                response.status
+            ),
+        });
+    }
+    Ok(true)
 }
 
 /// Full `I15` evaluation from a (possibly cached) PDS probe result. Scopes are always
@@ -637,13 +648,12 @@ mod tests {
         assert!(status_401.eligible);
         assert_eq!(status_401.reason, SpacesUnavailableReason::Available);
 
-        // Unsupported endpoints (404, 501, XRPCNotSupported, MethodNotImplemented, 503) -> PdsDoesNotSupportSpaces.
+        // Unsupported endpoints (404, 501, XRPCNotSupported, MethodNotImplemented) -> PdsDoesNotSupportSpaces.
         for (status, body) in [
             (404u16, br#"{"error":"XRPCNotSupported"}"#.as_slice()),
             (501u16, br#"{"error":"MethodNotImplemented"}"#.as_slice()),
             (400u16, br#"{"error":"XRPCNotSupported"}"#.as_slice()),
             (400u16, br#"{"error":"MethodNotImplemented"}"#.as_slice()),
-            (503u16, br#"{"error":"UpstreamUnavailable"}"#.as_slice()),
         ] {
             transport.set(Ok(PlatformHttpResponse {
                 status,
@@ -663,6 +673,38 @@ mod tests {
                 SpacesUnavailableReason::PdsDoesNotSupportSpaces
             );
             assert!(unsupported.bluesky_dms_available);
+        }
+
+        // Transient PDS 5xx outages (500, 502, 503, 504) -> retryable Transport error.
+        for (status, body) in [
+            (500u16, br#"{"error":"InternalServerError"}"#.as_slice()),
+            (502u16, b"Bad Gateway".as_slice()),
+            (503u16, br#"{"error":"UpstreamUnavailable"}"#.as_slice()),
+            (504u16, b"Gateway Timeout".as_slice()),
+        ] {
+            transport.set(Ok(PlatformHttpResponse {
+                status,
+                headers: vec![],
+                body: body.to_vec(),
+            }));
+            let err = probe_and_check_spaces_eligibility(
+                "did:plc:alice",
+                "https://pds.example.org",
+                &all_scopes,
+                &transport,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MLSError::Transport {
+                        status: Some(code),
+                        retryable: true,
+                        ..
+                    } if code == status
+                ),
+                "expected retryable Transport error for HTTP {status}, got {err:?}"
+            );
         }
 
         // Exact 64 KiB body is accepted; 64 KiB + 1 fails closed.
@@ -700,5 +742,76 @@ mod tests {
             matches!(timeout_err, MLSError::Internal(ref msg) if msg.contains("deadline has elapsed")),
             "expected timeout error, got {timeout_err:?}"
         );
+    }
+
+    #[test]
+    fn evaluate_spaces_eligibility_user_messages_are_concise_and_free_of_protocol_jargon() {
+        let all_scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let missing = evaluate_spaces_eligibility(&SpacesEligibilityInput {
+            account_did: "did:plc:alice".to_string(),
+            pds_endpoint: "https://pds.example.org".to_string(),
+            pds_supports_spaces: true,
+            granted_oauth_scopes: Vec::new(),
+        });
+        assert!(!missing.eligible);
+        assert!(missing.bluesky_dms_available);
+        assert_eq!(
+            missing.reason,
+            SpacesUnavailableReason::MissingOAuthScopes {
+                missing_scopes: all_scopes.clone(),
+            }
+        );
+
+        let unsupported = evaluate_spaces_eligibility(&SpacesEligibilityInput {
+            account_did: "did:plc:alice".to_string(),
+            pds_endpoint: "https://pds.example.org".to_string(),
+            pds_supports_spaces: false,
+            granted_oauth_scopes: all_scopes.clone(),
+        });
+        assert!(!unsupported.eligible);
+        assert!(unsupported.bluesky_dms_available);
+        assert_eq!(
+            unsupported.reason,
+            SpacesUnavailableReason::PdsDoesNotSupportSpaces
+        );
+
+        let available = evaluate_spaces_eligibility(&SpacesEligibilityInput {
+            account_did: "did:plc:alice".to_string(),
+            pds_endpoint: "https://pds.example.org".to_string(),
+            pds_supports_spaces: true,
+            granted_oauth_scopes: all_scopes,
+        });
+        assert!(available.eligible);
+        assert!(available.bluesky_dms_available);
+        assert_eq!(available.reason, SpacesUnavailableReason::Available);
+
+        for msg in [
+            &missing.user_message,
+            &unsupported.user_message,
+            &available.user_message,
+        ] {
+            assert!(!msg.is_empty());
+            assert!(
+                msg.len() <= 160,
+                "user_message should be concise, got ({} chars): {msg}",
+                msg.len()
+            );
+            for forbidden in [
+                "space:",
+                "repo:",
+                "com.atproto.space",
+                "credential",
+                "archive",
+            ] {
+                assert!(
+                    !msg.contains(forbidden),
+                    "user_message must not contain `{forbidden}`: {msg}"
+                );
+            }
+        }
     }
 }
