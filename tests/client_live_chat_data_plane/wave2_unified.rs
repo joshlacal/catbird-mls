@@ -39,13 +39,7 @@ fn carv1_repo_proof_blocks_tampered_peer_keys_with_zero_mek_wraps_and_leaf_attes
     // 1. Positive C33 DM + archive roundtrip with valid signed CARv1 proofs.
     let dm_cid = new_id();
     alice
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![BOB_DID.into()],
-            None,
-            Some("Hello Bob with CARv1 verification".into()),
-        )
+        .create_direct_request(&dm_cid, BOB_DID, "Hello Bob with CARv1 verification")
         .expect("create C33 DM");
     bob.sync().expect("bob sync C33");
     let reqs = bob
@@ -483,13 +477,7 @@ fn multidevice_direct_onboarding_auto_history_restore_auto_ack_and_sibling_push_
     // 1. Alice d1 opens a C33 1:1 direct conversation with Bob; Bob accepts; messages are archived.
     let dm_cid = new_id();
     alice_d1
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![BOB_DID.into()],
-            None,
-            Some("Opening DM message before d2 exists".into()),
-        )
+        .create_direct_request(&dm_cid, BOB_DID, "Opening DM message before d2 exists")
         .expect("alice_d1 create DM");
     bob.sync().expect("bob syncs DM opening");
     let pending = bob
@@ -1651,13 +1639,7 @@ fn pds_revocation_proof_delete_retry_past_300s_refreshes_signed_at_and_keeps_pds
 
     let dm_cid = new_id();
     carol
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![ALICE_DID.into()],
-            None,
-            Some("Clocked deletion retry".into()),
-        )
+        .create_direct_request(&dm_cid, ALICE_DID, "Clocked deletion retry")
         .expect("create DM");
     alice.sync().expect("alice sync DM");
     let reqs = alice.list_requests(Some("incomingPending")).expect("reqs");
@@ -1973,13 +1955,7 @@ fn d5_flush_requires_signed_space_denial_jwt_fc07_group_leaves_and_attachment_pe
     // 4. Direct 1:1 `leave_conversation` closes immediately (`left_immediately == true`).
     let dm_cid = new_id();
     alice
-        .create_group(
-            &dm_cid,
-            DS_DID,
-            vec![BOB_DID.into()],
-            None,
-            Some("1:1 leave test".into()),
-        )
+        .create_direct_request(&dm_cid, BOB_DID, "1:1 leave test")
         .expect("create DM for leave");
     bob.sync().expect("bob syncs DM");
     let reqs = bob.list_requests(Some("incomingPending")).expect("reqs");
@@ -2398,7 +2374,7 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
     }
     let cid = new_id();
     alice_d1
-        .create_group(&cid, DS_DID, vec![BOB_DID.into()], None, Some("hi".into()))
+        .create_direct_request(&cid, BOB_DID, "hi")
         .expect("create DM across >100 paginated PDS device records");
     bob.sync().expect("bob syncs paginated DM");
     let pending = bob.list_requests(Some("incomingPending")).expect("reqs");
@@ -2410,12 +2386,10 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
     ds.archive_auth.set_omit_atproto_key_for(Some(CAROL_DID));
     let missing_key_cid = new_id();
     let missing_key_err = alice_d1
-        .create_group(
+        .create_direct_request(
             &missing_key_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("must fail closed without #atproto key".into()),
+            CAROL_DID,
+            "must fail closed without #atproto key",
         )
         .expect_err("missing #atproto key must fail closed");
     assert!(
@@ -2428,15 +2402,8 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
     ds.archive_auth.set_omit_atproto_key_for(None);
 
     // MST commit `rev` rollback in CARv1 proof MUST fail closed once a higher `rev` was pinned!
-    let ok_carol_cid = new_id();
     alice_d1
-        .create_group(
-            &ok_carol_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("pins initial commit rev 3lb2zzzzzzzzz".into()),
-        )
+        .retry_pending_direct_request(CAROL_DID)
         .expect("initial Carol DM pins commit rev");
     ds.archive_auth.set_repo_proof_fault(Some((
         CAROL_DID,
@@ -2450,12 +2417,10 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
         .unwrap();
     let rollback_cid = new_id();
     let rollback_err = alice_d1
-        .create_group(
+        .create_direct_request(
             &rollback_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("must reject rolled-back commit rev".into()),
+            CAROL_DID,
+            "must reject rolled-back commit rev",
         )
         .expect_err("rolled-back MST commit rev must fail closed");
     assert!(
@@ -2487,15 +2452,8 @@ fn enrollment_revocation_pagination_and_car_proof_fail_closed_boundaries() {
         .db()
         .write_tx(|tx| tx.delete_account_meta(&format!("pds_device_keys:{CAROL_DID}")))
         .unwrap();
-    let cap_cid = new_id();
     let cap_err = alice_d1
-        .create_group(
-            &cap_cid,
-            DS_DID,
-            vec![CAROL_DID.into()],
-            None,
-            Some("must fail closed past 10 pages".into()),
-        )
+        .retry_pending_direct_request(CAROL_DID)
         .expect_err("listRecords truncation past 10 pages must fail closed");
     assert!(
         format!("{cap_err:?}").contains("Pagination")

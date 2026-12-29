@@ -218,6 +218,23 @@ pub enum MLSError {
         conversation_id: String,
         reason: String,
     },
+    /// A retained direct request is waiting for its bounded retry deadline or explicit resolution.
+    #[error(
+        "direct request to {peer_did} ({conversation_id}) is pending until {retry_at_ms} ({last_error_code})"
+    )]
+    DirectRequestPending {
+        peer_did: String,
+        conversation_id: String,
+        retry_at_ms: i64,
+        last_error_code: String,
+    },
+    /// Cancellation could not prove that no server-side direct request was published.
+    #[error("cannot cancel direct request to {peer_did} ({conversation_id}): {reason}")]
+    DirectRequestCancellationUnproven {
+        peer_did: String,
+        conversation_id: String,
+        reason: String,
+    },
     /// The whole encrypted client database predates or exceeds this build's storage contract.
     /// Refuse it before any operation; the app must wipe local state and re-enrol.
     #[error(
@@ -569,7 +586,9 @@ impl From<&MLSError> for SyncFailureCode {
             | MLSError::GroupCreationPending { .. }
             | MLSError::GroupCreationNeedsUserAction { .. }
             | MLSError::GroupCreationRejected { .. }
-            | MLSError::GroupCreationCancellationUnproven { .. } => Self::Internal,
+            | MLSError::GroupCreationCancellationUnproven { .. }
+            | MLSError::DirectRequestPending { .. }
+            | MLSError::DirectRequestCancellationUnproven { .. } => Self::Internal,
         }
     }
 }
@@ -674,6 +693,24 @@ pub enum MlsFfiError {
         reason: String,
     },
 
+    // --- Direct request lifecycle ---
+    #[error(
+        "Direct request to {peer_did} ({conversation_id}) is pending until {retry_at_ms} ({last_error_code})"
+    )]
+    DirectRequestPending {
+        peer_did: String,
+        conversation_id: String,
+        retry_at_ms: i64,
+        last_error_code: String,
+    },
+
+    #[error("Cannot cancel direct request to {peer_did} ({conversation_id}): {reason}")]
+    DirectRequestCancellationUnproven {
+        peer_did: String,
+        conversation_id: String,
+        reason: String,
+    },
+
     // --- Archive restore ---
     #[error("Archive restore pending")]
     ArchiveRestorePending,
@@ -769,6 +806,26 @@ impl From<MLSError> for MlsFfiError {
                 conversation_id,
                 reason,
             } => Self::GroupCreationCancellationUnproven {
+                conversation_id,
+                reason,
+            },
+            MLSError::DirectRequestPending {
+                peer_did,
+                conversation_id,
+                retry_at_ms,
+                last_error_code,
+            } => Self::DirectRequestPending {
+                peer_did,
+                conversation_id,
+                retry_at_ms,
+                last_error_code,
+            },
+            MLSError::DirectRequestCancellationUnproven {
+                peer_did,
+                conversation_id,
+                reason,
+            } => Self::DirectRequestCancellationUnproven {
+                peer_did,
                 conversation_id,
                 reason,
             },
@@ -1203,6 +1260,17 @@ mod decrypt_class_tests {
                 conversation_id: "x".into(),
                 reason: "x".into(),
             },
+            MLSError::DirectRequestPending {
+                peer_did: "did:plc:x".into(),
+                conversation_id: "x".into(),
+                retry_at_ms: 1,
+                last_error_code: "x".into(),
+            },
+            MLSError::DirectRequestCancellationUnproven {
+                peer_did: "did:plc:x".into(),
+                conversation_id: "x".into(),
+                reason: "x".into(),
+            },
             MLSError::LocalStateFormatUnsupported {
                 found: 0,
                 required: 1,
@@ -1414,6 +1482,34 @@ mod decrypt_class_tests {
             MlsFfiError::GroupCreationCancellationUnproven {
                 conversation_id: "gc-4".into(),
                 reason: "timeout".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::DirectRequestPending {
+                peer_did: "did:plc:bob".into(),
+                conversation_id: "dr-1".into(),
+                retry_at_ms: 54321,
+                last_error_code: "RateLimited".into(),
+            }),
+            MlsFfiError::DirectRequestPending {
+                peer_did: "did:plc:bob".into(),
+                conversation_id: "dr-1".into(),
+                retry_at_ms: 54321,
+                last_error_code: "RateLimited".into(),
+            }
+        );
+
+        assert_eq!(
+            MlsFfiError::from(MLSError::DirectRequestCancellationUnproven {
+                peer_did: "did:plc:bob".into(),
+                conversation_id: "dr-2".into(),
+                reason: "AlreadyPublished".into(),
+            }),
+            MlsFfiError::DirectRequestCancellationUnproven {
+                peer_did: "did:plc:bob".into(),
+                conversation_id: "dr-2".into(),
+                reason: "AlreadyPublished".into(),
             }
         );
 
