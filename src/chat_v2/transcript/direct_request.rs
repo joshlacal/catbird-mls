@@ -680,36 +680,13 @@ pub fn resolve_direct_request_receipt_key_for_authority(
     }
     strict_document(authenticated_document)?;
     let doc: Value = serde_json::from_slice(authenticated_document).map_err(error)?;
-    if doc["id"].as_str() != Some(expected_authority_did) {
-        return Err(error("receipt document owner mismatch"));
-    }
-    let methods = doc["verificationMethod"]
-        .as_array()
-        .ok_or_else(|| error("receipt verification methods missing"))?;
-    let found: Vec<_> = methods
-        .iter()
-        .filter(|m| m["id"].as_str() == Some(method_id))
-        .collect();
-    if found.len() != 1 {
-        return Err(error("receipt method missing or ambiguous"));
-    }
-    let method = found[0];
-    if method["controller"].as_str() != Some(expected_authority_did)
-        || method["type"].as_str() != Some("Multikey")
-    {
-        return Err(error("receipt controller or key type mismatch"));
-    }
-    let (_, bytes) = multibase::decode(
-        method["publicKeyMultibase"]
-            .as_str()
-            .ok_or_else(|| error("receipt multikey missing"))?,
+    let key = labyrinth_protocol::did_multikey::extract_p256_multikey(
+        &doc,
+        expected_authority_did,
+        labyrinth_protocol::did_multikey::MethodSelector::Exact(method_id),
     )
     .map_err(error)?;
-    if bytes.len() != 35 || bytes[..2] != [0x80, 0x24] {
-        return Err(error("receipt key must be compressed P256 multikey"));
-    }
-    let key = &bytes[2..];
-    if direct_request_receipt_key_id_for_authority(expected_authority_did, key)? != method_id {
+    if direct_request_receipt_key_id_for_authority(expected_authority_did, &key)? != method_id {
         return Err(error("receipt immutable method fingerprint mismatch"));
     }
     Ok(key.to_vec())
@@ -774,6 +751,56 @@ mod receipt_rotation_tests {
         assert!(
             resolve_direct_request_receipt_key(&serde_json::to_vec(&doc).unwrap(), id).is_err()
         );
+    }
+
+    #[test]
+    fn rejects_off_curve_p256_and_non_base58btc_multikeys() {
+        let key = p256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap();
+        let point = key.verifying_key().to_encoded_point(true);
+        let id = direct_request_receipt_key_id(point.as_bytes()).unwrap();
+        let mut multikey = vec![0x80, 0x24];
+        multikey.extend_from_slice(point.as_bytes());
+        let non_b58 = multibase::encode(multibase::Base::Base64Url, &multikey);
+        let doc_non_b58 = json!({
+            "id": "did:web:chat.catbird.blue",
+            "verificationMethod": [{
+                "id": id,
+                "controller": "did:web:chat.catbird.blue",
+                "type": "Multikey",
+                "publicKeyMultibase": non_b58,
+            }],
+        });
+        assert!(resolve_direct_request_receipt_key(
+            &serde_json::to_vec(&doc_non_b58).unwrap(),
+            &id
+        )
+        .is_err());
+
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        for b in 0u8..=255 {
+            off_curve[32] = b;
+            if p256::ecdsa::VerifyingKey::from_sec1_bytes(&off_curve).is_err() {
+                break;
+            }
+        }
+        let off_id = "did:web:chat.catbird.blue#chat-request-receipt-0000000000000000";
+        let mut off_multikey = vec![0x80, 0x24];
+        off_multikey.extend_from_slice(&off_curve);
+        let doc_off_curve = json!({
+            "id": "did:web:chat.catbird.blue",
+            "verificationMethod": [{
+                "id": off_id,
+                "controller": "did:web:chat.catbird.blue",
+                "type": "Multikey",
+                "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, &off_multikey),
+            }],
+        });
+        assert!(resolve_direct_request_receipt_key(
+            &serde_json::to_vec(&doc_off_curve).unwrap(),
+            off_id
+        )
+        .is_err());
     }
 }
 

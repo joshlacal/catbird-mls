@@ -662,42 +662,17 @@ fn parse_did_doc_sequencer_keys(
     let doc: serde_json::Value = serde_json::from_slice(doc_bytes)
         .map_err(|_| labyrinth::Error::Malformed("sequencer DID document JSON"))?;
     let base_did = normalize_sequencer_did(expected_did);
-    if let Some(doc_id) = doc.get("id").and_then(|v| v.as_str()) {
-        if normalize_sequencer_did(doc_id) != base_did {
-            return Err(labyrinth::Error::Malformed(
-                "sequencer DID document id mismatch",
-            ));
-        }
-    }
     let mut parsed = ParsedSequencerKeys::default();
-    if let Some(methods) = doc.get("verificationMethod").and_then(|v| v.as_array()) {
-        for m in methods {
-            let Some(id) = m.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if let Some(ctrl) = m.get("controller").and_then(|v| v.as_str()) {
-                if normalize_sequencer_did(ctrl) != base_did {
-                    continue;
-                }
-            }
-            let Some(mb) = m.get("publicKeyMultibase").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Ok((_, raw)) = multibase::decode(mb) else {
-                continue;
-            };
-            let full_id = if id.starts_with('#') {
-                format!("{base_did}{id}")
-            } else {
-                id.to_owned()
-            };
-            if labyrinth::protocol::receipt_key_generation(&base_did, &full_id).is_ok()
-                && raw.starts_with(&[0x80, 0x24])
-                && p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw[2..]).is_ok()
-            {
+    match labyrinth_protocol::did_multikey::extract_p256_multikeys_where_normalized(
+        &doc,
+        &base_did,
+        |full_id| labyrinth::protocol::receipt_key_generation(&base_did, full_id).is_ok(),
+    ) {
+        Ok(extracted) => {
+            for (full_id, key_bytes) in extracted {
                 let key = SequencerReceiptKey {
                     did: base_did.clone(),
-                    public_key_sec1: raw[2..].to_vec(),
+                    public_key_sec1: key_bytes.to_vec(),
                 };
                 if parsed.receipt_keys.insert(full_id, key).is_some() {
                     return Err(labyrinth::Error::Malformed(
@@ -705,6 +680,23 @@ fn parse_did_doc_sequencer_keys(
                     ));
                 }
             }
+        }
+        Err(labyrinth_protocol::did_multikey::DidMultikeyError::MissingVerificationMethods) => {}
+        Err(labyrinth_protocol::did_multikey::DidMultikeyError::AmbiguousMethod) => {
+            return Err(labyrinth::Error::Malformed(
+                "duplicate receipt verification method",
+            ));
+        }
+        Err(labyrinth_protocol::did_multikey::DidMultikeyError::MissingDocumentId)
+        | Err(labyrinth_protocol::did_multikey::DidMultikeyError::DocumentOwnerMismatch) => {
+            return Err(labyrinth::Error::Malformed(
+                "sequencer DID document id mismatch",
+            ));
+        }
+        Err(_) => {
+            return Err(labyrinth::Error::Malformed(
+                "invalid sequencer receipt verification method",
+            ));
         }
     }
     let generations = parsed
@@ -1515,6 +1507,7 @@ mod tests {
             "verificationMethod": [
                 {
                     "id": format!("{AUTHORITY}#mls-receipt-1"),
+                    "type": "Multikey",
                     "controller": AUTHORITY,
                     "publicKeyMultibase": multibase::encode(
                         multibase::Base::Base58Btc, [&[0x80, 0x24][..], &receipt_public].concat()
@@ -1617,6 +1610,7 @@ mod tests {
             "verificationMethod": [
                 {
                     "id": format!("{AUTHORITY}#mls-receipt-1"),
+                    "type": "Multikey",
                     "controller": AUTHORITY,
                     "publicKeyMultibase": multibase::encode(
                         multibase::Base::Base58Btc,
@@ -1625,6 +1619,7 @@ mod tests {
                 },
                 {
                     "id": format!("{AUTHORITY}#mls-receipt-2"),
+                    "type": "Multikey",
                     "controller": AUTHORITY,
                     "publicKeyMultibase": multibase::encode(
                         multibase::Base::Base58Btc,
@@ -1653,6 +1648,7 @@ mod tests {
             "id": AUTHORITY,
             "verificationMethod": [{
                 "id": format!("{AUTHORITY}#mls-receipt-2"),
+                "type": "Multikey",
                 "controller": AUTHORITY,
                 "publicKeyMultibase": multibase::encode(
                     multibase::Base::Base58Btc,
@@ -1662,6 +1658,71 @@ mod tests {
         }))
         .unwrap();
         assert!(parse_did_doc_sequencer_keys(AUTHORITY, &missing_history).is_err());
+
+        // Strict checks: missing doc id, missing/wrong controller, missing/wrong type,
+        // non-Base58Btc encoding, and trailing bytes are all rejected.
+        let valid_mb = multibase::encode(
+            multibase::Base::Base58Btc,
+            [&[0x80, 0x24][..], &receipt_public].concat(),
+        );
+        let non_b58_mb = multibase::encode(
+            multibase::Base::Base64Url,
+            [&[0x80, 0x24][..], &receipt_public].concat(),
+        );
+        let long_mb = multibase::encode(
+            multibase::Base::Base58Btc,
+            [&[0x80, 0x24][..], &receipt_public, &[0x00]].concat(),
+        );
+        for bad_doc in [
+            serde_json::json!({
+                "verificationMethod": [{
+                    "id": format!("{AUTHORITY}#mls-receipt-1"),
+                    "type": "Multikey",
+                    "controller": AUTHORITY,
+                    "publicKeyMultibase": valid_mb,
+                }],
+            }),
+            serde_json::json!({
+                "id": AUTHORITY,
+                "verificationMethod": [{
+                    "id": format!("{AUTHORITY}#mls-receipt-1"),
+                    "type": "Multikey",
+                    "publicKeyMultibase": valid_mb,
+                }],
+            }),
+            serde_json::json!({
+                "id": AUTHORITY,
+                "verificationMethod": [{
+                    "id": format!("{AUTHORITY}#mls-receipt-1"),
+                    "controller": AUTHORITY,
+                    "publicKeyMultibase": valid_mb,
+                }],
+            }),
+            serde_json::json!({
+                "id": AUTHORITY,
+                "verificationMethod": [{
+                    "id": format!("{AUTHORITY}#mls-receipt-1"),
+                    "type": "Multikey",
+                    "controller": AUTHORITY,
+                    "publicKeyMultibase": non_b58_mb,
+                }],
+            }),
+            serde_json::json!({
+                "id": AUTHORITY,
+                "verificationMethod": [{
+                    "id": format!("{AUTHORITY}#mls-receipt-1"),
+                    "type": "Multikey",
+                    "controller": AUTHORITY,
+                    "publicKeyMultibase": long_mb,
+                }],
+            }),
+        ] {
+            let bytes = serde_json::to_vec(&bad_doc).unwrap();
+            assert!(
+                parse_did_doc_sequencer_keys(AUTHORITY, &bytes).is_err(),
+                "expected strict rejection for {bad_doc}"
+            );
+        }
 
         // A fresh kicked device has neither a placement pin nor live state
         // access. Only its authenticated owner receipt can name this authority.

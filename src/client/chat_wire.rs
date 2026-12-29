@@ -3313,13 +3313,20 @@ pub fn decode_p256_sec1_from_did_doc(
 ) -> Result<Vec<u8>, MLSError> {
     let doc: Value = serde_json::from_slice(did_doc_bytes)
         .map_err(|e| MLSError::Cryptography(format!("invalid DID document JSON: {e}")))?;
-    if doc.get("id").and_then(|v| v.as_str()) != Some(expected_did) {
-        return Err(MLSError::Cryptography(format!(
-            "DID document id {:?} does not match expected `{expected_did}`",
-            doc.get("id")
-        )));
-    }
-    let fragment = if let Some((_, frag)) = fragment_or_kid.split_once('#') {
+    labyrinth_protocol::did_multikey::verify_document_owner(&doc, Some(expected_did)).map_err(
+        |_| {
+            MLSError::Cryptography(format!(
+                "DID document id {:?} does not match expected `{expected_did}`",
+                doc.get("id")
+            ))
+        },
+    )?;
+    let fragment = if let Some((prefix, frag)) = fragment_or_kid.split_once('#') {
+        if !prefix.is_empty() && prefix != expected_did {
+            return Err(MLSError::Cryptography(format!(
+                "DID document for `{expected_did}` missing verificationMethod `{fragment_or_kid}`"
+            )));
+        }
         format!("#{frag}")
     } else if fragment_or_kid.starts_with('#') {
         fragment_or_kid.to_string()
@@ -3331,74 +3338,92 @@ pub fn decode_p256_sec1_from_did_doc(
         .get("verificationMethod")
         .and_then(|v| v.as_array())
         .ok_or_else(|| MLSError::Cryptography("DID document missing verificationMethod".into()))?;
+    let mut matched: Option<&Value> = None;
     for method in methods {
         let id = method.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if id != full_id && id != fragment {
             continue;
         }
-        if let Some(multibase_str) = method.get("publicKeyMultibase").and_then(|v| v.as_str()) {
-            let (_, raw) = multibase::decode(multibase_str).map_err(|e| {
-                MLSError::Cryptography(format!("invalid publicKeyMultibase on `{id}`: {e}"))
-            })?;
-            // P-256 compressed multicodec prefix is `[0x80, 0x24]` + 33-byte SEC1 point.
-            if raw.len() == 35 && raw[0] == 0x80 && raw[1] == 0x24 {
-                return Ok(raw[2..].to_vec());
-            }
-            if raw.len() == 33 || raw.len() == 65 {
-                use p256::elliptic_curve::sec1::ToEncodedPoint;
-                let pk = p256::PublicKey::from_sec1_bytes(&raw).map_err(|e| {
-                    MLSError::Cryptography(format!("invalid P-256 SEC1 point on `{id}`: {e}"))
-                })?;
-                return Ok(pk.to_encoded_point(true).as_bytes().to_vec());
-            }
+        if matched.is_some() {
             return Err(MLSError::Cryptography(format!(
-                "unexpected multicodec key length {} on `{id}`",
-                raw.len()
+                "duplicate verificationMethod `{id}` in DID document for `{expected_did}`"
             )));
         }
-        if let Some(jwk) = method.get("publicKeyJwk") {
-            let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
-            let crv = jwk.get("crv").and_then(|v| v.as_str()).unwrap_or("");
-            if kty != "EC" || crv != "P-256" {
-                return Err(MLSError::Cryptography(format!(
-                    "unsupported publicKeyJwk ({kty}/{crv}) on `{id}`"
-                )));
-            }
-            let x_b64 = jwk
-                .get("x")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| MLSError::Cryptography(format!("JWK `{id}` missing x")))?;
-            let y_b64 = jwk
-                .get("y")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| MLSError::Cryptography(format!("JWK `{id}` missing y")))?;
-            let x = URL_SAFE_NO_PAD
-                .decode(x_b64)
-                .map_err(|e| MLSError::Cryptography(format!("JWK `{id}` invalid x: {e}")))?;
-            let y = URL_SAFE_NO_PAD
-                .decode(y_b64)
-                .map_err(|e| MLSError::Cryptography(format!("JWK `{id}` invalid y: {e}")))?;
-            if x.len() != 32 || y.len() != 32 {
-                return Err(MLSError::Cryptography(format!(
-                    "JWK `{id}` P-256 x/y coordinates must be 32 bytes"
-                )));
-            }
-            let mut sec1 = Vec::with_capacity(65);
-            sec1.push(0x04);
-            sec1.extend_from_slice(&x);
-            sec1.extend_from_slice(&y);
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
-            let pk = p256::PublicKey::from_sec1_bytes(&sec1).map_err(|e| {
-                MLSError::Cryptography(format!("JWK `{id}` invalid P-256 curve point: {e}"))
-            })?;
-            return Ok(pk.to_encoded_point(true).as_bytes().to_vec());
-        }
+        matched = Some(method);
+    }
+    let Some(method) = matched else {
         return Err(MLSError::Cryptography(format!(
-            "verificationMethod `{id}` missing publicKeyMultibase and publicKeyJwk"
+            "DID document for `{expected_did}` missing verificationMethod `{full_id}`"
+        )));
+    };
+    let id = method.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if method.get("controller").and_then(|v| v.as_str()) != Some(expected_did) {
+        return Err(MLSError::Cryptography(format!(
+            "verificationMethod `{id}` controller mismatch for `{expected_did}`"
         )));
     }
+    if let Some(multibase_str) = method.get("publicKeyMultibase").and_then(|v| v.as_str()) {
+        return match method.get("type").and_then(|v| v.as_str()) {
+            Some(labyrinth_protocol::did_multikey::MULTIKEY_TYPE) => {
+                labyrinth_protocol::did_multikey::decode_p256_multikey_method(method, expected_did)
+                    .map(|k| k.to_vec())
+                    .map_err(|e| {
+                        MLSError::Cryptography(format!("invalid P-256 Multikey on `{id}`: {e}"))
+                    })
+            }
+            Some("EcdsaSecp256r1VerificationKey2019") => {
+                labyrinth_protocol::did_multikey::decode_legacy_raw_p256_sec1_multibase(
+                    multibase_str,
+                )
+                .map(|k| k.to_vec())
+                .map_err(|e| {
+                    MLSError::Cryptography(format!("invalid legacy P-256 SEC1 key on `{id}`: {e}"))
+                })
+            }
+            _ => Err(MLSError::Cryptography(format!(
+                "verificationMethod `{id}` must have type Multikey"
+            ))),
+        };
+    }
+    if let Some(jwk) = method.get("publicKeyJwk") {
+        let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+        let crv = jwk.get("crv").and_then(|v| v.as_str()).unwrap_or("");
+        if kty != "EC" || crv != "P-256" {
+            return Err(MLSError::Cryptography(format!(
+                "unsupported publicKeyJwk ({kty}/{crv}) on `{id}`"
+            )));
+        }
+        let x_b64 = jwk
+            .get("x")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| MLSError::Cryptography(format!("JWK `{id}` missing x")))?;
+        let y_b64 = jwk
+            .get("y")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| MLSError::Cryptography(format!("JWK `{id}` missing y")))?;
+        let x = URL_SAFE_NO_PAD
+            .decode(x_b64)
+            .map_err(|e| MLSError::Cryptography(format!("JWK `{id}` invalid x: {e}")))?;
+        let y = URL_SAFE_NO_PAD
+            .decode(y_b64)
+            .map_err(|e| MLSError::Cryptography(format!("JWK `{id}` invalid y: {e}")))?;
+        if x.len() != 32 || y.len() != 32 {
+            return Err(MLSError::Cryptography(format!(
+                "JWK `{id}` P-256 x/y coordinates must be 32 bytes"
+            )));
+        }
+        let mut sec1 = Vec::with_capacity(65);
+        sec1.push(0x04);
+        sec1.extend_from_slice(&x);
+        sec1.extend_from_slice(&y);
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let pk = p256::PublicKey::from_sec1_bytes(&sec1).map_err(|e| {
+            MLSError::Cryptography(format!("JWK `{id}` invalid P-256 curve point: {e}"))
+        })?;
+        return Ok(pk.to_encoded_point(true).as_bytes().to_vec());
+    }
     Err(MLSError::Cryptography(format!(
-        "DID document for `{expected_did}` missing verificationMethod `{full_id}`"
+        "verificationMethod `{id}` missing publicKeyMultibase and publicKeyJwk"
     )))
 }
 
@@ -5155,6 +5180,77 @@ mod tests {
             4,
         )
         .unwrap();
+
+        // Off-curve P-256 Multikey, non-Base58Btc, wrong controller, and wrong/missing type fail closed.
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        for b in 0u8..=255 {
+            off_curve[32] = b;
+            if p256::ecdsa::VerifyingKey::from_sec1_bytes(&off_curve).is_err() {
+                break;
+            }
+        }
+        let off_curve_doc = serde_json::to_vec(&json!({
+            "id": SEQUENCER,
+            "verificationMethod": [{
+                "id": format!("{SEQUENCER}#mls-receipt-1"),
+                "type": "Multikey",
+                "controller": SEQUENCER,
+                "publicKeyMultibase": multibase::encode(
+                    multibase::Base::Base58Btc,
+                    [&[0x80u8, 0x24][..], &off_curve[..]].concat(),
+                ),
+            }],
+        }))
+        .unwrap();
+        assert!(
+            decode_p256_sec1_from_did_doc(&off_curve_doc, SEQUENCER, "#mls-receipt-1").is_err()
+        );
+
+        let non_b58_doc = serde_json::to_vec(&json!({
+            "id": SEQUENCER,
+            "verificationMethod": [{
+                "id": format!("{SEQUENCER}#mls-receipt-1"),
+                "type": "Multikey",
+                "controller": SEQUENCER,
+                "publicKeyMultibase": multibase::encode(
+                    multibase::Base::Base64Url,
+                    [&[0x80u8, 0x24][..], sec1(&first).as_slice()].concat(),
+                ),
+            }],
+        }))
+        .unwrap();
+        assert!(decode_p256_sec1_from_did_doc(&non_b58_doc, SEQUENCER, "#mls-receipt-1").is_err());
+
+        let bad_ctrl_doc = serde_json::to_vec(&json!({
+            "id": SEQUENCER,
+            "verificationMethod": [{
+                "id": format!("{SEQUENCER}#mls-receipt-1"),
+                "type": "Multikey",
+                "controller": "did:web:attacker.example.com",
+                "publicKeyMultibase": multibase::encode(
+                    multibase::Base::Base58Btc,
+                    [&[0x80u8, 0x24][..], sec1(&first).as_slice()].concat(),
+                ),
+            }],
+        }))
+        .unwrap();
+        assert!(decode_p256_sec1_from_did_doc(&bad_ctrl_doc, SEQUENCER, "#mls-receipt-1").is_err());
+
+        let bad_type_doc = serde_json::to_vec(&json!({
+            "id": SEQUENCER,
+            "verificationMethod": [{
+                "id": format!("{SEQUENCER}#mls-receipt-1"),
+                "type": "WrongType",
+                "controller": SEQUENCER,
+                "publicKeyMultibase": multibase::encode(
+                    multibase::Base::Base58Btc,
+                    [&[0x80u8, 0x24][..], sec1(&first).as_slice()].concat(),
+                ),
+            }],
+        }))
+        .unwrap();
+        assert!(decode_p256_sec1_from_did_doc(&bad_type_doc, SEQUENCER, "#mls-receipt-1").is_err());
     }
 
     #[test]
