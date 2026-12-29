@@ -4869,15 +4869,16 @@ impl CatbirdMlsClient {
                     .flatten()
             });
             let roster_baseline = match attestation.as_deref() {
-                Some(att) => match chat_wire::attested_roster_hash(att, cid, generation)? {
-                    Some(hash) => AttestedRosterBaseline::CompactHash(hash),
-                    None => AttestedRosterBaseline::Inline(chat_wire::attested_roster(
+                Some(att) => match chat_wire::attested_roster_hash(att, cid, generation) {
+                    Ok(Some(hash)) => AttestedRosterBaseline::CompactHash(hash),
+                    Ok(None) => AttestedRosterBaseline::Inline(chat_wire::attested_roster(
                         att,
                         cid,
                         generation,
                         &self.normalized_did,
                         &member_dids,
                     )),
+                    Err(err) => AttestedRosterBaseline::Inline(Err(err)),
                 },
                 None => AttestedRosterBaseline::Inline(Err(MLSError::Cryptography(
                     "roster attestation: none from the verified fulfiller".into(),
@@ -12198,17 +12199,25 @@ impl CatbirdMlsClient {
                             is_channel,
                         )
                     });
+                let own_request_unexpired = own_request.as_ref().is_some_and(|record| {
+                    record["expiresAtMs"]
+                        .as_i64()
+                        .is_some_and(|expires| now_ms < expires)
+                });
                 if own_request_open {
                     Ok(0)
-                } else if !own_request_superseded
-                    && own_request.is_some_and(|record| {
-                        record["expiresAtMs"]
-                            .as_i64()
-                            .is_some_and(|expires| now_ms < expires)
-                    })
-                {
-                    // The coordinate moved past this device's request: its Welcome is due.
-                    self.sync_available_welcome(Some(cid), None, canonical_dev_id)
+                } else if own_request_unexpired {
+                    // The coordinate moved past (or fulfilled) this device's request: try its
+                    // pending Welcome first without a full account sync. If a leaf already exists
+                    // with no deliverable Welcome, fall through to `self.sync()` for `replace`.
+                    let n = self.sync_available_welcome(Some(cid), None, canonical_dev_id)?;
+                    if own_request_superseded
+                        && self.db.read_tx(|tx| tx.get_conversation(cid))?.is_none()
+                    {
+                        self.sync()
+                    } else {
+                        Ok(n)
+                    }
                 } else {
                     self.sync()
                 }
