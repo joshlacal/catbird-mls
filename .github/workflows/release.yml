@@ -1,0 +1,469 @@
+name: Release Client Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  test:
+    name: Core Rust Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-mls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check sibling pin consistency
+        run: python3 .github/scripts/check-sibling-pins.py
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-release-test.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Run unit and core integration tests
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --no-fail-fast --lib \
+            --test proptest_mls_group_sqlcipher_state_machine \
+            --test mutants_wire_and_circles_killers \
+            --test migration_and_mixed_version_proptest \
+            --test secret_hygiene_and_dudect \
+            --test ffi_boundary_sanitizer_and_diff \
+            --test sqlcipher_96hex_and_openmls_kv \
+            --test two_process_data_version_and_background
+
+      - name: Run Labyrinth service harness integration tests
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo test --locked \
+            --test labyrinth_service_auth \
+            --test labyrinth_decoupling_survival
+
+      - name: Run state-v4-compat test
+        working-directory: ${{ env.CI_REPO }}
+        run: cargo nextest run --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
+
+  package-apple:
+    name: Package Apple XCFramework
+    needs: [test]
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-mls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-apple-release.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Build CatbirdMLSFFI.xcframework and Swift bindings
+        working-directory: ${{ env.CI_REPO }}
+        env:
+          CATBIRD_MLS_APPLE_SCOPE: apple-all-targets
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        run: |
+          set -euo pipefail
+          ./create-xcframework.sh
+          test -d CatbirdMLSFFI.xcframework
+          test -f build/bindings/CatbirdMLS.swift
+
+      - name: Package Apple archive and verify checksums
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          dist_dir="${GITHUB_WORKSPACE}/dist-apple"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
+          ditto -c -k --sequesterRsrc --keepParent CatbirdMLSFFI.xcframework "${dist_dir}/CatbirdMLSFFI.xcframework.zip"
+          cp build/bindings/CatbirdMLS.swift "${dist_dir}/CatbirdMLS.swift"
+          (
+            cd "${dist_dir}"
+            shasum -a 256 CatbirdMLSFFI.xcframework.zip CatbirdMLS.swift > SHA256SUMS-apple.txt
+            shasum -a 256 -c SHA256SUMS-apple.txt
+          )
+          cat "${dist_dir}/SHA256SUMS-apple.txt"
+
+      - name: Upload Apple release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-apple
+          path: |
+            dist-apple/CatbirdMLSFFI.xcframework.zip
+            dist-apple/CatbirdMLS.swift
+            dist-apple/SHA256SUMS-apple.txt
+
+  package-android:
+    name: Package Android jniLibs & Kotlin
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-mls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-android-release.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+
+      - name: Resolve Android NDK path
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Build Android jniLibs and Kotlin bindings
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          ./build-android.sh --no-sync-android-module
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            test -s "build/android/mlsffi/src/main/jniLibs/${abi}/libcatbird_mls.so"
+          done
+          test -s build/android/mlsffi/src/main/kotlin/blue/catbird/mls/catbird_mls.kt
+          test -s build/android/mlsffi/native-build-manifest.json
+
+      - name: Package Android archive and verify checksums
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          dist_dir="${GITHUB_WORKSPACE}/dist-android"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
+          tar -C build/android -czf "${dist_dir}/catbird-mls-android.tar.gz" mlsffi
+          cp build/android/mlsffi/native-build-manifest.json "${dist_dir}/android-native-build-manifest.json"
+          (
+            cd "${dist_dir}"
+            sha256sum catbird-mls-android.tar.gz android-native-build-manifest.json > SHA256SUMS-android.txt
+            sha256sum -c SHA256SUMS-android.txt
+          )
+          cat "${dist_dir}/SHA256SUMS-android.txt"
+
+      - name: Upload Android release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: |
+            dist-android/catbird-mls-android.tar.gz
+            dist-android/android-native-build-manifest.json
+            dist-android/SHA256SUMS-android.txt
+
+  package-python:
+    name: Package Python Bindings (macOS)
+    needs: [test]
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-mls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-python-release.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Build Python bindings
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          ./scripts/generate-python-bindings.sh
+          host_arch="$(uname -m)"
+          if [ "${host_arch}" = "arm64" ]; then
+            host_target="aarch64-apple-darwin"
+          else
+            host_target="x86_64-apple-darwin"
+          fi
+          cp scripts/python-package/setup.py build/python/setup.py
+          cp scripts/python-package/README.md build/python/README.md
+          cp scripts/python-package/__init__.py build/python/catbird_mls/__init__.py
+          cp "target/${host_target}/release/libcatbird_mls.dylib" build/python/catbird_mls/libcatbird_mls.dylib
+          test -s build/python/catbird_mls/catbird_mls.py
+          test -s build/python/catbird_mls/libcatbird_mls.dylib
+
+      - name: Package Python archive and verify checksums
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          dist_dir="${GITHUB_WORKSPACE}/dist-python"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
+          tar -C build -czf "${dist_dir}/catbird-mls-python-macos.tar.gz" python
+          (
+            cd "${dist_dir}"
+            shasum -a 256 catbird-mls-python-macos.tar.gz > SHA256SUMS-python.txt
+            shasum -a 256 -c SHA256SUMS-python.txt
+          )
+          cat "${dist_dir}/SHA256SUMS-python.txt"
+
+      - name: Upload Python release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-python
+          path: |
+            dist-python/catbird-mls-python-macos.tar.gz
+            dist-python/SHA256SUMS-python.txt
+
+  verify-dry-run:
+    name: Verify Combined Release Bundle (Dry Run)
+    needs: [package-apple, package-android, package-python]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout catbird-mls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download platform bundles and verify combined checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-apple --dir dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-android --dir dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-python --dir dist
+          (
+            cd dist
+            sha256sum -c SHA256SUMS-apple.txt
+            sha256sum -c SHA256SUMS-android.txt
+            sha256sum -c SHA256SUMS-python.txt
+          )
+          jq -n \
+            --arg repository "${GITHUB_REPOSITORY}" \
+            --arg ref "${GITHUB_REF}" \
+            --arg commit "${GITHUB_SHA}" \
+            --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile siblings .github/sibling-pins.json \
+            '{schema: 1, repository: $repository, ref: $ref, commit: $commit,
+              siblings: $siblings[0],
+              artifacts: [
+                "CatbirdMLSFFI.xcframework.zip",
+                "CatbirdMLS.swift",
+                "catbird-mls-android.tar.gz",
+                "android-native-build-manifest.json",
+                "catbird-mls-python-macos.tar.gz"
+              ],
+              run: $run}' > dist/catbird-mls-release-manifest.json
+          (
+            cd dist
+            sha256sum \
+              CatbirdMLSFFI.xcframework.zip \
+              CatbirdMLS.swift \
+              catbird-mls-android.tar.gz \
+              android-native-build-manifest.json \
+              catbird-mls-python-macos.tar.gz \
+              catbird-mls-release-manifest.json > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload verified dry-run bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-catbird-mls-dry-run
+          path: |
+            dist/CatbirdMLSFFI.xcframework.zip
+            dist/CatbirdMLS.swift
+            dist/catbird-mls-android.tar.gz
+            dist/android-native-build-manifest.json
+            dist/catbird-mls-python-macos.tar.gz
+            dist/catbird-mls-release-manifest.json
+            dist/SHA256SUMS.txt
+
+  release:
+    name: Publish GitHub Release
+    needs: [package-apple, package-android, package-python]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout catbird-mls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download platform bundles, build manifest, and compute checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-apple --dir dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-android --dir dist
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-python --dir dist
+          (
+            cd dist
+            sha256sum -c SHA256SUMS-apple.txt
+            sha256sum -c SHA256SUMS-android.txt
+            sha256sum -c SHA256SUMS-python.txt
+          )
+          jq -n \
+            --arg repository "${GITHUB_REPOSITORY}" \
+            --arg ref "${GITHUB_REF}" \
+            --arg tag "${GITHUB_REF_NAME}" \
+            --arg commit "${GITHUB_SHA}" \
+            --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile siblings .github/sibling-pins.json \
+            '{schema: 1, repository: $repository, ref: $ref, tag: $tag, commit: $commit,
+              siblings: $siblings[0],
+              artifacts: [
+                "CatbirdMLSFFI.xcframework.zip",
+                "CatbirdMLS.swift",
+                "catbird-mls-android.tar.gz",
+                "android-native-build-manifest.json",
+                "catbird-mls-python-macos.tar.gz"
+              ],
+              run: $run}' > dist/catbird-mls-release-manifest.json
+          (
+            cd dist
+            sha256sum \
+              CatbirdMLSFFI.xcframework.zip \
+              CatbirdMLS.swift \
+              catbird-mls-android.tar.gz \
+              android-native-build-manifest.json \
+              catbird-mls-python-macos.tar.gz \
+              catbird-mls-release-manifest.json > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## catbird-mls ${GITHUB_REF_NAME}
+
+          ### Platform Artifacts
+          - Apple: \`CatbirdMLSFFI.xcframework.zip\`, \`CatbirdMLS.swift\`
+          - Android: \`catbird-mls-android.tar.gz\`, \`android-native-build-manifest.json\`
+          - Python (macOS): \`catbird-mls-python-macos.tar.gz\`
+          - Manifest: \`catbird-mls-release-manifest.json\`
+
+          ### SHA-256 Checksums
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber \
+              dist/CatbirdMLSFFI.xcframework.zip \
+              dist/CatbirdMLS.swift \
+              dist/catbird-mls-android.tar.gz \
+              dist/android-native-build-manifest.json \
+              dist/catbird-mls-python-macos.tar.gz \
+              dist/catbird-mls-release-manifest.json \
+              dist/SHA256SUMS.txt
+            gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+              --title "catbird-mls ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              dist/CatbirdMLSFFI.xcframework.zip \
+              dist/CatbirdMLS.swift \
+              dist/catbird-mls-android.tar.gz \
+              dist/android-native-build-manifest.json \
+              dist/catbird-mls-python-macos.tar.gz \
+              dist/catbird-mls-release-manifest.json \
+              dist/SHA256SUMS.txt
+          fi
