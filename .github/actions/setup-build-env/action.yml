@@ -14,7 +14,7 @@ runs:
       shell: bash
       env:
         INCLUDE_MLS_DS: ${{ inputs.include-mls-ds }}
-      run: |
+      run: | # zizmor: ignore[github-env] (values are runner-controlled mktemp and GITHUB_WORKSPACE paths)
         set -euo pipefail
         ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-ci.XXXXXX")"
         cp -a . "${ws}/catbird-mls"
@@ -26,6 +26,7 @@ runs:
         echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
         echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
     - name: Install build dependencies
+      if: runner.environment == 'github-hosted'
       shell: bash
       run: |
         sudo apt-get update -q

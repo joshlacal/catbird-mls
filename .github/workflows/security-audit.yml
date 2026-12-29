@@ -4,6 +4,19 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - 'Cargo.toml'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '**/Cargo.lock'
+      - 'deny.toml'
+      - 'osv-scanner.toml'
+      - 'rust-toolchain.toml'
+      - '**/rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/checkout-siblings.sh'
+      - '.github/workflows/security-audit.yml'
   schedule:
     - cron: '0 9 * * 1'
   workflow_dispatch:
