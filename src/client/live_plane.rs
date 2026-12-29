@@ -10019,11 +10019,14 @@ impl CatbirdMlsClient {
                 &canonical_dev_id,
                 &signer,
             )?;
-            let state = view["state"].clone();
+            let mut state = view["state"].clone();
             if chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))? != prior
             {
                 return Err(stale());
             }
+            let full_participants =
+                self.state_participants_json_full(&cid, &canonical_dev_id, &signer, &state)?;
+            state["participants"] = Value::Array(full_participants);
             if chat_wire::roster_from_participants(&state["participants"]).ok() != roster {
                 return Err(MLSError::Cryptography(
                     "reset: mls-ds roster is not this device's verified roster".into(),
@@ -10140,11 +10143,14 @@ impl CatbirdMlsClient {
                 &canonical_dev_id,
                 &signer,
             )?;
-            let state = view["state"].clone();
+            let mut state = view["state"].clone();
             if state["coordinates"]["lifecycle"].as_str() != Some("active") {
                 return Err(MLSError::InvalidState("conversation is closed".into()));
             }
             let prior = chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))?;
+            let full_participants =
+                self.state_participants_json_full(&cid, &canonical_dev_id, &signer, &state)?;
+            state["participants"] = Value::Array(full_participants);
             let server_roster = chat_wire::roster_from_participants(&state["participants"])?;
             chat_wire::require_active_admin(Some(&server_roster), &self.normalized_did, &cid)?;
             let prior_gen = prior["generation"]
@@ -10949,12 +10955,8 @@ impl CatbirdMlsClient {
                 "unsupported conversationKind `{kind}`"
             )));
         }
-        let participants = state
-            .get("participants")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                MLSError::Cryptography("getConversationState missing participants".into())
-            })?;
+        let participants =
+            self.state_participants_json_full(&canonical_cid, &canonical_dev_id, &signer, state)?;
         let Some(own) = participants
             .iter()
             .find(|p| p["userDid"].as_str() == Some(self.normalized_did.as_str()))
@@ -10973,7 +10975,12 @@ impl CatbirdMlsClient {
             .iter()
             .filter(|p| matches!(p["status"].as_str(), Some("active" | "pending")))
             .count();
-        let close = kind == "direct" || (active_participant_count <= 1 && active_admin);
+        let reported_member_count = state
+            .get("memberCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let effective_participant_count = active_participant_count.max(reported_member_count);
+        let close = kind == "direct" || (effective_participant_count <= 1 && active_admin);
         if matches!(kind, "group" | "channel") && !close && active_admin {
             let another_active_admin = participants.iter().any(|p| {
                 p["userDid"].as_str() != Some(self.normalized_did.as_str())
@@ -11253,11 +11260,8 @@ impl CatbirdMlsClient {
         if local_coords != prior {
             return Ok(false);
         }
-        let participants = state
-            .get("participants")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let participants =
+            self.state_participants_json_full(conversation_id, canonical_dev_id, signer, state)?;
         let now_ms = self.hooks.now_ms();
 
         let mut sorted_reqs: Vec<&Value> = requests.iter().collect();
@@ -11817,7 +11821,8 @@ impl CatbirdMlsClient {
         }
 
         let next_cursor = resp
-            .get("nextCursor")
+            .get("cursor")
+            .or_else(|| resp.get("nextCursor"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
@@ -11851,6 +11856,78 @@ impl CatbirdMlsClient {
             leaves,
             next_cursor,
         })
+    }
+
+    /// Return `true` when `getConversationState`'s `state` payload carries a truncated roster
+    /// (`rosterTruncated: true` or `memberCount > participants.len()`), as `mls-ds` emits on
+    /// channels with >100 members or >100 active leaves (`Spec §6.4 #1`).
+    pub(crate) fn state_roster_is_truncated(state: &Value) -> bool {
+        if state.get("rosterTruncated").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        let shown = state
+            .get("participants")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        state
+            .get("memberCount")
+            .and_then(Value::as_u64)
+            .is_some_and(|mc| (mc as usize) > shown)
+    }
+
+    /// Resolve the full participant list for a `getConversationState` `state` object.
+    ///
+    /// When `state` is not truncated, returns `state["participants"]` directly. When
+    /// `rosterTruncated: true` (channels with >100 members or >100 leaves), paginates
+    /// `blue.catbird.chat.getConversationRoster` to completion with `rosterHash` verification so
+    /// callers (`leave_conversation`, `fulfill_pending_group_leave_from_state`,
+    /// `reset_conversation`) never act on a 1-element `[own]` slice.
+    pub(crate) fn state_participants_json_full(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        state: &Value,
+    ) -> Result<Vec<Value>, MLSError> {
+        if !Self::state_roster_is_truncated(state) {
+            return state
+                .get("participants")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| {
+                    MLSError::Cryptography("getConversationState missing participants".into())
+                });
+        }
+        let full =
+            self.fetch_complete_conversation_roster_with_signer(cid, canonical_dev_id, signer)?;
+        let mut participants = full.participants;
+        participants.sort_by(|a, b| a.user_did.as_bytes().cmp(b.user_did.as_bytes()));
+        participants.dedup_by(|a, b| a.user_did == b.user_did);
+        Ok(participants
+            .into_iter()
+            .map(|p| {
+                let mut row = json!({
+                    "userDid": p.user_did,
+                    "role": p.role,
+                    "status": p.status,
+                    "leafCount": p.leaf_count,
+                });
+                if p.status == "pending" {
+                    if let (Some(tid), Some(by_did), Some(by_dev)) = (
+                        p.invitation_transition_id.as_deref(),
+                        p.invited_by_did.as_deref(),
+                        p.invited_by_device_id.as_deref(),
+                    ) {
+                        row["invitationProvenance"] = json!({
+                            "invitationTransitionId": tid,
+                            "invitedByDid": by_did,
+                            "invitedByDeviceId": by_dev,
+                        });
+                    }
+                }
+                row
+            })
+            .collect())
     }
 
     /// Paginate `blue.catbird.chat.getConversationRoster` to completion with automatic

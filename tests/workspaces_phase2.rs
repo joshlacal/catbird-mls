@@ -255,6 +255,7 @@ struct Phase2DsState {
     pending_welcomes: BTreeMap<(String, String), Vec<Value>>,
     leaf_recoveries: BTreeMap<String, Vec<Value>>,
     leave_requests: BTreeMap<String, Vec<Value>>,
+    reset_requests: BTreeMap<String, Vec<Value>>,
     invite_links: BTreeMap<String, Value>,
     public_groups: BTreeMap<(String, i64), PublicGroup>,
     ratchet_trees: BTreeMap<(String, i64, u64, String), Vec<u8>>,
@@ -270,9 +271,12 @@ struct Phase2DsState {
     roster_page_limit_override: Option<usize>,
     inject_snapshot_changed_once: bool,
     tamper_roster_hash: bool,
+    force_roster_truncated: bool,
     get_ratchet_tree_calls: usize,
     get_roster_calls: usize,
     batch_fulfillment_commits: usize,
+    close_conversation_calls: usize,
+    last_reset_manifest_participants: Vec<String>,
     pds_record_reads_by_did: BTreeMap<String, usize>,
 }
 
@@ -302,6 +306,7 @@ impl Phase2Network {
                 pending_welcomes: BTreeMap::new(),
                 leaf_recoveries: BTreeMap::new(),
                 leave_requests: BTreeMap::new(),
+                reset_requests: BTreeMap::new(),
                 invite_links: BTreeMap::new(),
                 public_groups: BTreeMap::new(),
                 ratchet_trees: BTreeMap::new(),
@@ -315,9 +320,12 @@ impl Phase2Network {
                 roster_page_limit_override: None,
                 inject_snapshot_changed_once: false,
                 tamper_roster_hash: false,
+                force_roster_truncated: false,
                 get_ratchet_tree_calls: 0,
                 get_roster_calls: 0,
                 batch_fulfillment_commits: 0,
+                close_conversation_calls: 0,
+                last_reset_manifest_participants: Vec::new(),
                 pds_record_reads_by_did: BTreeMap::new(),
             }),
             archive_auth: NativeArchiveAuthFixture::new(ALICE_DID, now_fn),
@@ -1093,6 +1101,22 @@ impl Phase2Network {
             }
 
             if btype.ends_with("batchMembershipFulfillmentBody") {
+                // Mirror real `mls-ds` `enforce_did_array(object, "participantChanges", "userDid")`:
+                // reject unsorted or duplicate `participantChanges` with 400 InvalidRequest.
+                if let Some(pcs) = b["manifest"]["participantChanges"].as_array() {
+                    let mut prev: Option<&[u8]> = None;
+                    for pc in pcs {
+                        let did = pc["userDid"].as_str().unwrap_or("").as_bytes();
+                        if prev.is_some_and(|p| p >= did) {
+                            return xrpc_error(
+                                400,
+                                "InvalidRequest",
+                                "participantChanges must be strictly sorted ascending by userDid",
+                            );
+                        }
+                        prev = Some(did);
+                    }
+                }
                 if let Some(wb) = b["manifest"].get("welcomeBundle").filter(|v| v.is_object()) {
                     let welcome_id = wb["welcomeId"].as_str().unwrap().to_owned();
                     let multi_bytes = chat_wire::json_bytes(&wb["opaqueWelcome"]).unwrap();
@@ -1436,12 +1460,131 @@ impl Phase2Network {
             return ok_json(out);
         }
 
+        if url.contains("/xrpc/blue.catbird.chat.closeConversation") {
+            g.close_conversation_calls += 1;
+            return xrpc_error(
+                400,
+                "UnexpectedClose",
+                "closeConversation called unexpectedly in Phase 2 test",
+            );
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.requestReset") {
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["prior"]["conversationId"].as_str().unwrap().to_owned();
+            let seq = g.entries.get(&cid).map_or(0, Vec::len) as i64 + 1;
+            let view = json!({
+                "resetRequestId": b["resetRequestId"],
+                "conversationId": cid,
+                "requesterDid": b["actorDid"],
+                "requesterDeviceId": b["actorDeviceId"],
+                "prior": b["prior"],
+                "reason": b["reason"],
+                "status": "pending",
+                "requestedAt": b["signedAt"],
+                "expiresAt": "2099-01-01T00:00:00.000Z",
+            });
+            g.reset_requests
+                .entry(cid.clone())
+                .or_default()
+                .push(view.clone());
+            let mut entry = json!({
+                "$type": "blue.catbird.chat.defs#resetRequestEntry",
+                "entryId": b["resetRequestId"],
+                "conversationId": cid,
+                "seq": seq,
+                "receivedAt": b["signedAt"],
+                "signedRequest": sr,
+            });
+            entry["sequencerReceipt"] = control_receipt(&g, &entry, &b["prior"]);
+            g.entries.entry(cid).or_default().push(entry.clone());
+            entry.as_object_mut().unwrap().remove("$type");
+            return ok_json(json!({ "resetRequest": view, "entry": entry }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.activateReset") {
+            let sr = body_json["signedRequest"].clone();
+            let b = &sr["body"];
+            let cid = b["prior"]["conversationId"].as_str().unwrap().to_owned();
+            let seq = g.entries.get(&cid).map_or(0, Vec::len) as i64 + 1;
+            let manifest_participants: Vec<String> = b["manifest"]["participants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["userDid"].as_str().map(str::to_owned))
+                .collect();
+            let mut prev: Option<&[u8]> = None;
+            for did in &manifest_participants {
+                if prev.is_some_and(|p| p >= did.as_bytes()) {
+                    return xrpc_error(
+                        400,
+                        "InvalidRequest",
+                        "resetActivationManifest.participants must be strictly sorted by userDid",
+                    );
+                }
+                prev = Some(did.as_bytes());
+            }
+            g.last_reset_manifest_participants = manifest_participants;
+            for req in g.reset_requests.get_mut(&cid).into_iter().flatten() {
+                if req["resetRequestId"] == b["resetRequestId"] && req["status"] == "pending" {
+                    req["status"] = json!("consumed");
+                }
+            }
+            let mut entry = json!({
+                "$type": "blue.catbird.chat.defs#resetActivationEntry",
+                "entryId": b["transitionId"],
+                "conversationId": cid,
+                "seq": seq,
+                "receivedAt": b["signedAt"],
+                "signedRequest": sr,
+            });
+            entry["sequencerReceipt"] = control_receipt(&g, &entry, &b["successor"]);
+            g.entries
+                .entry(cid.clone())
+                .or_default()
+                .push(entry.clone());
+            if let Some(st) = g.conversations.get_mut(&cid) {
+                st["coordinates"] = b["successor"].clone();
+                st["snapshotSeq"] = json!(seq);
+                st["metadataSnapshot"] = b["metadataSnapshot"].clone();
+                st["leaves"] = json!([b["manifest"]["actorLeaf"]]);
+                if let Some(parts) = st["participants"].as_array_mut() {
+                    for p in parts {
+                        p["leafCount"] = json!(usize::from(p["userDid"] == b["actorDid"]));
+                    }
+                }
+            }
+            entry.as_object_mut().unwrap().remove("$type");
+            return ok_json(json!({
+                "retiredCoordinates": b["retired"],
+                "successorCoordinates": b["successor"],
+                "entry": entry,
+            }));
+        }
+
         if url.contains("/xrpc/blue.catbird.chat.getConversationState") {
             let cid = q.get("conversationId").cloned().unwrap_or_default();
             let dev = q.get("actorDeviceId").cloned().unwrap_or_default();
-            let Some(st) = g.conversations.get(&cid).cloned() else {
+            let Some(mut st) = g.conversations.get(&cid).cloned() else {
                 return xrpc_error(404, "ConversationNotFound", "not found");
             };
+            if g.force_roster_truncated {
+                let all_parts = st["participants"].as_array().cloned().unwrap_or_default();
+                let all_leaves = st["leaves"].as_array().cloned().unwrap_or_default();
+                st["memberCount"] = json!(all_parts.len());
+                st["leafCount"] = json!(all_leaves.len());
+                st["rosterVersion"] = json!(*g.roster_versions.get(&cid).unwrap_or(&1));
+                st["rosterTruncated"] = json!(true);
+                st["participants"] = json!(all_parts
+                    .into_iter()
+                    .filter(|p| p["userDid"].as_str() == Some(account))
+                    .collect::<Vec<_>>());
+                st["leaves"] = json!(all_leaves
+                    .into_iter()
+                    .filter(|l| l["userDid"].as_str() == Some(account))
+                    .collect::<Vec<_>>());
+            }
             let requests: Vec<Value> = g
                 .leaf_recoveries
                 .get(&cid)
@@ -1458,11 +1601,19 @@ impl Phase2Network {
                 .filter(|r| r["status"] == "pending")
                 .cloned()
                 .collect();
+            let reset_reqs: Vec<Value> = g
+                .reset_requests
+                .get(&cid)
+                .into_iter()
+                .flatten()
+                .filter(|r| r["status"] == "pending")
+                .cloned()
+                .collect();
             return ok_json(json!({
                 "state": st,
                 "pendingLeafRecoveryRequests": requests,
                 "pendingLeaveRequests": leave_reqs,
-                "pendingResetRequests": [],
+                "pendingResetRequests": reset_reqs,
             }));
         }
 
@@ -1593,7 +1744,8 @@ impl Phase2Network {
                 "leaves": page_leaves,
             });
             if let Some(nc) = next_cursor {
-                resp["nextCursor"] = nc;
+                // Canonical Lexicon (`blue.catbird.chat.getConversationRoster.json`) & `mls-ds` key:
+                resp["cursor"] = nc;
             }
             return ok_json(resp);
         }
@@ -3247,4 +3399,209 @@ fn test_c_q1_damaged_welcome_preserves_one_time_key_package() {
         .process_welcome(real_welcome, bob_id, None)
         .expect("C-Q1: real Welcome MUST succeed after damaged Welcome preserved one-time KP");
     assert_eq!(joined.group_id, created.group_id);
+}
+
+// ============================================================================
+// 10. Batch Fulfillment Sorts Out-of-Order `participantChanges` (`mls-ds` Rule)
+// ============================================================================
+#[test]
+fn test_batch_membership_fulfillment_sorts_out_of_order_participant_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_767_000_000_000);
+    let net = Phase2Network::new(Arc::clone(&clock));
+    let hooks = || SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy));
+
+    let (alice, _) = open_enrolled_client(
+        &tmp,
+        "alice",
+        ALICE_DID,
+        "00000000-0000-4000-8000-00000000a010",
+        &net,
+        hooks(),
+    );
+    let (bob, _) = open_enrolled_client(
+        &tmp,
+        "bob",
+        BOB_DID,
+        "00000000-0000-4000-8000-00000000b010",
+        &net,
+        hooks(),
+    );
+    let (carol, _) = open_enrolled_client(
+        &tmp,
+        "carol",
+        CAROL_DID,
+        "00000000-0000-4000-8000-00000000c010",
+        &net,
+        hooks(),
+    );
+    let (dave, _) = open_enrolled_client(
+        &tmp,
+        "dave",
+        DAVE_DID,
+        "00000000-0000-4000-8000-00000000d010",
+        &net,
+        hooks(),
+    );
+
+    let (cid, link_id, secret) =
+        create_bound_channel_with_link(&alice, &net, "rk-sort-pc", "#sort-pc");
+    redeem_channel_link(&bob, &cid, "rk-sort-pc", &link_id, &secret);
+    redeem_channel_link(&carol, &cid, "rk-sort-pc", &link_id, &secret);
+    redeem_channel_link(&dave, &cid, "rk-sort-pc", &link_id, &secret);
+    alice.sync().unwrap();
+    bob.sync().unwrap();
+    carol.sync().unwrap();
+    dave.sync().unwrap();
+
+    // Dave (`did:plc:dave...`) requests leave FIRST; Carol (`did:plc:carol...`) SECOND.
+    // `requestedAt` order is `[dave, carol]`, which is REVERSE UTF-8 order (`carol < dave`)!
+    assert!(CAROL_DID.as_bytes() < DAVE_DID.as_bytes());
+    let dave_leave = dave.leave_conversation(&cid).expect("dave requestLeave");
+    assert!(!dave_leave.left_immediately);
+    clock.advance_ms(1_000);
+    let carol_leave = carol.leave_conversation(&cid).expect("carol requestLeave");
+    assert!(!carol_leave.left_immediately);
+
+    // Alice bundles BOTH leaves in one `signedBatchMembershipFulfillment`. `Phase2Network`
+    // rejects unsorted `participantChanges` with 400 InvalidRequest just like real `mls-ds`.
+    alice
+        .sync()
+        .expect("batch fulfillment MUST sort participantChanges strictly ascending by userDid");
+    assert_eq!(net.inner.lock().unwrap().batch_fulfillment_commits, 2);
+
+    let pc_dids: Vec<String> = {
+        let g = net.inner.lock().unwrap();
+        let entry = g.entries.get(&cid).unwrap().last().unwrap();
+        entry["signedRequest"]["body"]["manifest"]["participantChanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["userDid"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(pc_dids, vec![CAROL_DID.to_owned(), DAVE_DID.to_owned()]);
+}
+
+// ============================================================================
+// 11. `getConversationState` `rosterTruncated: true` (>100-Member Channels)
+//     Leave, Single-Leave Fulfillment, and Reset All Paginate Full Roster
+// ============================================================================
+#[test]
+fn test_roster_truncated_leave_fulfill_and_reset_use_full_paginated_roster() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(1_767_000_000_000);
+    let net = Phase2Network::new(Arc::clone(&clock));
+    let hooks = || SimClientHooks::new(clock.clone(), Arc::new(OsSimEntropy));
+
+    let (alice, _) = open_enrolled_client(
+        &tmp,
+        "alice",
+        ALICE_DID,
+        "00000000-0000-4000-8000-00000000a011",
+        &net,
+        hooks(),
+    );
+    let (bob, _) = open_enrolled_client(
+        &tmp,
+        "bob",
+        BOB_DID,
+        "00000000-0000-4000-8000-00000000b011",
+        &net,
+        hooks(),
+    );
+    let (carol, _) = open_enrolled_client(
+        &tmp,
+        "carol",
+        CAROL_DID,
+        "00000000-0000-4000-8000-00000000c011",
+        &net,
+        hooks(),
+    );
+    let (dave, _) = open_enrolled_client(
+        &tmp,
+        "dave",
+        DAVE_DID,
+        "00000000-0000-4000-8000-00000000d011",
+        &net,
+        hooks(),
+    );
+
+    let (cid, link_id, secret) =
+        create_bound_channel_with_link(&alice, &net, "rk-trunc", "#truncated-channel");
+    redeem_channel_link(&bob, &cid, "rk-trunc", &link_id, &secret);
+    redeem_channel_link(&carol, &cid, "rk-trunc", &link_id, &secret);
+    redeem_channel_link(&dave, &cid, "rk-trunc", &link_id, &secret);
+    alice.sync().unwrap();
+    bob.sync().unwrap();
+    carol.sync().unwrap();
+    dave.sync().unwrap();
+
+    // Enable `rosterTruncated: true` on `getConversationState` (returning ONLY `[own]`) AND
+    // force 2-item pages on `getConversationRoster` (exercising canonical `"cursor"` pagination).
+    {
+        let mut g = net.inner.lock().unwrap();
+        g.force_roster_truncated = true;
+        g.roster_page_limit_override = Some(2);
+        g.get_roster_calls = 0;
+    }
+
+    // (a) `leave_conversation`: sole admin Alice MUST get `LastAdminCannotLeave` and MUST NOT
+    //     mistake 1-element truncated `[Alice]` for a 1-member channel and call `closeConversation`!
+    let admin_leave_err = alice.leave_conversation(&cid).expect_err(
+        "sole admin leaving truncated multi-member channel must fail LastAdminCannotLeave",
+    );
+    assert!(
+        admin_leave_err.to_string().contains("LastAdminCannotLeave"),
+        "expected LastAdminCannotLeave, got: {admin_leave_err}"
+    );
+    assert_eq!(
+        net.inner.lock().unwrap().close_conversation_calls,
+        0,
+        "truncated roster MUST NEVER trigger CloseConversation"
+    );
+    assert!(
+        net.inner.lock().unwrap().get_roster_calls >= 2,
+        "leave_conversation must paginate getConversationRoster across multiple cursor pages"
+    );
+
+    // (b) `fulfill_pending_group_leave_from_state`: Bob files `requestLeave` under truncated state,
+    //     and Alice fulfills Bob's single leave directly via `fulfill_pending_group_leaves` even
+    //     though `getConversationState.state.participants` only lists `[Alice]`.
+    let bob_leave = bob
+        .leave_conversation(&cid)
+        .expect("bob files requestLeave under truncated roster");
+    assert!(!bob_leave.left_immediately);
+    alice.sync().unwrap();
+    carol.sync().unwrap();
+    // Verify `fulfill_pending_group_leaves` directly on Carol's leave BEFORE `alice.sync()`!
+    let carol_leave = carol
+        .leave_conversation(&cid)
+        .expect("carol files requestLeave under truncated roster");
+    assert!(!carol_leave.left_immediately);
+    let fulfilled = alice
+        .fulfill_pending_group_leaves()
+        .expect("fulfill_pending_group_leaves must paginate full roster when rosterTruncated=true");
+    assert_eq!(
+        fulfilled, 1,
+        "single-leave fulfiller must find Carol in paginated full roster when truncated"
+    );
+
+    // (c) `reset_conversation`: Alice resets the channel while `rosterTruncated: true` and
+    //     `resetActivationManifest.participants` MUST carry ALL remaining participants
+    //     (`[ALICE_DID, DAVE_DID]`), NOT truncated `[ALICE_DID]`!
+    alice
+        .reset_conversation(&cid)
+        .expect("reset_conversation must resolve full paginated roster when rosterTruncated=true");
+    let reset_participants = net
+        .inner
+        .lock()
+        .unwrap()
+        .last_reset_manifest_participants
+        .clone();
+    assert_eq!(
+        reset_participants,
+        vec![ALICE_DID.to_owned(), DAVE_DID.to_owned()],
+        "resetActivationManifest.participants must preserve all participants despite rosterTruncated=true"
+    );
 }

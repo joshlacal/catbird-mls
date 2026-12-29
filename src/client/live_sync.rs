@@ -12123,26 +12123,30 @@ impl CatbirdMlsClient {
             .find(|p| p["userDid"].as_str() == Some(self.normalized_did.as_str()));
         match me.and_then(|p| p["status"].as_str()) {
             Some("pending") if me.is_some_and(|p| p.get("invitationProvenance").is_some()) => {
-                // The Welcome follows within seconds and its join needs every member's
-                // device directory. Prove them alongside the acceptance, while the
-                // fulfilment is still to come, so the join reuses them. A failure here
-                // decides nothing: the join proves whatever is missing and fails closed on
-                // its own read.
-                let mut members: BTreeSet<&str> = state["participants"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|p| p["status"].as_str() == Some("active"))
-                    .filter_map(|p| p["userDid"].as_str())
-                    .collect();
-                members.insert(self.normalized_did.as_str());
-                let members: Vec<&str> = members.into_iter().collect();
+                // On `group`, prove every member's device directory alongside acceptance so the
+                // Welcome join reuses them. On `channel`, skip eager directory prefetch to uphold
+                // Scheduled `D-1` without join storm (`Spec §6.4 #4`).
+                let members: Vec<&str> = if kind == "group" {
+                    let mut set: BTreeSet<&str> = state["participants"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| p["status"].as_str() == Some("active"))
+                        .filter_map(|p| p["userDid"].as_str())
+                        .collect();
+                    set.insert(self.normalized_did.as_str());
+                    set.into_iter().collect()
+                } else {
+                    Vec::new()
+                };
                 let accepted = std::thread::scope(|scope| {
-                    scope.spawn(|| {
-                        if let Err(error) = self.verify_admission_directories(&members) {
-                            tracing::debug!(cid, %error, "early device directory proof failed");
-                        }
-                    });
+                    if !members.is_empty() {
+                        scope.spawn(|| {
+                            if let Err(error) = self.verify_admission_directories(&members) {
+                                tracing::debug!(cid, %error, "early device directory proof failed");
+                            }
+                        });
+                    }
                     let mut owed = Vec::new();
                     self.sync_inventory_item(
                         canonical_dev_id,
@@ -13546,11 +13550,23 @@ impl CatbirdMlsClient {
             if leaf_change_rows.is_empty() {
                 return Ok(None);
             }
+            // Enforce `mls-ds` `enforce_did_array(object, "participantChanges", "userDid")`:
+            // strictly ascending `userDid` UTF-8 bytes and unique.
+            participant_changes.sort_by(|a, b| {
+                a["userDid"]
+                    .as_str()
+                    .unwrap_or("")
+                    .as_bytes()
+                    .cmp(b["userDid"].as_str().unwrap_or("").as_bytes())
+            });
+            participant_changes.dedup_by(|a, b| a["userDid"].as_str() == b["userDid"].as_str());
             leaf_change_rows.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
+                a.0.as_bytes()
+                    .cmp(b.0.as_bytes())
+                    .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
                     .then_with(|| a.2.cmp(&b.2))
             });
+            leaf_change_rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
             let leaf_changes: Vec<Value> = leaf_change_rows.into_iter().map(|r| r.3).collect();
 
             let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
