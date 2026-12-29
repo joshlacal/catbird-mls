@@ -2223,6 +2223,7 @@ fn project_schema_ref(
 /// Validate an unsigned read/event shape against the pinned canonical schema:
 /// duplicate keys, unknown fields, null, and unknown closed-union variants are
 /// rejected. This validates framing only; orchestration owns state authority.
+#[cfg(test)]
 pub(crate) fn validate_read_shape(
     name: &str,
     raw: &[u8],
@@ -4374,6 +4375,7 @@ pub(crate) fn validate_signed_request_context(
 /// Scope every raw inventory domain/page consistently with provider capability.
 /// Session capabilities do not replace the explicit supported-version query.
 /// Other reads retain their exact query bytes.
+#[cfg(test)]
 pub(crate) fn scope_inventory_read_path(
     operation: CanonicalOperation,
     mut path: String,

@@ -3,15 +3,6 @@ use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[cfg(feature = "legacy-orchestrator")]
-use super::event_observer::EngineEvent;
-#[cfg(feature = "legacy-orchestrator")]
-pub use super::projection_commit::{
-    AliasRetirementAuthority, ConversationProjectionCommitMode,
-    ConversationProjectionCommitOutcome, ConversationProjectionCommitRequest,
-    ProjectionLifecycleFence,
-};
-
 mod base64_bytes {
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -47,12 +38,14 @@ pub type ConversationId = String;
 ///
 /// The stable `conversation_id` is used for delivery-service and persistence
 /// operations. Only `group_id` may cross into MLS cryptographic operations.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedConversationContext {
     pub conversation_id: ConversationId,
     pub group_id: GroupId,
 }
 
+#[cfg(test)]
 pub(crate) fn normalize_group_state(states: &mut HashMap<GroupId, GroupState>, state: GroupState) {
     states.retain(|key, existing| {
         key == &state.group_id || existing.conversation_id != state.conversation_id
@@ -60,15 +53,8 @@ pub(crate) fn normalize_group_state(states: &mut HashMap<GroupId, GroupState>, s
     states.insert(state.group_id.clone(), state);
 }
 
+#[cfg(test)]
 impl ResolvedConversationContext {
-    pub(crate) fn group_id_bytes(&self) -> crate::orchestrator::error::Result<Vec<u8>> {
-        hex::decode(&self.group_id).map_err(|_| {
-            crate::orchestrator::error::OrchestratorError::InvalidInput(
-                "Invalid hex group ID".into(),
-            )
-        })
-    }
-
     pub(crate) fn group_state<'a>(
         &self,
         states: &'a HashMap<GroupId, GroupState>,
@@ -331,9 +317,7 @@ pub struct PersistedRecoveryBackoff {
     pub quarantined_until_ms: Option<i64>,
 }
 
-/// Persisted RecoveryTracker state returned by
-/// [`crate::orchestrator::MLSStorageBackend::get_recovery_state`] on startup
-/// (WS-5.4).
+/// Persisted RecoveryTracker state loaded on startup (WS-5.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedRecoveryState {
     pub entries: Vec<PersistedRecoveryBackoff>,
@@ -404,13 +388,6 @@ pub struct DebugWipeLocalGroupResult {
     pub conversation_id: ConversationId,
     pub group_id: Option<GroupId>,
     pub deleted_local_group: bool,
-}
-
-#[cfg(feature = "legacy-orchestrator")]
-#[derive(Debug, Clone)]
-pub struct MessageProcessingResult {
-    pub message: Option<Message>,
-    pub events: Vec<EngineEvent>,
 }
 
 /// Result of recording a server reset event into local deferred-recovery state.

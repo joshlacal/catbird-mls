@@ -102,7 +102,7 @@ jobs:
           GIT_CONFIG_KEY_0: http.version
           GIT_CONFIG_VALUE_0: HTTP/1.1
           CARGO_NET_RETRY: '5'
-        run: cargo doc --no-deps --features labyrinth,legacy-orchestrator,fork-resolution
+        run: cargo doc --no-deps --features labyrinth,fork-resolution
       - name: Assemble the site
         run: |
           set -euo pipefail

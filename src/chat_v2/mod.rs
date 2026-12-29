@@ -271,14 +271,7 @@ mod isolation {
         modules.sort();
         assert_eq!(
             modules,
-            [
-                "engine",
-                "error",
-                "keychain",
-                "mls_engine_context",
-                "platform_lifecycle",
-                "types"
-            ],
+            ["error", "keychain", "platform_lifecycle", "types"],
             "lib.rs's glob re-export surface changed; re-review the derivation's \
              depth-one limit against the changed module set before re-pinning \
              this list"
@@ -436,32 +429,30 @@ mod isolation {
         );
     }
 
-    /// F-4, the escape that was LIVE in the tree: `engine` re-exports a v1
-    /// orchestrator type by name, and lib.rs globs `engine`, so the name is
-    /// reachable as `crate::<Name>` at depth two. The derivation now reads a
-    /// glob source's `pub use` lines, so the name must be in the forbidden
-    /// set. If this fails, the derivation has stopped reading them.
+    /// A named re-export at the crate root (such as `pub use storage::SqlDriver;`)
+    /// hoists the symbol to `crate::<Name>`, so the derivation must include it in
+    /// the forbidden set.
     #[test]
     fn the_named_depth_two_re_export_is_derived() {
-        let name = ["Message", "Processing", "Result"].concat();
+        let name = ["Sql", "Driver"].concat();
         let needle = format!("crate::{name}");
         let derived = forbidden_crate_root_names();
         let found = derived
             .iter()
             .find(|(candidate, _)| *candidate == needle)
-            .unwrap_or_else(|| panic!("{needle} must be derived through the `engine` glob"));
-        assert_eq!(found.1, "engine", "{needle} is hoisted through `engine`");
+            .unwrap_or_else(|| panic!("{needle} must be derived from the crate root"));
+        assert_eq!(found.1, "storage", "{needle} is hoisted from `storage`");
     }
 
     #[test]
     fn the_derivation_covers_the_spellings_that_defeated_every_gate() {
-        // The two the review found, named explicitly — not as the rule, but as
-        // proof that the rule reaches them. If the derivation ever stops
+        // Two crate-root glob re-exports, named explicitly — not as the rule,
+        // but as proof that the rule reaches them. If the derivation ever stops
         // covering these, it has stopped reading the re-export surface.
         let derived = forbidden_crate_root_names();
         for (name, module) in [
-            (["MLS", "Context"].concat(), "mls_engine_context"),
-            (["Mls", "Engine"].concat(), "engine"),
+            (["MLS", "Error"].concat(), "error"),
+            (["Group", "Config"].concat(), "types"),
         ] {
             let needle = format!("crate::{name}");
             let found = derived
@@ -489,26 +480,19 @@ mod isolation {
                 "crate", "{", "}"
             ),
             format!("let doc = \"https://x\"; use crate::{V1_MODULE}::X;"),
-            format!("use crate::{};", ["MLS", "Context"].concat()),
-            format!("use crate::{};", ["Mls", "Engine"].concat()),
-            format!("use crate::{}{}{};", "{", ["MLS", "Context"].concat(), "}"),
-            // The depth-two name the spot-check reached past every gate.
-            format!(
-                "use crate::{};",
-                ["Message", "Processing", "Result"].concat()
-            ),
+            format!("use crate::{};", ["MLS", "Error"].concat()),
+            format!("use crate::{};", ["Group", "Config"].concat()),
+            format!("use crate::{}{}{};", "{", ["MLS", "Error"].concat(), "}"),
+            format!("use crate::{};", ["Sql", "Driver"].concat()),
             // F-5: from chat_v2/mod.rs a SINGLE super is the crate root, so
             // the module path and the derived names both have a super spelling
             // naming neither `crate` nor a double super. Deeper files' longer
             // super chains are covered by substring containment, pinned by the
             // double-super pair.
             format!("use super::{V1_MODULE}::types::ConversationState;"),
-            format!(
-                "use super::{};",
-                ["Message", "Processing", "Result"].concat()
-            ),
+            format!("use super::{};", ["Sql", "Driver"].concat()),
             format!("use super::super::{V1_MODULE}::types::ConversationState;"),
-            format!("use super::super::{};", ["MLS", "Context"].concat()),
+            format!("use super::super::{};", ["MLS", "Error"].concat()),
         ] {
             assert!(
                 needles
