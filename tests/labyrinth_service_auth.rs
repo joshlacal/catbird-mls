@@ -241,7 +241,7 @@ impl Services {
             ALICE,
             &self.witness.service_did,
             &self.witness.base_url,
-            Some(self.witness.verifying_key),
+            self.witness.verifying_key,
             Arc::clone(&http),
             Arc::clone(auth),
         );
@@ -394,4 +394,106 @@ async fn no_account_call_is_sent_when_the_pds_gives_no_token() {
         }
         assert_eq!(wire.account_statuses(), []);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn witness_client_rejects_mismatched_key_forged_signatures_and_invalid_endpoints() {
+    use catbird_mls::client::witness::validate_witness_endpoint;
+    use catbird_mls::labyrinth::recovery_shares::{
+        verify_witnessed_custodian_binding, WitnessedCustodianBinding,
+    };
+    use labyrinth::store::MailboxDirectory as _;
+
+    let services = Services::start("sig-check").await;
+    let wire = Wire::new(None);
+    let auth = service_auth_over(SignedInTransport::new(ALICE));
+    let device = SigningKey::from_bytes(&[0x19; 32]);
+    let record = alice_epoch(&device).await;
+    let epoch = record.current.to_public().unwrap().to_protocol_header();
+    let mut binding = RecoveryCustodianBinding {
+        account_did: ALICE.to_owned(),
+        custodian_did: services.recovery.service_did.clone(),
+        share_generation: 1,
+        prev_custodian_did: None,
+        epoch_number: epoch.seq,
+        signer_device_id: "alice-dev-1".to_owned(),
+        signature: Vec::new(),
+    };
+    binding.sign(&device).unwrap();
+
+    // Publish valid epoch and custodian binding using the real witness verifying key.
+    let http: Arc<dyn HttpTransport> = wire.clone();
+    let valid_witness = WitnessDirectoryClient::with_transport(
+        ALICE,
+        &services.witness.service_did,
+        &services.witness.base_url,
+        services.witness.verifying_key,
+        Arc::clone(&http),
+        Arc::clone(&auth),
+    );
+    valid_witness.publish(&record).await.expect("publish epoch");
+    let witnessed = valid_witness
+        .publish_custodian_binding(&binding)
+        .await
+        .expect("publish custodian binding");
+    verify_witnessed_custodian_binding(&binding, &witnessed).expect("valid witnessed binding");
+
+    // A client configured with a different witness key must reject both epoch head and custodian
+    // binding responses (no fail-open branch).
+    let wrong_key = SigningKey::from_bytes(&[0x7A; 32])
+        .verifying_key()
+        .to_bytes();
+    let wrong_key_witness = WitnessDirectoryClient::with_transport(
+        ALICE,
+        &services.witness.service_did,
+        &services.witness.base_url,
+        wrong_key,
+        Arc::clone(&http),
+        Arc::clone(&auth),
+    );
+    assert!(
+        wrong_key_witness.latest(ALICE).await.is_err(),
+        "verify_epoch_witness_sig must reject mismatched witness key"
+    );
+    assert!(
+        wrong_key_witness
+            .get_custodian_binding(ALICE)
+            .await
+            .is_err(),
+        "parse_witnessed_custodian_response must reject mismatched witness key"
+    );
+
+    // Missing verifying key and forged/empty signatures must fail closed.
+    let no_key = WitnessedCustodianBinding {
+        witness_verifying_key: None,
+        ..witnessed.clone()
+    };
+    assert!(verify_witnessed_custodian_binding(&binding, &no_key).is_err());
+    let empty_sig = WitnessedCustodianBinding {
+        witness_signature: Vec::new(),
+        ..witnessed.clone()
+    };
+    assert!(verify_witnessed_custodian_binding(&binding, &empty_sig).is_err());
+
+    // Invalid witness endpoints (non-HTTPS, loopback HTTP, IP-literal, single-label, local) are
+    // rejected in non-test/non-fixture builds.
+    for bad in [
+        "http://witness.example.com",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
+        "http://localhost:8080",
+        "https://127.0.0.1",
+        "https://singlelabel",
+        "https://witness.local",
+        "https://witness.internal",
+    ] {
+        assert!(
+            validate_witness_endpoint(bad).is_err(),
+            "expected invalid witness endpoint {bad} to be rejected"
+        );
+    }
+    assert_eq!(
+        validate_witness_endpoint("https://witness.catbird.blue/").unwrap(),
+        "https://witness.catbird.blue"
+    );
 }
