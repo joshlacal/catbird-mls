@@ -39,7 +39,7 @@ use openmls_traits::types::{
     HpkeConfig, HpkeKdfType, HpkeKemType, HpkeKeyPair, KemOutput, SignatureScheme,
 };
 use openmls_traits::OpenMlsProvider;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use sha2::{Digest, Sha256};
 use tls_codec::SecretVLBytes;
@@ -139,7 +139,7 @@ pub struct OsSimEntropy;
 
 impl SimEntropy for OsSimEntropy {
     fn fill_bytes(&self, dest: &mut [u8]) {
-        rand::rngs::OsRng.fill_bytes(dest);
+        getrandom::fill(dest).expect("OS CSPRNG");
     }
 }
 

@@ -24,7 +24,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hkdf::Hkdf;
 use libcrux_kem::{Algorithm, Ct, PrivateKey, PublicKey};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use serde_json::Value;
@@ -368,13 +367,15 @@ impl QrRendezvousInitiator {
                 ));
             }
         }
-        let mut rng = rand::rngs::OsRng;
         let mut mlkem_seed = Zeroizing::new([0u8; 64]);
-        rng.fill_bytes(mlkem_seed.as_mut());
+        getrandom::fill(mlkem_seed.as_mut())
+            .map_err(|e| MLSError::Cryptography(format!("OS CSPRNG: {e}")))?;
         let mut x25519_seed = Zeroizing::new([0u8; 32]);
-        rng.fill_bytes(x25519_seed.as_mut());
+        getrandom::fill(x25519_seed.as_mut())
+            .map_err(|e| MLSError::Cryptography(format!("OS CSPRNG: {e}")))?;
         let mut nonce = [0u8; 16];
-        rng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce)
+            .map_err(|e| MLSError::Cryptography(format!("OS CSPRNG: {e}")))?;
 
         let (mlkem_sk, mlkem_pk) =
             libcrux_kem::key_gen_derand(Algorithm::MlKem768, &*mlkem_seed)
@@ -588,11 +589,12 @@ impl QrRendezvousResponder {
             return Err(MLSError::Cryptography("x25519_pk must be 32 bytes".into()));
         }
 
-        let mut rng = rand::rngs::OsRng;
         let mut pq_seed = Zeroizing::new([0u8; 32]);
-        rng.fill_bytes(pq_seed.as_mut());
+        getrandom::fill(pq_seed.as_mut())
+            .map_err(|e| MLSError::Cryptography(format!("OS CSPRNG: {e}")))?;
         let mut x_seed = Zeroizing::new([0u8; 32]);
-        rng.fill_bytes(x_seed.as_mut());
+        getrandom::fill(x_seed.as_mut())
+            .map_err(|e| MLSError::Cryptography(format!("OS CSPRNG: {e}")))?;
 
         let mlkem_pk = PublicKey::decode(Algorithm::MlKem768, &ek_bytes)
             .map_err(|e| MLSError::Cryptography(format!("invalid ML-KEM-768 ek: {e:?}")))?;

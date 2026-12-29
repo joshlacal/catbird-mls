@@ -2210,7 +2210,7 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use rand_chacha::ChaCha20Rng;
 
     #[test]
@@ -2355,13 +2355,13 @@ mod tests {
         for _ in 0..32 {
             let mut entropy = [0u8; ENTROPY_LEN];
             for s in &mut entropy {
-                *s = rng.gen_range(0..32);
+                *s = rng.random_range(0..32);
             }
             let code = RecoveryCode::from_entropy_symbols(&entropy);
             let mut erased = code.as_str().as_bytes().to_vec();
-            let p0 = rng.gen_range(0..12);
-            let p1 = rng.gen_range(12..26);
-            let p2 = rng.gen_range(26..38);
+            let p0 = rng.random_range(0..12);
+            let p1 = rng.random_range(12..26);
+            let p2 = rng.random_range(26..38);
             erased[2 + p0] = b'?';
             erased[2 + p1] = b'?';
             erased[2 + p2] = b'?';

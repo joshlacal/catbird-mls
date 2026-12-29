@@ -1349,7 +1349,8 @@ mod preparation_publication_binding_tests {
         let bytes =
             direct_request_preparation_signing_bytes(&serde_json::to_vec(&preparation).unwrap())
                 .unwrap();
-        let signature: p256::ecdsa::Signature = authority.sign(&bytes);
+        let signature: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&authority, &bytes);
         let signature = signature.normalize_s().unwrap_or(signature);
         preparation["preparationDigest"] = json!(STANDARD.encode(Sha256::digest(bytes)));
         preparation["preparationSignature"] = json!(STANDARD.encode(signature.to_bytes()));
@@ -1638,7 +1639,8 @@ mod read_presentation_tests {
         let bytes =
             direct_request_signing_bytes(kind, &serde_json::to_vec(&body).unwrap()).unwrap();
         let signature = if is_receipt {
-            let signature: p256::ecdsa::Signature = authority.sign(&bytes);
+            let signature: p256::ecdsa::Signature =
+                p256::ecdsa::signature::Signer::sign(&authority, &bytes);
             STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes())
         } else {
             STANDARD.encode(device.sign(&bytes).to_bytes())

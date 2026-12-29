@@ -80,8 +80,7 @@ use zeroize::Zeroizing;
 
 use super::recovery_shares::{
     load_pinned_custodian_binding, open_hpke_sealed_share, prepare_hpke_ephemeral,
-    sign_custodian_binding, validate_and_cache_capability, verify_and_pin_custodian_binding,
-    WitnessedCustodianBinding,
+    validate_and_cache_capability, verify_and_pin_custodian_binding, WitnessedCustodianBinding,
 };
 use super::service_auth::PdsServiceAuth;
 use super::state::StateVault;
@@ -3215,7 +3214,8 @@ pub async fn rotate_recovery_custodian(
         signer_device_id: signer_device_id.into(),
         signature: Vec::new(),
     };
-    sign_custodian_binding(&mut next_binding, device_signing_key)
+    next_binding
+        .sign(device_signing_key)
         .map_err(|_| Error::BadSignature)?;
 
     let witnessed = match witness.publish_custodian_binding(&next_binding).await {
@@ -3228,7 +3228,8 @@ pub async fn rotate_recovery_custodian(
                 return Err(stale);
             }
             next_binding.epoch_number = epoch;
-            sign_custodian_binding(&mut next_binding, device_signing_key)
+            next_binding
+                .sign(device_signing_key)
                 .map_err(|_| Error::BadSignature)?;
             witness.publish_custodian_binding(&next_binding).await?
         }

@@ -17,7 +17,7 @@
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 
 use crate::error::MLSError;
@@ -647,7 +647,7 @@ where
 
         let mut new_group_id = vec![0u8; 32];
         loop {
-            rand::thread_rng().fill_bytes(&mut new_group_id);
+            rand::rng().fill_bytes(&mut new_group_id);
             if new_group_id != prior_group_id {
                 break;
             }
@@ -729,7 +729,7 @@ where
         // activator that cannot decrypt the retired generation's snapshot.
         let metadata_version = state.metadata_version + 1;
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let metadata_key: [u8; 32] = self
             .mls_context()
             .export_metadata_key(new_group_id.to_vec(), 0)?

@@ -52,7 +52,6 @@ mod verified_roster;
 mod wave2_unified;
 use native_archive_auth::NativeArchiveAuthFixture;
 use p256::ecdsa::SigningKey as P256SigningKey;
-use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -97,7 +96,7 @@ impl PlatformKeyStore for MemKeyStore {
         Ok(g.entry(format!("db:{account_did_hash}"))
             .or_insert_with(|| {
                 let mut k = vec![0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut k);
+                getrandom::fill(&mut k).expect("OS CSPRNG");
                 k
             })
             .clone())
@@ -346,7 +345,7 @@ impl SharedMockDs {
     fn new_with_now_fn(now_fn: Arc<dyn Fn() -> i64 + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(MockDsState {
-                receipt_sk: P256SigningKey::random(&mut rand::rngs::OsRng),
+                receipt_sk: P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng),
                 historical_receipt_sk: None,
                 rotated_outcome_sk: None,
                 rotate_outcome_key_on_next_publish: false,
@@ -607,7 +606,7 @@ fn expired_prepare_receipt(sk: &P256SigningKey, b: &Value, fault: &str) -> Value
         &serde_json::to_vec(&body).unwrap(),
     )
     .unwrap();
-    let forger = P256SigningKey::random(&mut rand::rngs::OsRng);
+    let forger = P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
     let signer = if fault == "badSignature" { &forger } else { sk };
     let signature: p256::ecdsa::Signature = signer.sign(&transcript);
     let signature = signature.normalize_s().unwrap_or(signature);
@@ -1899,7 +1898,9 @@ impl SharedMockDs {
                 _ => direct_request_i13::receipt(&g.receipt_sk, b, 1, DS_DID),
             };
             if std::mem::take(&mut g.rotate_outcome_key_on_next_publish) {
-                g.rotated_outcome_sk = Some(P256SigningKey::random(&mut rand::rngs::OsRng));
+                g.rotated_outcome_sk = Some(P256SigningKey::random(
+                    &mut p256::elliptic_curve::rand_core::OsRng,
+                ));
             }
             let outcome_key = g
                 .rotated_outcome_sk
@@ -3648,7 +3649,7 @@ fn deletion_actor_write(signer: &SignatureKeyPair, device_id: &str) -> Value {
     use catbird_mls::labyrinth::write_auth::WriteBody;
     use openmls_traits::signatures::Signer as _;
     let mut op = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut op);
+    getrandom::fill(&mut op).expect("OS CSPRNG");
     let body = serde_json::to_vec(&json!({
         "operationId": hex::encode(op),
         "actorDeviceId": device_id,
@@ -6340,7 +6341,7 @@ fn c33_peer_quarantines_account_deletion_and_restore_reconciles_complete_invento
     let service_key_id = format!("{DS_DID}#atproto");
     let foreign_did = "did:web:other.example";
     let foreign_key_id = format!("{foreign_did}#mls-receipt-1");
-    let foreign_sk = P256SigningKey::random(&mut rand::rngs::OsRng);
+    let foreign_sk = P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
     let rogue = |seq: i64| {
         let mut tampered =
             signed_account_deletion(&sequencer_sk, &key_id_1, DS_DID, &cid, EVE_DID, seq);
