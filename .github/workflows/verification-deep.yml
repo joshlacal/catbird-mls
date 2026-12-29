@@ -1,9 +1,18 @@
 name: Verification Deep (Tier 2)
 
 on:
-  # Scheduled runs are disabled to avoid queueing heavy cloud/self-hosted jobs
-  # automatically; trigger manually via workflow_dispatch when needed.
+  schedule:
+    - cron: '37 7 * * *'
   workflow_dispatch:
+    inputs:
+      use_self_hosted_linux:
+        description: 'Run Linux verification jobs on a self-hosted Linux runner (["self-hosted", "linux"])'
+        type: boolean
+        default: false
+      use_self_hosted_macos:
+        description: 'Run macOS verification job on a self-hosted Apple Silicon macOS runner (["self-hosted", "macOS", "ARM64"])'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +28,13 @@ env:
 jobs:
   kani:
     name: Kani CBMC proofs
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,7 +90,13 @@ jobs:
 
   miri:
     name: Miri strict provenance & aliasing
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,7 +152,13 @@ jobs:
 
   mutants:
     name: cargo-mutants security gate (shard ${{ matrix.shard }}/16)
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -217,7 +244,13 @@ jobs:
 
   fuzz:
     name: cargo-fuzz (60s/target)
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -277,7 +310,13 @@ jobs:
 
   proptest-deep:
     name: High-case proptest (PROPTEST_CASES=2000)
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -322,7 +361,13 @@ jobs:
 
   sanitizers-and-dudect-macos:
     name: ASan/UBSan + TSan + leaks + FFI diff + WAL chaos + dudect (macOS)
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_macos
+        && fromJSON('["self-hosted", "macOS", "ARM64"]')
+        || 'macos-15'
+      }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

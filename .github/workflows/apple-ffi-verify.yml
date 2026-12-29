@@ -2,6 +2,11 @@ name: Apple FFI Build & Verify
 
 on:
   workflow_dispatch:
+    inputs:
+      use_self_hosted_macos:
+        description: 'Run on a self-hosted macOS runner with Xcode and Swift (["self-hosted", "macOS"])'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +23,13 @@ env:
 jobs:
   build-and-verify-apple:
     name: Build & Verify Apple XCFramework
-    runs-on: self-hosted
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && inputs.use_self_hosted_macos
+        && fromJSON('["self-hosted", "macOS"]')
+        || 'macos-15'
+      }}
     timeout-minutes: 90
 
     steps:

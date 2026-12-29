@@ -1,44 +1,37 @@
-# Self-Hosted CI Runner
+# Self-Hosted CI Runners (Optional Opt-In)
 
-Heavy Rust compilation, test, verification, and Apple FFI build jobs in this repository run on a self-hosted GitHub Actions runner instead of GitHub-hosted cloud runners.
+All default CI, scheduled verification, and Apple FFI runs continue to use GitHub-hosted platform runners (`ubuntu-24.04` for Linux jobs and `macos-15` for macOS/Xcode jobs). Ordinary contributors and PRs do **not** need a self-hosted runner.
 
-## Expected Runner Label
+When you want to run heavy compilation, tests, or verification locally, you can explicitly opt in via manual `workflow_dispatch` inputs that enforce platform-specific runner labels.
 
-- **Label:** `self-hosted` (the default label applied automatically when registering a GitHub Actions runner).
-- **Workflows using `self-hosted`:**
-  - `.github/workflows/ci.yml` (`fmt-clippy`, `unit-and-core-tests`, `integration-tests`, `sim-and-shuttle`, `rust`, `mutants-pr-diff`)
-  - `.github/workflows/verification-deep.yml` (manual `workflow_dispatch`; daily `schedule` is disabled)
-  - `.github/workflows/apple-ffi-verify.yml` (manual `workflow_dispatch`)
-- **Workflows remaining on GitHub-hosted runners:**
-  - `workflow-lint.yml`, `security-audit.yml`, `docs-pages.yml`, `archive-policy.yml`, `sibling-repin.yml`, `claude-code-review.yml`, and `claude.yml`.
+## Platform-Qualified Opt-In Matrix
+
+| Workflow | Default Runner(s) | `workflow_dispatch` Opt-In Input | Self-Hosted Runner Labels | Jobs Affected |
+| --- | --- | --- | --- | --- |
+| `.github/workflows/ci.yml` | `ubuntu-24.04` | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `fmt-clippy`, `unit-and-core-tests`, `integration-tests`, `sim-and-shuttle` (`rust` and `mutants-pr-diff` always stay on `ubuntu-24.04`) |
+| `.github/workflows/verification-deep.yml` | `ubuntu-24.04` / `macos-15` (including daily `schedule`) | `use_self_hosted_linux` (`false`) | `["self-hosted", "linux"]` | `kani`, `miri`, `mutants`, `fuzz`, `proptest-deep` |
+| `.github/workflows/verification-deep.yml` | `macos-15` (including daily `schedule`) | `use_self_hosted_macos` (`false`) | `["self-hosted", "macOS", "ARM64"]` | `sanitizers-and-dudect-macos` |
+| `.github/workflows/apple-ffi-verify.yml` | `macos-15` | `use_self_hosted_macos` (`false`) | `["self-hosted", "macOS"]` | `build-and-verify-apple` |
+
+- `push`, `pull_request`, `schedule`, and default `workflow_dispatch` runs always use GitHub-hosted runners (`ubuntu-24.04` / `macos-15`).
+- The labels `self-hosted`, `linux`, `macOS`, and `ARM64` are standard built-in labels automatically applied by the GitHub Actions runner for its host OS and architecture; no custom repository settings or extra runner labels are required.
+- Lightweight workflows (`workflow-lint.yml`, `security-audit.yml`, `docs-pages.yml`, `archive-policy.yml`, `sibling-repin.yml`, `claude-code-review.yml`, and `claude.yml`) are unchanged.
 
 ## Required Local Tools
 
-Install these tools on the machine hosting the runner:
+Install the prerequisites matching the platform runner you opt into:
 
+### Linux Runner (`["self-hosted", "linux"]`)
 - **Rust toolchain (`rustup`)**: Workflows run `rustup install` using `rust-toolchain.toml` (plus `wasm32-unknown-unknown` for `fmt-clippy`).
-- **`cargo-nextest`**: Required for unit, core, integration, `sim`, and `shuttle` test suites (also installable via `taiki-e/install-action` on `PATH`).
-- **Native build dependencies**: `cmake`, `pkg-config`, OpenSSL headers (`libssl-dev` on Debian/Ubuntu or `openssl` via Homebrew on macOS), and `python3`.
-- **Optional (for `apple-ffi-verify.yml` and macOS deep verification)**: macOS with Xcode / `swiftc`, Homebrew `llvm` (`/opt/homebrew/opt/llvm/bin`), and `leaks`.
-- **Optional (for `verification-deep.yml` / `mutants-pr-diff`)**: `cargo-mutants`, `kani-verifier`, `cargo-fuzz`, and nightly Rust with `miri`/`rust-src`.
+- **Native build dependencies**: `cmake`, `pkg-config`, OpenSSL headers (`libssl-dev`), and `python3`.
+- **Verification tools (for `verification-deep.yml`)**: nightly Rust with `miri`/`rust-src`, `kani-verifier`, `cargo-fuzz`, and `cargo-mutants` (some installed via `taiki-e/install-action` or `cargo install`).
+
+### macOS Runner (`["self-hosted", "macOS"]` / `["self-hosted", "macOS", "ARM64"]`)
+- **Xcode & Swift**: Full Xcode toolchain (`xcodebuild`, `swiftc`, `ditto`, `shasum`, and `leaks`).
+- **Rust toolchain (`rustup`)**: Workflows run `rustup install` using `rust-toolchain.toml` (and Apple cross-compilation targets for `create-xcframework.sh`).
+- **Homebrew LLVM (for `sanitizers-and-dudect-macos` on Apple Silicon)**: `brew install llvm` at `/opt/homebrew/opt/llvm/bin`, plus `cmake`, `pkg-config`, and `python3`.
 
 ## Local Machine Protections
 
-- System package installation steps (`sudo apt-get`, `brew install`) are gated behind `if: runner.environment == 'github-hosted'` so CI never modifies system packages on your machine.
-- `Swatinem/rust-cache` is gated behind `if: runner.environment == 'github-hosted'`, keeping your local `~/.cargo` cache untouched and fast.
-- Scheduled runs on `verification-deep.yml` are disabled; trigger deep verification manually with `workflow_dispatch` when desired.
-
-## Registering the Runner
-
-1. Open **Settings → Actions → Runners → New self-hosted runner** in `joshlacal/catbird-mls`.
-2. Download and unpack the GitHub Actions runner package for your OS/architecture.
-3. Configure the runner (the `self-hosted` label is added automatically):
-   ```bash
-   ./config.sh --url https://github.com/joshlacal/catbird-mls --token <REGISTRATION_TOKEN>
-   ```
-4. Start the runner interactively or install it as a background service:
-   ```bash
-   ./run.sh
-   # Or as a service:
-   ./svc.sh install && ./svc.sh start
-   ```
+- System package installation steps (`sudo apt-get` in `setup-build-env` and `verification-deep.yml`, and `brew install llvm` in `sanitizers-and-dudect-macos`) are gated behind `if: runner.environment == 'github-hosted'` so opt-in self-hosted runs never mutate system packages.
+- `Swatinem/rust-cache` is gated behind `if: runner.environment == 'github-hosted'`, keeping local `~/.cargo` caches intact.
