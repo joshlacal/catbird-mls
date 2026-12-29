@@ -26,6 +26,7 @@ runs:
         echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
         echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
     - name: Install build dependencies
+      if: runner.environment == 'github-hosted'
       shell: bash
       run: |
         sudo apt-get update -q

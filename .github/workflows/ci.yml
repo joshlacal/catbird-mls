@@ -21,7 +21,7 @@ env:
 
 jobs:
   fmt-clippy:
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,7 +41,8 @@ jobs:
           rustup install
           rustup target add wasm32-unknown-unknown
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fmt-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -63,7 +64,7 @@ jobs:
         run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
 
   unit-and-core-tests:
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,7 +79,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: unit-and-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -109,7 +111,7 @@ jobs:
         run: cargo nextest run --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
 
   integration-tests:
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -124,7 +126,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: integration-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -143,7 +146,7 @@ jobs:
             --test wave2_unified_client
 
   sim-and-shuttle:
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -158,7 +161,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sim-and-shuttle
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -175,7 +179,7 @@ jobs:
   rust:
     needs: [fmt-clippy, unit-and-core-tests, integration-tests, sim-and-shuttle]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 5
     steps:
       - name: Require every Rust job to pass
@@ -191,7 +195,7 @@ jobs:
   mutants-pr-diff:
     name: cargo-mutants PR diff gate
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -222,7 +226,7 @@ jobs:
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
-        if: steps.diff.outputs.changed == 'true'
+        if: ${{ steps.diff.outputs.changed == 'true' && runner.environment == 'github-hosted' }}
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
@@ -234,7 +238,7 @@ jobs:
           rustup install
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.diff.outputs.changed == 'true'
+        if: ${{ steps.diff.outputs.changed == 'true' && runner.environment == 'github-hosted' }}
         with:
           shared-key: mutants-pr-diff
           save-if: ${{ github.ref == 'refs/heads/main' }}
