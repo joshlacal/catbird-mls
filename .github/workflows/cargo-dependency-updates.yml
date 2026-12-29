@@ -1,0 +1,198 @@
+name: Cargo Dependency Updates
+
+on:
+  schedule:
+    - cron: '10 8 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cargo-dependency-updates-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
+jobs:
+  update:
+    name: Update and validate Cargo.lock files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      OSV_SCANNER_VERSION: "v2.8.1"
+      OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-deps.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Update Cargo.lock files
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo update
+          cargo update --manifest-path fuzz/Cargo.toml
+          cargo update --manifest-path tests/support/labyrinth-services/Cargo.toml
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny policy checks
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo-deny check
+          cargo-deny --config deny.toml --manifest-path fuzz/Cargo.toml check
+          cargo-deny --config deny.toml --manifest-path tests/support/labyrinth-services/Cargo.toml check advisories licenses sources
+
+      - name: Install verified osv-scanner
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" --version
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Run OSV-Scanner on Cargo.lock files
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
+          osv-scanner scan source --lockfile=fuzz/Cargo.lock --config=osv-scanner.toml
+          osv-scanner scan source --lockfile=tests/support/labyrinth-services/Cargo.lock --config=osv-scanner.toml
+
+      - name: Sync updated Cargo.lock files and summarize crate changes
+        id: lockfile-diff
+        run: |
+          set -euo pipefail
+          cp "${CI_REPO}/Cargo.lock" ./Cargo.lock
+          cp "${CI_REPO}/fuzz/Cargo.lock" ./fuzz/Cargo.lock
+          cp "${CI_REPO}/tests/support/labyrinth-services/Cargo.lock" ./tests/support/labyrinth-services/Cargo.lock
+
+          lockfiles=(
+            Cargo.lock
+            fuzz/Cargo.lock
+            tests/support/labyrinth-services/Cargo.lock
+          )
+          if git diff --quiet -- "${lockfiles[@]}"; then
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            echo "All Cargo.lock files are already up to date."
+            exit 0
+          fi
+
+          python3 - "${RUNNER_TEMP}/pr-body.md" "${lockfiles[@]}" <<'PY'
+          import collections
+          import subprocess
+          import sys
+          import tomllib
+
+          body_path = sys.argv[1]
+          lockfiles = sys.argv[2:]
+
+          def parse_lock(raw: bytes) -> dict[str, list[str]]:
+              data = tomllib.loads(raw.decode("utf-8"))
+              pkgs: dict[str, set[str]] = collections.defaultdict(set)
+              for pkg in data.get("package", []):
+                  pkgs[pkg["name"]].add(pkg["version"])
+              return {name: sorted(vers) for name, vers in pkgs.items()}
+
+          lines = [
+              "Automated weekly Cargo lockfile update with pinned sibling repositories.",
+              "",
+              "### Validation",
+              "- `cargo-deny check` passed on root (`Cargo.toml`), `fuzz/Cargo.toml`, and `tests/support/labyrinth-services/Cargo.toml` (advisories, licenses, sources) against `deny.toml`.",
+              "- `osv-scanner` passed on `Cargo.lock`, `fuzz/Cargo.lock`, and `tests/support/labyrinth-services/Cargo.lock` against `osv-scanner.toml`.",
+              "",
+              "### Updated Crates",
+              "",
+          ]
+
+          for lockfile in lockfiles:
+              diff_check = subprocess.run(["git", "diff", "--quiet", "--", lockfile])
+              if diff_check.returncode == 0:
+                  continue
+              old_raw = subprocess.check_output(["git", "show", f"HEAD:{lockfile}"])
+              with open(lockfile, "rb") as fh:
+                  new_raw = fh.read()
+              old_pkgs = parse_lock(old_raw)
+              new_pkgs = parse_lock(new_raw)
+
+              updated = []
+              added = []
+              removed = []
+              for name in sorted(set(old_pkgs) | set(new_pkgs)):
+                  ov = old_pkgs.get(name)
+                  nv = new_pkgs.get(name)
+                  if ov == nv:
+                      continue
+                  if ov and nv:
+                      updated.append(f"- `{name}`: `{', '.join(ov)}` -> `{', '.join(nv)}`")
+                  elif nv:
+                      added.append(f"- `{name}`: `{', '.join(nv)}` (added)")
+                  else:
+                      removed.append(f"- `{name}`: `{', '.join(ov)}` (removed)")
+
+              lines.append(f"#### `{lockfile}`")
+              changes = updated + added + removed
+              if changes:
+                  lines.extend(changes)
+              else:
+                  lines.append("- Metadata or checksum refresh only.")
+              lines.append("")
+
+          lines.extend([
+              "---",
+              "_Cryptographic and MLS crate updates require human review and full CI verification; this PR is not auto-merged._",
+          ])
+
+          with open(body_path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Mint scoped GitHub App token
+        id: app-token
+        if: ${{ steps.lockfile-diff.outputs.changed == 'true' && vars.CARGO_UPDATES_APP_ID != '' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.CARGO_UPDATES_APP_ID }}
+          private-key: ${{ secrets.CARGO_UPDATES_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update pull request
+        if: ${{ steps.lockfile-diff.outputs.changed == 'true' }}
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.CARGO_UPDATES_TOKEN || github.token }}
+          branch: chore/cargo-dependency-updates
+          delete-branch: true
+          commit-message: "chore(deps): update Cargo.lock dependencies"
+          title: "chore(deps): update Cargo dependencies"
+          body-path: ${{ runner.temp }}/pr-body.md
