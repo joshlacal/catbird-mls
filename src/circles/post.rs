@@ -503,12 +503,12 @@ mod tests {
         let author = author_keys();
         let key = random32();
         let h = header();
-        // Real key, real AAD, valid signature: only the suite differs.
+        // Real key, real AAD, valid signature: only the suite byte differs.
         let post_key = derive_post_key(&key, &h.circle_id, &h.post_uri);
         let padded = pad(&serde_json::to_vec(&payload()).expect("json"));
-        let ciphertext =
-            encrypt(Suite::GcmExtended, &post_key, &post_aad(&h), &padded).expect("encrypt");
-        assert_eq!(ciphertext[0], Suite::GcmExtended as u8);
+        let mut ciphertext =
+            encrypt(Suite::DndkGcm, &post_key, &post_aad(&h), &padded).expect("encrypt");
+        ciphertext[0] = 0x01; // retired v1.0 suite byte
         let mut msg = POST_SIG_PREFIX.to_vec();
         msg.extend_from_slice(&ciphertext);
         let sealed = SealedPost {
