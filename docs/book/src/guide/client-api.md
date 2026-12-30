@@ -15,7 +15,7 @@
 | `sign_out_and_wipe` | Deletes local state and keys (erasing chats from the device; a plain sign-out keeps them) |
 | `delete_account_data`, `delete_account_data_for_hosted_account` | Account deletion |
 
-Free functions: `account_did_hash_hex`, `wipe_pre_cutover_local_artifacts`, `evaluate_spaces_eligibility`, `should_inline_push_ciphertext`, `process_push_notification`, and the voice helpers `ffi_decode_opus_to_pcm` and `ffi_decrypt_and_decode_voice_blob`.
+Free functions: `account_did_hash_hex`, `wipe_pre_cutover_local_artifacts`, `evaluate_spaces_eligibility`, `should_inline_push_ciphertext`, `process_push_notification`, and the voice helpers `ffi_prepare_voice_message` and `ffi_decode_opus_to_pcm`.
 
 ## Conversations
 

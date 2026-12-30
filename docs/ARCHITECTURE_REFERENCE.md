@@ -380,6 +380,7 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 | Flag | Effect |
 |------|--------|
 | `labyrinth` (default) | Partridge / Labyrinth 1.1 history (`blue.catbird.partridge.*`) & Circles over Spaces (`dep:labyrinth`, path `../labyrinth`) |
+| `browser` | Enables `labyrinth` |
 | `sim` | Deterministic simulation hooks (`buggify!`, `SimClock` KeyPackage lifetimes, `TornWriteVfs`, `openmls/unchecked-conversions`); also compiles the test-only offline archive harness |
 | `shuttle` | Deterministic concurrency schedule exploration via Shuttle (`0.8.1`, `shuttle_sync_and_circles_cas`) |
 | `plant_p1` … `plant_p17` | Planted-bug calibrations for `catbird-sim` (each implies `sim`) |

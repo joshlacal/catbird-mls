@@ -2,14 +2,14 @@
 //! preservation, pre-send validation, and `set_history_backup_enabled` control frames.
 
 use super::*;
-use catbird_mls::blob_crypto::encrypt_blob;
 use catbird_mls::client::{
     OutgoingImageAttachment, OutgoingMessagePayload, OutgoingPostAttachment,
     OutgoingReactionAction, OutgoingReplyReference, OutgoingVoiceAttachment,
     QueuedLabyrinthArchivePayload,
 };
-use catbird_mls::voice::encode_voice_message;
-use catbird_mls::{MLSMessagePayload, MLSMessageType, MlsFfiError, ReactionAction};
+use catbird_mls::{
+    ffi_prepare_voice_message, MLSMessagePayload, MLSMessageType, MlsFfiError, ReactionAction,
+};
 
 fn queued_archive_payload(
     client: &CatbirdMlsClient,
@@ -198,7 +198,7 @@ fn typed_uni_ffi_sends_produce_identical_sender_and_recipient_frames() {
         )
         .expect("ffi_send_image_message");
 
-    // 3. Voice message encoded with encode_voice_message + encrypt_blob -> ffi_send_voice_message.
+    // 3. Voice message prepared with ffi_prepare_voice_message -> ffi_send_voice_message.
     let tmp = tempfile::tempdir().expect("tempdir");
     let pcm_path = tmp.path().join("voice.pcm");
     let pcm_samples: Vec<u8> = (0..4_800usize)
@@ -208,20 +208,19 @@ fn typed_uni_ffi_sends_produce_identical_sender_and_recipient_frames() {
         })
         .collect();
     std::fs::write(&pcm_path, &pcm_samples).expect("write pcm");
-    let encoded = encode_voice_message(&pcm_path.display().to_string(), 48_000)
-        .expect("encode_voice_message");
-    let encrypted = encrypt_blob(&encoded.opus_data).expect("encrypt_blob");
+    let prepared = ffi_prepare_voice_message(pcm_path.display().to_string(), 48_000)
+        .expect("ffi_prepare_voice_message");
 
     let voice_id = new_id();
     let voice = OutgoingVoiceAttachment {
         blob_id: "voice-blob-001".into(),
-        key: encrypted.key.clone(),
-        iv: encrypted.iv.clone(),
-        sha256: encrypted.sha256.clone(),
+        key: prepared.key.clone(),
+        iv: prepared.iv.clone(),
+        sha256: prepared.sha256.clone(),
         content_type: "audio/ogg; codecs=opus".into(),
-        size: encoded.opus_data.len() as u64,
-        duration_ms: encoded.duration_ms,
-        waveform: encoded.waveform.clone(),
+        size: prepared.size,
+        duration_ms: prepared.duration_ms,
+        waveform: prepared.waveform.clone(),
         transcript: Some("Hello voice note".into()),
     };
     f.alice
@@ -297,8 +296,8 @@ fn typed_uni_ffi_sends_produce_identical_sender_and_recipient_frames() {
     .expect("decode voice");
     let decoded_voice = bob_voice.audio_embed().expect("audio embed");
     assert_eq!(decoded_voice.blob_id, voice.blob_id);
-    assert_eq!(decoded_voice.duration_ms, encoded.duration_ms);
-    assert_eq!(decoded_voice.sha256, encrypted.sha256);
+    assert_eq!(decoded_voice.duration_ms, prepared.duration_ms);
+    assert_eq!(decoded_voice.sha256, prepared.sha256);
     assert_eq!(
         decoded_voice.transcript.as_deref(),
         Some("Hello voice note")

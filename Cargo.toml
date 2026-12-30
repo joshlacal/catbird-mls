@@ -437,6 +437,7 @@ tokio = { version = "1", features = ["rt", "macros"] }
 
 [features]
 default = ["labyrinth", "voice"]
+browser = ["labyrinth"]
 # Voice message Opus encoding/decoding (pulls in static libopus via audiopus_sys).
 # Enabled by default for iOS and Android callers; pass --no-default-features --features labyrinth
 # to omit libopus when voice messages are not needed.

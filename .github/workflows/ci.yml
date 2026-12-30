@@ -111,9 +111,9 @@ jobs:
         run: cargo clippy --locked --lib --no-default-features -- -D warnings
       - working-directory: ${{ env.CI_REPO }}
         run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
-      - name: Check wasm32-unknown-unknown (labyrinth feature)
+      - name: Check wasm32-unknown-unknown (browser feature)
         working-directory: ${{ env.CI_REPO }}
-        run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features labyrinth
+        run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
 
   unit-and-core-tests:
     needs: [changes]

@@ -14,17 +14,18 @@ mod circles_live_platform;
 
 use std::sync::Arc;
 
-use catbird_mls::blob_crypto::{decrypt_blob, encrypt_blob};
+use catbird_mls::blob_crypto::decrypt_blob;
 use catbird_mls::client::{
     account_db_path, SpacesEligibilityInput, SpacesUnavailableReason,
     REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
 use catbird_mls::ffi::circle_roster_ffi::{CircleConfirmationReason, CircleRosterConfirmRequest};
 use catbird_mls::ffi::circles_ffi::{CircleFfiError, CircleKeyWrapRequest, CircleKeyWrapResult};
-use catbird_mls::ffi::uniffi_exports::{ffi_decode_opus_to_pcm, ffi_evaluate_spaces_eligibility};
+use catbird_mls::ffi::uniffi_exports::{
+    ffi_decode_opus_to_pcm, ffi_evaluate_spaces_eligibility, ffi_prepare_voice_message,
+};
 use catbird_mls::sim_hooks::{FixedStepClock, SimClientHooks};
 use catbird_mls::storage::{MlsAccountDb, OpenMode};
-use catbird_mls::voice::{encode_voice_message, VoiceError};
 use catbird_mls::MLSError;
 use circles_live_platform::LiveWorld;
 
@@ -761,8 +762,8 @@ fn ffi_voice_opus_prepare_and_decode_pcm_roundtrip_and_invalid_rejection() {
     let empty_path = dir.path().join("empty.pcm");
     std::fs::write(&empty_path, []).unwrap();
     assert!(matches!(
-        encode_voice_message(&empty_path.display().to_string(), 48_000),
-        Err(VoiceError::EmptyInput)
+        ffi_prepare_voice_message(empty_path.display().to_string(), 48_000),
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
 
     // Synthesize 500ms of a 440 Hz sine wave at 48 kHz 16-bit LE mono (`24_000` samples).
@@ -779,35 +780,33 @@ fn ffi_voice_opus_prepare_and_decode_pcm_roundtrip_and_invalid_rejection() {
 
     // Unsupported sample rate `0` fails closed.
     assert!(matches!(
-        encode_voice_message(&pcm_path.display().to_string(), 0),
-        Err(VoiceError::UnsupportedSampleRate(0))
+        ffi_prepare_voice_message(pcm_path.display().to_string(), 0),
+        Err(catbird_mls::MlsFfiError::InvalidInput { .. })
     ));
 
-    let encoded = encode_voice_message(&pcm_path.display().to_string(), sample_rate)
-        .expect("encode_voice_message encodes Opus-in-OGG");
+    let prepared = ffi_prepare_voice_message(pcm_path.display().to_string(), sample_rate)
+        .expect("ffi_prepare_voice_message encodes Opus-in-OGG and encrypts AES-256-GCM blob");
     assert!(
-        (450..=550).contains(&encoded.duration_ms),
+        (450..=550).contains(&prepared.duration_ms),
         "duration_ms={}",
-        encoded.duration_ms
+        prepared.duration_ms
     );
-    assert_eq!(encoded.waveform.len(), 64);
-    assert!(encoded.waveform.iter().any(|&bar| bar > 0.01));
-    assert!(encoded.opus_data.starts_with(b"OggS"));
-
-    let encrypted =
-        encrypt_blob(&encoded.opus_data).expect("encrypt_blob seals AES-256-GCM voice blob");
-    assert_eq!(encrypted.key.len(), 32);
-    assert_eq!(encrypted.iv.len(), 12);
-    assert_eq!(encrypted.ciphertext.len(), encoded.opus_data.len() + 16);
+    assert_eq!(prepared.waveform.len(), 64);
+    assert!(prepared.waveform.iter().any(|&bar| bar > 0.01));
+    assert_eq!(prepared.key.len(), 32);
+    assert_eq!(prepared.iv.len(), 12);
+    assert_eq!(prepared.size, prepared.opus_data.len() as u64);
+    assert_eq!(prepared.encrypted_blob.len(), prepared.opus_data.len() + 16);
+    assert!(prepared.opus_data.starts_with(b"OggS"));
 
     let decrypted_ogg = decrypt_blob(
-        &encrypted.ciphertext,
-        &encrypted.key,
-        &encrypted.iv,
-        &encrypted.sha256,
+        &prepared.encrypted_blob,
+        &prepared.key,
+        &prepared.iv,
+        &prepared.sha256,
     )
     .expect("AES-256-GCM voice blob decrypts cleanly");
-    assert_eq!(decrypted_ogg, encoded.opus_data);
+    assert_eq!(decrypted_ogg, prepared.opus_data);
 
     let decoded_pcm = ffi_decode_opus_to_pcm(decrypted_ogg)
         .expect("ffi_decode_opus_to_pcm decodes Opus-in-OGG back to 48 kHz 16-bit LE PCM");

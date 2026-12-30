@@ -55,6 +55,8 @@ use crate::push::{
 use crate::storage::{
     BackgroundCheckpointReport, ConversationRow, GroupMetadataRow, MessageRow, RequestRow,
 };
+#[cfg(feature = "voice")]
+use crate::voice::VoicePrepareResult;
 
 /// Compute `sha256(normalized_did)` (64 lowercase hex chars) for `<did_hash>.db` and Keychain keys (`I8`).
 #[uniffi::export(name = "account_did_hash_hex")]
@@ -123,6 +125,25 @@ pub fn ffi_decrypt_blob(
     crate::blob_crypto::decrypt_blob(&ciphertext, &key, &iv, &expected_sha256)
         .map_err(|e| MLSError::Cryptography(e.to_string()))
         .map_err(MlsFfiError::from)
+}
+
+/// Legacy: encode a recorded 16-bit LE mono PCM file to Opus-in-OGG, extract a 64-bar waveform,
+/// and seal an AES-256-GCM blob (`FC-09`).
+///
+/// **Legacy note:** `VoicePrepareResult.encrypted_blob` is already encrypted and must **not** be
+/// passed to `CatbirdMlsClient::upload_conversation_attachment`. Use
+/// `CatbirdMlsClient::upload_voice_message` for Space-backed voice attachments.
+#[cfg(feature = "voice")]
+#[uniffi::export]
+pub fn ffi_prepare_voice_message(
+    pcm_path: String,
+    sample_rate: u32,
+) -> Result<VoicePrepareResult, MlsFfiError> {
+    crate::voice::prepare_voice_message(&pcm_path, sample_rate).map_err(|e| {
+        MlsFfiError::InvalidInput {
+            message: e.to_string(),
+        }
+    })
 }
 
 /// Decode plaintext Opus-in-OGG bytes back to 16-bit LE mono PCM at 48 kHz (`FC-09`).
