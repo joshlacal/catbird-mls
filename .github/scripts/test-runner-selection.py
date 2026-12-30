@@ -120,6 +120,49 @@ def _extract_workflow_dispatch_inputs(workflow_text: str) -> dict[str, dict[str,
     return inputs
 
 
+def _extract_workflow_triggers(workflow_text: str) -> set[str]:
+    """Extract top-level event trigger names under `on:`."""
+    match = re.search(
+        r"(?m)^on:\n((?:^  [^\n]*\n| *\n)+)",
+        workflow_text,
+    )
+    assert match is not None, "Missing top-level on: block"
+    return set(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):", match.group(1)))
+
+
+def _extract_jobs_if(workflow_text: str) -> dict[str, str | None]:
+    """Extract job -> optional job-level if expression from a workflow file."""
+    jobs_match = re.search(r"(?m)^jobs:\n", workflow_text)
+    assert jobs_match is not None, "Missing top-level jobs: block"
+    body = workflow_text[jobs_match.end() :]
+
+    job_blocks = list(re.finditer(r"(?m)^  ([A-Za-z0-9_-]+):\n", body))
+    results: dict[str, str | None] = {}
+    for idx, match in enumerate(job_blocks):
+        job_name = match.group(1)
+        start = match.end()
+        end = job_blocks[idx + 1].start() if idx + 1 < len(job_blocks) else len(body)
+        block = body[start:end]
+
+        inline = re.search(r"(?m)^    if:\s*([^\n]+)$", block)
+        if inline is None:
+            results[job_name] = None
+            continue
+        first = inline.group(1).strip()
+        if first in (">-", ">", "|-", "|"):
+            lines: list[str] = []
+            for line in block[inline.end() :].splitlines():
+                if not line.strip():
+                    continue
+                if not line.startswith("      "):
+                    break
+                lines.append(line.strip())
+            results[job_name] = " ".join(lines)
+        else:
+            results[job_name] = first
+    return results
+
+
 def _gha_truthy(value: Any) -> bool:
     if value is None or value is False:
         return False
@@ -254,6 +297,16 @@ def evaluate_runs_on(runs_on_raw: str, contexts: dict[str, dict[str, Any]]) -> A
         return runs_on_raw
     tokens = _tokenize_gha_expr(match.group(1))
     return _GhaExprParser(tokens, contexts).parse()
+
+
+def evaluate_job_if(if_expr: str | None, contexts: dict[str, dict[str, Any]]) -> bool:
+    """Evaluate a job-level if expression (None means unconditionally true)."""
+    if if_expr is None:
+        return True
+    match = re.fullmatch(r"\$\{\{\s*(.+?)\s*\}\}", if_expr.strip())
+    raw = match.group(1) if match is not None else if_expr.strip()
+    tokens = _tokenize_gha_expr(raw)
+    return _gha_truthy(_GhaExprParser(tokens, contexts).parse())
 
 
 class RunnerSelectionTests(unittest.TestCase):
@@ -421,6 +474,30 @@ class RunnerSelectionTests(unittest.TestCase):
                             self._ctx(repository=fork_repo, inputs={input_name: True}),
                         )
                         self.assertEqual(resolved, hosted_default)
+
+    def test_verification_deep_triggers_only_on_schedule_and_manual(self) -> None:
+        text = self.workflow_texts["verification-deep.yml"]
+        triggers = _extract_workflow_triggers(text)
+        self.assertEqual(
+            triggers,
+            {"schedule", "workflow_dispatch"},
+            "verification-deep.yml must only trigger on schedule and workflow_dispatch",
+        )
+
+        # Platform artifact builds live in the dedicated manual workflow (#185),
+        # not in verification-deep.yml.
+        job_ifs = _extract_jobs_if(text)
+        self.assertTrue(job_ifs, "Expected at least one job in verification-deep.yml")
+        for platform_job in ("android-targets", "apple-xcframework", "python-bindings"):
+            self.assertNotIn(platform_job, job_ifs)
+
+        for job_name, if_expr in job_ifs.items():
+            for full_event in ("schedule", "workflow_dispatch"):
+                with self.subTest(job=job_name, event=full_event):
+                    self.assertTrue(
+                        evaluate_job_if(if_expr, self._ctx(event_name=full_event)),
+                        f"Job {job_name!r} must run on {full_event} (if={if_expr!r})",
+                    )
 
 
 if __name__ == "__main__":
