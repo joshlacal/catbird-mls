@@ -5508,10 +5508,14 @@ impl CatbirdMlsClient {
         let state = match self.conversation_state_with_deletions(conversation_id, &device, &signer)
         {
             Ok(state) => state,
-            Err(MLSError::InvalidState(code))
+            Err(error)
                 if matches!(
-                    code.as_str(),
-                    "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
+                    error.protocol_code(),
+                    Some(
+                        "ConversationNotFound"
+                            | "NotEntitled"
+                            | "AccessOutsideMembershipInterval"
+                    )
                 ) =>
             {
                 return Ok((None, std::collections::BTreeMap::new()));
@@ -5618,12 +5622,14 @@ impl CatbirdMlsClient {
                     // A denied or forgotten conversation state cannot prove which deletions preceded
                     // this archive. Local markers may be incomplete on a restored device, so stop
                     // before returning or importing any plaintext copies.
-                    Err(MLSError::InvalidState(code))
+                    Err(error)
                         if matches!(
-                            code.as_str(),
-                            "ConversationNotFound"
-                                | "NotEntitled"
-                                | "AccessOutsideMembershipInterval"
+                            error.protocol_code(),
+                            Some(
+                                "ConversationNotFound"
+                                    | "NotEntitled"
+                                    | "AccessOutsideMembershipInterval"
+                            )
                         ) =>
                     {
                         return Err(MLSError::InvalidState(
@@ -9472,7 +9478,7 @@ impl CatbirdMlsClient {
                     ..=now_ms.saturating_add(FIRST_EXECUTION_FUTURE_SKEW_MS))
                     .contains(&signed_at_ms);
                 let expired_rejection = match &error {
-                    MLSError::InvalidState(code) if code == "SignedOperationExpired" => true,
+                    err if err.protocol_code() == Some("SignedOperationExpired") => true,
                     MLSError::InvalidSignature { .. } => outside_first_execution_window,
                     _ => false,
                 };

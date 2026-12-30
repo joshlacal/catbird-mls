@@ -800,6 +800,8 @@ fn recovery961_retire_completed_replay_past_5m_bypasses_freshness_without_resign
                         status: None,
                         retryable: true,
                         message: "timed out after server commit".into(),
+                        retry_after_secs: None,
+                        protocol_code: None,
                     });
                 }
                 http_json(200, &answer)
@@ -893,6 +895,8 @@ fn recovery961_retire_transient_outage_past_5m_retains_pending_request() {
                             status: None,
                             retryable: true,
                             message: "network drop after commit".into(),
+                            retry_after_secs: None,
+                            protocol_code: None,
                         })
                     }
                     "outage_503" => http_json(503, &json!({"error": "ServiceUnavailable"})),
@@ -900,6 +904,8 @@ fn recovery961_retire_transient_outage_past_5m_retains_pending_request() {
                         status: None,
                         retryable: true,
                         message: "offline".into(),
+                        retry_after_secs: None,
+                        protocol_code: None,
                     }),
                     _ => {
                         if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
@@ -5040,7 +5046,14 @@ fn create_only_publication_reads_back_the_record_however_the_duplicate_is_refuse
         .publish_pds_record_create_only(COLLECTION, "self", b"{}".to_vec(), |_| true)
         .unwrap_err();
     assert!(
-        matches!(&failure, MLSError::InvalidState(code) if code == "InternalServerError"),
+        matches!(
+            &failure,
+            MLSError::Transport {
+                status: Some(500),
+                retryable: true,
+                ..
+            }
+        ) && failure.protocol_code() == Some("InternalServerError"),
         "{failure:?}"
     );
 
@@ -5488,6 +5501,228 @@ fn chat_response_error_and_auth_classifiers_use_typed_variants() {
         }
     ));
     assert!(!is_chat_ds_auth_error(&raw_503));
+}
+
+#[test]
+fn chat_response_error_preserves_structured_protocol_errors_and_ffi_metadata() {
+    use crate::error::{MlsFfiError, SyncFailureCode};
+    use crate::orchestrator::canonical_transport::MAX_RETRY_AFTER_SECS;
+
+    let json_resp = |status: u16, error: &str, retry_after: Option<&str>| PlatformHttpResponse {
+        status,
+        headers: retry_after
+            .map(|v| {
+                vec![crate::client::PlatformHttpHeader {
+                    name: "Retry-After".to_string(),
+                    value: v.to_string(),
+                }]
+            })
+            .unwrap_or_default(),
+        body: serde_json::to_vec(&json!({ "error": error, "message": error })).unwrap(),
+    };
+
+    // 401 AccountSessionExpired -> AuthRequired; auth error = true, device key rejection = false.
+    let session_expired =
+        chat_response_error("POST /x", &json_resp(401, "AccountSessionExpired", None));
+    assert!(matches!(
+        &session_expired,
+        MLSError::AuthRequired { reason } if reason == "AccountSessionExpired"
+    ));
+    assert_eq!(
+        session_expired.protocol_code(),
+        Some("AccountSessionExpired")
+    );
+    assert!(is_chat_ds_auth_error(&session_expired));
+    assert!(!is_device_key_rejection(&session_expired));
+    assert_eq!(
+        MlsFfiError::from(session_expired),
+        MlsFfiError::AuthRequired {
+            reason: "AccountSessionExpired".into(),
+        }
+    );
+
+    // 429 RateLimited with Retry-After -> retryable Transport with exact Retry-After seconds.
+    let rate_limited = chat_response_error("POST /x", &json_resp(429, "RateLimited", Some("42")));
+    assert!(matches!(
+        &rate_limited,
+        MLSError::Transport {
+            status: Some(429),
+            retryable: true,
+            retry_after_secs: Some(42),
+            protocol_code: Some(code),
+            ..
+        } if code == "RateLimited"
+    ));
+    assert_eq!(rate_limited.protocol_code(), Some("RateLimited"));
+    assert_eq!(
+        SyncFailureCode::from(&rate_limited),
+        SyncFailureCode::RateLimited
+    );
+    assert!(matches!(
+        MlsFfiError::from(rate_limited),
+        MlsFfiError::Transport {
+            status: Some(429),
+            retryable: true,
+            retry_after_secs: Some(42),
+            ..
+        }
+    ));
+
+    // Malformed / oversized Retry-After is capped at MAX_RETRY_AFTER_SECS.
+    let capped = chat_response_error("POST /x", &json_resp(429, "RateLimited", Some("999999")));
+    assert!(matches!(
+        MlsFfiError::from(capped),
+        MlsFfiError::Transport {
+            status: Some(429),
+            retryable: true,
+            retry_after_secs: Some(secs),
+            ..
+        } if secs == MAX_RETRY_AFTER_SECS
+    ));
+
+    // 503 transient protocol codes -> retryable Transport with Retry-After preserved.
+    for (code, retry_after, expected_secs) in [
+        ("CapacityUnavailable", Some("5"), Some(5)),
+        ("RelationshipPolicyUnavailable", None, None),
+        ("FederationRelayUnavailable", Some("12"), Some(12)),
+    ] {
+        let err = chat_response_error("POST /x", &json_resp(503, code, retry_after));
+        assert_eq!(err.protocol_code(), Some(code));
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                retry_after_secs,
+                ..
+            } if *retry_after_secs == expected_secs
+        ));
+        assert_eq!(SyncFailureCode::from(&err), SyncFailureCode::Transport);
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(503),
+                retryable: true,
+                retry_after_secs,
+                ..
+            } if retry_after_secs == expected_secs
+        ));
+    }
+
+    // 403 AccountTakedown -> typed non-retryable AccountTakedown (never AuthRequired/Internal).
+    let takedown = chat_response_error("POST /x", &json_resp(403, "AccountTakedown", None));
+    assert_eq!(takedown.protocol_code(), Some("AccountTakedown"));
+    assert!(!is_chat_ds_auth_error(&takedown));
+    assert!(!is_device_key_rejection(&takedown));
+    assert_eq!(
+        SyncFailureCode::from(&takedown),
+        SyncFailureCode::AccountTakedown
+    );
+    assert_eq!(
+        MlsFfiError::from(takedown),
+        MlsFfiError::AccountTakedown {
+            reason: "AccountTakedown".into(),
+        }
+    );
+
+    // Relationship policy denials -> typed non-retryable RelationshipPolicyDenied.
+    for code in [
+        "BlockedRelationship",
+        "MessagesDisabled",
+        "GroupInvitesDisabled",
+        "NotFollowedByRecipient",
+    ] {
+        let denied = chat_response_error("POST /x", &json_resp(400, code, Some("30")));
+        assert_eq!(denied.protocol_code(), Some(code));
+        assert_eq!(
+            SyncFailureCode::from(&denied),
+            SyncFailureCode::RelationshipPolicyDenied
+        );
+        assert_eq!(
+            MlsFfiError::from(denied),
+            MlsFfiError::RelationshipPolicyDenied {
+                code: code.into(),
+                reason: code.into(),
+            }
+        );
+    }
+
+    // Device lifecycle refusals -> typed variants across MLSError and MlsFfiError.
+    let binding = chat_response_error("POST /x", &json_resp(401, "DeviceBindingMismatch", None));
+    assert_eq!(binding.protocol_code(), Some("DeviceBindingMismatch"));
+    assert!(is_chat_ds_auth_error(&binding));
+    assert!(!is_device_key_rejection(&binding));
+    assert_eq!(
+        MlsFfiError::from(binding),
+        MlsFfiError::DeviceBindingMismatch {
+            reason: "DeviceBindingMismatch".into(),
+        }
+    );
+
+    let tombstoned = chat_response_error("POST /x", &json_resp(401, "DeviceTombstoned", None));
+    assert_eq!(tombstoned.protocol_code(), Some("DeviceTombstoned"));
+    assert!(is_chat_ds_auth_error(&tombstoned));
+    assert!(!is_device_key_rejection(&tombstoned));
+    assert_eq!(
+        MlsFfiError::from(tombstoned),
+        MlsFfiError::DeviceTombstoned {
+            reason: "DeviceTombstoned".into(),
+        }
+    );
+
+    let unattested = chat_response_error("POST /x", &json_resp(403, "DeviceUnattested", None));
+    assert_eq!(unattested.protocol_code(), Some("DeviceUnattested"));
+    assert!(is_chat_ds_auth_error(&unattested));
+    assert!(!is_device_key_rejection(&unattested));
+    assert_eq!(
+        MlsFfiError::from(unattested),
+        MlsFfiError::DeviceUnattested {
+            reason: "DeviceUnattested".into(),
+        }
+    );
+
+    // 500 InternalServerError JSON -> retryable Transport (not InvalidState / MlsFfiError::Internal).
+    let internal_500 = chat_response_error("POST /x", &json_resp(500, "InternalServerError", None));
+    assert_eq!(internal_500.protocol_code(), Some("InternalServerError"));
+    assert!(matches!(
+        &internal_500,
+        MLSError::Transport {
+            status: Some(500),
+            retryable: true,
+            retry_after_secs: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        MlsFfiError::from(internal_500),
+        MlsFfiError::Transport {
+            status: Some(500),
+            retryable: true,
+            retry_after_secs: None,
+            ..
+        }
+    ));
+
+    // Other structured 4xx and unknown protocol codes -> non-retryable Protocol (never Internal).
+    for code in [
+        "StaleCoordinates",
+        "IdempotencyConflict",
+        "ConversationNotFound",
+        "ResetAlreadyPending",
+        "InvalidRequest",
+        "SomeFutureUnknownCode",
+    ] {
+        let proto = chat_response_error("POST /x", &json_resp(400, code, Some("10")));
+        assert_eq!(proto.protocol_code(), Some(code));
+        assert_eq!(
+            MlsFfiError::from(proto),
+            MlsFfiError::Protocol {
+                code: code.into(),
+                status: 400,
+                detail: Some(code.into()),
+            }
+        );
+    }
 }
 
 #[test]

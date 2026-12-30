@@ -214,7 +214,9 @@ fn assert_invite_create_can_restart_after_expiry(verified_baseline: bool) {
     ));
     assert!(matches!(
         alice.create_invite_link(input.clone()),
-        Err(MLSError::InvalidState(code)) if code == "CapacityUnavailable"
+        Err(ref err)
+            if matches!(err, MLSError::Transport { status: Some(503), retryable: true, .. })
+                && err.protocol_code() == Some("CapacityUnavailable")
     ));
     let staged: invite_link::PendingInviteLinkCreate =
         serde_json::from_str(&account_meta(&pending_key).expect("retained staged submission"))
@@ -250,7 +252,7 @@ fn assert_invite_create_can_restart_after_expiry(verified_baseline: bool) {
     ));
     assert!(matches!(
         alice.create_invite_link(input.clone()),
-        Err(MLSError::InvalidState(code)) if code == "SignedOperationExpired"
+        Err(ref err) if err.protocol_code() == Some("SignedOperationExpired")
     ));
     assert!(
         account_meta(&pending_key).is_none(),

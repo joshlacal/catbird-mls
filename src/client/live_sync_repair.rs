@@ -214,10 +214,12 @@ impl CatbirdMlsClient {
             signer,
         ) {
             Ok(state) => Ok(Some(state)),
-            Err(MLSError::InvalidState(code))
+            Err(error)
                 if matches!(
-                    code.as_str(),
-                    "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
+                    error.protocol_code(),
+                    Some(
+                        "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
+                    )
                 ) =>
             {
                 Ok(None)
@@ -256,9 +258,8 @@ impl CatbirdMlsClient {
             || (after != before && after.is_some_and(|stalled| stalled.repair_due(now_ms)));
         // The replaced leaf may no longer read the entries before its replacement.
         let access_ended = matches!(
-            &error,
-            MLSError::InvalidState(code)
-                if matches!(code.as_str(), "NotEntitled" | "AccessOutsideMembershipInterval")
+            error.protocol_code(),
+            Some("NotEntitled" | "AccessOutsideMembershipInterval")
         );
         if still_refused || access_ended {
             return Ok(true);

@@ -61,6 +61,7 @@ macro_rules! chat_error_codes {
 
 chat_error_codes! {
     AccountSessionExpired,
+    AccountTakedown,
     /// The requested scan position lies outside the caller's membership interval.
     AccessOutsideMembershipInterval,
     AcknowledgementConflict,
@@ -97,11 +98,14 @@ chat_error_codes! {
     DeviceNotFound,
     DeviceNotLeaf,
     DeviceNotRegistered,
+    DevicePendingApproval,
     DeviceRevoked,
     DeviceTombstoned,
+    DeviceUnattested,
     DirectParticipantMutationForbidden,
     DuplicateDeviceLeaf,
     ExternalCommitForbidden,
+    FederationRelayUnavailable,
     GroupInvitesDisabled,
     IdempotencyConflict,
     InvalidApplicationMessage,
@@ -202,9 +206,37 @@ mod tests {
         // compiling until it is triaged.
         assert_eq!(
             ChatErrorCode::KNOWN.len(),
-            94,
-            "the union of typed codes across all 32 endpoints, plus CapacityUnavailable"
+            98,
+            "the union of typed codes across all 32 endpoints, plus CapacityUnavailable and server protocol_http_status codes"
         );
+    }
+
+    #[test]
+    fn known_set_covers_all_mls_ds_protocol_http_status_codes() {
+        for spelling in [
+            "AccountTakedown",
+            "DevicePendingApproval",
+            "DeviceUnattested",
+            "AccountSessionExpired",
+            "DeviceBindingMismatch",
+            "InvalidSignature",
+            "NotAuthorized",
+            "DeviceRevoked",
+            "DeviceNotRegistered",
+            "RateLimited",
+            "RelationshipPolicyUnavailable",
+            "CapacityUnavailable",
+            "FederationRelayUnavailable",
+        ] {
+            assert!(
+                ChatErrorCode::KNOWN.contains(&spelling),
+                "{spelling} must be in ChatErrorCode::KNOWN"
+            );
+            assert!(
+                ChatErrorCode::parse(spelling).is_known(),
+                "{spelling} must parse as a known ChatErrorCode"
+            );
+        }
     }
 
     #[test]

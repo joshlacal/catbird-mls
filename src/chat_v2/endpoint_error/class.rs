@@ -99,13 +99,16 @@ impl ChatErrorCode {
             Self::AccountSessionExpired => C::AccountSession,
 
             Self::DeviceNotRegistered
+            | Self::DevicePendingApproval
             | Self::DeviceRevoked
             | Self::DeviceTombstoned
+            | Self::DeviceUnattested
             | Self::DeviceBindingMismatch
             | Self::AuthenticationGenerationConflict => C::DeviceLifecycle,
 
             // Authorization: authenticated, but not permitted here and now.
-            Self::NotAuthorized
+            Self::AccountTakedown
+            | Self::NotAuthorized
             | Self::NotMember
             | Self::NotParticipant
             | Self::NotEntitled
@@ -215,9 +218,10 @@ impl ChatErrorCode {
             // explicitly documented as retryable: it signals unavailable,
             // incomplete, or stale evidence rather than a denial. `CapacityUnavailable`
             // means the delivery service recorded nothing durable for the request.
-            Self::RelationshipPolicyUnavailable | Self::RateLimited | Self::CapacityUnavailable => {
-                C::Transient
-            }
+            Self::RelationshipPolicyUnavailable
+            | Self::RateLimited
+            | Self::CapacityUnavailable
+            | Self::FederationRelayUnavailable => C::Transient,
 
             Self::CutoverRequired | Self::ProtocolUpgradeRequired => C::CutoverRequired,
 
@@ -257,11 +261,36 @@ mod tests {
             retryable,
             vec![
                 "CapacityUnavailable",
+                "FederationRelayUnavailable",
                 "RateLimited",
                 "RelationshipPolicyUnavailable"
             ],
             "widening the auto-retry set is a policy change and must be deliberate"
         );
+    }
+
+    #[test]
+    fn newly_synced_server_codes_classify_correctly() {
+        let takedown = ChatErrorCode::AccountTakedown.classify();
+        assert_eq!(takedown, ChatErrorClass::Authorization);
+        assert!(takedown.is_terminal_for_request());
+        assert!(!takedown.is_retryable_after_backoff());
+        assert!(!takedown.requires_reauthentication());
+
+        for device_code in [
+            ChatErrorCode::DevicePendingApproval,
+            ChatErrorCode::DeviceUnattested,
+        ] {
+            let class = device_code.classify();
+            assert_eq!(class, ChatErrorClass::DeviceLifecycle);
+            assert!(class.requires_device_recovery());
+            assert!(!class.requires_reauthentication());
+            assert!(!class.is_retryable_after_backoff());
+        }
+
+        let relay = ChatErrorCode::FederationRelayUnavailable.classify();
+        assert_eq!(relay, ChatErrorClass::Transient);
+        assert!(relay.is_retryable_after_backoff());
     }
 
     #[test]
