@@ -227,6 +227,7 @@ pub(crate) enum PendingFlushDisposition {
 }
 
 impl PendingFlushDisposition {
+    #[cfg(test)]
     pub(crate) const fn should_discard_pending(self) -> bool {
         matches!(
             self,

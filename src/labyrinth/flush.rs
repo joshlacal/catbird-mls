@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::hooks::roster_members;
 use super::queue::{ArchiveQueueStore, PendingArchive, MAX_FAILURES};
-use super::session::{LabyrinthSession, SessionDeps};
+use super::session::{ExclusiveArchiveResult, LabyrinthSession, SessionDeps};
 use super::status::{now_ms, MemberExclusion};
 use super::transport::map_xrpc_error;
 use crate::orchestrator::error::Result;
@@ -52,6 +52,9 @@ pub(crate) fn is_transient(e: &labyrinth::Error) -> bool {
 
 enum ConversationFlushOutcome {
     Flushed,
+    /// Another caller already holds staged sender or owner entries for this
+    /// conversation; leave both the staged work and durable queue rows untouched.
+    Deferred,
     Failed {
         error: labyrinth::Error,
         disposition: super::PendingFlushDisposition,
@@ -83,7 +86,7 @@ pub async fn flush_queue(
     }
     let mut report = FlushReport::default();
     for (conversation, rows) in todo {
-        if let ConversationFlushOutcome::Failed { error, disposition } = flush_conversation(
+        match flush_conversation(
             session,
             deps,
             store,
@@ -93,11 +96,11 @@ pub async fn flush_queue(
         )
         .await?
         {
-            if disposition.should_discard_pending() {
-                session.discard_pending(&conversation);
+            ConversationFlushOutcome::Flushed | ConversationFlushOutcome::Deferred => {}
+            ConversationFlushOutcome::Failed { error, disposition } => {
+                report.failed_conversations += 1;
+                fail_rows(store, rows, &error, disposition, &mut report)?;
             }
-            report.failed_conversations += 1;
-            fail_rows(store, rows, &error, disposition, &mut report)?;
         }
     }
     Ok(report)
@@ -111,6 +114,14 @@ async fn flush_conversation(
     rows: Vec<PendingArchive>,
     report: &mut FlushReport,
 ) -> Result<ConversationFlushOutcome> {
+    if session.has_pending(conversation) {
+        tracing::debug!(
+            conversation,
+            queued = rows.len(),
+            "labyrinth: deferring queued archive flush while conversation has active staged work"
+        );
+        return Ok(ConversationFlushOutcome::Deferred);
+    }
     let epoch_before = session.latest_epoch();
     let did = session.did().to_owned();
     let mut todo = Vec::with_capacity(rows.len());
@@ -283,13 +294,14 @@ async fn flush_conversation(
             .map(|r| Ok((r.message_id.clone(), r.timestamp_ms, r.frame_bytes()?)))
             .collect::<Result<Vec<_>>>()?;
         let excluded = match session
-            .archive_conversation(conversation, &expected_members, &items)
+            .archive_conversation_exclusive(conversation, &expected_members, &items)
             .await?
         {
-            Ok(x) => x,
-            Err(
+            ExclusiveArchiveResult::Busy => return Ok(ConversationFlushOutcome::Deferred),
+            ExclusiveArchiveResult::Attempted(Ok(x)) => x,
+            ExclusiveArchiveResult::Attempted(Err(
                 labyrinth::Error::Forbidden | labyrinth::Error::NotFound("space" | "conversation"),
-            ) => {
+            )) => {
                 tracing::info!(
                     conversation,
                     count = chunk_rows.len(),
@@ -307,20 +319,27 @@ async fn flush_conversation(
                     })
                     .collect::<Result<Vec<_>>>()?;
                 match session
-                    .archive_owner_fallback(conversation, &owner_items)
+                    .archive_owner_fallback_exclusive(conversation, &owner_items)
                     .await?
                 {
-                    Ok(_) => {
+                    ExclusiveArchiveResult::Busy => {
+                        return Ok(ConversationFlushOutcome::Deferred);
+                    }
+                    ExclusiveArchiveResult::Attempted(Ok(_)) => {
                         for row in &chunk_rows {
                             store.remove(&did, &row.message_id)?;
                             report.archived += 1;
                         }
                         continue;
                     }
-                    Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
+                    ExclusiveArchiveResult::Attempted(Err(e)) => {
+                        return Ok(failed_outcome(e, epoch_before, session));
+                    }
                 }
             }
-            Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
+            ExclusiveArchiveResult::Attempted(Err(e)) => {
+                return Ok(failed_outcome(e, epoch_before, session));
+            }
         };
         for row in &chunk_rows {
             store.remove(&did, &row.message_id)?;
@@ -378,17 +397,18 @@ async fn rescue_as_owner(
         })
         .collect::<Result<Vec<_>>>()?;
     match session
-        .archive_owner_fallback(conversation, &owner_items)
+        .archive_owner_fallback_exclusive(conversation, &owner_items)
         .await?
     {
-        Ok(_) => {
+        ExclusiveArchiveResult::Busy => Ok(ConversationFlushOutcome::Deferred),
+        ExclusiveArchiveResult::Attempted(Ok(_)) => {
             for row in rows_to_rescue {
                 store.remove(did, &row.message_id)?;
                 report.archived += 1;
             }
             Ok(ConversationFlushOutcome::Flushed)
         }
-        Err(e) => Ok(failed_outcome(e, epoch_before, session)),
+        ExclusiveArchiveResult::Attempted(Err(e)) => Ok(failed_outcome(e, epoch_before, session)),
     }
 }
 

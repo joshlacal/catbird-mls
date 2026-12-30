@@ -3046,10 +3046,33 @@ fn pending_flush_disposition_isolates_forward_rotation_from_verification_failure
     }
 }
 
+#[derive(Clone, Default)]
+enum SpaceWriteFault {
+    #[default]
+    None,
+    FailBeforeCommit,
+    LostAckAfterCommit,
+    HangAfterCommit(Arc<tokio::sync::Notify>),
+}
+
 struct CountingFlakySpaceRpc {
     inner: Arc<dyn labyrinth::store::space::SpaceRpc>,
-    fail_batch_writes: Arc<std::sync::atomic::AtomicBool>,
+    fault: Arc<Mutex<SpaceWriteFault>>,
     delivered_batch_items: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingFlakySpaceRpc {
+    fn new(
+        inner: Arc<dyn labyrinth::store::space::SpaceRpc>,
+        fault: Arc<Mutex<SpaceWriteFault>>,
+        delivered_batch_items: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            inner,
+            fault,
+            delivered_batch_items,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -3108,7 +3131,8 @@ impl labyrinth::store::space::SpaceRpc for CountingFlakySpaceRpc {
         } else {
             0
         };
-        if batch_items_in_payload > 0 && self.fail_batch_writes.load(Ordering::SeqCst) {
+        let fault = self.fault.lock().unwrap().clone();
+        if batch_items_in_payload > 0 && matches!(fault, SpaceWriteFault::FailBeforeCommit) {
             return Err(labyrinth::store::space::SpaceError::named(
                 503,
                 "ServiceUnavailable",
@@ -3119,6 +3143,20 @@ impl labyrinth::store::space::SpaceRpc for CountingFlakySpaceRpc {
         if batch_items_in_payload > 0 {
             self.delivered_batch_items
                 .fetch_add(batch_items_in_payload, Ordering::SeqCst);
+            match fault {
+                SpaceWriteFault::LostAckAfterCommit => {
+                    return Err(labyrinth::store::space::SpaceError::named(
+                        503,
+                        "ServiceUnavailable",
+                        "injected lost acknowledgement after commit",
+                    ));
+                }
+                SpaceWriteFault::HangAfterCommit(committed) => {
+                    committed.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                SpaceWriteFault::None | SpaceWriteFault::FailBeforeCommit => {}
+            }
         }
         Ok(out)
     }
@@ -3126,7 +3164,7 @@ impl labyrinth::store::space::SpaceRpc for CountingFlakySpaceRpc {
 
 #[tokio::test]
 async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let alice = "did:plc:alicerotretry00000000000";
     let bob = "did:plc:bobrotretry0000000000000";
@@ -3143,7 +3181,7 @@ async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once
         ..Default::default()
     }));
 
-    let fail_writes = Arc::new(AtomicBool::new(false));
+    let fault = Arc::new(Mutex::new(SpaceWriteFault::None));
     let delivered_batch_items = Arc::new(AtomicUsize::new(0));
     let mut alice_d1 = build_deps(
         alice,
@@ -3154,11 +3192,11 @@ async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once
         &pds_host,
         None,
     );
-    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc {
-        inner: Arc::new(space_host.client(alice)),
-        fail_batch_writes: fail_writes.clone(),
-        delivered_batch_items: delivered_batch_items.clone(),
-    }));
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
     let bob_d1 = build_deps(
         bob,
         "dev-b1",
@@ -3210,8 +3248,8 @@ async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once
         assert!(enqueue(&queue, &row).expect("enqueue"));
     }
 
-    // Attempt 1: transient 503 during flush keeps both queued rows and preserves in-memory pending.
-    fail_writes.store(true, Ordering::SeqCst);
+    // Attempt 1: transient 503 during flush keeps durable in-flight rows and cleans up temporary staging.
+    *fault.lock().unwrap() = SpaceWriteFault::FailBeforeCommit;
     let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
         .await
         .expect("first flush_queue");
@@ -3221,13 +3259,17 @@ async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once
     let queued_after_first = queue.list(alice).unwrap();
     assert_eq!(queued_after_first.len(), 2);
     assert!(
+        queued_after_first.iter().all(|r| r.inflight),
+        "durable rows must remain inflight for per-item has_archived check on retry"
+    );
+    assert!(
         queued_after_first.iter().all(|r| r.failures == 0),
         "transient outage must not increment failure counter: {queued_after_first:?}"
     );
     assert_eq!(
         alice_s1.pending_count(conv_id),
-        2,
-        "retryable flush error must not discard buffered pending items"
+        0,
+        "durable queue must clean up its owned temporary staging on exit"
     );
     assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 0);
 
@@ -3240,7 +3282,7 @@ async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once
     bob_s1.rotate_epoch().await.expect("bob forward rotation");
 
     // Attempt 2: outage clears; retry syncs across the forward rotation and delivers each item ONCE.
-    fail_writes.store(false, Ordering::SeqCst);
+    *fault.lock().unwrap() = SpaceWriteFault::None;
     let retry = flush_queue(&mut alice_s1, &alice_d1, &queue)
         .await
         .expect("retry flush_queue");
@@ -3268,7 +3310,7 @@ async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once
 
 #[tokio::test]
 async fn archive_conversation_discards_pending_on_terminal_error() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let alice = "did:plc:alicetermdisc00000000000";
     let bob = "did:plc:bobtermdisc0000000000000";
@@ -3295,11 +3337,11 @@ async fn archive_conversation_discards_pending_on_terminal_error() {
         &pds_host,
         None,
     );
-    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc {
-        inner: Arc::new(space_host.client(alice)),
-        fail_batch_writes: Arc::new(AtomicBool::new(false)),
-        delivered_batch_items: delivered_batch_items.clone(),
-    }));
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        Arc::new(Mutex::new(SpaceWriteFault::None)),
+        delivered_batch_items.clone(),
+    )));
     let bob_d1 = build_deps(
         bob,
         "dev-b1",
@@ -3367,7 +3409,7 @@ async fn archive_conversation_discards_pending_on_terminal_error() {
 
 #[tokio::test]
 async fn flush_queue_discards_pending_and_writes_nothing_on_verification_failure() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let alice = "did:plc:aliceverfail000000000000";
     let bob = "did:plc:bobverfail00000000000000";
@@ -3385,7 +3427,7 @@ async fn flush_queue_discards_pending_and_writes_nothing_on_verification_failure
         ..Default::default()
     }));
 
-    let fail_writes = Arc::new(AtomicBool::new(false));
+    let fault = Arc::new(Mutex::new(SpaceWriteFault::None));
     let delivered_batch_items = Arc::new(AtomicUsize::new(0));
     let mut alice_d1 = build_deps(
         alice,
@@ -3396,11 +3438,11 @@ async fn flush_queue_discards_pending_and_writes_nothing_on_verification_failure
         &pds_host,
         None,
     );
-    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc {
-        inner: Arc::new(space_host.client(alice)),
-        fail_batch_writes: fail_writes.clone(),
-        delivered_batch_items: delivered_batch_items.clone(),
-    }));
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
     let bob_d1 = build_deps(
         bob,
         "dev-b1",
@@ -3425,17 +3467,17 @@ async fn flush_queue_discards_pending_and_writes_nothing_on_verification_failure
     .with_mls_snapshot("aa33", 1, vec![alice.to_owned(), bob.to_owned()]);
     assert!(enqueue(&queue, &row).expect("enqueue"));
 
-    // First flush hits a transient 503 so `alice_s1` holds 1 buffered in-memory pending item.
-    fail_writes.store(true, Ordering::SeqCst);
+    // First flush hits a transient 503; owned staging is cleaned up and durable row stays inflight.
+    *fault.lock().unwrap() = SpaceWriteFault::FailBeforeCommit;
     let transient = flush_queue(&mut alice_s1, &alice_d1, &queue)
         .await
         .expect("transient flush_queue");
     assert_eq!(transient.failed_conversations, 1);
-    assert_eq!(alice_s1.pending_count(conv_id), 1);
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
 
     // Clear the 503 and tamper the DS conversation roster with an unauthorized non-MLS participant
     // so the next flush hits a verification/trust failure (`ds roster contains non-mls participant`).
-    fail_writes.store(false, Ordering::SeqCst);
+    *fault.lock().unwrap() = SpaceWriteFault::None;
     ds_state.lock().unwrap().conversations.insert(
         conv_id.to_owned(),
         (
@@ -3452,7 +3494,7 @@ async fn flush_queue_discards_pending_and_writes_nothing_on_verification_failure
     assert_eq!(
         alice_s1.pending_count(conv_id),
         0,
-        "verification failure must discard buffered pending items"
+        "verification failure must leave zero pending items"
     );
     assert_eq!(
         delivered_batch_items.load(Ordering::SeqCst),
@@ -3473,6 +3515,1017 @@ async fn flush_queue_discards_pending_and_writes_nothing_on_verification_failure
         "last_error should record the verification failure: {:?}",
         remaining[0].last_error
     );
+}
+
+#[tokio::test]
+async fn flush_queue_reconciles_lost_acknowledgement_and_later_archive_many_does_not_duplicate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:alicelostack000000000000";
+    let bob = "did:plc:boblostack00000000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0004";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let fault = Arc::new(Mutex::new(SpaceWriteFault::LostAckAfterCommit));
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        48,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        49,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    let queue = MemoryQueueStore::default();
+    let row = PendingArchive::new(
+        alice,
+        conv_id,
+        "msg-lost-ack-1",
+        1_700_000_501_000,
+        b"committed before lost ack",
+    )
+    .with_mls_snapshot("aa44", 1, vec![alice.to_owned(), bob.to_owned()]);
+    assert!(enqueue(&queue, &row).expect("enqueue"));
+
+    // Attempt 1: server commits the batch, then the client observes a transient 503.
+    let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("first flush_queue");
+    assert_eq!(first.archived, 0);
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        alice_s1.pending_count(conv_id),
+        0,
+        "owned temporary staging must be cleaned up after lost acknowledgement"
+    );
+    let queued = queue.list(alice).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].inflight);
+    assert_eq!(queued[0].failures, 0);
+
+    // Attempt 2: retry confirms the row via `has_archived`, removes it, and writes nothing new.
+    *fault.lock().unwrap() = SpaceWriteFault::None;
+    let retry = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("retry flush_queue");
+    assert_eq!(retry.archived, 1);
+    assert_eq!(retry.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(
+        delivered_batch_items.load(Ordering::SeqCst),
+        1,
+        "confirmed row must not be re-written on retry"
+    );
+
+    // A subsequent unrelated `archive_many` must flush only the new item, not any stale buffer.
+    alice_s1
+        .archive_many(&[(
+            conv_id.to_owned(),
+            vec![alice.to_owned(), bob.to_owned()],
+            vec![(
+                "msg-later-2".to_owned(),
+                1_700_000_502_000,
+                b"unrelated later message".to_vec(),
+            )],
+        )])
+        .await
+        .expect("later archive_many");
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(
+        delivered_batch_items.load(Ordering::SeqCst),
+        2,
+        "later archive_many must deliver only its own item"
+    );
+
+    let bob_hist = bob_s1
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(bob_hist.messages.len(), 2);
+    assert_eq!(bob_hist.messages[0].message_id, "msg-lost-ack-1");
+    assert_eq!(bob_hist.messages[0].frame, b"committed before lost ack");
+    assert_eq!(bob_hist.messages[1].message_id, "msg-later-2");
+    assert_eq!(bob_hist.messages[1].frame, b"unrelated later message");
+}
+
+#[tokio::test]
+async fn flush_queue_cleans_up_owned_staging_on_cancellation_after_commit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:alicecancelafter00000000";
+    let bob = "did:plc:bobcancelafter0000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0005";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let committed = Arc::new(tokio::sync::Notify::new());
+    let fault = Arc::new(Mutex::new(SpaceWriteFault::HangAfterCommit(
+        committed.clone(),
+    )));
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        50,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        51,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    let queue = MemoryQueueStore::default();
+    let row = PendingArchive::new(
+        alice,
+        conv_id,
+        "msg-cancel-1",
+        1_700_000_601_000,
+        b"committed before cancellation",
+    )
+    .with_mls_snapshot("aa55", 1, vec![alice.to_owned(), bob.to_owned()]);
+    assert!(enqueue(&queue, &row).expect("enqueue"));
+
+    // Cancel (drop) `flush_queue` immediately after the Space commits the batch.
+    {
+        let flush_fut = flush_queue(&mut alice_s1, &alice_d1, &queue);
+        tokio::pin!(flush_fut);
+        tokio::select! {
+            biased;
+            _ = &mut flush_fut => panic!("flush_queue should hang after commit until cancelled"),
+            _ = committed.notified() => {}
+        }
+    }
+
+    // Drop guard must have cleaned up temporary staging while durable in-flight row remains.
+    assert_eq!(
+        alice_s1.pending_count(conv_id),
+        0,
+        "cancellation after commit must clean up owned temporary staging"
+    );
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 1);
+    let queued = queue.list(alice).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].inflight);
+
+    // Retry reconciles the committed row via `has_archived` without re-writing it.
+    *fault.lock().unwrap() = SpaceWriteFault::None;
+    let retry = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("retry flush_queue");
+    assert_eq!(retry.archived, 1);
+    assert_eq!(retry.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 1);
+
+    // A later unrelated `archive_many` delivers only its own item.
+    alice_s1
+        .archive_many(&[(
+            conv_id.to_owned(),
+            vec![alice.to_owned(), bob.to_owned()],
+            vec![(
+                "msg-cancel-later-2".to_owned(),
+                1_700_000_602_000,
+                b"after cancellation recovery".to_vec(),
+            )],
+        )])
+        .await
+        .expect("later archive_many");
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 2);
+
+    let bob_hist = bob_s1
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(bob_hist.messages.len(), 2);
+    assert_eq!(bob_hist.messages[0].message_id, "msg-cancel-1");
+    assert_eq!(bob_hist.messages[1].message_id, "msg-cancel-later-2");
+}
+
+#[tokio::test]
+async fn flush_queue_reconciles_mixed_confirmed_and_unconfirmed_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:alicemixedrows0000000000";
+    let bob = "did:plc:bobmixedrows000000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0006";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let fault = Arc::new(Mutex::new(SpaceWriteFault::LostAckAfterCommit));
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        52,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        53,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    let queue = MemoryQueueStore::default();
+    let confirmed_row = PendingArchive::new(
+        alice,
+        conv_id,
+        "msg-mixed-confirmed",
+        1_700_000_701_000,
+        b"already committed on space",
+    )
+    .with_mls_snapshot("aa66", 1, vec![alice.to_owned(), bob.to_owned()]);
+    assert!(enqueue(&queue, &confirmed_row).expect("enqueue confirmed"));
+
+    // First flush commits `msg-mixed-confirmed` on the Space, then loses the ack.
+    let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("first flush_queue");
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 1);
+
+    // Enqueue a second, unconfirmed row for the same conversation (and mark it inflight too,
+    // simulating a mixed in-flight batch where only the first item committed).
+    let mut unconfirmed_row = PendingArchive::new(
+        alice,
+        conv_id,
+        "msg-mixed-unconfirmed",
+        1_700_000_702_000,
+        b"needs fresh write on retry",
+    )
+    .with_mls_snapshot("aa66", 1, vec![alice.to_owned(), bob.to_owned()]);
+    unconfirmed_row.inflight = true;
+    assert!(enqueue(&queue, &unconfirmed_row).expect("enqueue unconfirmed"));
+
+    // Retry: `msg-mixed-confirmed` is reconciled via `has_archived == true`, while
+    // `msg-mixed-unconfirmed` is freshly staged and written.
+    *fault.lock().unwrap() = SpaceWriteFault::None;
+    let retry = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("retry flush_queue");
+    assert_eq!(retry.archived, 2);
+    assert_eq!(retry.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(
+        delivered_batch_items.load(Ordering::SeqCst),
+        2,
+        "confirmed row must not be re-written; unconfirmed row must be written once"
+    );
+
+    let bob_hist = bob_s1
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(bob_hist.messages.len(), 2);
+    assert_eq!(bob_hist.messages[0].message_id, "msg-mixed-confirmed");
+    assert_eq!(bob_hist.messages[1].message_id, "msg-mixed-unconfirmed");
+}
+
+#[tokio::test]
+async fn flush_queue_preserves_unrelated_staged_sender_and_owner_work_and_resumes_after_writer_finishes(
+) {
+    let alice = "did:plc:alicebusydefer0000000000";
+    let bob = "did:plc:bobbusydefer000000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_busy = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0007";
+    let conv_other = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0008";
+    let roster = vec![alice.to_owned(), bob.to_owned()];
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([
+            (conv_busy.to_owned(), (ds_did.to_owned(), roster.clone())),
+            (conv_other.to_owned(), (ds_did.to_owned(), roster.clone())),
+        ]),
+        ..Default::default()
+    }));
+
+    let alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        54,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        55,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+    let queue = MemoryQueueStore::default();
+
+    // --- Phase 1: unrelated staged SENDER work on `conv_busy` ---
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_busy,
+            "msg-queued-busy-1",
+            1_700_000_801_000,
+            b"queued while sender busy",
+        )
+        .with_mls_snapshot("aa77", 1, roster.clone()),
+    )
+    .expect("enqueue busy 1"));
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_other,
+            "msg-queued-other-1",
+            1_700_000_802_000,
+            b"drains while conv_busy is deferred",
+        )
+        .with_mls_snapshot("aa88", 1, roster.clone()),
+    )
+    .expect("enqueue other 1"));
+
+    alice_s1
+        .stage_sender_for_test(
+            conv_busy,
+            &roster,
+            "msg-staged-sender-1",
+            1_700_000_800_000,
+            b"unrelated staged sender work",
+        )
+        .await
+        .expect("stage sender");
+    assert_eq!(alice_s1.pending_count(conv_busy), 1);
+
+    // `conv_busy` is deferred (preserving its unrelated staged sender item); `conv_other` drains.
+    let report1 = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("flush_queue with busy sender");
+    assert_eq!(report1.archived, 1);
+    assert_eq!(report1.failed_conversations, 0);
+    assert_eq!(
+        alice_s1.pending_count(conv_busy),
+        1,
+        "unrelated staged sender work must be preserved"
+    );
+    let remaining1 = queue.list(alice).unwrap();
+    assert_eq!(remaining1.len(), 1);
+    assert_eq!(remaining1[0].message_id, "msg-queued-busy-1");
+    assert!(!remaining1[0].inflight);
+    assert_eq!(remaining1[0].failures, 0);
+
+    // Original sender writer finishes its staged work.
+    alice_s1
+        .flush_staged_for_test(conv_busy)
+        .await
+        .expect("original sender writer finishes");
+    assert_eq!(alice_s1.pending_count(conv_busy), 0);
+
+    // Deferred conversation resumes and drains.
+    let resume1 = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("resume flush_queue after sender finishes");
+    assert_eq!(resume1.archived, 1);
+    assert_eq!(resume1.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(alice_s1.pending_count(conv_busy), 0);
+
+    let bob_other = bob_s1
+        .load_history(conv_other, TimeRange::ALL)
+        .await
+        .expect("bob load conv_other");
+    assert_eq!(bob_other.messages.len(), 1);
+    assert_eq!(bob_other.messages[0].message_id, "msg-queued-other-1");
+
+    let bob_busy = bob_s1
+        .load_history(conv_busy, TimeRange::ALL)
+        .await
+        .expect("bob load conv_busy");
+    assert_eq!(bob_busy.messages.len(), 2);
+    assert_eq!(bob_busy.messages[0].message_id, "msg-staged-sender-1");
+    assert_eq!(bob_busy.messages[1].message_id, "msg-queued-busy-1");
+
+    // --- Phase 2: unrelated staged OWNER work on `conv_busy` ---
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_busy,
+            "msg-queued-busy-2",
+            1_700_000_811_000,
+            b"queued while owner busy",
+        )
+        .with_mls_snapshot("aa77", 1, roster.clone()),
+    )
+    .expect("enqueue busy 2"));
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_other,
+            "msg-queued-other-2",
+            1_700_000_812_000,
+            b"drains while owner work staged",
+        )
+        .with_mls_snapshot("aa88", 1, roster.clone()),
+    )
+    .expect("enqueue other 2"));
+
+    alice_s1
+        .stage_owner_for_test(
+            conv_busy,
+            "msg-staged-owner-1",
+            1_700_000_810_000,
+            alice,
+            b"unrelated staged owner work",
+        )
+        .await
+        .expect("stage owner");
+    assert_eq!(alice_s1.pending_count(conv_busy), 1);
+
+    // `conv_busy` is deferred (preserving its unrelated staged owner item); `conv_other` drains.
+    let report2 = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("flush_queue with busy owner");
+    assert_eq!(report2.archived, 1);
+    assert_eq!(report2.failed_conversations, 0);
+    assert_eq!(
+        alice_s1.pending_count(conv_busy),
+        1,
+        "unrelated staged owner work must be preserved"
+    );
+    let remaining2 = queue.list(alice).unwrap();
+    assert_eq!(remaining2.len(), 1);
+    assert_eq!(remaining2[0].message_id, "msg-queued-busy-2");
+    assert!(!remaining2[0].inflight);
+    assert_eq!(remaining2[0].failures, 0);
+
+    // Original owner writer finishes its staged work.
+    alice_s1
+        .flush_staged_for_test(conv_busy)
+        .await
+        .expect("original owner writer finishes");
+    assert_eq!(alice_s1.pending_count(conv_busy), 0);
+
+    // Deferred conversation resumes and drains.
+    let resume2 = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("resume flush_queue after owner finishes");
+    assert_eq!(resume2.archived, 1);
+    assert_eq!(resume2.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(alice_s1.pending_count(conv_busy), 0);
+
+    let alice_busy = alice_s1
+        .load_history(conv_busy, TimeRange::ALL)
+        .await
+        .expect("alice load conv_busy");
+    let ids: Vec<&str> = alice_busy
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "msg-staged-sender-1",
+            "msg-queued-busy-1",
+            "msg-staged-owner-1",
+            "msg-queued-busy-2",
+        ]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn flush_queue_real_sqlite_account_db_reconciles_lost_ack_and_mixed_rows_across_reopen() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::storage::{MlsAccountDb, OpenMode};
+
+    struct SqliteStateVault {
+        db: Arc<MlsAccountDb>,
+        namespace: &'static str,
+    }
+
+    impl super::StateVault for SqliteStateVault {
+        fn load(&self, did: &str) -> Result<Option<Vec<u8>>, crate::MLSError> {
+            self.db
+                .read_tx(|tx| tx.get_labyrinth_state(&format!("{}:{did}", self.namespace)))
+        }
+
+        fn compare_exchange(
+            &self,
+            did: &str,
+            expected: Option<&[u8]>,
+            next: &[u8],
+        ) -> Result<bool, crate::MLSError> {
+            self.db.write_tx(|tx| {
+                let key = format!("{}:{did}", self.namespace);
+                let current = tx.get_labyrinth_state(&key)?;
+                if current.as_deref() != expected {
+                    return Ok(false);
+                }
+                tx.put_labyrinth_state(&key, next, 0)?;
+                Ok(true)
+            })
+        }
+
+        fn delete(&self, did: &str) -> Result<(), crate::MLSError> {
+            self.db.write_tx(|tx| {
+                tx.conn()
+                    .execute(
+                        "DELETE FROM labyrinth_state WHERE state_key = ?1",
+                        [format!("{}:{did}", self.namespace)],
+                    )
+                    .map_err(|e| crate::MLSError::Internal(format!("delete state: {e}")))?;
+                Ok(())
+            })
+        }
+    }
+
+    struct SqliteArchiveQueue {
+        db: Arc<MlsAccountDb>,
+    }
+
+    impl SqliteArchiveQueue {
+        fn row_key(did: &str, message_id: &str) -> String {
+            format!("{}:{did}|{message_id}", super::queue::QUEUE_NAMESPACE)
+        }
+
+        fn status_key(did: &str) -> String {
+            format!("{}:{did}", super::status::STATUS_NAMESPACE)
+        }
+    }
+
+    impl ArchiveQueueStore for SqliteArchiveQueue {
+        fn put(&self, row: &PendingArchive) -> crate::orchestrator::error::Result<()> {
+            let key = Self::row_key(&row.did, &row.message_id);
+            let bytes = serde_json::to_vec(row).map_err(|e| {
+                crate::orchestrator::error::OrchestratorError::Storage(e.to_string())
+            })?;
+            self.db
+                .write_tx(|tx| tx.put_labyrinth_state(&key, &bytes, 0))
+                .map_err(|e| crate::orchestrator::error::OrchestratorError::Storage(e.to_string()))
+        }
+
+        fn list(&self, did: &str) -> crate::orchestrator::error::Result<Vec<PendingArchive>> {
+            let prefix = format!("{}:{did}|%", super::queue::QUEUE_NAMESPACE);
+            let raw_rows = self
+                .db
+                .read_tx(|tx| {
+                    let mut stmt = tx
+                        .conn()
+                        .prepare("SELECT value_bytes FROM labyrinth_state WHERE state_key LIKE ?1")
+                        .map_err(|e| crate::MLSError::Internal(e.to_string()))?;
+                    let vals = stmt
+                        .query_map([&prefix], |r| r.get::<_, Vec<u8>>(0))
+                        .map_err(|e| crate::MLSError::Internal(e.to_string()))?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|e| crate::MLSError::Internal(e.to_string()))?;
+                    Ok(vals)
+                })
+                .map_err(|e| {
+                    crate::orchestrator::error::OrchestratorError::Storage(e.to_string())
+                })?;
+            let mut rows: Vec<PendingArchive> = raw_rows
+                .into_iter()
+                .filter_map(|v| serde_json::from_slice::<PendingArchive>(&v).ok())
+                .filter(|r| r.did == did)
+                .collect();
+            rows.sort_by_key(|r| r.timestamp_ms);
+            Ok(rows)
+        }
+
+        fn remove(&self, did: &str, message_id: &str) -> crate::orchestrator::error::Result<()> {
+            let key = Self::row_key(did, message_id);
+            self.db
+                .write_tx(|tx| {
+                    tx.conn()
+                        .execute("DELETE FROM labyrinth_state WHERE state_key = ?1", [&key])
+                        .map_err(|e| crate::MLSError::Internal(e.to_string()))?;
+                    Ok(())
+                })
+                .map_err(|e| crate::orchestrator::error::OrchestratorError::Storage(e.to_string()))
+        }
+
+        fn load_status(&self, did: &str) -> crate::orchestrator::error::Result<ArchiveStatus> {
+            let key = Self::status_key(did);
+            match self
+                .db
+                .read_tx(|tx| tx.get_labyrinth_state(&key))
+                .map_err(|e| {
+                    crate::orchestrator::error::OrchestratorError::Storage(e.to_string())
+                })? {
+                Some(v) => serde_json::from_slice(&v).map_err(|e| {
+                    crate::orchestrator::error::OrchestratorError::Storage(e.to_string())
+                }),
+                None => Ok(ArchiveStatus::default()),
+            }
+        }
+
+        fn save_status(
+            &self,
+            did: &str,
+            status: &ArchiveStatus,
+        ) -> crate::orchestrator::error::Result<()> {
+            let key = Self::status_key(did);
+            let bytes = serde_json::to_vec(status).map_err(|e| {
+                crate::orchestrator::error::OrchestratorError::Storage(e.to_string())
+            })?;
+            self.db
+                .write_tx(|tx| tx.put_labyrinth_state(&key, &bytes, 0))
+                .map_err(|e| crate::orchestrator::error::OrchestratorError::Storage(e.to_string()))
+        }
+    }
+
+    let alice = "did:plc:alicerealsql000000000000";
+    let bob = "did:plc:bobrealsql00000000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0009";
+    let roster = vec![alice.to_owned(), bob.to_owned()];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("alice_labyrinth.db");
+    let db_key = [0x42u8; 32];
+    let db =
+        Arc::new(MlsAccountDb::open_native(&db_path, &db_key, OpenMode::App).expect("open_native"));
+    let queue = SqliteArchiveQueue { db: db.clone() };
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(conv_id.to_owned(), (ds_did.to_owned(), roster.clone()))]),
+        ..Default::default()
+    }));
+
+    let fault = Arc::new(Mutex::new(SpaceWriteFault::LostAckAfterCommit));
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        56,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.vault = Arc::new(SqliteStateVault {
+        db: db.clone(),
+        namespace: super::STATE_NAMESPACE,
+    });
+    alice_d1.placements = Arc::new(SqliteStateVault {
+        db: db.clone(),
+        namespace: super::PLACEMENT_NAMESPACE,
+    });
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        57,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_id,
+            "msg-sql-1",
+            1_700_000_901_000,
+            b"persisted in sqlcipher before lost ack",
+        )
+        .with_mls_snapshot("aa99", 1, roster.clone()),
+    )
+    .expect("enqueue sql 1"));
+
+    // Flush hits lost acknowledgement after Space commit; durable `inflight = true` row persists on disk.
+    let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("first flush_queue on SQLite");
+    assert_eq!(first.archived, 0);
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 1);
+
+    let persisted = queue.list(alice).expect("SQLite list");
+    assert_eq!(persisted.len(), 1);
+    assert!(persisted[0].inflight);
+    assert_eq!(persisted[0].failures, 0);
+
+    // Enqueue a second unconfirmed message, close DB/session, and reopen from disk.
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_id,
+            "msg-sql-2",
+            1_700_000_902_000,
+            b"persisted in sqlcipher for retry after reopen",
+        )
+        .with_mls_snapshot("aa99", 1, roster.clone()),
+    )
+    .expect("enqueue sql 2"));
+    drop(alice_s1);
+    drop(queue);
+    drop(alice_d1);
+    drop(db);
+
+    let reopened_db = Arc::new(
+        MlsAccountDb::open_native(&db_path, &db_key, OpenMode::App).expect("reopen_native"),
+    );
+    let reopened_queue = SqliteArchiveQueue {
+        db: reopened_db.clone(),
+    };
+    let mut alice_d_reopened = build_deps(
+        alice,
+        "dev-a1",
+        56,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d_reopened.vault = Arc::new(SqliteStateVault {
+        db: reopened_db.clone(),
+        namespace: super::STATE_NAMESPACE,
+    });
+    alice_d_reopened.placements = Arc::new(SqliteStateVault {
+        db: reopened_db.clone(),
+        namespace: super::PLACEMENT_NAMESPACE,
+    });
+    alice_d_reopened.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
+
+    *fault.lock().unwrap() = SpaceWriteFault::None;
+    let mut alice_reopened = alice_d_reopened
+        .clone()
+        .open()
+        .await
+        .expect("reopen from SQLite StateVault")
+        .expect("persisted session exists");
+    let retry = flush_queue(&mut alice_reopened, &alice_d_reopened, &reopened_queue)
+        .await
+        .expect("retry flush_queue on reopened session");
+    assert_eq!(retry.archived, 2);
+    assert_eq!(retry.failed_conversations, 0);
+    assert!(reopened_queue
+        .list(alice)
+        .expect("list after retry")
+        .is_empty());
+    assert_eq!(alice_reopened.pending_count(conv_id), 0);
+    assert_eq!(
+        delivered_batch_items.load(Ordering::SeqCst),
+        2,
+        "confirmed SQLite row must not be re-written; unconfirmed row must be written once"
+    );
+
+    let bob_hist = bob_s1
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(bob_hist.messages.len(), 2);
+    assert_eq!(bob_hist.messages[0].message_id, "msg-sql-1");
+    assert_eq!(bob_hist.messages[1].message_id, "msg-sql-2");
+}
+
+#[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn flush_queue_real_mls_archive_queue_reconciles_lost_ack_and_mixed_rows_across_reopen() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestKeychain(Mutex<HashMap<String, Vec<u8>>>);
+    #[async_trait::async_trait]
+    impl crate::KeychainAccess for TestKeychain {
+        async fn read(&self, key: String) -> Result<Option<Vec<u8>>, crate::MLSError> {
+            Ok(self.0.lock().unwrap().get(&key).cloned())
+        }
+        async fn write(&self, key: String, value: Vec<u8>) -> Result<(), crate::MLSError> {
+            self.0.lock().unwrap().insert(key, value);
+            Ok(())
+        }
+        async fn delete(&self, key: String) -> Result<(), crate::MLSError> {
+            self.0.lock().unwrap().remove(&key);
+            Ok(())
+        }
+    }
+
+    let alice = "did:plc:alicerealsql000000000000";
+    let bob = "did:plc:bobrealsql00000000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0010";
+    let roster = vec![alice.to_owned(), bob.to_owned()];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ctx = crate::MLSContext::new(
+        dir.path().join("alice.db").to_str().unwrap().to_owned(),
+        "test-labyrinth-persistence-key-0123456789".to_owned(),
+        Box::new(TestKeychain(Mutex::new(HashMap::new()))),
+    )
+    .expect("MLSContext::new");
+    let queue = super::MlsArchiveQueue(ctx.clone());
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(conv_id.to_owned(), (ds_did.to_owned(), roster.clone()))]),
+        ..Default::default()
+    }));
+
+    let fault = Arc::new(Mutex::new(SpaceWriteFault::LostAckAfterCommit));
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        58,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.vault = Arc::new(super::MlsStateVault(ctx.clone()));
+    alice_d1.placements = Arc::new(super::MlsPlacementVault(ctx.clone()));
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        fault.clone(),
+        delivered_batch_items.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        59,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_id,
+            "msg-mlsq-1",
+            1_700_000_911_000,
+            b"persisted in MlsArchiveQueue before lost ack",
+        )
+        .with_mls_snapshot("aaaa", 1, roster.clone()),
+    )
+    .expect("enqueue mlsq 1"));
+
+    let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("first flush_queue on MlsArchiveQueue");
+    assert_eq!(first.archived, 0);
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 1);
+
+    let persisted = queue.list(alice).expect("MlsArchiveQueue::list");
+    assert_eq!(persisted.len(), 1);
+    assert!(persisted[0].inflight);
+    assert_eq!(persisted[0].failures, 0);
+
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_id,
+            "msg-mlsq-2",
+            1_700_000_912_000,
+            b"persisted in MlsArchiveQueue for retry after reopen",
+        )
+        .with_mls_snapshot("aaaa", 1, roster.clone()),
+    )
+    .expect("enqueue mlsq 2"));
+    drop(alice_s1);
+
+    *fault.lock().unwrap() = SpaceWriteFault::None;
+    let mut alice_reopened = alice_d1
+        .clone()
+        .open()
+        .await
+        .expect("reopen from MlsStateVault")
+        .expect("persisted session exists");
+    let retry = flush_queue(&mut alice_reopened, &alice_d1, &queue)
+        .await
+        .expect("retry flush_queue on reopened session");
+    assert_eq!(retry.archived, 2);
+    assert_eq!(retry.failed_conversations, 0);
+    assert!(queue.list(alice).expect("list after retry").is_empty());
+    assert_eq!(alice_reopened.pending_count(conv_id), 0);
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 2);
+
+    let bob_hist = bob_s1
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(bob_hist.messages.len(), 2);
+    assert_eq!(bob_hist.messages[0].message_id, "msg-mlsq-1");
+    assert_eq!(bob_hist.messages[1].message_id, "msg-mlsq-2");
 }
 
 #[path = "stuck_revocation_tests.rs"]
