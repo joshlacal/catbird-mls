@@ -1,22 +1,22 @@
-From eff0fee6173ddd029dc278f8216e8b9135992e1e Mon Sep 17 00:00:00 2001
+From 83504ab9e9cb77e3260dbe24d8cfa8d0c7e99dae Mon Sep 17 00:00:00 2001
 From: "google-labs-stitch[bot]"
  <315546542+google-labs-stitch[bot]@users.noreply.github.com>
-Date: Tue, 29 Dec 2026 14:24:25 +0000
+Date: Wed, 30 Dec 2026 17:59:28 +0000
 Subject: [PATCH] Extract shared catbird-chat-protocol Rust crate
 
 ---
- .github/workflows/rust.yml                    |    6 +
- lefthook.yml                                  |    7 +-
- rust/catbird-chat-protocol/Cargo.lock         |  888 ++++++++++
+ .github/workflows/ci-gate.yml                 |    6 +
+ lefthook.yml                                  |    9 +-
+ rust/catbird-chat-protocol/Cargo.lock         |  888 +++++++
  rust/catbird-chat-protocol/Cargo.toml         |   33 +
- rust/catbird-chat-protocol/src/contract.rs    |  523 ++++++
- .../src/direct_request.rs                     | 1430 +++++++++++++++++
- rust/catbird-chat-protocol/src/ids.rs         |  324 ++++
+ rust/catbird-chat-protocol/src/contract.rs    |  523 ++++
+ .../src/direct_request.rs                     | 2232 +++++++++++++++++
+ rust/catbird-chat-protocol/src/ids.rs         |  324 +++
  rust/catbird-chat-protocol/src/lib.rs         |   23 +
- rust/catbird-chat-protocol/src/strict_json.rs |  243 +++
+ rust/catbird-chat-protocol/src/strict_json.rs |  243 ++
  rust/catbird-chat-protocol/src/value.rs       |   87 +
- .../fixtures/direct_request_vectors.json      |  530 ++++++
- 11 files changed, 4091 insertions(+), 3 deletions(-)
+ .../fixtures/direct_request_vectors.json      |  530 ++++
+ 11 files changed, 4894 insertions(+), 4 deletions(-)
  create mode 100644 rust/catbird-chat-protocol/Cargo.lock
  create mode 100644 rust/catbird-chat-protocol/Cargo.toml
  create mode 100644 rust/catbird-chat-protocol/src/contract.rs
@@ -27,11 +27,11 @@ Subject: [PATCH] Extract shared catbird-chat-protocol Rust crate
  create mode 100644 rust/catbird-chat-protocol/src/value.rs
  create mode 100644 rust/catbird-chat-protocol/tests/fixtures/direct_request_vectors.json
 
-diff --git a/.github/workflows/rust.yml b/.github/workflows/rust.yml
-index 3324719..d90325a 100644
---- a/.github/workflows/rust.yml
-+++ b/.github/workflows/rust.yml
-@@ -70,6 +70,12 @@ jobs:
+diff --git a/.github/workflows/ci-gate.yml b/.github/workflows/ci-gate.yml
+index 7debbd8..9c7cc68 100644
+--- a/.github/workflows/ci-gate.yml
++++ b/.github/workflows/ci-gate.yml
+@@ -242,6 +242,12 @@ jobs:
            cargo fmt --check
            cargo clippy --locked --all-targets -- -D warnings
            cargo test --locked
@@ -41,32 +41,33 @@ index 3324719..d90325a 100644
 +          cargo fmt --check
 +          cargo clippy --locked --all-targets -- -D warnings
 +          cargo test --locked
-       - name: Jacquard 0.13 parity
-         working-directory: PetrelCatbird/rust/parity
-         run: |
+ 
+   kotlin:
+     name: Kotlin build & test
 diff --git a/lefthook.yml b/lefthook.yml
-index 02013bb..7252ef5 100644
+index 33d9a61..55b2d28 100644
 --- a/lefthook.yml
 +++ b/lefthook.yml
-@@ -33,8 +33,8 @@ pre-commit:
+@@ -43,8 +43,8 @@ pre-commit:
            echo "ERROR: cargo not found. Install Rust via https://rustup.rs" >&2
            exit 1
          fi
 -        (cd rust/petrel-catbird && cargo fmt --check) && (cd rust/parity && cargo fmt --check)
 -      fail_text: "Rust formatting check failed. Fix with: (cd rust/petrel-catbird && cargo fmt) && (cd rust/parity && cargo fmt)"
-+        (cd rust/petrel-catbird && cargo fmt --check) && (cd rust/catbird-chat-protocol && cargo fmt --check) && (cd rust/parity && cargo fmt --check)
-+      fail_text: "Rust formatting check failed. Fix with: (cd rust/petrel-catbird && cargo fmt) && (cd rust/catbird-chat-protocol && cargo fmt) && (cd rust/parity && cargo fmt)"
++        (cd rust/petrel-catbird && cargo fmt --check) && (cd rust/parity && cargo fmt --check) && (cd rust/catbird-chat-protocol && cargo fmt --check)
++      fail_text: "Rust formatting check failed. Fix with: (cd rust/petrel-catbird && cargo fmt) && (cd rust/parity && cargo fmt) && (cd rust/catbird-chat-protocol && cargo fmt)"
  
  pre-push:
    commands:
-@@ -45,5 +45,6 @@ pre-push:
+@@ -55,5 +55,6 @@ pre-push:
            exit 1
          fi
          (cd rust/petrel-catbird && cargo clippy --locked --all-targets -- -D warnings) && \
-+        (cd rust/catbird-chat-protocol && cargo clippy --locked --all-targets -- -D warnings) && \
-         (cd rust/parity && cargo clippy --locked --all-targets -- -D warnings)
+-        (cd rust/parity && cargo clippy --locked --all-targets -- -D warnings)
 -      fail_text: "Rust clippy check failed. Fix warnings in rust/petrel-catbird or rust/parity before pushing."
-+      fail_text: "Rust clippy check failed. Fix warnings in rust/petrel-catbird, rust/catbird-chat-protocol, or rust/parity before pushing."
++        (cd rust/parity && cargo clippy --locked --all-targets -- -D warnings) && \
++        (cd rust/catbird-chat-protocol && cargo clippy --locked --all-targets -- -D warnings)
++      fail_text: "Rust clippy check failed. Fix warnings in rust/petrel-catbird, rust/parity, or rust/catbird-chat-protocol before pushing."
 diff --git a/rust/catbird-chat-protocol/Cargo.lock b/rust/catbird-chat-protocol/Cargo.lock
 new file mode 100644
 index 0000000..6d54d5b
@@ -1531,10 +1532,10 @@ index 0000000..32c06b8
 +}
 diff --git a/rust/catbird-chat-protocol/src/direct_request.rs b/rust/catbird-chat-protocol/src/direct_request.rs
 new file mode 100644
-index 0000000..bada7f6
+index 0000000..cd6af39
 --- /dev/null
 +++ b/rust/catbird-chat-protocol/src/direct_request.rs
-@@ -0,0 +1,1430 @@
+@@ -0,0 +1,2232 @@
 +//! Strict protocol-two direct-request transcripts.
 +//!
 +//! Shared across `catbird-mls` (client) and `mls-ds` (server).
@@ -1757,33 +1758,20 @@ index 0000000..bada7f6
 +
 +/// Verification does not authorize publication or establish current device state.
 +///
-+/// For receipt kinds (`Outcome` / `AcceptanceCommit`), uses `body.authorityDid`
-+/// when present (defaulting to [`CANONICAL_DIRECT_REQUEST_AUTHORITY`]); callers
-+/// that know the expected authority DID should prefer
++/// Pins the expected receipt authority to [`CANONICAL_DIRECT_REQUEST_AUTHORITY`].
++/// Callers verifying against a different authority DID must use
 +/// [`verify_signed_request_for_authority`].
 +pub fn verify_signed_request(
 +    kind: DirectRequestKind,
 +    raw_wrapper: &[u8],
 +    public_key: &[u8],
 +) -> Result<VerifiedDirectRequest> {
-+    if matches!(
++    verify_signed_request_for_authority(
++        CANONICAL_DIRECT_REQUEST_AUTHORITY,
 +        kind,
-+        DirectRequestKind::Outcome | DirectRequestKind::AcceptanceCommit
-+    ) {
-+        strict_document(raw_wrapper)?;
-+        let wrapper: Value = serde_json::from_slice(raw_wrapper).map_err(error)?;
-+        let authority_did = wrapper["body"]["authorityDid"]
-+            .as_str()
-+            .unwrap_or(CANONICAL_DIRECT_REQUEST_AUTHORITY);
-+        verify_signed_request_for_authority(authority_did, kind, raw_wrapper, public_key)
-+    } else {
-+        verify_signed_request_for_authority(
-+            CANONICAL_DIRECT_REQUEST_AUTHORITY,
-+            kind,
-+            raw_wrapper,
-+            public_key,
-+        )
-+    }
++        raw_wrapper,
++        public_key,
++    )
 +}
 +
 +pub fn verify_signed_request_for_authority(
@@ -2012,19 +2000,19 @@ index 0000000..bada7f6
 +    Ok(view)
 +}
 +
++/// Verify the complete immutable preparation snapshot against
++/// [`CANONICAL_DIRECT_REQUEST_AUTHORITY`]. Callers verifying against a
++/// different authority DID must use
++/// [`verify_direct_request_preparation_for_authority`].
 +pub fn verify_direct_request_preparation(
 +    raw_view: &[u8],
 +    trusted_public_key: &[u8],
 +) -> Result<Value> {
-+    if raw_view.len() > MAX_PREPARE_HTTP_RESPONSE_BYTES {
-+        return Err(error("preparation response byte cap"));
-+    }
-+    strict_document(raw_view)?;
-+    let view: Value = serde_json::from_slice(raw_view).map_err(error)?;
-+    let authority_did = view["authorityDid"]
-+        .as_str()
-+        .unwrap_or(CANONICAL_DIRECT_REQUEST_AUTHORITY);
-+    verify_direct_request_preparation_for_authority(authority_did, raw_view, trusted_public_key)
++    verify_direct_request_preparation_for_authority(
++        CANONICAL_DIRECT_REQUEST_AUTHORITY,
++        raw_view,
++        trusted_public_key,
++    )
 +}
 +
 +/// The document must have been obtained through the caller's authenticated DID
@@ -2075,18 +2063,16 @@ index 0000000..bada7f6
 +    Ok(key.to_vec())
 +}
 +
-+/// Resolves a receipt verification key by deriving the authority DID from
-+/// `method_id` (`<authority_did>#<fragment>`) and delegating to
++/// Resolves a receipt verification key from an authenticated DID document for
++/// [`CANONICAL_DIRECT_REQUEST_AUTHORITY`]. Callers resolving a key for a
++/// different authority DID must use
 +/// [`resolve_direct_request_receipt_key_for_authority`].
 +pub fn resolve_direct_request_receipt_key(
 +    authenticated_document: &[u8],
 +    method_id: &str,
 +) -> Result<Vec<u8>> {
-+    let (expected_authority, _) = method_id
-+        .split_once('#')
-+        .ok_or_else(|| error("receipt method missing fragment"))?;
 +    resolve_direct_request_receipt_key_for_authority(
-+        expected_authority,
++        CANONICAL_DIRECT_REQUEST_AUTHORITY,
 +        authenticated_document,
 +        method_id,
 +    )
@@ -2097,20 +2083,18 @@ index 0000000..bada7f6
 +    Ok(())
 +}
 +
-+/// Verify recipient intent and committed server policy inclusion. The caller must
-+/// additionally bind the prior coordinate to its independently retained history.
++/// Verify recipient intent and committed server policy inclusion against
++/// [`CANONICAL_DIRECT_REQUEST_AUTHORITY`]. The caller must additionally bind
++/// the prior coordinate to its independently retained history. Callers verifying
++/// against a different authority DID must use
++/// [`verify_direct_request_acceptance_proof_for_authority`].
 +pub fn verify_direct_request_acceptance_proof(
 +    raw_proof: &[u8],
 +    trusted_authority_key: &[u8],
 +    recipient_device_key: &[u8],
 +) -> Result<Value> {
-+    strict_document(raw_proof)?;
-+    let proof: Value = serde_json::from_slice(raw_proof).map_err(error)?;
-+    let authority_did = proof["receipt"]["body"]["authorityDid"]
-+        .as_str()
-+        .unwrap_or(CANONICAL_DIRECT_REQUEST_AUTHORITY);
 +    verify_direct_request_acceptance_proof_for_authority(
-+        authority_did,
++        CANONICAL_DIRECT_REQUEST_AUTHORITY,
 +        raw_proof,
 +        trusted_authority_key,
 +        recipient_device_key,
@@ -2554,32 +2538,23 @@ index 0000000..bada7f6
 +    Ok(())
 +}
 +
-+/// Verify a received read representation through the unchanged strict verifier.
++/// Verify a received read representation through the unchanged strict verifier
++/// against [`CANONICAL_DIRECT_REQUEST_AUTHORITY`].
 +/// Body values use bare canonical base64 for downstream identity comparisons;
 +/// provenance retains the exact received wrapper bytes, never rewritten bytes.
++/// Callers verifying against a different authority DID must use
++/// [`verify_received_signed_request_for_authority`].
 +pub fn verify_received_signed_request(
 +    kind: DirectRequestKind,
 +    raw_wrapper: &[u8],
 +    public_key: &[u8],
 +) -> Result<VerifiedDirectRequest> {
-+    if matches!(
++    verify_received_signed_request_for_authority(
++        CANONICAL_DIRECT_REQUEST_AUTHORITY,
 +        kind,
-+        DirectRequestKind::Outcome | DirectRequestKind::AcceptanceCommit
-+    ) {
-+        strict_document(raw_wrapper)?;
-+        let wrapper: Value = serde_json::from_slice(raw_wrapper).map_err(error)?;
-+        let authority_did = wrapper["body"]["authorityDid"]
-+            .as_str()
-+            .unwrap_or(CANONICAL_DIRECT_REQUEST_AUTHORITY);
-+        verify_received_signed_request_for_authority(authority_did, kind, raw_wrapper, public_key)
-+    } else {
-+        verify_received_signed_request_for_authority(
-+            CANONICAL_DIRECT_REQUEST_AUTHORITY,
-+            kind,
-+            raw_wrapper,
-+            public_key,
-+        )
-+    }
++        raw_wrapper,
++        public_key,
++    )
 +}
 +
 +pub fn verify_received_signed_request_for_authority(
@@ -2602,18 +2577,17 @@ index 0000000..bada7f6
 +    Ok(verified)
 +}
 +
++/// Verify a received read representation of an acceptance proof against
++/// [`CANONICAL_DIRECT_REQUEST_AUTHORITY`]. Callers verifying against a
++/// different authority DID must use
++/// [`verify_received_direct_request_acceptance_proof_for_authority`].
 +pub fn verify_received_direct_request_acceptance_proof(
 +    raw_proof: &[u8],
 +    trusted_authority_key: &[u8],
 +    recipient_device_key: &[u8],
 +) -> Result<Value> {
-+    strict_document(raw_proof)?;
-+    let proof: Value = serde_json::from_slice(raw_proof).map_err(error)?;
-+    let authority_did = proof["receipt"]["body"]["authorityDid"]
-+        .as_str()
-+        .unwrap_or(CANONICAL_DIRECT_REQUEST_AUTHORITY);
 +    verify_received_direct_request_acceptance_proof_for_authority(
-+        authority_did,
++        CANONICAL_DIRECT_REQUEST_AUTHORITY,
 +        raw_proof,
 +        trusted_authority_key,
 +        recipient_device_key,
@@ -2904,14 +2878,46 @@ index 0000000..bada7f6
 +        let dup = raw.replacen('{', "{\"id\":\"did:web:evil.org\",", 1);
 +        assert!(resolve_direct_request_receipt_key(dup.as_bytes(), id).is_err());
 +
-+        // Variable authority passes and mismatches fail
++        // Untrusted DID document shapes rejected
++        let mut bad = doc.clone();
++        bad["verificationMethod"][0]["controller"] = json!("did:web:attacker.example");
++        assert!(
++            resolve_direct_request_receipt_key(&serde_json::to_vec(&bad).unwrap(), id).is_err()
++        );
++        bad = doc.clone();
++        bad["verificationMethod"][0]["publicKeyMultibase"] =
++            bad["verificationMethod"][1]["publicKeyMultibase"].clone();
++        assert!(
++            resolve_direct_request_receipt_key(&serde_json::to_vec(&bad).unwrap(), id).is_err()
++        );
++        bad = doc.clone();
++        bad["verificationMethod"][1] = bad["verificationMethod"][0].clone();
++        assert!(
++            resolve_direct_request_receipt_key(&serde_json::to_vec(&bad).unwrap(), id).is_err()
++        );
++        bad = doc;
++        bad["verificationMethod"].as_array_mut().unwrap().remove(0);
++        assert!(
++            resolve_direct_request_receipt_key(&serde_json::to_vec(&bad).unwrap(), id).is_err()
++        );
++
++        // Default wrapper pins CANONICAL_DIRECT_REQUEST_AUTHORITY; explicit *_for_authority
++        // accepts custom authority and rejects mismatched authority.
 +        let auth_a = "did:web:node-a.chat.catbird.blue";
 +        let auth_b = "did:web:node-b.chat.catbird.blue";
 +        let method_a = method_for_authority(auth_a, &old);
 +        let id_a = method_a["id"].as_str().unwrap();
 +        let doc_a = json!({"id": auth_a, "verificationMethod": [method_a]});
++        assert!(
++            resolve_direct_request_receipt_key(&serde_json::to_vec(&doc_a).unwrap(), id_a).is_err()
++        );
 +        assert_eq!(
-+            resolve_direct_request_receipt_key(&serde_json::to_vec(&doc_a).unwrap(), id_a).unwrap(),
++            resolve_direct_request_receipt_key_for_authority(
++                auth_a,
++                &serde_json::to_vec(&doc_a).unwrap(),
++                id_a
++            )
++            .unwrap(),
 +            old.verifying_key().to_encoded_point(true).as_bytes()
 +        );
 +        assert!(
@@ -2952,6 +2958,10 @@ index 0000000..bada7f6
 +            opening
 +        );
 +        opening.verify(&opening.archive_commitment).unwrap();
++        let frame: IntroductionFrame =
++            serde_json::from_slice(&opening.canonical_payload_bytes).unwrap();
++        assert_eq!(Some(frame.text.as_str()), value["text"].as_str());
++        assert_eq!(frame.embed.unwrap().data, value["invitation"]);
 +
 +        // Legacy raw DAG-CBOR without version-2 envelope is refused
 +        assert!(
@@ -2960,9 +2970,802 @@ index 0000000..bada7f6
 +            )
 +            .is_err()
 +        );
-+        // Duplicate CBOR map keys and indefinite-length maps refused
++        // Duplicate CBOR map keys, indefinite-length maps, unknown fields, and invalid/null invitations refused
 +        assert!(decode_direct_request_introduction(b"\xa2\x64text\x61a\x64text\x61b").is_err());
 +        assert!(decode_direct_request_introduction(b"\xbf\x64text\x61a\xff").is_err());
++        let unknown =
++            serde_ipld_dagcbor::to_vec(&json!({"text": "hello", "attachment": "forbidden"}))
++                .unwrap();
++        assert!(decode_direct_request_introduction(&unknown).is_err());
++        let mut invalid = json!({
++            "text": "hello",
++            "invitation": {
++                "authorityDid": "did:web:chat.catbird.blue",
++                "conversationId": "NOT-A-UUID",
++                "invitationTransitionId": "22345678-1234-4234-8234-123456789abc",
++                "invitedByDid": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
++                "invitedByDeviceId": "32345678-1234-4234-8234-123456789abc",
++                "recipientDid": "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
++            }
++        });
++        assert!(
++            encode_direct_request_introduction(&serde_json::to_vec(&invalid).unwrap(), &[7; 32])
++                .is_err()
++        );
++        invalid["invitation"] = Value::Null;
++        assert!(
++            encode_direct_request_introduction(&serde_json::to_vec(&invalid).unwrap(), &[7; 32])
++                .is_err()
++        );
++
++        // Tampered opening nonce, noncanonical frame bytes, and non-text payload fields rejected
++        let (plaintext, opening) =
++            encode_direct_request_introduction(br#"{"text":"hello"}"#, &[7; 32]).unwrap();
++        let mut changed = opening.clone();
++        changed.frame_nonce[0] ^= 1;
++        assert!(changed.verify(&opening.archive_commitment).is_err());
++        changed = opening.clone();
++        changed.canonical_payload_bytes.push(b' ');
++        assert!(changed.verify(&opening.archive_commitment).is_err());
++        let mut envelope: IntroductionEnvelope =
++            serde_ipld_dagcbor::from_slice(&plaintext).unwrap();
++        envelope.payload["reaction"] =
++            json!({"messageId": "forbidden", "emoji": "x", "action": "add"});
++        assert!(
++            decode_direct_request_opening(&serde_ipld_dagcbor::to_vec(&envelope).unwrap()).is_err()
++        );
++    }
++
++    #[test]
++    fn unicode_text_and_application_ciphertext_exact_bounds() {
++        let text = "é".repeat(MAX_REQUEST_TEXT_UTF8_BYTES / 2);
++        assert!(
++            validate_direct_request_introduction(
++                &serde_json::to_vec(&json!({"text": text})).unwrap()
++            )
++            .is_ok()
++        );
++        assert!(
++            validate_direct_request_introduction(
++                &serde_json::to_vec(&json!({"text": format!("{text}a")})).unwrap()
++            )
++            .is_err()
++        );
++        let fixture = vectors();
++        let mut publish = fixture["signed"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|r| r["kind"] == "Publish")
++            .unwrap()["body"]
++            .clone();
++        publish["artifacts"]["initialCiphertext"] =
++            json!(STANDARD.encode(vec![0; MAX_INITIAL_APPLICATION_CIPHERTEXT_BYTES]));
++        assert!(
++            direct_request_signing_bytes(
++                DirectRequestKind::Publish,
++                &serde_json::to_vec(&publish).unwrap()
++            )
++            .is_ok()
++        );
++        publish["artifacts"]["initialCiphertext"] =
++            json!(STANDARD.encode(vec![0; MAX_INITIAL_APPLICATION_CIPHERTEXT_BYTES + 1]));
++        assert!(
++            direct_request_signing_bytes(
++                DirectRequestKind::Publish,
++                &serde_json::to_vec(&publish).unwrap()
++            )
++            .is_err()
++        );
++    }
++
++    #[test]
++    fn exact_legacy_or_direct_form_is_required() {
++        let fixture = vectors();
++        let old = json!({
++            "body": fixture["legacyAcceptanceBody"],
++            "signature": STANDARD.encode([0; 64])
++        });
++        let new_body = fixture["signed"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|r| r["kind"] == "Accept")
++            .unwrap()["body"]
++            .clone();
++        let new = json!({"body": new_body, "signature": STANDARD.encode([0; 64])});
++        let legacy = json!({"signedRequest": old});
++        let direct = json!({"directRequest": new});
++        let mut untagged_legacy = legacy.clone();
++        untagged_legacy["signedRequest"]["body"]
++            .as_object_mut()
++            .unwrap()
++            .remove("$type");
++        assert!(
++            !direct_request_acceptance_endpoint_is_v2(
++                &serde_json::to_vec(&untagged_legacy).unwrap()
++            )
++            .unwrap()
++        );
++        assert!(
++            !direct_request_acceptance_endpoint_is_v2(&serde_json::to_vec(&legacy).unwrap())
++                .unwrap()
++        );
++        assert!(
++            direct_request_acceptance_endpoint_is_v2(&serde_json::to_vec(&direct).unwrap())
++                .unwrap()
++        );
++        assert!(direct_request_acceptance_endpoint_is_v2(b"{}").is_err());
++        assert!(
++            direct_request_acceptance_endpoint_is_v2(
++                &serde_json::to_vec(&json!({"signedRequest": old, "directRequest": new})).unwrap()
++            )
++            .is_err()
++        );
++    }
++
++    #[test]
++    fn signed_preparation_and_publication_require_exact_nested_delivery_provenance() {
++        use ed25519_dalek::{Signer as _, SigningKey};
++        let fixtures = vectors();
++        let sample = |kind_name: &str| {
++            fixtures["signed"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .find(|r| r["kind"] == kind_name)
++                .unwrap()["body"]
++                .clone()
++        };
++        let actor = SigningKey::from_bytes(&[7; 32]);
++        let recipient = SigningKey::from_bytes(&[8; 32]);
++        let actor_id = URL_SAFE_NO_PAD.encode(Sha256::digest(actor.verifying_key().as_bytes()));
++        let recipient_id =
++            URL_SAFE_NO_PAD.encode(Sha256::digest(recipient.verifying_key().as_bytes()));
++        let sign = |kind, body: &Value, key: &SigningKey| {
++            let bytes =
++                direct_request_signing_bytes(kind, &serde_json::to_vec(body).unwrap()).unwrap();
++            json!({"body": body, "signature": STANDARD.encode(key.sign(&bytes).to_bytes())})
++        };
++        let mut publication = sample("Publish");
++        publication["keyId"] = json!(actor_id);
++        publication["recipientDid"] = json!("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb");
++        let mut grant = sample("Grant");
++        grant["actorDid"] = publication["recipientDid"].clone();
++        grant["keyId"] = json!(recipient_id);
++        let signed_grant = sign(DirectRequestKind::Grant, &grant, &recipient);
++        verify_signed_request(
++            DirectRequestKind::Grant,
++            &serde_json::to_vec(&signed_grant).unwrap(),
++            recipient.verifying_key().as_bytes(),
++        )
++        .unwrap();
++        let authority = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
++        let public = authority.verifying_key().to_encoded_point(true);
++        let mut preparation = json!({
++            "protocolVersion": "2",
++            "requestId": publication["requestId"],
++            "firstMessageId": publication["firstMessageId"],
++            "conversationId": publication["conversationId"],
++            "recipientDid": publication["recipientDid"],
++            "origin": publication["origin"],
++            "profile": publication["profile"],
++            "creator": {
++                "actorDid": publication["actorDid"],
++                "actorDeviceId": publication["actorDeviceId"],
++                "keyId": publication["keyId"],
++                "authGeneration": publication["authGeneration"]
++            },
++            "selectedDevices": [{
++                "actorDid": grant["actorDid"],
++                "actorDeviceId": grant["actorDeviceId"],
++                "keyId": grant["keyId"],
++                "authGeneration": grant["authGeneration"],
++                "keyPackage": {
++                    "framing": "mlsMessage",
++                    "contentType": "keyPackage",
++                    "bytes": STANDARD.encode([1; 8]),
++                    "sha256": STANDARD.encode(Sha256::digest([1; 8])),
++                    "keyPackageRef": grant["keyPackageRef"]
++                },
++                "grant": signed_grant
++            }],
++            "preparedAt": "2026-09-19T12:00:00.000Z",
++            "leaseExpiresAt": "2026-09-19T12:05:00.000Z",
++            "minimumImportUntil": "2026-09-26T12:05:00.000Z",
++            "preparationRequestDigest": publication["preparationRequestDigest"],
++            "authorityDid": CANONICAL_DIRECT_REQUEST_AUTHORITY,
++            "receiptKeyId": direct_request_receipt_key_id(public.as_bytes()).unwrap()
++        });
++        let bytes =
++            direct_request_preparation_signing_bytes(&serde_json::to_vec(&preparation).unwrap())
++                .unwrap();
++        let signature: p256::ecdsa::Signature =
++            p256::ecdsa::signature::Signer::sign(&authority, &bytes);
++        let signature = signature.normalize_s().unwrap_or(signature);
++        preparation["preparationDigest"] = json!(STANDARD.encode(Sha256::digest(bytes)));
++        preparation["preparationSignature"] = json!(STANDARD.encode(signature.to_bytes()));
++        let preparation = verify_direct_request_preparation(
++            &serde_json::to_vec(&preparation).unwrap(),
++            public.as_bytes(),
++        )
++        .unwrap();
++        publication["preparationDigest"] = preparation["preparationDigest"].clone();
++        publication["artifacts"]["welcome"]["deliveries"] = json!([{
++            "recipientDid": grant["actorDid"],
++            "recipientDeviceId": grant["actorDeviceId"],
++            "provenance": {
++                "requestId": publication["requestId"],
++                "preparationDigest": publication["preparationDigest"],
++                "contextHash": publication["contextHash"],
++                "grantId": grant["grantId"],
++                "grantRevision": grant["grantRevision"],
++                "keyPackageRef": grant["keyPackageRef"],
++                "importUntil": publication["importUntil"]
++            }
++        }]);
++        let signed = sign(DirectRequestKind::Publish, &publication, &actor);
++        let verified = verify_signed_request(
++            DirectRequestKind::Publish,
++            &serde_json::to_vec(&signed).unwrap(),
++            actor.verifying_key().as_bytes(),
++        )
++        .unwrap();
++        assert!(direct_request_preparation_matches_publication(
++            &preparation,
++            verified.body()
++        ));
++        let mut flat = publication.clone();
++        flat["artifacts"]["welcome"]["deliveries"][0]["keyPackageRef"] =
++            grant["keyPackageRef"].clone();
++        flat["artifacts"]["welcome"]["deliveries"][0]["provenance"]
++            .as_object_mut()
++            .unwrap()
++            .remove("keyPackageRef");
++        assert!(!direct_request_preparation_matches_publication(
++            &preparation,
++            &flat
++        ));
++        let mut wrong = publication.clone();
++        wrong["artifacts"]["welcome"]["deliveries"][0]["provenance"]["grantRevision"] = json!(2);
++        assert!(!direct_request_preparation_matches_publication(
++            &preparation,
++            &wrong
++        ));
++        let mut wrong = preparation.clone();
++        wrong["creator"]["authGeneration"] = json!(2);
++        assert!(!direct_request_preparation_matches_publication(
++            &wrong,
++            &publication
++        ));
++    }
++
++    fn present_read_bytes(schema: &Value, value: &mut Value) {
++        match schema["type"].as_str().unwrap() {
++            "bytes" => *value = json!({"$bytes": value.clone()}),
++            "ref" => present_read_bytes(
++                read_definition(schema["ref"].as_str().unwrap().strip_prefix('#').unwrap())
++                    .unwrap(),
++                value,
++            ),
++            "union" => {
++                let name = value["$type"]
++                    .as_str()
++                    .unwrap()
++                    .strip_prefix("blue.catbird.chat.defs#")
++                    .unwrap();
++                present_read_bytes(read_definition(name).unwrap(), value);
++            }
++            "array" => {
++                for item in value.as_array_mut().unwrap() {
++                    present_read_bytes(&schema["items"], item);
++                }
++            }
++            "object" => {
++                for (key, item) in value.as_object_mut().unwrap() {
++                    if let Some(schema) = schema["properties"].get(key) {
++                        present_read_bytes(schema, item);
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn sign_for_authority(
++        authority_did: &str,
++        kind: DirectRequestKind,
++        mut body: Value,
++    ) -> (Value, Vec<u8>) {
++        use ed25519_dalek::{Signer as _, SigningKey};
++        let device = SigningKey::from_bytes(&[7; 32]);
++        let authority = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
++        let is_receipt = matches!(
++            kind,
++            DirectRequestKind::Outcome | DirectRequestKind::AcceptanceCommit
++        );
++        let public = if is_receipt {
++            authority
++                .verifying_key()
++                .to_encoded_point(true)
++                .as_bytes()
++                .to_vec()
++        } else {
++            device.verifying_key().as_bytes().to_vec()
++        };
++        if is_receipt && body.get("authorityDid").is_some() {
++            body["authorityDid"] = json!(authority_did);
++        }
++        body["keyId"] = json!(if is_receipt {
++            direct_request_receipt_key_id_for_authority(authority_did, &public).unwrap()
++        } else {
++            URL_SAFE_NO_PAD.encode(Sha256::digest(&public))
++        });
++        let bytes =
++            direct_request_signing_bytes(kind, &serde_json::to_vec(&body).unwrap()).unwrap();
++        let signature = if is_receipt {
++            let signature: p256::ecdsa::Signature =
++                p256::ecdsa::signature::Signer::sign(&authority, &bytes);
++            STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes())
++        } else {
++            STANDARD.encode(device.sign(&bytes).to_bytes())
++        };
++        (json!({"body": body, "signature": signature}), public)
++    }
++
++    fn sample_body(kind: DirectRequestKind) -> Value {
++        vectors()["signed"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|r| r["kind"] == format!("{kind:?}"))
++            .unwrap()["body"]
++            .clone()
++    }
++
++    #[test]
++    fn all_operations_read_bytes_keep_golden_transcripts_signatures_and_provenance() {
++        for row in vectors()["signed"].as_array().unwrap() {
++            let kind = kind(row["kind"].as_str().unwrap());
++            let mut read_body = row["body"].clone();
++            present_read_bytes(read_definition(kind.body_name()).unwrap(), &mut read_body);
++            let normalized = normalize_read_presentation(
++                &serde_json::to_vec(&read_body).unwrap(),
++                kind.body_name(),
++                true,
++            )
++            .unwrap();
++            assert_eq!(normalized, row["body"]);
++            let transcript =
++                direct_request_signing_bytes(kind, &serde_json::to_vec(&normalized).unwrap())
++                    .unwrap();
++            assert_eq!(hex::encode(&transcript), row["transcriptHex"]);
++            assert_eq!(hex::encode(Sha256::digest(&transcript)), row["digestHex"]);
++            let (bare, key) = sign_for_authority(
++                CANONICAL_DIRECT_REQUEST_AUTHORITY,
++                kind,
++                row["body"].clone(),
++            );
++            let strict =
++                verify_signed_request(kind, &serde_json::to_vec(&bare).unwrap(), &key).unwrap();
++            let mut received = bare.clone();
++            present_read_bytes(read_definition(kind.wrapper_name()).unwrap(), &mut received);
++            let raw = serde_json::to_vec(&received).unwrap();
++            assert!(
++                verify_signed_request(kind, &raw, &key).is_err(),
++                "mutation boundary must remain bare"
++            );
++            let verified = verify_received_signed_request(kind, &raw, &key).unwrap();
++            assert_eq!(verified.body(), strict.body());
++            assert_eq!(verified.transcript_bytes(), strict.transcript_bytes());
++            assert_eq!(verified.signature(), strict.signature());
++            assert_eq!(verified.request_digest(), strict.request_digest());
++            assert_eq!(verified.accepted_wrapper_bytes(), raw);
++            if kind == DirectRequestKind::Outcome {
++                received["$type"] = json!("blue.catbird.chat.defs#signedDirectRequestReceipt");
++                verify_received_signed_request(kind, &serde_json::to_vec(&received).unwrap(), &key)
++                    .unwrap();
++            }
++        }
++    }
++
++    #[test]
++    fn read_bytes_reject_ambiguity_tags_unknowns_arrays_and_malformed_objects() {
++        let kind = DirectRequestKind::Publish;
++        let (mut value, key) =
++            sign_for_authority(CANONICAL_DIRECT_REQUEST_AUTHORITY, kind, sample_body(kind));
++        present_read_bytes(read_definition(kind.wrapper_name()).unwrap(), &mut value);
++        for malformed in [
++            json!({"$bytes": 1}),
++            json!({"$bytes": "AA==", "extra": true}),
++            json!({"$bytes": "AB=="}),
++            json!({"$bytes": "AA"}),
++            json!({"$bytes": null}),
++            json!([0, 1]),
++            json!({"bytes": "AA=="}),
++        ] {
++            let mut altered = value.clone();
++            altered["signature"] = malformed;
++            assert!(
++                verify_received_signed_request(kind, &serde_json::to_vec(&altered).unwrap(), &key)
++                    .is_err()
++            );
++        }
++        let raw = serde_json::to_string(&value).unwrap();
++        let duplicate = raw.replacen("\"$bytes\":", "\"$bytes\":\"AA==\",\"$bytes\":", 1);
++        assert!(verify_received_signed_request(kind, duplicate.as_bytes(), &key).is_err());
++        for field in ["unknown", "$type"] {
++            let mut altered = value.clone();
++            altered["body"]["artifacts"][field] = json!({"$bytes": "AA=="});
++            assert!(
++                verify_received_signed_request(kind, &serde_json::to_vec(&altered).unwrap(), &key)
++                    .is_err()
++            );
++        }
++        let mut altered = value.clone();
++        altered["body"]["origin"]["$type"] =
++            json!("blue.catbird.chat.defs#signedDirectRequestReceipt");
++        assert!(
++            verify_received_signed_request(kind, &serde_json::to_vec(&altered).unwrap(), &key)
++                .is_err()
++        );
++        let text = json!({"text": "YWJjZA=="});
++        assert_eq!(
++            normalize_read_presentation(
++                &serde_json::to_vec(&text).unwrap(),
++                "directRequestIntroduction",
++                false
++            )
++            .unwrap(),
++            text
++        );
++        assert!(
++            normalize_read_presentation(
++                br#"{"text":{"$bytes":"YWJjZA=="}}"#,
++                "directRequestIntroduction",
++                false
++            )
++            .is_err()
++        );
++    }
++
++    #[test]
++    fn nested_mixed_acceptance_proof_normalizes_before_digest_and_coordinate_comparison() {
++        let mut consent = sample_body(DirectRequestKind::Accept);
++        consent["next"]["stateVersion"] =
++            json!(consent["prior"]["stateVersion"].as_u64().unwrap() + 1);
++        let (acceptance, recipient) = sign_for_authority(
++            CANONICAL_DIRECT_REQUEST_AUTHORITY,
++            DirectRequestKind::Accept,
++            consent,
++        );
++        let checked = verify_signed_request(
++            DirectRequestKind::Accept,
++            &serde_json::to_vec(&acceptance).unwrap(),
++            &recipient,
++        )
++        .unwrap();
++        let entry = json!({
++            "entryId": "12345678-1234-4234-8234-123456789abc",
++            "conversationId": checked.body()["prior"]["conversationId"],
++            "seq": 1,
++            "signedRequest": acceptance,
++            "receivedAt": "2026-09-19T12:00:00.000Z"
++        });
++        let mut receipt = sample_body(DirectRequestKind::AcceptanceCommit);
++        for field in ["requestId", "prior", "next"] {
++            receipt[field] = checked.body()[field].clone();
++        }
++        receipt["acceptanceDigest"] = json!(STANDARD.encode(checked.request_digest()));
++        receipt["entryHash"] = json!(STANDARD.encode(
++            direct_request_acceptance_entry_hash(&serde_json::to_vec(&entry).unwrap()).unwrap()
++        ));
++        let (receipt, authority) = sign_for_authority(
++            CANONICAL_DIRECT_REQUEST_AUTHORITY,
++            DirectRequestKind::AcceptanceCommit,
++            receipt,
++        );
++        let bare = json!({"entry": entry, "receipt": receipt});
++        let expected = verify_direct_request_acceptance_proof(
++            &serde_json::to_vec(&bare).unwrap(),
++            &authority,
++            &recipient,
++        )
++        .unwrap();
++        let mut read = bare.clone();
++        present_read_bytes(
++            read_definition("directRequestAcceptanceProof").unwrap(),
++            &mut read,
++        );
++        read["entry"]["signedRequest"]["signature"] =
++            bare["entry"]["signedRequest"]["signature"].clone();
++        read["receipt"]["body"]["next"]["groupId"] =
++            bare["receipt"]["body"]["next"]["groupId"].clone();
++        assert!(
++            verify_direct_request_acceptance_proof(
++                &serde_json::to_vec(&read).unwrap(),
++                &authority,
++                &recipient
++            )
++            .is_err()
++        );
++        assert_eq!(
++            verify_received_direct_request_acceptance_proof(
++                &serde_json::to_vec(&read).unwrap(),
++                &authority,
++                &recipient
++            )
++            .unwrap(),
++            expected
++        );
++    }
++
++    #[test]
++    fn default_wrappers_pin_canonical_authority_and_explicit_variants_accept_custom_authority() {
++        use ed25519_dalek::{Signer as _, SigningKey};
++        let custom = "did:web:node-a.chat.catbird.blue";
++        let other = "did:web:node-b.chat.catbird.blue";
++
++        // 1 & 5: verify_signed_request & verify_received_signed_request (Outcome)
++        let (outcome_custom, auth_pub) = sign_for_authority(
++            custom,
++            DirectRequestKind::Outcome,
++            sample_body(DirectRequestKind::Outcome),
++        );
++        let outcome_raw = serde_json::to_vec(&outcome_custom).unwrap();
++        assert!(
++            verify_signed_request(DirectRequestKind::Outcome, &outcome_raw, &auth_pub).is_err()
++        );
++        verify_signed_request_for_authority(
++            custom,
++            DirectRequestKind::Outcome,
++            &outcome_raw,
++            &auth_pub,
++        )
++        .unwrap();
++        assert!(
++            verify_signed_request_for_authority(
++                other,
++                DirectRequestKind::Outcome,
++                &outcome_raw,
++                &auth_pub
++            )
++            .is_err()
++        );
++
++        let mut outcome_read = outcome_custom.clone();
++        present_read_bytes(
++            read_definition(DirectRequestKind::Outcome.wrapper_name()).unwrap(),
++            &mut outcome_read,
++        );
++        let outcome_read_raw = serde_json::to_vec(&outcome_read).unwrap();
++        assert!(
++            verify_received_signed_request(
++                DirectRequestKind::Outcome,
++                &outcome_read_raw,
++                &auth_pub
++            )
++            .is_err()
++        );
++        verify_received_signed_request_for_authority(
++            custom,
++            DirectRequestKind::Outcome,
++            &outcome_read_raw,
++            &auth_pub,
++        )
++        .unwrap();
++        assert!(
++            verify_received_signed_request_for_authority(
++                other,
++                DirectRequestKind::Outcome,
++                &outcome_read_raw,
++                &auth_pub
++            )
++            .is_err()
++        );
++
++        // 2: verify_direct_request_preparation
++        let actor = SigningKey::from_bytes(&[7; 32]);
++        let recipient = SigningKey::from_bytes(&[8; 32]);
++        let actor_id = URL_SAFE_NO_PAD.encode(Sha256::digest(actor.verifying_key().as_bytes()));
++        let recipient_id =
++            URL_SAFE_NO_PAD.encode(Sha256::digest(recipient.verifying_key().as_bytes()));
++        let mut publication = sample_body(DirectRequestKind::Publish);
++        publication["keyId"] = json!(actor_id);
++        publication["recipientDid"] = json!("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb");
++        let mut grant = sample_body(DirectRequestKind::Grant);
++        grant["actorDid"] = publication["recipientDid"].clone();
++        grant["keyId"] = json!(recipient_id);
++        let grant_bytes = direct_request_signing_bytes(
++            DirectRequestKind::Grant,
++            &serde_json::to_vec(&grant).unwrap(),
++        )
++        .unwrap();
++        let signed_grant = json!({
++            "body": grant,
++            "signature": STANDARD.encode(recipient.sign(&grant_bytes).to_bytes())
++        });
++        let authority_sk = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
++        let authority_pub = authority_sk.verifying_key().to_encoded_point(true);
++        let mut prep = json!({
++            "protocolVersion": "2",
++            "requestId": publication["requestId"],
++            "firstMessageId": publication["firstMessageId"],
++            "conversationId": publication["conversationId"],
++            "recipientDid": publication["recipientDid"],
++            "origin": publication["origin"],
++            "profile": publication["profile"],
++            "creator": {
++                "actorDid": publication["actorDid"],
++                "actorDeviceId": publication["actorDeviceId"],
++                "keyId": publication["keyId"],
++                "authGeneration": publication["authGeneration"]
++            },
++            "selectedDevices": [{
++                "actorDid": grant["actorDid"],
++                "actorDeviceId": grant["actorDeviceId"],
++                "keyId": grant["keyId"],
++                "authGeneration": grant["authGeneration"],
++                "keyPackage": {
++                    "framing": "mlsMessage",
++                    "contentType": "keyPackage",
++                    "bytes": STANDARD.encode([1; 8]),
++                    "sha256": STANDARD.encode(Sha256::digest([1; 8])),
++                    "keyPackageRef": grant["keyPackageRef"]
++                },
++                "grant": signed_grant
++            }],
++            "preparedAt": "2026-09-19T12:00:00.000Z",
++            "leaseExpiresAt": "2026-09-19T12:05:00.000Z",
++            "minimumImportUntil": "2026-09-26T12:05:00.000Z",
++            "preparationRequestDigest": publication["preparationRequestDigest"],
++            "authorityDid": custom,
++            "receiptKeyId": direct_request_receipt_key_id_for_authority(custom, authority_pub.as_bytes()).unwrap()
++        });
++        let prep_bytes =
++            direct_request_preparation_signing_bytes(&serde_json::to_vec(&prep).unwrap()).unwrap();
++        let prep_sig: p256::ecdsa::Signature =
++            p256::ecdsa::signature::Signer::sign(&authority_sk, &prep_bytes);
++        let prep_sig = prep_sig.normalize_s().unwrap_or(prep_sig);
++        prep["preparationDigest"] = json!(STANDARD.encode(Sha256::digest(&prep_bytes)));
++        prep["preparationSignature"] = json!(STANDARD.encode(prep_sig.to_bytes()));
++        let prep_raw = serde_json::to_vec(&prep).unwrap();
++        assert!(verify_direct_request_preparation(&prep_raw, authority_pub.as_bytes()).is_err());
++        verify_direct_request_preparation_for_authority(
++            custom,
++            &prep_raw,
++            authority_pub.as_bytes(),
++        )
++        .unwrap();
++        assert!(
++            verify_direct_request_preparation_for_authority(
++                other,
++                &prep_raw,
++                authority_pub.as_bytes()
++            )
++            .is_err()
++        );
++
++        // 3: resolve_direct_request_receipt_key
++        let mut multikey = vec![0x80, 0x24];
++        multikey.extend_from_slice(authority_pub.as_bytes());
++        let custom_method_id =
++            direct_request_receipt_key_id_for_authority(custom, authority_pub.as_bytes()).unwrap();
++        let custom_doc = json!({
++            "id": custom,
++            "verificationMethod": [{
++                "id": custom_method_id,
++                "controller": custom,
++                "type": "Multikey",
++                "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, multikey)
++            }]
++        });
++        let custom_doc_raw = serde_json::to_vec(&custom_doc).unwrap();
++        assert!(resolve_direct_request_receipt_key(&custom_doc_raw, &custom_method_id).is_err());
++        assert_eq!(
++            resolve_direct_request_receipt_key_for_authority(
++                custom,
++                &custom_doc_raw,
++                &custom_method_id
++            )
++            .unwrap(),
++            authority_pub.as_bytes()
++        );
++        assert!(
++            resolve_direct_request_receipt_key_for_authority(
++                other,
++                &custom_doc_raw,
++                &custom_method_id
++            )
++            .is_err()
++        );
++
++        // 4 & 6: verify_direct_request_acceptance_proof & verify_received_direct_request_acceptance_proof
++        let mut consent = sample_body(DirectRequestKind::Accept);
++        consent["next"]["stateVersion"] =
++            json!(consent["prior"]["stateVersion"].as_u64().unwrap() + 1);
++        let (acceptance, recipient_pub) =
++            sign_for_authority(custom, DirectRequestKind::Accept, consent);
++        let checked = verify_signed_request(
++            DirectRequestKind::Accept,
++            &serde_json::to_vec(&acceptance).unwrap(),
++            &recipient_pub,
++        )
++        .unwrap();
++        let entry = json!({
++            "entryId": "12345678-1234-4234-8234-123456789abc",
++            "conversationId": checked.body()["prior"]["conversationId"],
++            "seq": 1,
++            "signedRequest": acceptance,
++            "receivedAt": "2026-09-19T12:00:00.000Z"
++        });
++        let mut commit_body = sample_body(DirectRequestKind::AcceptanceCommit);
++        for field in ["requestId", "prior", "next"] {
++            commit_body[field] = checked.body()[field].clone();
++        }
++        commit_body["acceptanceDigest"] = json!(STANDARD.encode(checked.request_digest()));
++        commit_body["entryHash"] = json!(STANDARD.encode(
++            direct_request_acceptance_entry_hash(&serde_json::to_vec(&entry).unwrap()).unwrap()
++        ));
++        let (commit_receipt, authority_key_bytes) =
++            sign_for_authority(custom, DirectRequestKind::AcceptanceCommit, commit_body);
++        let bare_proof = json!({"entry": entry, "receipt": commit_receipt});
++        let bare_proof_raw = serde_json::to_vec(&bare_proof).unwrap();
++        assert!(
++            verify_direct_request_acceptance_proof(
++                &bare_proof_raw,
++                &authority_key_bytes,
++                &recipient_pub
++            )
++            .is_err()
++        );
++        verify_direct_request_acceptance_proof_for_authority(
++            custom,
++            &bare_proof_raw,
++            &authority_key_bytes,
++            &recipient_pub,
++        )
++        .unwrap();
++        assert!(
++            verify_direct_request_acceptance_proof_for_authority(
++                other,
++                &bare_proof_raw,
++                &authority_key_bytes,
++                &recipient_pub
++            )
++            .is_err()
++        );
++
++        let mut read_proof = bare_proof;
++        present_read_bytes(
++            read_definition("directRequestAcceptanceProof").unwrap(),
++            &mut read_proof,
++        );
++        let read_proof_raw = serde_json::to_vec(&read_proof).unwrap();
++        assert!(
++            verify_received_direct_request_acceptance_proof(
++                &read_proof_raw,
++                &authority_key_bytes,
++                &recipient_pub
++            )
++            .is_err()
++        );
++        verify_received_direct_request_acceptance_proof_for_authority(
++            custom,
++            &read_proof_raw,
++            &authority_key_bytes,
++            &recipient_pub,
++        )
++        .unwrap();
++        assert!(
++            verify_received_direct_request_acceptance_proof_for_authority(
++                other,
++                &read_proof_raw,
++                &authority_key_bytes,
++                &recipient_pub
++            )
++            .is_err()
++        );
 +    }
 +}
 diff --git a/rust/catbird-chat-protocol/src/ids.rs b/rust/catbird-chat-protocol/src/ids.rs
