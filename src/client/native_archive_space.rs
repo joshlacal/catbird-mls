@@ -40,6 +40,22 @@ mod native_archive_space_auth {
     const MAX_INVENTORY_PAGES: usize = 1_000;
     const MAX_INVENTORY_WRITERS: usize = 100_000;
     const MAX_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
+    #[cfg(test)]
+    thread_local! {
+        static TEST_MAX_INVENTORY_BYTES: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn effective_max_inventory_bytes() -> usize {
+        #[cfg(test)]
+        {
+            TEST_MAX_INVENTORY_BYTES.with(|cell| cell.get().unwrap_or(MAX_INVENTORY_BYTES))
+        }
+        #[cfg(not(test))]
+        {
+            MAX_INVENTORY_BYTES
+        }
+    }
     /// mls-ds `space_host`: the authority's signed refusal of a credential request.
     const SPACE_DENIAL_TYP: &str = "catbird-space-denial+jwt";
     const SPACE_DENIAL_REASON: &str = "notActiveMember";
@@ -1701,60 +1717,66 @@ mod native_archive_space_auth {
                 }
             }
 
-            let worker_results = bounded_parallel_map(
-                &active_repos,
-                READ_AHEAD_CONCURRENCY,
-                |row| -> Result<(Vec<VerifiedArchiveRecord>, usize), String> {
-                    let kem_key = if row.did == authority {
-                        authority_kem.clone()
-                    } else {
-                        self.space_document(&row.did)?.atproto_kem_did_key.clone()
-                    };
-                    let writer_context = ReadContext {
-                        space: context.space.clone(),
-                        writer: row.did.clone(),
-                        personal: context.personal,
-                        kem_key,
-                        credential: std::sync::Arc::clone(&context.credential),
-                        owner_cfg: context.owner_cfg.clone(),
-                    };
-                    self.verify_inventory_writer(&writer_context, row)
-                },
-            );
-
+            let max_inventory_bytes = effective_max_inventory_bytes();
             let mut updated_floors = self.load_persisted_writer_rev_floors()?;
             let mut floors_dirty = false;
             let mut verified = VerifiedArchiveInventory::default();
             let mut verified_bytes = 0usize;
-            for (row, result) in active_repos.iter().zip(worker_results) {
-                Self::check_writer_rev_against_floors(
-                    &updated_floors,
-                    &context.space.raw,
-                    &row.did,
-                    &row.repo_rev,
-                )?;
-                let (records, writer_bytes) = result?;
-                verified_bytes = verified_bytes
-                    .checked_add(writer_bytes)
-                    .ok_or("native_space_inventory_cache_bytes_overflow")?;
-                if verified_bytes > MAX_INVENTORY_BYTES {
-                    return Err("native_space_inventory_cache_bytes_exceeded".into());
-                }
-                if verified.writers.insert(row.did.clone(), records).is_some() {
-                    return Err("native_space_inventory_duplicate_writer".into());
-                }
-                let floor_key = (context.space.raw.clone(), row.did.clone());
-                match updated_floors.get(&floor_key) {
-                    Some(floor) if row.repo_rev.as_str() <= floor.as_str() => {}
-                    Some(_) => {
-                        updated_floors.insert(floor_key, row.repo_rev.clone());
-                        floors_dirty = true;
+
+            for batch in active_repos.chunks(READ_AHEAD_CONCURRENCY) {
+                let batch_results = bounded_parallel_map(
+                    batch,
+                    READ_AHEAD_CONCURRENCY,
+                    |row| -> Result<(Vec<VerifiedArchiveRecord>, usize), String> {
+                        let kem_key = if row.did == authority {
+                            authority_kem.clone()
+                        } else {
+                            self.space_document(&row.did)?.atproto_kem_did_key.clone()
+                        };
+                        let writer_context = ReadContext {
+                            space: context.space.clone(),
+                            writer: row.did.clone(),
+                            personal: context.personal,
+                            kem_key,
+                            credential: std::sync::Arc::clone(&context.credential),
+                            owner_cfg: context.owner_cfg.clone(),
+                        };
+                        self.verify_inventory_writer(&writer_context, row)
+                    },
+                );
+
+                for (row, result) in batch.iter().zip(batch_results) {
+                    Self::check_writer_rev_against_floors(
+                        &updated_floors,
+                        &context.space.raw,
+                        &row.did,
+                        &row.repo_rev,
+                    )?;
+                    let (records, writer_bytes) = result?;
+                    verified_bytes = verified_bytes
+                        .checked_add(writer_bytes)
+                        .ok_or("native_space_inventory_cache_bytes_overflow")?;
+                    if verified_bytes > max_inventory_bytes {
+                        return Err("native_space_inventory_cache_bytes_exceeded".into());
                     }
-                    None if updated_floors.len() < labyrinth::store::MAX_WRITER_FLOOR_ENTRIES => {
-                        updated_floors.insert(floor_key, row.repo_rev.clone());
-                        floors_dirty = true;
+                    if verified.writers.insert(row.did.clone(), records).is_some() {
+                        return Err("native_space_inventory_duplicate_writer".into());
                     }
-                    None => {}
+                    let floor_key = (context.space.raw.clone(), row.did.clone());
+                    match updated_floors.get(&floor_key) {
+                        Some(floor) if row.repo_rev.as_str() <= floor.as_str() => {}
+                        Some(_) => {
+                            updated_floors.insert(floor_key, row.repo_rev.clone());
+                            floors_dirty = true;
+                        }
+                        None if updated_floors.len()
+                            < labyrinth::store::MAX_WRITER_FLOOR_ENTRIES =>
+                        {
+                            updated_floors.insert(floor_key, row.repo_rev.clone());
+                            floors_dirty = true;
+                        }
+                        None => {}
+                    }
                 }
             }
             if floors_dirty {
@@ -4808,6 +4830,9 @@ mod native_archive_space_auth {
             get_record_mode: Mutex<&'static str>,
             /// Multi-writer inventory DIDs & optional rollback `(did, older_rev)`.
             inventory_writers: Mutex<Vec<(String, String)>>,
+            /// Per-writer fault overrides during inventory `getRepo`:
+            /// `"delayed_bad_mac"` (35ms delay + invalid MAC) or `"immediate_500"` (0ms delay + HTTP 500).
+            inventory_writer_faults: Mutex<BTreeMap<String, &'static str>>,
             /// Delay in milliseconds for concurrency measurement on `getRecord` / inventory worker requests.
             delay_ms: u64,
             in_flight: std::sync::atomic::AtomicUsize,
@@ -4826,6 +4851,7 @@ mod native_archive_space_auth {
                     get_repo_mode: Mutex::new("none"),
                     get_record_mode: Mutex::new("none"),
                     inventory_writers: Mutex::new(vec![]),
+                    inventory_writer_faults: Mutex::new(BTreeMap::new()),
                     delay_ms,
                     in_flight: std::sync::atomic::AtomicUsize::new(0),
                     max_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -4945,6 +4971,29 @@ mod native_archive_space_auth {
                         Some(nsid.to_owned())
                     })
                     .collect()
+            }
+
+            fn requested_inventory_writers(&self) -> BTreeSet<String> {
+                let mut writers = BTreeSet::new();
+                for req in self.requests.lock().unwrap().iter() {
+                    if let Some(did) = req.url.strip_prefix("https://plc.directory/") {
+                        writers.insert(did.to_owned());
+                    } else if req.url.contains("/xrpc/blue.catbird.chat.relaySpaceRead") {
+                        if let Some(body) = req
+                            .body
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                        {
+                            let nsid = body["nsid"].as_str().unwrap_or("");
+                            if matches!(nsid, GET_REPO | LIST_OPS | GET_RECORD) {
+                                if let Some(target) = body["targetDid"].as_str() {
+                                    writers.insert(target.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                writers
             }
         }
 
@@ -5198,7 +5247,25 @@ mod native_archive_space_auth {
                         });
                     }
                     if !self.inventory_writers.lock().unwrap().is_empty() {
-                        self.track_concurrency(self.delay_ms);
+                        let writer_fault = self
+                            .inventory_writer_faults
+                            .lock()
+                            .unwrap()
+                            .get(writer)
+                            .copied();
+                        if writer_fault == Some("immediate_500") {
+                            return Ok(PlatformHttpResponse {
+                                status: 500,
+                                headers: vec![],
+                                body: br#"{"error":"InternalServerError"}"#.to_vec(),
+                            });
+                        }
+                        let repo_delay = if writer_fault == Some("delayed_bad_mac") {
+                            35
+                        } else {
+                            self.delay_ms
+                        };
+                        self.track_concurrency(repo_delay);
                     }
                     let (label, client_share) =
                         parse_accept_signature(&accept_sig, MacProfile::Commit).unwrap();
@@ -5230,7 +5297,7 @@ mod native_archive_space_auth {
                         .unwrap()
                         .clone()
                         .unwrap_or_else(|| writer.to_owned());
-                    let (mac_headers, _) = sign_commit_mac(
+                    let (mut mac_headers, _) = sign_commit_mac(
                         &secret,
                         &client_share,
                         &label,
@@ -5240,6 +5307,17 @@ mod native_archive_space_auth {
                         &data,
                     )
                     .unwrap();
+                    if self
+                        .inventory_writer_faults
+                        .lock()
+                        .unwrap()
+                        .get(writer)
+                        .copied()
+                        == Some("delayed_bad_mac")
+                    {
+                        mac_headers.signature =
+                            format!("{label}=:{}:", STANDARD.encode([0u8; 32]));
+                    }
                     let mut out = PlatformHttpResponse {
                         status: 200,
                         headers: vec![],
@@ -5630,6 +5708,140 @@ mod native_archive_space_auth {
                 "expected WriterRollback for rolled-back writer #7, got: {err}"
             );
             assert!(err.contains("parallelwriter22222222ah"));
+        }
+
+        struct TestMaxInventoryBytesGuard(Option<usize>);
+
+        impl TestMaxInventoryBytesGuard {
+            fn set(limit: usize) -> Self {
+                let prev = TEST_MAX_INVENTORY_BYTES.with(|cell| cell.replace(Some(limit)));
+                Self(prev)
+            }
+        }
+
+        impl Drop for TestMaxInventoryBytesGuard {
+            fn drop(&mut self) {
+                let prev = self.0;
+                TEST_MAX_INVENTORY_BYTES.with(|cell| cell.set(prev));
+            }
+        }
+
+        #[test]
+        fn verify_inventory_multi_batch_ordered_early_failure_stops_later_batches_and_keeps_floors_atomic()
+        {
+            let served = serde_json::to_value(served_record()).unwrap();
+            let writers: Vec<(String, String)> = (0..18)
+                .map(|idx| {
+                    let high = char::from(b'a' + (idx / 26) as u8);
+                    let low = char::from(b'a' + (idx % 26) as u8);
+                    (
+                        format!("did:plc:parallelwriter22222222{high}{low}"),
+                        "3jzfcijpj2z2z".to_owned(),
+                    )
+                })
+                .collect();
+            let host = FlexibleTestHost::new(
+                "did:web:spaces-sidecar.example",
+                vec![("batch-1".into(), served)],
+                0,
+            );
+            *host.inventory_writers.lock().unwrap() = writers.clone();
+            // Batch 0 (writers 0..6) succeeds. In batch 1 (writers 6..12), writer 7 has a delayed
+            // bad MAC while writer 10 fails immediately with HTTP 500. Batch 1 must report writer
+            // 7's error deterministically, never request batch 2 (writers 12..18), and persist 0 floors.
+            {
+                let mut faults = host.inventory_writer_faults.lock().unwrap();
+                faults.insert(writers[7].0.clone(), "delayed_bad_mac");
+                faults.insert(writers[10].0.clone(), "immediate_500");
+            }
+            let (_dir, gw) = host.gateway_with_host();
+
+            let err = block_on_sync(gw.execute_authenticated_space(request(LIST_WRITERS, false)))
+                .unwrap_err();
+            assert!(
+                err.starts_with("ArchiveInventoryIncomplete: native_space_star_mac:"),
+                "expected deterministic ordered MAC error from writer #7, got: {err}"
+            );
+
+            let requested = host.requested_inventory_writers();
+            for (did, _) in &writers[..12] {
+                assert!(
+                    requested.contains(did),
+                    "expected batch 0/1 writer {did} to be requested"
+                );
+            }
+            for (did, _) in &writers[12..] {
+                assert!(
+                    !requested.contains(did),
+                    "batch 2 writer {did} must not be requested after batch 1 failure"
+                );
+            }
+            assert!(
+                gw.load_persisted_writer_rev_floors().unwrap().is_empty(),
+                "floor update must stay atomic: batch 0 floors must not persist when batch 1 fails"
+            );
+            assert!(
+                gw.verified_inventories.lock().unwrap().is_empty(),
+                "failed inventory must not be cached"
+            );
+        }
+
+        #[test]
+        fn verify_inventory_multi_batch_aggregate_overflow_stops_later_batches_and_keeps_floors_atomic()
+        {
+            let mut large_record = serde_json::to_value(served_record()).unwrap();
+            large_record["ciphertext"] = "a".repeat(2_000).into();
+            let writers: Vec<(String, String)> = (0..18)
+                .map(|idx| {
+                    let high = char::from(b'a' + (idx / 26) as u8);
+                    let low = char::from(b'a' + (idx % 26) as u8);
+                    (
+                        format!("did:plc:parallelwriter22222222{high}{low}"),
+                        "3jzfcijpj2z2z".to_owned(),
+                    )
+                })
+                .collect();
+            let host = FlexibleTestHost::new(
+                "did:web:spaces-sidecar.example",
+                vec![("batch-1".into(), large_record)],
+                0,
+            );
+            *host.inventory_writers.lock().unwrap() = writers.clone();
+            let (_dir, gw) = host.gateway_with_host();
+
+            // Each writer's verified record is ~2.1 KiB:
+            // - Batch 0 (writers 0..6): ~12.6 KiB <= 16 KiB (succeeds)
+            // - Batch 1 (writers 6..12): crosses 16 KiB limit -> fails with cache_bytes_exceeded
+            // - Batch 2 (writers 12..18): must never be requested, and 0 floors persisted.
+            let _limit_guard = TestMaxInventoryBytesGuard::set(16 * 1024);
+            let err = block_on_sync(gw.execute_authenticated_space(request(LIST_WRITERS, false)))
+                .unwrap_err();
+            assert_eq!(
+                err,
+                "ArchiveInventoryIncomplete: native_space_inventory_cache_bytes_exceeded"
+            );
+
+            let requested = host.requested_inventory_writers();
+            for (did, _) in &writers[..12] {
+                assert!(
+                    requested.contains(did),
+                    "expected batch 0/1 writer {did} to be requested"
+                );
+            }
+            for (did, _) in &writers[12..] {
+                assert!(
+                    !requested.contains(did),
+                    "batch 2 writer {did} must not be requested after aggregate overflow in batch 1"
+                );
+            }
+            assert!(
+                gw.load_persisted_writer_rev_floors().unwrap().is_empty(),
+                "floor update must stay atomic: batch 0 floors must not persist on aggregate overflow"
+            );
+            assert!(
+                gw.verified_inventories.lock().unwrap().is_empty(),
+                "overflowed inventory must not be cached"
+            );
         }
     }
 }
