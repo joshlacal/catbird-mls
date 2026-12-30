@@ -9326,11 +9326,8 @@ fn change_participant_role_enforces_active_admin_and_last_admin_guard() {
         .all(|m| m.role == MemberRole::Member && m.status == "active"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn ffi_role_and_last_admin_errors_and_promote_then_leave() {
-    use crate::error::MlsFfiError;
-
+fn role_last_admin_errors_and_promote_then_leave() {
     let (transport, state) = PlaneMockTransport::new();
     let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
     let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
@@ -9358,10 +9355,10 @@ fn ffi_role_and_last_admin_errors_and_promote_then_leave() {
         })
         .unwrap();
 
-    // 1. ffi_list_members_with_roles returns accurate did, role, and status.
+    // 1. list_members_with_roles returns accurate did, role, and status.
     let initial = client
-        .ffi_list_members_with_roles(CONVO_ID.to_string())
-        .expect("ffi_list_members_with_roles");
+        .list_members_with_roles(CONVO_ID)
+        .expect("list_members_with_roles");
     assert_eq!(initial.len(), 2);
     assert_eq!(
         initial
@@ -9378,23 +9375,50 @@ fn ffi_role_and_last_admin_errors_and_promote_then_leave() {
         Some((MemberRole::Member, "active"))
     );
 
-    // 2. ffi_change_participant_role rejecting sole-admin demotion returns typed
-    //    MlsFfiError::LastAdminRequired (never MlsFfiError::Internal) with 0 HTTP calls.
+    // 2. change_participant_role rejecting sole-admin demotion fails locally with 0 HTTP calls
+    //    and preserves LastAdminRequired text across the current FFI mapping.
     state.lock().unwrap().seen_urls.clear();
     let demote_err = client
-        .ffi_change_participant_role(
-            CONVO_ID.to_string(),
-            ALICE_DID.to_string(),
-            MemberRole::Member,
-        )
+        .change_participant_role(CONVO_ID, ALICE_DID, MemberRole::Member)
         .expect_err("sole admin demotion must fail");
     assert!(
-        matches!(demote_err, MlsFfiError::LastAdminRequired { .. }),
-        "expected MlsFfiError::LastAdminRequired, got: {demote_err:?}"
+        matches!(&demote_err, MLSError::InvalidState(msg) if msg.contains("LastAdminRequired")),
+        "expected MLSError::InvalidState containing LastAdminRequired, got: {demote_err:?}"
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ffi_demote_err = crate::error::MlsFfiError::from(demote_err);
+        assert!(
+            matches!(
+                &ffi_demote_err,
+                crate::error::MlsFfiError::Internal { message }
+                    if message.contains("LastAdminRequired")
+            ),
+            "expected current exported MlsFfiError::Internal preserving LastAdminRequired text, got: {ffi_demote_err:?}"
+        );
+    }
     assert!(
         state.lock().unwrap().seen_urls.is_empty(),
         "sole admin demotion must fail locally before HTTP"
+    );
+
+    // 2b. Server-side LastAdminCannotLeave / LastAdminRequired protocol codes preserve their
+    //     error code text through chat_response_error.
+    let server_leave_err = crate::client::live_plane::chat_response_error(
+        "requestLeave",
+        &http_json(409, &json!({ "error": "LastAdminCannotLeave" })).unwrap(),
+    );
+    assert!(
+        matches!(&server_leave_err, MLSError::InvalidState(code) if code == "LastAdminCannotLeave"),
+        "expected LastAdminCannotLeave InvalidState, got: {server_leave_err:?}"
+    );
+    let server_role_err = crate::client::live_plane::chat_response_error(
+        "submitTransition",
+        &http_json(409, &json!({ "error": "LastAdminRequired" })).unwrap(),
+    );
+    assert!(
+        matches!(&server_role_err, MLSError::InvalidState(code) if code == "LastAdminRequired"),
+        "expected LastAdminRequired InvalidState, got: {server_role_err:?}"
     );
 
     // Track dynamic server-side Bob role & coordinates so leave_conversation sees the promotion.
@@ -9511,22 +9535,37 @@ fn ffi_role_and_last_admin_errors_and_promote_then_leave() {
         ));
     }
 
-    // 3. ffi_leave_conversation as sole active admin in a multi-member group returns typed
-    //    MlsFfiError::LastAdminCannotLeave (never MlsFfiError::Internal).
+    // 3. leave_conversation as sole active admin in a multi-member group returns
+    //    MLSError::InvalidState("LastAdminCannotLeave") and preserves message text across FFI.
     let leave_err = client
-        .ffi_leave_conversation(CONVO_ID.to_string())
+        .leave_conversation(CONVO_ID)
         .expect_err("sole admin leave must fail");
-    assert_eq!(leave_err, MlsFfiError::LastAdminCannotLeave);
+    assert!(
+        matches!(&leave_err, MLSError::InvalidState(code) if code == "LastAdminCannotLeave"),
+        "expected LastAdminCannotLeave InvalidState, got: {leave_err:?}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ffi_leave_err = crate::error::MlsFfiError::from(leave_err);
+        assert!(
+            matches!(
+                &ffi_leave_err,
+                crate::error::MlsFfiError::Internal { message }
+                    if message.contains("LastAdminCannotLeave")
+            ),
+            "expected current exported MlsFfiError::Internal preserving LastAdminCannotLeave text, got: {ffi_leave_err:?}"
+        );
+    }
 
-    // 4. Promote Bob via ffi_change_participant_role, confirm ffi_list_members_with_roles reflects
-    //    Bob as Admin, and verify Alice can now leave cleanly via ffi_leave_conversation without
+    // 4. Promote Bob via change_participant_role, confirm list_members_with_roles reflects
+    //    Bob as Admin, and verify Alice can now leave cleanly via leave_conversation without
     //    closing the group.
     client
-        .ffi_change_participant_role(CONVO_ID.to_string(), BOB_DID.to_string(), MemberRole::Admin)
-        .expect("promote Bob via FFI");
+        .change_participant_role(CONVO_ID, BOB_DID, MemberRole::Admin)
+        .expect("promote Bob");
     let after_promote = client
-        .ffi_list_members_with_roles(CONVO_ID.to_string())
-        .expect("ffi_list_members_with_roles after promote");
+        .list_members_with_roles(CONVO_ID)
+        .expect("list_members_with_roles after promote");
     assert_eq!(
         after_promote
             .iter()
@@ -9536,7 +9575,7 @@ fn ffi_role_and_last_admin_errors_and_promote_then_leave() {
     );
 
     let outcome = client
-        .ffi_leave_conversation(CONVO_ID.to_string())
+        .leave_conversation(CONVO_ID)
         .expect("Alice can leave once Bob is active admin");
     assert!(!outcome.left_immediately);
     assert!(outcome.leave_request_id.is_some());

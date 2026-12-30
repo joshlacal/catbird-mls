@@ -287,14 +287,6 @@ pub enum MLSError {
     /// Emitted only by the local enrollment checks, never by mapping a protocol code.
     #[error("Invalid state: EnrollmentDeviceIdentityMismatch")]
     EnrollmentDeviceIdentityMismatch,
-
-    /// Sole active admin cannot leave a multi-member group without promoting another admin first.
-    #[error("LastAdminCannotLeave: sole active admin cannot leave a multi-member group")]
-    LastAdminCannotLeave,
-
-    /// Role change rejected because the group must retain at least one active admin.
-    #[error("LastAdminRequired: {reason}")]
-    LastAdminRequired { reason: String },
 }
 
 /// One conversation `sync` could not finish, and why.
@@ -562,8 +554,6 @@ impl From<&MLSError> for SyncFailureCode {
             | MLSError::SerializationError
             | MLSError::OperationNotSupported { .. }
             | MLSError::CannotRemoveLastAdmin
-            | MLSError::LastAdminCannotLeave
-            | MLSError::LastAdminRequired { .. }
             | MLSError::GroupNotFound { .. }
             | MLSError::MemberNotFound { .. }
             | MLSError::RequestImportExpired
@@ -747,18 +737,6 @@ pub enum MlsFfiError {
     /// error string with the same spelling does not constitute this result.
     #[error("EnrollmentDeviceIdentityMismatch")]
     EnrollmentDeviceIdentityMismatch,
-
-    /// Sole active admin cannot leave a multi-member group without promoting another admin first.
-    #[error("Last admin cannot leave a multi-member group")]
-    LastAdminCannotLeave,
-
-    /// Role change rejected because the group must retain at least one active admin.
-    #[error("Last admin required: {reason}")]
-    LastAdminRequired { reason: String },
-
-    /// Cannot remove the last active admin from a group.
-    #[error("Cannot remove last admin from group")]
-    CannotRemoveLastAdmin,
 }
 
 impl From<MLSError> for MlsFfiError {
@@ -771,9 +749,6 @@ impl From<MLSError> for MlsFfiError {
                 Self::InsufficientPermissions { operation }
             }
             MLSError::EnrollmentDeviceIdentityMismatch => Self::EnrollmentDeviceIdentityMismatch,
-            MLSError::LastAdminCannotLeave => Self::LastAdminCannotLeave,
-            MLSError::LastAdminRequired { reason } => Self::LastAdminRequired { reason },
-            MLSError::CannotRemoveLastAdmin => Self::CannotRemoveLastAdmin,
             MLSError::DeviceRevoked { reason } => Self::DeviceRevoked { reason },
             MLSError::DeviceNotRegistered { reason } => Self::DeviceNotRegistered { reason },
             MLSError::DeviceKeyMismatch { reason } | MLSError::InvalidSignature { reason } => {
@@ -876,6 +851,7 @@ impl From<MLSError> for MlsFfiError {
             | MLSError::Serialization(_)
             | MLSError::SerializationError
             | MLSError::OperationNotSupported { .. }
+            | MLSError::CannotRemoveLastAdmin
             | MLSError::GroupNotFound { .. }
             | MLSError::MemberNotFound { .. }
             | MLSError::RequestImportExpired
@@ -1313,8 +1289,6 @@ mod decrypt_class_tests {
                 message: "x".into(),
             },
             MLSError::EnrollmentDeviceIdentityMismatch,
-            MLSError::LastAdminCannotLeave,
-            MLSError::LastAdminRequired { reason: "x".into() },
         ];
         for (index, error) in errors.into_iter().enumerate() {
             assert_eq!(
@@ -1623,33 +1597,6 @@ mod decrypt_class_tests {
         );
 
         assert_eq!(
-            MlsFfiError::from(MLSError::LastAdminCannotLeave),
-            MlsFfiError::LastAdminCannotLeave
-        );
-        assert_eq!(
-            MlsFfiError::from(MLSError::LastAdminRequired {
-                reason: "cannot demote the last active admin".into(),
-            }),
-            MlsFfiError::LastAdminRequired {
-                reason: "cannot demote the last active admin".into(),
-            }
-        );
-        assert_eq!(
-            MlsFfiError::from(MLSError::CannotRemoveLastAdmin),
-            MlsFfiError::CannotRemoveLastAdmin
-        );
-        assert_eq!(
-            SyncFailureCode::from(&MLSError::LastAdminCannotLeave),
-            SyncFailureCode::InvalidInput
-        );
-        assert_eq!(
-            SyncFailureCode::from(&MLSError::LastAdminRequired {
-                reason: "cannot demote the last active admin".into(),
-            }),
-            SyncFailureCode::InvalidInput
-        );
-
-        assert_eq!(
             MlsFfiError::from(MLSError::Transport {
                 status: Some(503),
                 retryable: true,
@@ -1707,6 +1654,32 @@ mod decrypt_class_tests {
             MlsFfiError::from(MLSError::from(cb_keystore)),
             MlsFfiError::Internal {
                 message: "keychain locked".into(),
+            }
+        );
+
+        // Current exported interface retains message-bearing MlsFfiError mappings for
+        // last-admin failures so existing native message-text matchers (e.g. Android
+        // MlsSdkManager.isLastAdminLeaveError) continue to work until companion native
+        // integrations migrate to typed variants.
+        assert_eq!(
+            MlsFfiError::from(MLSError::InvalidState("LastAdminCannotLeave".into())),
+            MlsFfiError::Internal {
+                message: "Invalid state: LastAdminCannotLeave".into(),
+            }
+        );
+        assert_eq!(
+            MlsFfiError::from(MLSError::InvalidState(
+                "LastAdminRequired: cannot demote the last active admin".into()
+            )),
+            MlsFfiError::Internal {
+                message: "Invalid state: LastAdminRequired: cannot demote the last active admin"
+                    .into(),
+            }
+        );
+        assert_eq!(
+            MlsFfiError::from(MLSError::CannotRemoveLastAdmin),
+            MlsFfiError::InvalidInput {
+                message: "Cannot remove last admin from group".into(),
             }
         );
     }
