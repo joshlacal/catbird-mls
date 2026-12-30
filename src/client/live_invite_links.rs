@@ -627,7 +627,9 @@ impl CatbirdMlsClient {
         if resp.status >= 400 {
             let error = chat_response_error(format_args!("POST {url}"), &resp);
             // The delivery service checks for completed replays before reporting expiry.
-            if resp.status == 400 && error.protocol_code() == Some("SignedOperationExpired") {
+            if resp.status == 400
+                && matches!(&error, MLSError::InvalidState(code) if code == "SignedOperationExpired")
+            {
                 self.db.write_tx(|tx| {
                     let pending = tx.get_account_meta(&pending_key)?.and_then(|raw| {
                         serde_json::from_str::<invite_link::PendingInviteLinkCreate>(&raw).ok()

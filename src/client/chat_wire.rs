@@ -115,8 +115,7 @@ pub fn own_active_device<'a>(
 pub const STALE_SEND: &str = "StaleSend";
 
 pub fn is_stale_send(error: &MLSError) -> bool {
-    error.protocol_code() == Some(STALE_SEND)
-        || matches!(error, MLSError::InvalidState(code) if code == STALE_SEND)
+    matches!(error, MLSError::InvalidState(code) if code == STALE_SEND)
 }
 
 /// SQLite `account_meta` key of the last send this device knows the sequencer accepted.

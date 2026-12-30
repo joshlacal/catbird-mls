@@ -547,10 +547,44 @@ pub(super) fn create_refusal_may_mean_record_exists(status: u16) -> bool {
     matches!(status, 400 | 409 | 500)
 }
 
-pub(super) fn chat_response_error(
-    context: impl std::fmt::Display,
-    resp: &PlatformHttpResponse,
-) -> MLSError {
+/// Crate-internal classification of a non-2xx HTTP response from `mls-ds`.
+///
+/// Decouples JSON/header decoding and `ChatErrorCode` classification from the exported
+/// UniFFI error surface so the public FFI representation stays stable until coordinated
+/// consumer updates land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodedChatErrorKind {
+    AuthRequired,
+    AccountTakedown,
+    DevicePendingApproval,
+    DeviceNotRegistered,
+    DeviceRevoked,
+    DeviceBindingMismatch,
+    DeviceTombstoned,
+    DeviceUnattested,
+    DeviceKeyMismatch,
+    NotAuthorized,
+    InvalidSignature,
+    InsufficientPermissions,
+    RelationshipPolicyDenied,
+    Transient,
+    ServerError,
+    Protocol,
+    NonJsonTransport,
+}
+
+/// Crate-internal decoded representation of an `mls-ds` HTTP failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecodedChatResponseError {
+    pub(crate) kind: DecodedChatErrorKind,
+    pub(crate) status: u16,
+    pub(crate) retryable: bool,
+    pub(crate) retry_after_secs: Option<u64>,
+    pub(crate) protocol_code: Option<String>,
+    pub(crate) detail: Option<String>,
+}
+
+pub(crate) fn decode_chat_response_error(resp: &PlatformHttpResponse) -> DecodedChatResponseError {
     use crate::chat_v2::endpoint_error::{ChatErrorClass, ChatErrorCode};
 
     let status = resp.status;
@@ -569,98 +603,151 @@ pub(super) fn chat_response_error(
             });
 
             // Preserve legacy/gateway auth codes not in the clean-chat lexicon.
-            match code_str {
-                "AuthRequired" => {
-                    return MLSError::AuthRequired {
-                        reason: code_str.to_owned(),
-                    };
-                }
-                "InsufficientPermissions" => {
-                    return MLSError::InsufficientPermissions {
-                        operation: code_str.to_owned(),
-                    };
-                }
-                "DeviceKeyMismatch" => {
-                    return MLSError::DeviceKeyMismatch {
-                        reason: code_str.to_owned(),
-                    };
-                }
-                _ => {}
+            let legacy_kind = match code_str {
+                "AuthRequired" => Some(DecodedChatErrorKind::AuthRequired),
+                "InsufficientPermissions" => Some(DecodedChatErrorKind::InsufficientPermissions),
+                "DeviceKeyMismatch" => Some(DecodedChatErrorKind::DeviceKeyMismatch),
+                _ => None,
+            };
+            if let Some(kind) = legacy_kind {
+                return DecodedChatResponseError {
+                    kind,
+                    status,
+                    retryable: false,
+                    retry_after_secs: None,
+                    protocol_code: Some(code_str.to_owned()),
+                    detail: bounded_detail,
+                };
             }
 
             let parsed = ChatErrorCode::parse(code_str);
             let class = parsed.classify();
 
-            match parsed {
-                ChatErrorCode::AccountSessionExpired => MLSError::AuthRequired {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::AccountTakedown => MLSError::AccountTakedown {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::DevicePendingApproval => MLSError::PendingDeviceAccess {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::DeviceNotRegistered => MLSError::DeviceNotRegistered {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::DeviceRevoked => MLSError::DeviceRevoked {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::DeviceBindingMismatch => MLSError::DeviceBindingMismatch {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::DeviceTombstoned => MLSError::DeviceTombstoned {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::DeviceUnattested => MLSError::DeviceUnattested {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::NotAuthorized => MLSError::NotAuthorized {
-                    reason: code_str.to_owned(),
-                },
-                ChatErrorCode::InvalidSignature => MLSError::InvalidSignature {
-                    reason: code_str.to_owned(),
-                },
+            let (kind, retryable, effective_retry_after) = match parsed {
+                ChatErrorCode::AccountSessionExpired => {
+                    (DecodedChatErrorKind::AuthRequired, false, None)
+                }
+                ChatErrorCode::AccountTakedown => {
+                    (DecodedChatErrorKind::AccountTakedown, false, None)
+                }
+                ChatErrorCode::DevicePendingApproval => {
+                    (DecodedChatErrorKind::DevicePendingApproval, false, None)
+                }
+                ChatErrorCode::DeviceNotRegistered => {
+                    (DecodedChatErrorKind::DeviceNotRegistered, false, None)
+                }
+                ChatErrorCode::DeviceRevoked => (DecodedChatErrorKind::DeviceRevoked, false, None),
+                ChatErrorCode::DeviceBindingMismatch => {
+                    (DecodedChatErrorKind::DeviceBindingMismatch, false, None)
+                }
+                ChatErrorCode::DeviceTombstoned => {
+                    (DecodedChatErrorKind::DeviceTombstoned, false, None)
+                }
+                ChatErrorCode::DeviceUnattested => {
+                    (DecodedChatErrorKind::DeviceUnattested, false, None)
+                }
+                ChatErrorCode::NotAuthorized => (DecodedChatErrorKind::NotAuthorized, false, None),
+                ChatErrorCode::InvalidSignature => {
+                    (DecodedChatErrorKind::InvalidSignature, false, None)
+                }
                 _ => match class {
-                    ChatErrorClass::RelationshipPolicy => MLSError::RelationshipPolicyDenied {
-                        code: code_str.to_owned(),
-                        reason: bounded_detail.unwrap_or_else(|| code_str.to_owned()),
-                    },
-                    ChatErrorClass::Transient => MLSError::Transport {
-                        status: Some(status),
-                        retryable: true,
-                        message: format!("{context} failed with HTTP {status} ({code_str})"),
-                        retry_after_secs: retry_after,
-                        protocol_code: Some(code_str.to_owned()),
-                    },
-                    _ if (500..=599).contains(&status) => MLSError::Transport {
-                        status: Some(status),
-                        retryable: true,
-                        message: format!("{context} failed with HTTP {status} ({code_str})"),
-                        retry_after_secs: retry_after,
-                        protocol_code: Some(code_str.to_owned()),
-                    },
-                    _ => MLSError::Protocol {
-                        code: code_str.to_owned(),
-                        status,
-                        detail: bounded_detail,
-                    },
+                    ChatErrorClass::RelationshipPolicy => {
+                        (DecodedChatErrorKind::RelationshipPolicyDenied, false, None)
+                    }
+                    ChatErrorClass::Transient => {
+                        (DecodedChatErrorKind::Transient, true, retry_after)
+                    }
+                    _ if (500..=599).contains(&status) => {
+                        (DecodedChatErrorKind::ServerError, true, retry_after)
+                    }
+                    _ => (DecodedChatErrorKind::Protocol, false, None),
                 },
+            };
+
+            DecodedChatResponseError {
+                kind,
+                status,
+                retryable,
+                retry_after_secs: effective_retry_after,
+                protocol_code: Some(code_str.to_owned()),
+                detail: bounded_detail,
             }
         }
         Err(_) => {
             let body_preview = String::from_utf8_lossy(&resp.body);
             let bounded_preview: String = body_preview.chars().take(256).collect();
             let retryable = matches!(status, 408 | 425 | 429 | 500..=599);
+            DecodedChatResponseError {
+                kind: DecodedChatErrorKind::NonJsonTransport,
+                status,
+                retryable,
+                retry_after_secs: retry_after.filter(|_| retryable),
+                protocol_code: None,
+                detail: Some(bounded_preview),
+            }
+        }
+    }
+}
+
+pub(super) fn chat_response_error(
+    context: impl std::fmt::Display,
+    resp: &PlatformHttpResponse,
+) -> MLSError {
+    let decoded = decode_chat_response_error(resp);
+    let status = decoded.status;
+    let code = decoded.protocol_code;
+
+    match decoded.kind {
+        DecodedChatErrorKind::AuthRequired => MLSError::AuthRequired {
+            reason: code.unwrap_or_else(|| "AuthRequired".to_owned()),
+        },
+        DecodedChatErrorKind::DevicePendingApproval => MLSError::PendingDeviceAccess {
+            reason: code.unwrap_or_else(|| "DevicePendingApproval".to_owned()),
+        },
+        DecodedChatErrorKind::DeviceNotRegistered => MLSError::DeviceNotRegistered {
+            reason: code.unwrap_or_else(|| "DeviceNotRegistered".to_owned()),
+        },
+        DecodedChatErrorKind::DeviceRevoked => MLSError::DeviceRevoked {
+            reason: code.unwrap_or_else(|| "DeviceRevoked".to_owned()),
+        },
+        DecodedChatErrorKind::DeviceKeyMismatch => MLSError::DeviceKeyMismatch {
+            reason: code.unwrap_or_else(|| "DeviceKeyMismatch".to_owned()),
+        },
+        DecodedChatErrorKind::NotAuthorized => MLSError::NotAuthorized {
+            reason: code.unwrap_or_else(|| "NotAuthorized".to_owned()),
+        },
+        DecodedChatErrorKind::InvalidSignature => MLSError::InvalidSignature {
+            reason: code.unwrap_or_else(|| "InvalidSignature".to_owned()),
+        },
+        DecodedChatErrorKind::InsufficientPermissions => MLSError::InsufficientPermissions {
+            operation: code.unwrap_or_else(|| "InsufficientPermissions".to_owned()),
+        },
+        DecodedChatErrorKind::Transient | DecodedChatErrorKind::ServerError => {
+            let code_str = code.unwrap_or_default();
             MLSError::Transport {
                 status: Some(status),
-                retryable,
+                retryable: true,
+                message: format!("{context} failed with HTTP {status} ({code_str})"),
+                retry_after_secs: decoded.retry_after_secs,
+                protocol_code: Some(code_str),
+            }
+        }
+        DecodedChatErrorKind::NonJsonTransport => {
+            let bounded_preview = decoded.detail.unwrap_or_default();
+            MLSError::Transport {
+                status: Some(status),
+                retryable: decoded.retryable,
                 message: format!("{context} failed with HTTP {status}: {bounded_preview}"),
-                retry_after_secs: retry_after.filter(|_| retryable),
+                retry_after_secs: decoded.retry_after_secs,
                 protocol_code: None,
             }
         }
+        DecodedChatErrorKind::AccountTakedown
+        | DecodedChatErrorKind::RelationshipPolicyDenied
+        | DecodedChatErrorKind::DeviceBindingMismatch
+        | DecodedChatErrorKind::DeviceTombstoned
+        | DecodedChatErrorKind::DeviceUnattested
+        | DecodedChatErrorKind::Protocol => MLSError::InvalidState(code.unwrap_or_default()),
     }
 }
 
@@ -694,13 +781,17 @@ pub(super) fn is_chat_ds_auth_error(error: &MLSError) -> bool {
             | MLSError::DeviceKeyMismatch { .. }
             | MLSError::DeviceNotRegistered { .. }
             | MLSError::DeviceRevoked { .. }
-            | MLSError::DeviceBindingMismatch { .. }
-            | MLSError::DeviceTombstoned { .. }
-            | MLSError::DeviceUnattested { .. }
             | MLSError::Transport {
                 status: Some(401),
                 ..
             }
+    ) || matches!(
+        error,
+        MLSError::InvalidState(code)
+            if matches!(
+                code.as_str(),
+                "DeviceBindingMismatch" | "DeviceTombstoned" | "DeviceUnattested"
+            )
     )
 }
 
@@ -1249,7 +1340,9 @@ impl CatbirdMlsClient {
     ) -> Result<Option<Value>, MLSError> {
         if !(200..300).contains(&resp.status) {
             let error = chat_response_error(format_args!("GET {url}"), resp);
-            if resp.status == 400 && error.protocol_code() == Some("InvalidRequest") {
+            if resp.status == 400
+                && matches!(&error, MLSError::InvalidState(code) if code == "InvalidRequest")
+            {
                 return Ok(None);
             }
             return Err(error);
@@ -2465,7 +2558,7 @@ impl CatbirdMlsClient {
             Ok(resp) => (resp, false),
             // An earlier attempt registered this device, but its response was lost (or it was
             // previously `pending_approval` and is now completing post-approval setup).
-            Err(err) if err.protocol_code() == Some("DeviceAlreadyExists") => {
+            Err(MLSError::InvalidState(code)) if code == "DeviceAlreadyExists" => {
                 let own = self.adopt_existing_enrollment(canonical_device_id, &signer)?;
                 let published = own.get("directRequestKeyPool").is_some();
                 (own, published)
@@ -3260,8 +3353,16 @@ impl CatbirdMlsClient {
 
     fn record_replenish_key_packages_failure_cooldown(&self, error: &MLSError) {
         let now_ms = self.hooks.now_ms();
-        let cooldown_ms = match error.protocol_code() {
-            Some("RateLimited" | "KeyPackageInventoryLimitReached") => {
+        let cooldown_ms = match error {
+            err if err.protocol_code() == Some("RateLimited") => {
+                KEY_PACKAGE_REPLENISH_BACKOFF_COOLDOWN_MS
+            }
+            MLSError::InvalidState(code)
+                if matches!(
+                    code.as_str(),
+                    "RateLimited" | "KeyPackageInventoryLimitReached"
+                ) =>
+            {
                 KEY_PACKAGE_REPLENISH_BACKOFF_COOLDOWN_MS
             }
             _ => KEY_PACKAGE_REPLENISH_FAILURE_COOLDOWN_MS,
@@ -7235,7 +7336,7 @@ impl CatbirdMlsClient {
                     // re-encrypt cleanly at the caught-up epoch.
                     let stale_idempotency_clash = saw_stale_coordinates
                         && !rotated_stale_id
-                        && error.protocol_code() == Some("IdempotencyConflict");
+                        && matches!(&error, MLSError::InvalidState(code) if code == "IdempotencyConflict");
                     if terminal
                         || stale_send
                         || (!retried_refusal && stale_coordinates)
@@ -8515,7 +8616,7 @@ impl CatbirdMlsClient {
                     signer,
                 ) {
                     Ok(current) => current,
-                    Err(err) if err.protocol_code() == Some("ConversationNotFound") => {
+                    Err(MLSError::InvalidState(code)) if code == "ConversationNotFound" => {
                         forget(op_key.as_str())?;
                         continue;
                     }
@@ -10499,7 +10600,7 @@ impl CatbirdMlsClient {
                             })?;
                             (id, origin_seq)
                         }
-                        Err(err) if err.protocol_code() == Some("ResetAlreadyPending") => {
+                        Err(MLSError::InvalidState(code)) if code == "ResetAlreadyPending" => {
                             let refreshed = self.query_signed_chat_ds(
                                 "blue.catbird.chat.getConversationState",
                                 &[
@@ -11416,12 +11517,10 @@ impl CatbirdMlsClient {
             &signer,
         ) {
             Ok(resp) => resp,
-            Err(err)
+            Err(MLSError::InvalidState(code))
                 if matches!(
-                    err.protocol_code(),
-                    Some(
-                        "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
-                    )
+                    code.as_str(),
+                    "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
                 ) =>
             {
                 return Ok(false)

@@ -469,7 +469,6 @@ mod tests {
                 status: Some(503),
                 retryable: true,
                 message: "upstream offline".into(),
-                retry_after_secs: None,
             }
         );
         assert_eq!(
@@ -512,7 +511,6 @@ mod tests {
                 status: None,
                 retryable: true,
                 message: "nse timeout".into(),
-                retry_after_secs: None,
             }
         );
         assert!(ptr

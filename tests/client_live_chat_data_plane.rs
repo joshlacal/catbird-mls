@@ -5858,7 +5858,7 @@ fn close_conversation_retires_coordinate_wipes_mock_ds_and_keeps_local_history_u
             assert!(
                 matches!(&result, Err(MLSError::SyncIncomplete { failures, .. })
                     if matches!(failures.as_slice(), [failure] if failure.conversation_id == cid
-                        && failure.error.protocol_code() == Some(code))),
+                        && matches!(&*failure.error, MLSError::InvalidState(actual) if actual == code))),
                 "{code}: {result:?}"
             );
         }
@@ -11241,7 +11241,8 @@ fn rate_limited_discovery_requires_both_http_status_and_protocol_code() {
         assert!(
             matches!(error, MLSError::SyncIncomplete { applied: 0, ref failures }
             if matches!(failures.as_slice(), [f] if f.conversation_id == "<conversation-inventory>"
-                && f.error.protocol_code() == Some(code))),
+                && (f.error.protocol_code() == Some(code)
+                    || matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)))),
             "{error}"
         );
         assert_eq!(last_seq(&bob, &cid), baseline);

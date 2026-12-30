@@ -3129,15 +3129,13 @@ impl CatbirdMlsClient {
                     }
                     Ok(0)
                 }
-                Err(err)
+                Err(MLSError::InvalidState(code))
                     if active_in_direct
                         && matches!(
-                            err.protocol_code(),
-                            Some(
-                                "ConversationNotFound"
-                                    | "NotEntitled"
-                                    | "AccessOutsideMembershipInterval"
-                            )
+                            code.as_str(),
+                            "ConversationNotFound"
+                                | "NotEntitled"
+                                | "AccessOutsideMembershipInterval"
                         ) =>
                 {
                     owed.push((cid.to_owned(), state.clone()));
@@ -3285,9 +3283,8 @@ impl CatbirdMlsClient {
                         outcome = Some((answer, recovery_request_id));
                         break;
                     }
-                    Err(error)
-                        if error.protocol_code() == Some("KeyPackageUnavailable")
-                            && attempt == 0 =>
+                    Err(MLSError::InvalidState(code))
+                        if code == "KeyPackageUnavailable" && attempt == 0 =>
                     {
                         tracing::warn!(
                             cid,
@@ -3442,9 +3439,8 @@ impl CatbirdMlsClient {
                         )?);
                         break;
                     }
-                    Err(error)
-                        if error.protocol_code() == Some("KeyPackageUnavailable")
-                            && attempt == 0 =>
+                    Err(MLSError::InvalidState(code))
+                        if code == "KeyPackageUnavailable" && attempt == 0 =>
                     {
                         tracing::warn!(
                             cid,
@@ -3452,7 +3448,7 @@ impl CatbirdMlsClient {
                         );
                         self.replenish_key_packages_after_unavailable(epoch_before)?;
                     }
-                    Err(error) if error.protocol_code() == Some("LeafRecoveryAlreadyOpen") => {
+                    Err(MLSError::InvalidState(code)) if code == "LeafRecoveryAlreadyOpen" => {
                         outcome = Some(
                             json!({ "boundCoordinate": current, "expiresAtMs": now_ms + 300_000 }),
                         );
@@ -5356,14 +5352,10 @@ impl CatbirdMlsClient {
                 Ok(resp) => resp,
                 // A removed device is no current leaf and owes no fulfillment; its removal (and the
                 // kick rescue) still arrives through `getEntries`.
-                Err(err)
+                Err(MLSError::InvalidState(code))
                     if matches!(
-                        err.protocol_code(),
-                        Some(
-                            "ConversationNotFound"
-                                | "NotEntitled"
-                                | "AccessOutsideMembershipInterval"
-                        )
+                        code.as_str(),
+                        "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
                     ) =>
                 {
                     return Ok((0, false))
@@ -6685,7 +6677,7 @@ impl CatbirdMlsClient {
         if pass.max_seq >= 1 && pass.applied > 0 && !pass.was_kicked && !ended {
             match self.acknowledge_entries_up_to(cid, pass.max_seq) {
                 Ok(()) => {}
-                Err(err) if err.protocol_code() == Some("ConversationNotFound") => {}
+                Err(MLSError::InvalidState(code)) if code == "ConversationNotFound" => {}
                 Err(err) => return Err(err),
             }
         }
@@ -6936,7 +6928,7 @@ impl CatbirdMlsClient {
                     continue;
                 }
                 Ok(None) => return Err(MLSError::InvalidState("InvalidRequest".into())),
-                Err(err) if err.protocol_code() == Some("ConversationNotFound") => {
+                Err(MLSError::InvalidState(code)) if code == "ConversationNotFound" => {
                     if sorted_entries.is_empty() {
                         pass.not_found_on_server = true;
                         break;
@@ -7010,14 +7002,10 @@ impl CatbirdMlsClient {
             ) {
                 Ok(state) => Some(state),
                 // Entry history and current state have separate entitlements.
-                Err(error)
+                Err(MLSError::InvalidState(code))
                     if matches!(
-                        error.protocol_code(),
-                        Some(
-                            "ConversationNotFound"
-                                | "NotEntitled"
-                                | "AccessOutsideMembershipInterval"
-                        )
+                        code.as_str(),
+                        "ConversationNotFound" | "NotEntitled" | "AccessOutsideMembershipInterval"
                     ) =>
                 {
                     None
@@ -11325,16 +11313,18 @@ impl CatbirdMlsClient {
             Err(error)
                 if from_cache
                     && matches!(
-                        error.protocol_code(),
-                        Some(
-                            "InventorySessionExpired"
-                                | "InventorySessionMismatch"
-                                | "InventoryIncomplete"
-                                | "CursorExpired"
-                                | "InvalidCursor"
-                                | "InvalidTicket"
-                                | "InvalidRequest"
-                        )
+                        &error,
+                        MLSError::InvalidState(code)
+                            if matches!(
+                                code.as_str(),
+                                "InventorySessionExpired"
+                                    | "InventorySessionMismatch"
+                                    | "InventoryIncomplete"
+                                    | "CursorExpired"
+                                    | "InvalidCursor"
+                                    | "InvalidTicket"
+                                    | "InvalidRequest"
+                            )
                     ) =>
             {
                 self.clear_cached_inventory_session();

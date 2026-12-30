@@ -252,7 +252,7 @@ fn assert_invite_create_can_restart_after_expiry(verified_baseline: bool) {
     ));
     assert!(matches!(
         alice.create_invite_link(input.clone()),
-        Err(ref err) if err.protocol_code() == Some("SignedOperationExpired")
+        Err(MLSError::InvalidState(code)) if code == "SignedOperationExpired"
     ));
     assert!(
         account_meta(&pending_key).is_none(),

@@ -290,36 +290,6 @@ pub enum MLSError {
     /// Emitted only by the local enrollment checks, never by mapping a protocol code.
     #[error("Invalid state: EnrollmentDeviceIdentityMismatch")]
     EnrollmentDeviceIdentityMismatch,
-
-    /// Account has been taken down by an operator (`AccountTakedown`).
-    #[error("AccountTakedown: {reason}")]
-    AccountTakedown { reason: String },
-
-    /// Relationship or declaration policy denied the operation (e.g. `BlockedRelationship`,
-    /// `MessagesDisabled`, `GroupInvitesDisabled`, `NotFollowedByRecipient`).
-    #[error("{code}: {reason}")]
-    RelationshipPolicyDenied { code: String, reason: String },
-
-    /// Device authentication binding or generation mismatch (`DeviceBindingMismatch`).
-    #[error("DeviceBindingMismatch: {reason}")]
-    DeviceBindingMismatch { reason: String },
-
-    /// Device has been permanently tombstoned (`DeviceTombstoned`).
-    #[error("DeviceTombstoned: {reason}")]
-    DeviceTombstoned { reason: String },
-
-    /// Device attestation is missing or not yet verified (`DeviceUnattested`).
-    #[error("DeviceUnattested: {reason}")]
-    DeviceUnattested { reason: String },
-
-    /// Structured non-retryable protocol error returned by `mls-ds` (e.g. `StaleCoordinates`,
-    /// `IdempotencyConflict`, `ConversationNotFound`, `ResetAlreadyPending`, `InvalidRequest`).
-    #[error("Protocol error {code} (HTTP {status})")]
-    Protocol {
-        code: String,
-        status: u16,
-        detail: Option<String>,
-    },
 }
 
 /// One conversation `sync` could not finish, and why.
@@ -354,13 +324,7 @@ impl MLSError {
     /// Never inspects free-form diagnostic strings or `MLSError::InvalidState`.
     pub fn protocol_code(&self) -> Option<&str> {
         match self {
-            Self::Protocol { code, .. } => Some(code.as_str()),
             Self::Transport { protocol_code, .. } => protocol_code.as_deref(),
-            Self::AccountTakedown { .. } => Some("AccountTakedown"),
-            Self::RelationshipPolicyDenied { code, .. } => Some(code.as_str()),
-            Self::DeviceBindingMismatch { .. } => Some("DeviceBindingMismatch"),
-            Self::DeviceTombstoned { .. } => Some("DeviceTombstoned"),
-            Self::DeviceUnattested { .. } => Some("DeviceUnattested"),
             Self::PendingDeviceAccess { .. } => Some("DevicePendingApproval"),
             Self::AuthRequired { reason }
                 if matches!(reason.as_str(), "AccountSessionExpired" | "AuthRequired") =>
@@ -383,8 +347,7 @@ impl MLSError {
 
     /// Exact XRPC stale-coordinate classification; HTTP status alone is not a protocol code.
     pub(crate) fn is_stale_coordinates(&self) -> bool {
-        self.protocol_code() == Some("StaleCoordinates")
-            || matches!(self, Self::InvalidState(code) if code == "StaleCoordinates")
+        matches!(self, Self::InvalidState(code) if code == "StaleCoordinates")
     }
 
     pub fn invalid_input(msg: impl Into<String>) -> Self {
@@ -575,13 +538,6 @@ pub enum SyncFailureCode {
     InvalidInput,
     Cryptography,
     Internal,
-    RateLimited,
-    AccountTakedown,
-    RelationshipPolicyDenied,
-    DeviceBindingMismatch,
-    DeviceTombstoned,
-    DeviceUnattested,
-    Protocol,
 }
 
 /// Non-recursive per-conversation sync failure record exported across UniFFI.
@@ -613,23 +569,7 @@ impl From<&MLSError> for SyncFailureCode {
             MLSError::LocalStateFormatUnsupported { .. } => Self::LocalStateFormatUnsupported,
             MLSError::ContextClosed => Self::ContextClosed,
             MLSError::ArchiveRestorePending => Self::ArchiveRestorePending,
-            MLSError::Transport {
-                status,
-                protocol_code,
-                ..
-            } => {
-                if *status == Some(429) || protocol_code.as_deref() == Some("RateLimited") {
-                    Self::RateLimited
-                } else {
-                    Self::Transport
-                }
-            }
-            MLSError::AccountTakedown { .. } => Self::AccountTakedown,
-            MLSError::RelationshipPolicyDenied { .. } => Self::RelationshipPolicyDenied,
-            MLSError::DeviceBindingMismatch { .. } => Self::DeviceBindingMismatch,
-            MLSError::DeviceTombstoned { .. } => Self::DeviceTombstoned,
-            MLSError::DeviceUnattested { .. } => Self::DeviceUnattested,
-            MLSError::Protocol { .. } => Self::Protocol,
+            MLSError::Transport { .. } => Self::Transport,
             MLSError::InvalidInput { .. }
             | MLSError::InvalidArgument(_)
             | MLSError::InvalidGroupId
@@ -810,7 +750,6 @@ pub enum MlsFfiError {
         status: Option<u16>,
         retryable: bool,
         message: String,
-        retry_after_secs: Option<u64>,
     },
 
     // --- Generic fallback categories ---
@@ -827,34 +766,6 @@ pub enum MlsFfiError {
     /// error string with the same spelling does not constitute this result.
     #[error("EnrollmentDeviceIdentityMismatch")]
     EnrollmentDeviceIdentityMismatch,
-
-    /// Account has been taken down by an operator (`AccountTakedown`).
-    #[error("Account takedown: {reason}")]
-    AccountTakedown { reason: String },
-
-    /// Relationship or declaration policy denied the operation (e.g. `BlockedRelationship`).
-    #[error("Relationship policy denied ({code}): {reason}")]
-    RelationshipPolicyDenied { code: String, reason: String },
-
-    /// Device authentication binding or generation mismatch (`DeviceBindingMismatch`).
-    #[error("Device binding mismatch: {reason}")]
-    DeviceBindingMismatch { reason: String },
-
-    /// Device has been permanently tombstoned (`DeviceTombstoned`).
-    #[error("Device tombstoned: {reason}")]
-    DeviceTombstoned { reason: String },
-
-    /// Device attestation is missing or not yet verified (`DeviceUnattested`).
-    #[error("Device unattested: {reason}")]
-    DeviceUnattested { reason: String },
-
-    /// Structured non-retryable protocol error returned by `mls-ds`.
-    #[error("Protocol error {code} (HTTP {status})")]
-    Protocol {
-        code: String,
-        status: u16,
-        detail: Option<String>,
-    },
 }
 
 impl From<MLSError> for MlsFfiError {
@@ -952,29 +863,11 @@ impl From<MLSError> for MlsFfiError {
                 status,
                 retryable,
                 message,
-                retry_after_secs,
                 ..
             } => Self::Transport {
                 status,
                 retryable,
                 message,
-                retry_after_secs,
-            },
-            MLSError::AccountTakedown { reason } => Self::AccountTakedown { reason },
-            MLSError::RelationshipPolicyDenied { code, reason } => {
-                Self::RelationshipPolicyDenied { code, reason }
-            }
-            MLSError::DeviceBindingMismatch { reason } => Self::DeviceBindingMismatch { reason },
-            MLSError::DeviceTombstoned { reason } => Self::DeviceTombstoned { reason },
-            MLSError::DeviceUnattested { reason } => Self::DeviceUnattested { reason },
-            MLSError::Protocol {
-                code,
-                status,
-                detail,
-            } => Self::Protocol {
-                code,
-                status,
-                detail,
             },
             MLSError::InvalidInput { message } => Self::InvalidInput { message },
             MLSError::InvalidArgument(message) => Self::InvalidInput { message },
@@ -1431,19 +1324,6 @@ mod decrypt_class_tests {
                 protocol_code: Some("CapacityUnavailable".into()),
             },
             MLSError::EnrollmentDeviceIdentityMismatch,
-            MLSError::AccountTakedown { reason: "x".into() },
-            MLSError::RelationshipPolicyDenied {
-                code: "BlockedRelationship".into(),
-                reason: "x".into(),
-            },
-            MLSError::DeviceBindingMismatch { reason: "x".into() },
-            MLSError::DeviceTombstoned { reason: "x".into() },
-            MLSError::DeviceUnattested { reason: "x".into() },
-            MLSError::Protocol {
-                code: "StaleCoordinates".into(),
-                status: 400,
-                detail: None,
-            },
         ];
         for (index, error) in errors.into_iter().enumerate() {
             assert_eq!(
@@ -1765,77 +1645,6 @@ mod decrypt_class_tests {
                 status: Some(503),
                 retryable: true,
                 message: "service unavailable".into(),
-                retry_after_secs: Some(15),
-            }
-        );
-
-        assert_eq!(
-            MlsFfiError::from(MLSError::AccountTakedown {
-                reason: "AccountTakedown".into(),
-            }),
-            MlsFfiError::AccountTakedown {
-                reason: "AccountTakedown".into(),
-            }
-        );
-        assert_eq!(
-            SyncFailureCode::from(&MLSError::AccountTakedown {
-                reason: "AccountTakedown".into(),
-            }),
-            SyncFailureCode::AccountTakedown
-        );
-
-        assert_eq!(
-            MlsFfiError::from(MLSError::RelationshipPolicyDenied {
-                code: "BlockedRelationship".into(),
-                reason: "BlockedRelationship".into(),
-            }),
-            MlsFfiError::RelationshipPolicyDenied {
-                code: "BlockedRelationship".into(),
-                reason: "BlockedRelationship".into(),
-            }
-        );
-        assert_eq!(
-            SyncFailureCode::from(&MLSError::RelationshipPolicyDenied {
-                code: "BlockedRelationship".into(),
-                reason: "BlockedRelationship".into(),
-            }),
-            SyncFailureCode::RelationshipPolicyDenied
-        );
-
-        assert_eq!(
-            MlsFfiError::from(MLSError::DeviceBindingMismatch {
-                reason: "DeviceBindingMismatch".into(),
-            }),
-            MlsFfiError::DeviceBindingMismatch {
-                reason: "DeviceBindingMismatch".into(),
-            }
-        );
-        assert_eq!(
-            MlsFfiError::from(MLSError::DeviceTombstoned {
-                reason: "DeviceTombstoned".into(),
-            }),
-            MlsFfiError::DeviceTombstoned {
-                reason: "DeviceTombstoned".into(),
-            }
-        );
-        assert_eq!(
-            MlsFfiError::from(MLSError::DeviceUnattested {
-                reason: "DeviceUnattested".into(),
-            }),
-            MlsFfiError::DeviceUnattested {
-                reason: "DeviceUnattested".into(),
-            }
-        );
-        assert_eq!(
-            MlsFfiError::from(MLSError::Protocol {
-                code: "StaleCoordinates".into(),
-                status: 400,
-                detail: Some("stale".into()),
-            }),
-            MlsFfiError::Protocol {
-                code: "StaleCoordinates".into(),
-                status: 400,
-                detail: Some("stale".into()),
             }
         );
         assert_eq!(
@@ -1846,7 +1655,7 @@ mod decrypt_class_tests {
                 retry_after_secs: Some(30),
                 protocol_code: Some("RateLimited".into()),
             }),
-            SyncFailureCode::RateLimited
+            SyncFailureCode::Transport
         );
 
         assert_eq!(
@@ -1880,7 +1689,6 @@ mod decrypt_class_tests {
                 status: Some(502),
                 retryable: true,
                 message: "bad gateway".into(),
-                retry_after_secs: None,
             }
         );
         let cb_auth = PlatformCallbackError::auth_required("token expired");
