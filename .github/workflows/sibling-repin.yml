@@ -1,17 +1,15 @@
 name: Sibling drift validation
 
-# Daily, manual, and dispatch-triggered check against current sibling `main` HEADs.
-# Non-blocking on pull requests: runs only on schedule, workflow_dispatch, and
-# repository_dispatch. Validation runs in a read-only job; only when tests pass
-# and drift exists does `open-repin-pr` apply the validated manifest, refresh
-# `Cargo.lock`, and open or update the `chore/sibling-repin` pull request.
+# Daily and manual read-only check against current sibling `main` HEADs.
+# Non-blocking on pull requests: runs only on schedule and workflow_dispatch.
+# Publishes a drift summary table to $GITHUB_STEP_SUMMARY, validates the
+# workspace against sibling `main` heads, and uploads a candidate repin
+# artifact when drift is detected without writing branches or PRs.
 
 on:
   schedule:
     - cron: '13 7 * * *'
   workflow_dispatch:
-  repository_dispatch:
-    types: [sibling-repin]
 
 permissions:
   contents: read
@@ -35,8 +33,6 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    outputs:
-      drift: ${{ steps.heads.outputs.drift }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -153,96 +149,3 @@ jobs:
             ${{ runner.temp }}/sibling-repin-candidate/drift-summary.md
           retention-days: 14
           if-no-files-found: error
-
-  open-repin-pr:
-    name: Open or update sibling repin PR
-    needs: check
-    if: ${{ needs.check.outputs.drift == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download validated candidate repin artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sibling-repin-candidate
-          path: ${{ runner.temp }}/sibling-repin-candidate
-
-      - name: Apply validated sibling pins
-        run: |
-          set -euo pipefail
-          python3 - "${RUNNER_TEMP}/sibling-repin-candidate/sibling-pins.json" <<'PY'
-          import json, pathlib, re, sys
-
-          current_path = pathlib.Path(".github/sibling-pins.json")
-          candidate_path = pathlib.Path(sys.argv[1])
-          old_pins = json.loads(current_path.read_text(encoding="utf-8"))
-          new_pins = json.loads(candidate_path.read_text(encoding="utf-8"))
-
-          if set(new_pins) != set(old_pins):
-              sys.exit(f"Sibling set mismatch: old={sorted(old_pins)} new={sorted(new_pins)}")
-          for repo, sha in new_pins.items():
-              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-                  sys.exit(f"Invalid SHA for {repo}: {sha!r}")
-
-          current_path.write_text(json.dumps(new_pins, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-          PY
-          python3 .github/scripts/check-sibling-pins.py
-
-      - name: Install Rust toolchain
-        run: |
-          set -euo pipefail
-          rustup install
-          rustup show active-toolchain
-
-      - name: Refresh Cargo.lock against pinned siblings
-        run: |
-          set -euo pipefail
-          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-lockfile.XXXXXX")"
-          cp -a . "${ws}/catbird-mls"
-          ./.github/scripts/checkout-siblings.sh --all --dest "${ws}"
-          (cd "${ws}/catbird-mls" && cargo metadata --format-version 1 > /dev/null)
-          cp "${ws}/catbird-mls/Cargo.lock" ./Cargo.lock
-
-      - name: Prepare pull request body
-        run: |
-          set -euo pipefail
-          body="${RUNNER_TEMP}/sibling-repin-pr-body.md"
-          {
-            echo "Automated sibling repository repin validated against current \`main\` heads."
-            echo
-            cat "${RUNNER_TEMP}/sibling-repin-candidate/drift-summary.md"
-            echo
-            echo "Validation run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          } > "${body}"
-
-      - name: Mint GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          app-id: ${{ secrets.SIBLING_REPIN_APP_ID }}
-          private-key: ${{ secrets.SIBLING_REPIN_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Open or update sibling repin pull request
-        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-          branch: chore/sibling-repin
-          delete-branch: true
-          commit-message: "chore: repin sibling repositories to main"
-          title: "chore: repin sibling repositories to main"
-          body-path: ${{ runner.temp }}/sibling-repin-pr-body.md
-          add-paths: |
-            .github/sibling-pins.json
-            Cargo.lock
