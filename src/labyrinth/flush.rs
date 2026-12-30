@@ -378,10 +378,12 @@ fn matches_owner_history(
     frame: &[u8],
 ) -> bool {
     history.messages.iter().any(|m| {
-        m.thread_id == conversation
+        !m.conflict
+            && m.thread_id == conversation
             && m.source == labyrinth::client::MessageSource::Owner
             && m.sender.as_deref() == Some(did)
             && m.message_id == row.message_id
+            && m.timestamp == row.timestamp_ms
             && m.frame.as_slice() == frame
     }) || history
         .redacted
