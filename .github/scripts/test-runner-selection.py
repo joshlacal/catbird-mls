@@ -120,22 +120,14 @@ def _extract_workflow_dispatch_inputs(workflow_text: str) -> dict[str, dict[str,
     return inputs
 
 
-def _extract_concurrency(workflow_text: str) -> tuple[str, str]:
-    """Extract top-level concurrency group and cancel-in-progress values."""
+def _extract_workflow_triggers(workflow_text: str) -> set[str]:
+    """Extract top-level event trigger names under `on:`."""
     match = re.search(
-        r"(?m)^concurrency:\n((?:^  [^\n]*\n| *\n)+)",
+        r"(?m)^on:\n((?:^  [^\n]*\n| *\n)+)",
         workflow_text,
     )
-    assert match is not None, "Missing top-level concurrency: block"
-    block = match.group(1)
-    group_match = re.search(r"(?m)^  group:\s*(.+?)\s*$", block)
-    cancel_match = re.search(r"(?m)^  cancel-in-progress:\s*(.+?)\s*$", block)
-    assert group_match is not None, "Missing concurrency.group"
-    assert cancel_match is not None, "Missing concurrency.cancel-in-progress"
-    return (
-        group_match.group(1).strip("'\""),
-        cancel_match.group(1).strip("'\""),
-    )
+    assert match is not None, "Missing top-level on: block"
+    return set(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):", match.group(1)))
 
 
 def _extract_jobs_if(workflow_text: str) -> dict[str, str | None]:
@@ -305,17 +297,6 @@ def evaluate_runs_on(runs_on_raw: str, contexts: dict[str, dict[str, Any]]) -> A
         return runs_on_raw
     tokens = _tokenize_gha_expr(match.group(1))
     return _GhaExprParser(tokens, contexts).parse()
-
-
-def evaluate_gha_template(template: str, contexts: dict[str, dict[str, Any]]) -> str:
-    """Evaluate a string containing zero or more ${{ ... }} expressions."""
-
-    def _replace(match: re.Match[str]) -> str:
-        tokens = _tokenize_gha_expr(match.group(1))
-        val = _GhaExprParser(tokens, contexts).parse()
-        return "" if val is None else str(val)
-
-    return re.sub(r"\$\{\{\s*(.+?)\s*\}\}", _replace, template)
 
 
 def evaluate_job_if(if_expr: str | None, contexts: dict[str, dict[str, Any]]) -> bool:
@@ -494,63 +475,23 @@ class RunnerSelectionTests(unittest.TestCase):
                         )
                         self.assertEqual(resolved, hosted_default)
 
-    def test_verification_deep_concurrency_isolates_push_from_schedule_and_manual(self) -> None:
-        group_template, _cancel = _extract_concurrency(
-            self.workflow_texts["verification-deep.yml"]
-        )
-        groups = {
-            event_name: evaluate_gha_template(
-                group_template,
-                self._ctx(event_name=event_name, ref="refs/heads/main"),
-            )
-            for event_name in ("push", "schedule", "workflow_dispatch")
-        }
-        for event_name, resolved in groups.items():
-            with self.subTest(event=event_name):
-                self.assertTrue(resolved)
-                self.assertNotIn("${{", resolved)
-
-        # A main push must never share a concurrency group with scheduled or
-        # manual full verification runs.
-        self.assertNotEqual(groups["push"], groups["schedule"])
-        self.assertNotEqual(groups["push"], groups["workflow_dispatch"])
-        self.assertNotEqual(groups["schedule"], groups["workflow_dispatch"])
-
-        # Same event on different refs must remain isolated, while repeated
-        # pushes on the same ref still share a group.
-        other_ref_push = evaluate_gha_template(
-            group_template,
-            self._ctx(event_name="push", ref="refs/heads/other"),
-        )
-        self.assertNotEqual(groups["push"], other_ref_push)
+    def test_verification_deep_triggers_only_on_schedule_and_manual(self) -> None:
+        text = self.workflow_texts["verification-deep.yml"]
+        triggers = _extract_workflow_triggers(text)
         self.assertEqual(
-            groups["push"],
-            evaluate_gha_template(
-                group_template,
-                self._ctx(event_name="push", ref="refs/heads/main"),
-            ),
+            triggers,
+            {"schedule", "workflow_dispatch"},
+            "verification-deep.yml must only trigger on schedule and workflow_dispatch",
         )
 
-    def test_verification_deep_push_only_runs_tier2_push_subset(self) -> None:
-        push_tier_jobs = {
-            "fuzz",
-            "android-targets",
-            "apple-xcframework",
-            "python-bindings",
-        }
-        job_ifs = _extract_jobs_if(self.workflow_texts["verification-deep.yml"])
-        self.assertTrue(
-            push_tier_jobs.issubset(job_ifs.keys()),
-            f"Missing expected push-tier jobs: {push_tier_jobs - set(job_ifs.keys())}",
-        )
+        # Platform artifact builds live in the dedicated manual workflow (#185),
+        # not in verification-deep.yml.
+        job_ifs = _extract_jobs_if(text)
+        self.assertTrue(job_ifs, "Expected at least one job in verification-deep.yml")
+        for platform_job in ("android-targets", "apple-xcframework", "python-bindings"):
+            self.assertNotIn(platform_job, job_ifs)
+
         for job_name, if_expr in job_ifs.items():
-            expected_on_push = job_name in push_tier_jobs
-            with self.subTest(job=job_name, event="push"):
-                self.assertEqual(
-                    evaluate_job_if(if_expr, self._ctx(event_name="push")),
-                    expected_on_push,
-                    f"Job {job_name!r} has unexpected push trigger behavior (if={if_expr!r})",
-                )
             for full_event in ("schedule", "workflow_dispatch"):
                 with self.subTest(job=job_name, event=full_event):
                     self.assertTrue(

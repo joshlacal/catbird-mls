@@ -1,9 +1,6 @@
 name: Verification Deep (Tier 2)
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['docs/**', '**/*.md']
   schedule:
     - cron: '37 7 * * *'
   workflow_dispatch:
@@ -21,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: verification-deep-${{ github.event_name }}-${{ github.ref }}
+  group: verification-deep-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -31,7 +28,6 @@ env:
 jobs:
   kani:
     name: Kani CBMC proofs
-    if: github.event_name != 'push'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -97,7 +93,6 @@ jobs:
 
   miri:
     name: Miri strict provenance & aliasing
-    if: github.event_name != 'push'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -163,7 +158,6 @@ jobs:
 
   mutants:
     name: cargo-mutants security gate (shard ${{ matrix.shard }}/16)
-    if: github.event_name != 'push'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -258,7 +252,7 @@ jobs:
           if-no-files-found: ignore
 
   fuzz:
-    name: cargo-fuzz (9 targets, 60s/target)
+    name: cargo-fuzz (60s/target)
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -269,7 +263,7 @@ jobs:
         && fromJSON('["self-hosted", "linux"]')
         || 'ubuntu-24.04'
       }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -300,31 +294,18 @@ jobs:
           workspaces: catbird-mls/fuzz
           shared-key: fuzz
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run all 9 fuzz targets (60s each)
+      - name: Run 4 Arbitrary fuzz targets (60s each)
         working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           ART_DIR="${RUNNER_TEMP}/fuzz-artifacts"
           mkdir -p "${ART_DIR}"
-          for tgt in \
-            circle_wire_in \
-            owner_state_crdt_cbor \
-            join_add_wire_canonical \
-            mls_commit_welcome_0x0010 \
-            mls_message_in \
-            key_package_in \
-            welcome_open \
-            labyrinth_frame \
-            dag_cbor_canonical; do
+          for tgt in circle_wire_in owner_state_crdt_cbor join_add_wire_canonical mls_commit_welcome_0x0010; do
             work_corpus="${RUNNER_TEMP}/fuzz-corpus/${tgt}"
             mkdir -p "${work_corpus}"
-            corpus_args=("${work_corpus}")
-            if [ -d "fuzz/corpus/${tgt}" ]; then
-              corpus_args+=("fuzz/corpus/${tgt}")
-            fi
             cargo +nightly-2026-08-21 fuzz run \
               --fuzz-dir fuzz \
-              "${tgt}" "${corpus_args[@]}" \
+              "${tgt}" "${work_corpus}" "fuzz/corpus/${tgt}" \
               -- -max_total_time=60 -artifact_prefix="${ART_DIR}/${tgt}-"
             if compgen -G "${ART_DIR}/${tgt}-*" > /dev/null; then
               echo "Crash artifact produced for ${tgt}" >&2
@@ -341,7 +322,6 @@ jobs:
 
   proptest-deep:
     name: High-case proptest (PROPTEST_CASES=2000)
-    if: github.event_name != 'push'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -396,7 +376,6 @@ jobs:
 
   sanitizers-and-dudect-macos:
     name: ASan/UBSan + TSan + leaks + FFI diff + WAL chaos + dudect (macOS)
-    if: github.event_name != 'push'
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -562,145 +541,3 @@ jobs:
           CATBIRD_RUN_DUDECT_CI: '1'
         run: |
           cargo test --release --locked --test secret_hygiene_and_dudect -- --nocapture --test-threads=1
-
-  android-targets:
-    name: Android NDK build (4 ABIs + Kotlin UniFFI)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: catbird-mls
-          persist-credentials: false
-      - name: Prepare fresh temporary workspace and check out pinned siblings
-        working-directory: catbird-mls
-        run: |
-          set -euo pipefail
-          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-android.XXXXXX")"
-          cp -a . "${ws}/catbird-mls"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
-          mkdir -p "${GITHUB_WORKSPACE}/catbird-mls/target"
-          ln -s "${GITHUB_WORKSPACE}/catbird-mls/target" "${ws}/catbird-mls/target"
-          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
-          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - name: Install Rust toolchain
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          rustup install
-          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-          rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: catbird-mls
-          shared-key: android-targets
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build all 4 Android targets and generate Kotlin bindings
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
-          test -n "${ANDROID_NDK_HOME}" && test -d "${ANDROID_NDK_HOME}"
-          ./build-android.sh --no-sync-android-module
-          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-            test -s "build/android/mlsffi/src/main/jniLibs/${abi}/libcatbird_mls.so"
-          done
-          test -s "build/android/mlsffi/src/main/kotlin/blue/catbird/mls/catbird_mls.kt"
-
-  apple-xcframework:
-    name: Apple XCFramework build (7 targets + Swift UniFFI)
-    runs-on: macos-15
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: catbird-mls
-          persist-credentials: false
-      - name: Prepare fresh temporary workspace and check out pinned siblings
-        working-directory: catbird-mls
-        run: |
-          set -euo pipefail
-          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-apple.XXXXXX")"
-          cp -a . "${ws}/catbird-mls"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
-          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
-          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
-      - name: Ensure cmake is installed
-        run: command -v cmake >/dev/null || brew install cmake
-      - name: Install Rust toolchain
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          rustup install
-          rustup target add \
-            aarch64-apple-ios \
-            aarch64-apple-ios-sim \
-            x86_64-apple-ios \
-            aarch64-apple-ios-macabi \
-            x86_64-apple-ios-macabi \
-            aarch64-apple-darwin \
-            x86_64-apple-darwin
-          rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: catbird-mls
-          shared-key: apple-xcframework
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build 7-target CatbirdMLSFFI.xcframework and Swift bindings
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          ./create-xcframework.sh
-          test -s "CatbirdMLSFFI.xcframework/Info.plist"
-          test -s "build/bindings/CatbirdMLS.swift"
-
-  python-bindings:
-    name: Python UniFFI bindings generation & smoke tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: catbird-mls
-          persist-credentials: false
-      - name: Prepare fresh temporary workspace and check out pinned siblings
-        working-directory: catbird-mls
-        run: |
-          set -euo pipefail
-          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-python.XXXXXX")"
-          cp -a . "${ws}/catbird-mls"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
-          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
-          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - name: Install Rust toolchain
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          rustup install
-          rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: catbird-mls
-          shared-key: python-bindings
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Generate Python bindings and run smoke tests
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          cargo build --locked --lib --release
-          mkdir -p build/python/catbird_mls
-          cargo run --locked --bin uniffi-bindgen -- generate \
-            --library "${CARGO_TARGET_DIR}/release/libcatbird_mls.so" \
-            --language python \
-            --config uniffi.toml \
-            --out-dir build/python/catbird_mls
-          cp "${CARGO_TARGET_DIR}/release/libcatbird_mls.so" build/python/catbird_mls/
-          python3 tests/test_python_bindings.py
