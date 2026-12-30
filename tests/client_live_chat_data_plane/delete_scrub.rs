@@ -403,3 +403,273 @@ fn delete_for_me_erases_the_messages_edits_and_later_edits_are_not_stored() {
     assert_eq!(rows_containing(bob, "EDITED-SECRET"), 0);
     assert_eq!(rows_containing(bob, "LATER-SECRET"), 0);
 }
+
+fn convo_unread(client: &CatbirdMlsClient, cid: &str) -> i64 {
+    client
+        .db()
+        .read_tx(|tx| tx.get_conversation(cid))
+        .unwrap()
+        .unwrap()
+        .unread_count
+}
+
+fn is_queued(client: &CatbirdMlsClient, cid: &str, id: &str) -> bool {
+    client
+        .db()
+        .read_tx(|tx| {
+            Ok(tx
+                .list_labyrinth_queue(Some(cid), 200)?
+                .iter()
+                .any(|row| row.item_id == id))
+        })
+        .unwrap()
+}
+
+/// Live MLS unsend via foreground `sync()` erases the target message and its edits on the
+/// peer immediately, inserts no visible unsend control row, enqueues no witness archive copy
+/// for the unsend frame, and lowers `conversations.unread_count`.
+#[test]
+fn live_unsend_erases_peer_message_and_edits_and_reconciles_unread_via_sync() {
+    let f = send_order_fixture(false);
+    let (ds, cid, alice, bob) = (&f.ds, f.cid.as_str(), &f.alice, &f.bob);
+    let id = new_id();
+    alice.send_message(cid, &id, "retract me live").unwrap();
+    let edit = new_id();
+    alice
+        .send_message(cid, &edit, &edit_frame(&id, "retracted edit"))
+        .unwrap();
+    bob.sync().unwrap();
+    assert!(has_row(bob, &id));
+    assert!(has_row(bob, &edit));
+    let unread_before = convo_unread(bob, cid);
+    assert!(unread_before >= 1, "expected unread peer message");
+
+    alice.unsend_message(cid, &id).expect("alice unsends live");
+    let unsend_entry_id = ds.inner.lock().unwrap().entries[cid]
+        .last()
+        .and_then(|e| {
+            e.pointer("/signedRequest/body/messageId")
+                .or_else(|| e.get("messageId"))
+                .or_else(|| e.get("entryId"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned)
+        .expect("unsend entry id");
+    assert!(
+        !has_row(alice, &unsend_entry_id),
+        "sender does not store a visible row for the unsend control frame"
+    );
+    assert!(!is_queued(alice, cid, &unsend_entry_id));
+
+    bob.sync().expect("bob receives live unsend via sync");
+    assert!(!has_row(bob, &id), "live unsend erases peer target row");
+    assert!(!has_row(bob, &edit), "live unsend erases same-sender edit");
+    assert!(
+        !has_row(bob, &unsend_entry_id),
+        "peer does not store a visible row for the unsend control frame"
+    );
+    assert!(
+        !is_queued(bob, cid, &unsend_entry_id),
+        "peer does not enqueue a witness archive copy for the unsend control frame"
+    );
+    assert!(labyrinth_state(bob, &format!("native.unsent:{cid}:{id}")).is_some());
+    assert_eq!(
+        convo_unread(bob, cid),
+        0,
+        "unread_count drops to 0 after erasing unread peer message"
+    );
+}
+
+/// Live MLS unsend delivered through `apply_realtime_event_json` (`messageAvailableEvent`)
+/// erases the peer's message atomically and lowers `conversations.unread_count`.
+#[test]
+fn live_unsend_erases_peer_message_and_reconciles_unread_via_realtime_event() {
+    let f = send_order_fixture(false);
+    let (ds, cid, alice, bob) = (&f.ds, f.cid.as_str(), &f.alice, &f.bob);
+    let id = new_id();
+    alice.send_message(cid, &id, "realtime retract").unwrap();
+    bob.sync().unwrap();
+    assert!(has_row(bob, &id));
+    assert_eq!(convo_unread(bob, cid), 1);
+
+    alice.unsend_message(cid, &id).expect("alice unsends");
+    let unsend_entry = ds.inner.lock().unwrap().entries[cid]
+        .last()
+        .cloned()
+        .expect("unsend entry");
+    let unsend_seq = unsend_entry["seq"].as_i64().expect("unsend seq");
+    let unsend_entry_id = unsend_entry
+        .pointer("/signedRequest/body/messageId")
+        .or_else(|| unsend_entry.get("messageId"))
+        .or_else(|| unsend_entry.get("entryId"))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    let event = json!({
+        "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+        "conversationId": cid,
+        "seq": unsend_seq,
+        "entry": unsend_entry,
+    });
+    let applied = bob
+        .apply_realtime_event_json(&event.to_string())
+        .expect("bob applies realtime unsend event");
+    assert_eq!(applied, 1);
+    assert!(!has_row(bob, &id), "realtime unsend erases peer row");
+    assert!(!has_row(bob, &unsend_entry_id));
+    assert!(!is_queued(bob, cid, &unsend_entry_id));
+    assert_eq!(convo_unread(bob, cid), 0);
+}
+
+/// Live MLS unsend delivered through `process_push_wake` erases the unread peer message,
+/// lowers `conversations.unread_count`, inserts no visible row, and returns a non-displayable
+/// silent preview.
+#[test]
+fn live_unsend_erases_peer_message_and_reconciles_unread_via_push_wake() {
+    let f = send_order_fixture(false);
+    let (ds, cid, alice, bob) = (&f.ds, f.cid.as_str(), &f.alice, &f.bob);
+    let id = new_id();
+    alice.send_message(cid, &id, "push retract").unwrap();
+    bob.sync().unwrap();
+    assert!(has_row(bob, &id));
+    assert_eq!(convo_unread(bob, cid), 1);
+
+    alice.unsend_message(cid, &id).expect("alice unsends");
+    let unsend_entry = ds.inner.lock().unwrap().entries[cid]
+        .last()
+        .cloned()
+        .expect("unsend entry");
+    let unsend_seq = unsend_entry["seq"].as_i64().expect("unsend seq");
+    let unsend_entry_id = unsend_entry
+        .pointer("/signedRequest/body/messageId")
+        .or_else(|| unsend_entry.get("messageId"))
+        .or_else(|| unsend_entry.get("entryId"))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    let wake = PushWakePayload {
+        kind: "application_message".into(),
+        conversation_id: cid.to_owned(),
+        generation: 0,
+        entry_seq: unsend_seq,
+        message_id: unsend_entry_id.clone(),
+        recipient_account_hash: account_did_hash_hex(BOB_DID).unwrap(),
+        fetch_required: true,
+        sender_did: Some(ALICE_DID.into()),
+        inline_ciphertext: None,
+    };
+    let preview = bob
+        .process_push_wake(wake)
+        .expect("bob processes unsend push wake");
+    assert!(!preview.fallback_generic, "{preview:?}");
+    assert!(preview.receipt_verified, "{preview:?}");
+    assert!(
+        !preview.is_displayable,
+        "unsend push wake must be silent (non-displayable): {preview:?}"
+    );
+    assert!(!has_row(bob, &id), "push wake unsend erases peer row");
+    assert!(!has_row(bob, &unsend_entry_id));
+    assert_eq!(convo_unread(bob, cid), 0);
+}
+
+/// Calling `unsend_message` succeeds without `LabyrinthBackupDisabled` and retracts the message
+/// on live peer devices even when user Labyrinth backup is disabled.
+#[test]
+fn live_unsend_succeeds_when_user_labyrinth_backup_is_disabled() {
+    let f = send_order_fixture(false);
+    let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
+    // Disable Alice's user Labyrinth backup status while conversation backup remains enabled.
+    alice
+        .db()
+        .write_tx(|tx| {
+            let mut status: Value = tx
+                .get_labyrinth_state("status_json")?
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_else(|| json!({}));
+            status["backup_enabled"] = json!(false);
+            tx.put_labyrinth_state("status_json", &serde_json::to_vec(&status)?, 1)
+        })
+        .unwrap();
+    assert!(!alice.labyrinth_status().unwrap().backup_enabled);
+
+    let id = new_id();
+    alice.send_message(cid, &id, "backup off retract").unwrap();
+    bob.sync().unwrap();
+    assert!(has_row(bob, &id));
+    assert_eq!(convo_unread(bob, cid), 1);
+
+    let redacted = alice
+        .unsend_message(cid, &id)
+        .expect("unsend must succeed even when user Labyrinth backup is disabled");
+    assert_eq!(redacted, 0);
+    assert!(!has_row(alice, &id));
+
+    bob.sync().unwrap();
+    assert!(!has_row(bob, &id), "live peer still erases the message");
+    assert_eq!(convo_unread(bob, cid), 0);
+}
+
+/// Erasing unread peer messages through `delete_message_for_me` and `apply_history_erasures`
+/// (history restore) both lower `conversations.unread_count` accurately.
+#[test]
+fn delete_for_me_and_history_restore_reconcile_unread_count() {
+    let f = send_order_fixture(false);
+    let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
+    bob.setup_recovery_code().expect("bob enrolls archive");
+    let m1 = new_id();
+    let m2 = new_id();
+    alice.send_message(cid, &m1, "unread one").unwrap();
+    alice.send_message(cid, &m2, "unread two").unwrap();
+    alice.flush_labyrinth_queue().unwrap();
+    bob.sync().unwrap();
+    assert_eq!(convo_unread(bob, cid), 2);
+
+    bob.delete_message_for_me(cid, &m1).unwrap();
+    assert_eq!(
+        convo_unread(bob, cid),
+        1,
+        "delete_message_for_me lowers unread_count"
+    );
+
+    alice.unsend_message(cid, &m2).unwrap();
+    // Bob restores from archive without calling sync(), exercising `apply_history_erasures`.
+    bob.restore_conversation_from_owner_mailbox(cid).unwrap();
+    assert!(!has_row(bob, &m2));
+    assert_eq!(
+        convo_unread(bob, cid),
+        0,
+        "apply_history_erasures lowers unread_count"
+    );
+}
+
+/// When a message and its live MLS unsend arrive in the same `sync()` batch (before the peer
+/// ever saw the original message), the peer erases the message atomically, keeps `unread_count`
+/// at 0, and records the durable never-resurrect marker so later restore/reindex ignores it.
+#[test]
+fn live_unsend_in_same_sync_batch_erases_target_and_keeps_unread_zero() {
+    let f = send_order_fixture(false);
+    let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
+    bob.setup_recovery_code().expect("bob enrolls archive");
+    let id = new_id();
+    alice
+        .send_message(cid, &id, "ephemeral in one batch")
+        .unwrap();
+    alice.unsend_message(cid, &id).unwrap();
+
+    bob.sync().expect("bob syncs send + unsend in one batch");
+    assert!(!has_row(bob, &id));
+    assert!(!visible(bob, cid, &id));
+    assert!(labyrinth_state(bob, &format!("native.unsent:{cid}:{id}")).is_some());
+    assert_eq!(
+        convo_unread(bob, cid),
+        0,
+        "unread_count must not remain inflated when send and unsend land in one batch"
+    );
+
+    bob.restore_conversation_from_owner_mailbox(cid).unwrap();
+    bob.verify_and_reindex_history(cid).unwrap();
+    assert!(!has_row(bob, &id));
+    assert_eq!(convo_unread(bob, cid), 0);
+}

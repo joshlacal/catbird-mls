@@ -360,3 +360,152 @@ fn erase_clears_a_request_opening_preview_and_staged_opening() {
         Some("")
     );
 }
+
+fn seed_conversation_with_unread(db: &MlsAccountDb, unread_count: i64) {
+    db.write_tx(|tx| {
+        tx.upsert_conversation(&crate::storage::ConversationRow {
+            conversation_id: CID.into(),
+            group_id: vec![1, 2, 3],
+            sequencer_did: "did:web:chat.catbird.blue".into(),
+            space_uri: None,
+            generation: 1,
+            epoch: 1,
+            last_seq: 10,
+            unread_count,
+            title: None,
+            updated_at_ms: 1,
+        })
+    })
+    .unwrap();
+}
+
+fn unread_count(db: &MlsAccountDb) -> i64 {
+    db.read_tx(|tx| tx.get_conversation(CID))
+        .unwrap()
+        .unwrap()
+        .unread_count
+}
+
+#[test]
+fn erase_reconciles_unread_count_for_unread_peer_displayable_rows() {
+    let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+    seed_conversation_with_unread(&db, 2);
+    let displayable = r#"{"version":1,"messageType":"text","text":"hello"}"#;
+    db.write_tx(|tx| {
+        tx.insert_message(&MessageRow {
+            seq: 8,
+            plaintext_json: displayable.into(),
+            ..row("m-read")
+        })?;
+        tx.insert_message(&MessageRow {
+            seq: 9,
+            plaintext_json: displayable.into(),
+            ..row("m-unread-1")
+        })?;
+        tx.insert_message(&MessageRow {
+            seq: 10,
+            plaintext_json: displayable.into(),
+            ..row("m-unread-2")
+        })?;
+        tx.put_account_meta(&format!("{LOCAL_READ_WATERMARK_PREFIX}{CID}"), "8", 1)
+    })
+    .unwrap();
+
+    // Erasing an already-read message (seq <= watermark) leaves unread_count at 2.
+    let read_erased = db
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                CID,
+                "m-read",
+                Some(BOB),
+                EraseKind::Unsent("unsent-peer"),
+                5,
+            )
+        })
+        .unwrap();
+    assert!(read_erased.existed);
+    assert!(!read_erased.unread_changed);
+    assert_eq!(unread_count(&db), 2);
+
+    // Forged sender does not erase row or lower unread_count.
+    let forged = db
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                CID,
+                "m-unread-1",
+                Some(EVE),
+                EraseKind::Unsent("unsent-peer"),
+                6,
+            )
+        })
+        .unwrap();
+    assert!(!forged.existed);
+    assert!(!forged.unread_changed);
+    assert_eq!(unread_count(&db), 2);
+
+    // Erasing an unread peer message lowers unread_count to 1 and reports unread_changed.
+    let first = db
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                CID,
+                "m-unread-1",
+                Some(BOB),
+                EraseKind::Unsent("unsent-peer"),
+                7,
+            )
+        })
+        .unwrap();
+    assert!(first.existed);
+    assert!(first.unread_changed);
+    assert_eq!(unread_count(&db), 1);
+
+    // Erasing the last unread peer message via delete-for-me lowers unread_count to 0.
+    let second = db
+        .write_tx(|tx| erase_message_content(tx, CID, "m-unread-2", Some(BOB), DFM, 8))
+        .unwrap();
+    assert!(second.existed);
+    assert!(second.unread_changed);
+    assert_eq!(unread_count(&db), 0);
+}
+
+#[test]
+fn erase_does_not_lower_unread_count_for_own_or_non_displayable_rows() {
+    let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+    seed_conversation_with_unread(&db, 1);
+    db.write_tx(|tx| {
+        tx.insert_message(&MessageRow {
+            seq: 8,
+            is_own: true,
+            ..row("m-own")
+        })?;
+        tx.insert_message(&MessageRow {
+            seq: 9,
+            plaintext_json: r#"{"version":1,"messageType":"reaction","reaction":{"messageId":"m-other","emoji":"👍","action":"add"}}"#.into(),
+            ..row("m-reaction")
+        })?;
+        tx.insert_message(&MessageRow {
+            seq: 10,
+            ..row("m-peer-unread")
+        })
+    })
+    .unwrap();
+
+    let own = db
+        .write_tx(|tx| {
+            erase_message_content(tx, CID, "m-own", Some(BOB), EraseKind::Unsent("unsent"), 5)
+        })
+        .unwrap();
+    assert!(own.existed);
+    assert!(!own.unread_changed);
+    assert_eq!(unread_count(&db), 1);
+
+    let reaction = db
+        .write_tx(|tx| erase_message_content(tx, CID, "m-reaction", Some(BOB), DFM, 6))
+        .unwrap();
+    assert!(reaction.existed);
+    assert!(!reaction.unread_changed);
+    assert_eq!(unread_count(&db), 1);
+}

@@ -7758,7 +7758,9 @@ impl CatbirdMlsClient {
                     seq,
                     receipt["issuedAtMs"].as_i64(),
                 )?;
-            if !suppressed {
+            let is_unsend_control =
+                super::message_erase::is_unsend_control_frame(&queued.labyrinth_frame_json);
+            if !suppressed && !is_unsend_control {
                 tx.insert_message(&row)?;
                 tx.put_labyrinth_state(
                     &format!(
@@ -7804,6 +7806,7 @@ impl CatbirdMlsClient {
                 }
             }
             if !suppressed
+                && !is_unsend_control
                 && !(send_retry
                     && crate::planted::is_planted_bug_active(
                         crate::planted::PlantedBug::P4SkipLabyrinthEnqueueAfterSendRetry,
