@@ -5,6 +5,7 @@ mod native_archive_space_auth {
         block_on_sync, NativeArchiveGateway, PlatformHttpResponse, VerifiedArchiveInventory,
         VerifiedArchiveRecord,
     };
+    use crate::client::live_sync::prefetch::{bounded_parallel_map, READ_AHEAD_CONCURRENCY};
     use crate::labyrinth::{LabyrinthSpaceRequest, LabyrinthSpaceResponse};
     use atproto_spaces::{
         did_resolver::DidDocument,
@@ -16,7 +17,10 @@ mod native_archive_space_auth {
             ACCEPT_SIGNATURE_HEADER, COMMIT_MAC_HEADER, RECORD_MAC_HEADER, SIGNATURE_HEADER,
             SIGNATURE_INPUT_HEADER,
         },
-        star::{read_star_repo_authenticated, validate_canonical_dagcbor_record, ParsedStarRepo},
+        star::{
+            read_star_metadata, read_star_repo_authenticated, validate_canonical_dagcbor_record,
+            ParsedStarRepo,
+        },
         sync_engine::WriterSyncState,
         tokens::{SpaceKeyResolver, SpaceVerifyingKey},
         SpaceUri,
@@ -288,10 +292,10 @@ mod native_archive_space_auth {
                             }
                         }
                     }
-                    // Any write can change the mailbox: the next listing takes a fresh snapshot.
-                    self.mailbox_snapshots
+                    // Any write can change a cached snapshot: the next listing takes a fresh one.
+                    self.star_snapshots
                         .lock()
-                        .map_err(|_| "native_space_mailbox_snapshot_cache_poisoned")?
+                        .map_err(|_| "native_space_star_snapshot_cache_poisoned")?
                         .clear();
                 }
                 let mut headers = request.headers;
@@ -512,8 +516,8 @@ mod native_archive_space_auth {
                     return Ok(cached);
                 }
             }
-            if context.personal && nsid == LIST_RECORDS {
-                if let Some(cached) = self.release_mailbox_snapshot_records(&context, params)? {
+            if (context.personal || is_owner_shard) && nsid == LIST_RECORDS {
+                if let Some(cached) = self.release_star_snapshot_records(&context, params)? {
                     self.space_credential_live(&context)?;
                     return Ok(cached);
                 }
@@ -525,8 +529,23 @@ mod native_archive_space_auth {
                 }
                 _ => None,
             };
-            let (mut response, negotiated) =
-                self.space_read(&context, nsid, path, headers.to_vec(), mac_profile)?;
+            // Uncached `listRecords` always verifies every record via `getRecord`; asking the
+            // host to omit inline values avoids transferring and decoding payloads twice while
+            // `verify_listed_records` still honors the caller's original `excludeValues` flag.
+            let outbound_path = if nsid == LIST_RECORDS {
+                let mut wire_params = params.clone();
+                wire_params.insert("excludeValues".into(), "true".into());
+                std::borrow::Cow::Owned(query_path(LIST_RECORDS, &wire_params))
+            } else {
+                std::borrow::Cow::Borrowed(path)
+            };
+            let (mut response, negotiated) = self.space_read(
+                &context,
+                nsid,
+                &outbound_path,
+                headers.to_vec(),
+                mac_profile,
+            )?;
             if !(200..300).contains(&response.status) {
                 return Ok(response);
             }
@@ -715,17 +734,16 @@ mod native_archive_space_auth {
                 .map_err(|e| e.to_string())
         }
 
-        fn check_writer_rev_not_rolled_back(
-            &self,
+        fn check_writer_rev_against_floors(
+            floors: &BTreeMap<(String, String), String>,
             space: &str,
             writer: &str,
             rev: &str,
         ) -> Result<(), String> {
             labyrinth::store::validate_writer_rev_floor(space, writer, rev)
                 .map_err(|e| format!("native_space_invalid_writer_rev: {e}"))?;
-            let current = self.load_persisted_writer_rev_floors()?;
             let key = (space.to_owned(), writer.to_owned());
-            if let Some(floor) = current.get(&key) {
+            if let Some(floor) = floors.get(&key) {
                 if rev < floor.as_str() {
                     return Err(format!(
                         "WriterRollback: space={space} writer={writer} offered={rev} floor={floor}"
@@ -736,16 +754,10 @@ mod native_archive_space_auth {
         }
 
         fn observe_writer_rev(&self, space: &str, writer: &str, rev: &str) -> Result<(), String> {
-            labyrinth::store::validate_writer_rev_floor(space, writer, rev)
-                .map_err(|e| format!("native_space_invalid_writer_rev: {e}"))?;
             let current = self.load_persisted_writer_rev_floors()?;
+            Self::check_writer_rev_against_floors(&current, space, writer, rev)?;
             let key = (space.to_owned(), writer.to_owned());
             if let Some(floor) = current.get(&key) {
-                if rev < floor.as_str() {
-                    return Err(format!(
-                        "WriterRollback: space={space} writer={writer} offered={rev} floor={floor}"
-                    ));
-                }
                 if rev == floor.as_str() {
                     return Ok(());
                 }
@@ -1689,18 +1701,39 @@ mod native_archive_space_auth {
                 }
             }
 
+            let worker_results = bounded_parallel_map(
+                &active_repos,
+                READ_AHEAD_CONCURRENCY,
+                |row| -> Result<(Vec<VerifiedArchiveRecord>, usize), String> {
+                    let kem_key = if row.did == authority {
+                        authority_kem.clone()
+                    } else {
+                        self.space_document(&row.did)?.atproto_kem_did_key.clone()
+                    };
+                    let writer_context = ReadContext {
+                        space: context.space.clone(),
+                        writer: row.did.clone(),
+                        personal: context.personal,
+                        kem_key,
+                        credential: std::sync::Arc::clone(&context.credential),
+                        owner_cfg: context.owner_cfg.clone(),
+                    };
+                    self.verify_inventory_writer(&writer_context, row)
+                },
+            );
+
+            let mut updated_floors = self.load_persisted_writer_rev_floors()?;
+            let mut floors_dirty = false;
             let mut verified = VerifiedArchiveInventory::default();
             let mut verified_bytes = 0usize;
-            for row in &active_repos {
-                self.check_writer_rev_not_rolled_back(&context.space.raw, &row.did, &row.repo_rev)?;
-                context.writer = row.did.clone();
-                context.kem_key = if row.did == authority {
-                    authority_kem.clone()
-                } else {
-                    self.space_document(&row.did)?.atproto_kem_did_key.clone()
-                };
-                let (records, writer_bytes) = self.verify_inventory_writer(context, row)?;
-                self.observe_writer_rev(&context.space.raw, &row.did, &row.repo_rev)?;
+            for (row, result) in active_repos.iter().zip(worker_results) {
+                Self::check_writer_rev_against_floors(
+                    &updated_floors,
+                    &context.space.raw,
+                    &row.did,
+                    &row.repo_rev,
+                )?;
+                let (records, writer_bytes) = result?;
                 verified_bytes = verified_bytes
                     .checked_add(writer_bytes)
                     .ok_or("native_space_inventory_cache_bytes_overflow")?;
@@ -1710,6 +1743,22 @@ mod native_archive_space_auth {
                 if verified.writers.insert(row.did.clone(), records).is_some() {
                     return Err("native_space_inventory_duplicate_writer".into());
                 }
+                let floor_key = (context.space.raw.clone(), row.did.clone());
+                match updated_floors.get(&floor_key) {
+                    Some(floor) if row.repo_rev.as_str() <= floor.as_str() => {}
+                    Some(_) => {
+                        updated_floors.insert(floor_key, row.repo_rev.clone());
+                        floors_dirty = true;
+                    }
+                    None if updated_floors.len() < labyrinth::store::MAX_WRITER_FLOOR_ENTRIES => {
+                        updated_floors.insert(floor_key, row.repo_rev.clone());
+                        floors_dirty = true;
+                    }
+                    None => {}
+                }
+            }
+            if floors_dirty {
+                self.persist_writer_rev_floors(&updated_floors)?;
             }
             self.verified_inventories
                 .lock()
@@ -1732,7 +1781,7 @@ mod native_archive_space_auth {
 
         fn verify_inventory_writer(
             &self,
-            context: &mut ReadContext,
+            context: &ReadContext,
             row: &ActiveInventoryRepo,
         ) -> Result<(Vec<VerifiedArchiveRecord>, usize), String> {
             let expected_data = row.data;
@@ -1956,11 +2005,13 @@ mod native_archive_space_auth {
             release_records_page(records, params, response)
         }
 
-        /// Answers a personal-mailbox `listRecords` from one authenticated `getRepo` STAR snapshot
-        /// of the mailbox instead of one `getRecord` per listed record. `None` when the snapshot
-        /// cannot serve it (host refused `getRepo`, the snapshot is too large, or a record has no
-        /// JSON form); the caller then takes the per-record path.
-        fn release_mailbox_snapshot_records(
+        /// Answers a personal-mailbox or owner-authority conversation shard `listRecords` from one
+        /// authenticated `getRepo` STAR snapshot instead of one `getRecord` per listed record.
+        /// Returns `Ok(None)` when the snapshot cannot serve it (extra query params, host refused
+        /// `getRepo`, or the snapshot exceeds `MAX_SPACE_XRPC_RESPONSE_BYTES`); the caller then
+        /// takes the per-record path. Individual records without a canonical ATProto JSON form are
+        /// fetched and verified via `getRecord` without discarding the snapshot.
+        fn release_star_snapshot_records(
             &self,
             context: &ReadContext,
             params: &BTreeMap<String, String>,
@@ -1981,9 +2032,9 @@ mod native_archive_space_auth {
             }
             let key = format!("{}\n{}", context.space.raw, context.writer);
             let cached = self
-                .mailbox_snapshots
+                .star_snapshots
                 .lock()
-                .map_err(|_| "native_space_mailbox_snapshot_cache_poisoned")?
+                .map_err(|_| "native_space_star_snapshot_cache_poisoned")?
                 .get(&key)
                 .map(|(_, records)| std::sync::Arc::clone(records));
             let records = match cached {
@@ -2024,13 +2075,21 @@ mod native_archive_space_auth {
                             .space
                             .record_uri(&context.writer, &record.collection, &record.rkey)
                             .map_err(|e| format!("native_space_star_coordinates: {e}"))?;
-                        let Some(value) = star_record_json(&record.record_dagcbor) else {
-                            return Ok(None);
+                        let cid = record.cid.to_string();
+                        let value = match star_record_json(&record.record_dagcbor) {
+                            Some(value) => value,
+                            None => self.fetch_inventory_record(
+                                context,
+                                &context.writer,
+                                &record.collection,
+                                &record.rkey,
+                                &cid,
+                            )?,
                         };
                         records.push(VerifiedArchiveRecord {
                             collection: record.collection,
                             rkey: record.rkey,
-                            cid: record.cid.to_string(),
+                            cid,
                             value,
                         });
                     }
@@ -2038,9 +2097,9 @@ mod native_archive_space_auth {
                         (&left.collection, &left.rkey).cmp(&(&right.collection, &right.rkey))
                     });
                     let records = std::sync::Arc::new(records);
-                    self.mailbox_snapshots
+                    self.star_snapshots
                         .lock()
-                        .map_err(|_| "native_space_mailbox_snapshot_cache_poisoned")?
+                        .map_err(|_| "native_space_star_snapshot_cache_poisoned")?
                         .insert(key, (repo.rev, std::sync::Arc::clone(&records)));
                     records
                 }
@@ -2165,7 +2224,6 @@ mod native_archive_space_auth {
                 _ => return Err("native_space_invalid_exclude_values".into()),
             };
             let mut seen = BTreeSet::new();
-            let mut authenticated = Vec::with_capacity(page.records.len());
             for stub in &page.records {
                 let expected_uri = context
                     .space
@@ -2200,30 +2258,44 @@ mod native_archive_space_auth {
                 {
                     return Err("native_space_list_coordinate_mismatch".into());
                 }
-                let get_params = BTreeMap::from([
-                    ("space".into(), context.space.raw.clone()),
-                    ("repo".into(), context.writer.clone()),
-                    ("collection".into(), stub.collection.clone()),
-                    ("rkey".into(), stub.rkey.clone()),
-                ]);
-                let path = query_path(GET_RECORD, &get_params);
-                let (record_response, negotiated) =
-                    self.space_read(context, GET_RECORD, &path, vec![], Some(MacProfile::Record))?;
-                require_success(&record_response, "listed getRecord")?;
-                let (full, value) = verify_record(
-                    context,
-                    &get_params,
-                    &record_response,
-                    negotiated
-                        .as_ref()
-                        .ok_or("native_space_missing_request_secret")?,
-                )?;
-                if full.cid.as_str() != stub.cid {
-                    return Err("native_space_list_cid_mismatch".into());
-                }
-                authenticated.push((full, value));
             }
-            // Only authenticated records can now be compared to inline list data.
+            let authenticated: Vec<(GetRecordOutput, serde_json::Value)> = bounded_parallel_map(
+                &page.records,
+                READ_AHEAD_CONCURRENCY,
+                |stub| -> Result<(GetRecordOutput, serde_json::Value), String> {
+                    let get_params = BTreeMap::from([
+                        ("space".into(), context.space.raw.clone()),
+                        ("repo".into(), context.writer.clone()),
+                        ("collection".into(), stub.collection.clone()),
+                        ("rkey".into(), stub.rkey.clone()),
+                    ]);
+                    let path = query_path(GET_RECORD, &get_params);
+                    let (record_response, negotiated) = self.space_read(
+                        context,
+                        GET_RECORD,
+                        &path,
+                        vec![],
+                        Some(MacProfile::Record),
+                    )?;
+                    require_success(&record_response, "listed getRecord")?;
+                    let (full, value) = verify_record(
+                        context,
+                        &get_params,
+                        &record_response,
+                        negotiated
+                            .as_ref()
+                            .ok_or("native_space_missing_request_secret")?,
+                    )?;
+                    if full.cid.as_str() != stub.cid {
+                        return Err("native_space_list_cid_mismatch".into());
+                    }
+                    Ok((full, value))
+                },
+            )
+            .into_iter()
+            .collect::<Result<Vec<_>, String>>()?;
+            // Only authenticated records can now be compared to any inline list data that the
+            // host may have included despite `excludeValues=true`.
             let full_page: ListRecordsOutput = decode(&response.body, "listRecords values")?;
             let mut records = Vec::with_capacity(authenticated.len());
             for ((listed, (verified, value)), stub) in full_page
@@ -2236,7 +2308,6 @@ mod native_archive_space_auth {
                     .value
                     .as_ref()
                     .is_some_and(|inline| inline != &verified.value)
-                    || (!exclude && listed.value.is_none())
                 {
                     return Err("native_space_list_value_mismatch".into());
                 }
@@ -2629,17 +2700,28 @@ mod native_archive_space_auth {
     ) -> Result<ParsedStarRepo, String> {
         let (key_share, secret) = negotiated;
         let headers = mac_headers(response, COMMIT_MAC_HEADER)?;
+        let expected_repo = if let Some(ref cfg) = context.owner_cfg {
+            if cfg.host_did != context.writer
+                && read_star_metadata(&response.body, &context.space.raw, &cfg.host_did).is_ok()
+            {
+                cfg.host_did.as_str()
+            } else {
+                context.writer.as_str()
+            }
+        } else {
+            context.writer.as_str()
+        };
         read_star_repo_authenticated(
             &response.body,
             &context.space.raw,
-            &context.writer,
+            expected_repo,
             |meta| {
                 verify_commit_mac(
                     secret,
                     key_share,
                     &headers,
                     &context.space.raw,
-                    &context.writer,
+                    expected_repo,
                     &meta.rev,
                     &meta.data,
                 )
@@ -3699,7 +3781,7 @@ mod native_archive_space_auth {
                 signer: Arc::new(NativeArchiveSigner(signer)),
                 hooks,
                 verified_inventories: Mutex::new(BTreeMap::new()),
-                mailbox_snapshots: Mutex::new(BTreeMap::new()),
+                star_snapshots: Mutex::new(BTreeMap::new()),
                 credential_failures: Arc::clone(&auth_cache.credential_failures),
                 auth_cache,
             };
@@ -4432,7 +4514,7 @@ mod native_archive_space_auth {
             assert_eq!(list(), first);
             assert_eq!(read_nsids(&host).len(), 1, "second listing is served from memory");
 
-            gateway.mailbox_snapshots.lock().unwrap().clear();
+            gateway.star_snapshots.lock().unwrap().clear();
             *host.fault.lock().unwrap() = "star_value";
             assert_eq!(
                 block_on_sync(gateway.execute_authenticated_space(request(LIST_RECORDS, true)))
@@ -4710,6 +4792,844 @@ mod native_archive_space_auth {
                 0,
                 "must not POST createSpace for personal mailbox when account lacks #atproto_kem"
             );
+        }
+
+        struct FlexibleTestHost {
+            signing: P256SecretKey,
+            kem: P256SecretKey,
+            host_did: String,
+            /// Record set: `(rkey, value)`.
+            records: Mutex<Vec<(String, Value)>>,
+            /// Repo DID to stamp into STAR metadata and commit MAC (`None` => `writer`).
+            star_repo_override: Mutex<Option<String>>,
+            /// Fault mode for `getRepo`: `"none"`, `"oversized"`, `"refused_501"`.
+            get_repo_mode: Mutex<&'static str>,
+            /// Fault mode for `getRecord`: `"none"`, `"cid_mismatch"`, `"parallel_ordered_errors"`.
+            get_record_mode: Mutex<&'static str>,
+            /// Multi-writer inventory DIDs & optional rollback `(did, older_rev)`.
+            inventory_writers: Mutex<Vec<(String, String)>>,
+            /// Delay in milliseconds for concurrency measurement on `getRecord` / inventory worker requests.
+            delay_ms: u64,
+            in_flight: std::sync::atomic::AtomicUsize,
+            max_in_flight: std::sync::atomic::AtomicUsize,
+            requests: Mutex<Vec<PlatformHttpRequest>>,
+        }
+
+        impl FlexibleTestHost {
+            fn new(host_did: &str, records: Vec<(String, Value)>, delay_ms: u64) -> Arc<Self> {
+                Arc::new(Self {
+                    signing: P256SecretKey::from_slice(&[1; 32]).unwrap(),
+                    kem: P256SecretKey::from_slice(&[2; 32]).unwrap(),
+                    host_did: host_did.to_owned(),
+                    records: Mutex::new(records),
+                    star_repo_override: Mutex::new(None),
+                    get_repo_mode: Mutex::new("none"),
+                    get_record_mode: Mutex::new("none"),
+                    inventory_writers: Mutex::new(vec![]),
+                    delay_ms,
+                    in_flight: std::sync::atomic::AtomicUsize::new(0),
+                    max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                    requests: Mutex::new(vec![]),
+                })
+            }
+
+            fn track_concurrency(&self, delay_ms: u64) {
+                use std::sync::atomic::Ordering;
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut prev = self.max_in_flight.load(Ordering::SeqCst);
+                while cur > prev {
+                    match self.max_in_flight.compare_exchange_weak(
+                        prev,
+                        cur,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            fn gateway_with_host(
+                self: &Arc<Self>,
+            ) -> (tempfile::TempDir, NativeArchiveGateway) {
+                let directory = tempfile::tempdir().unwrap();
+                let db = Arc::new(
+                    MlsAccountDb::open_native(
+                        directory.path().join("space.db"),
+                        &[7; 32],
+                        OpenMode::App,
+                    )
+                    .unwrap(),
+                );
+                let hooks = SimClientHooks::new(
+                    Arc::new(FixedStepClock::new((NOW * 1000) as i64, 0)),
+                    Arc::new(ChaChaSimEntropy::from_seed(42, b"flexible-test-host")),
+                );
+                let signer = hooks
+                    .signature_keypair(openmls_traits::types::SignatureScheme::ED25519)
+                    .unwrap();
+                let auth_cache = Arc::new(super::super::NativeSpaceAuthCache::default());
+                crate::client::did_resolution::resolve_did_document_strict(
+                    &db,
+                    self.as_ref(),
+                    hooks.now_ms(),
+                    AUTHORITY,
+                )
+                .unwrap();
+                self.requests.lock().unwrap().clear();
+                let gw = NativeArchiveGateway {
+                    config: CatbirdMlsClientConfig {
+                        storage_root: directory.path().display().to_string(),
+                        account_did: ACCOUNT.into(),
+                        device_id: "11111111-1111-4111-8111-111111111111".into(),
+                        home_ds_did: "did:web:home.example".into(),
+                        home_ds_endpoint: "https://home.example".into(),
+                        pds_endpoint: "https://account-pds.example".into(),
+                    },
+                    db,
+                    transport: self.clone(),
+                    signer: Arc::new(NativeArchiveSigner(signer)),
+                    hooks,
+                    verified_inventories: Mutex::new(BTreeMap::new()),
+                    star_snapshots: Mutex::new(BTreeMap::new()),
+                    credential_failures: Arc::clone(&auth_cache.credential_failures),
+                    auth_cache,
+                };
+                (directory, gw)
+            }
+
+            fn register_owner_shard(&self, gw: &NativeArchiveGateway) -> SpaceUri {
+                let owner_space = SpaceUri::new(
+                    WRITER,
+                    "blue.catbird.partridge.conversation",
+                    "conv-owner-0",
+                )
+                .unwrap();
+                let verifying =
+                    SpaceSigningKey::from_p256_secret(&self.signing, "#atproto").verifying_key();
+                let kem_did_key = encode_p256_did_key(&self.kem.public_key());
+                gw.auth_cache.register_owner_space(
+                    super::super::OwnerSpaceAuthConfig {
+                        writer_did: WRITER.into(),
+                        conversation_id: "conv-owner".into(),
+                        generation: 0,
+                        gen_secret: Zeroizing::new(vec![0x55; 32]),
+                        space_uri: owner_space.raw.clone(),
+                        host_did: self.host_did.clone(),
+                        host_endpoint: "https://spaces-sidecar.example".into(),
+                        host_atproto_key: Some(verifying),
+                        host_kem_did_key: Some(kem_did_key),
+                    },
+                );
+                owner_space
+            }
+
+            fn recorded_nsids(&self) -> Vec<String> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|req| {
+                        let target = req.url.split_once("/xrpc/")?.1;
+                        let nsid = target.split_once('?').map_or(target, |(n, _)| n);
+                        if nsid == "blue.catbird.chat.relaySpaceRead" {
+                            let body: Value =
+                                serde_json::from_slice(req.body.as_deref()?).ok()?;
+                            return body["nsid"].as_str().map(str::to_owned);
+                        }
+                        Some(nsid.to_owned())
+                    })
+                    .collect()
+            }
+        }
+
+        impl PlatformTransport for FlexibleTestHost {
+            fn execute_http(
+                &self,
+                request: PlatformHttpRequest,
+            ) -> Result<PlatformHttpResponse, crate::MLSError> {
+                self.requests.lock().unwrap().push(request.clone());
+                if let Some(did) = request
+                    .url
+                    .strip_prefix("https://plc.directory/")
+                    .or_else(|| {
+                        (request.url == "https://foreign.example/.well-known/did.json")
+                            .then_some(AUTHORITY)
+                    })
+                {
+                    if did != AUTHORITY && did != ACCOUNT {
+                        self.track_concurrency(self.delay_ms);
+                    }
+                    let signing = encode_p256_did_key(&self.signing.public_key());
+                    let kem = encode_p256_did_key(&self.kem.public_key());
+                    return Ok(response(json!({
+                        "id": did,
+                        "verificationMethod": [
+                            {
+                                "id": format!("{did}#atproto"),
+                                "type": "Multikey",
+                                "controller": did,
+                                "publicKeyMultibase": signing.strip_prefix("did:key:").unwrap(),
+                            },
+                            {
+                                "id": format!("{did}#atproto_kem"),
+                                "type": "Multikey",
+                                "controller": did,
+                                "publicKeyMultibase": kem.strip_prefix("did:key:").unwrap(),
+                            }
+                        ],
+                        "service": [{"id": format!("{did}#atproto_pds"), "type": "AtprotoPersonalDataServer",
+                                     "serviceEndpoint": "https://writer-pds.example"}],
+                    })));
+                }
+                let target = request.url.split_once("/xrpc/").unwrap().1;
+                let (nsid, query) = target.split_once('?').unwrap_or((target, ""));
+                if nsid == "com.atproto.space.getDelegationToken" {
+                    return Ok(response(json!({"token": "pds-oauth-delegation"})));
+                }
+                if matches!(
+                    nsid,
+                    "com.atproto.space.authorizeSpaceSync"
+                        | "blue.catbird.chat.relaySpaceCredential"
+                ) {
+                    let body: Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                    let space = SpaceUri::parse_hedged(body["space"].as_str().unwrap()).unwrap();
+                    let (kid, iss) = if nsid.starts_with("blue.") {
+                        (
+                            body["cnfKey"].as_str().unwrap().to_owned(),
+                            space.authority.clone(),
+                        )
+                    } else if request.url.starts_with("https://spaces-sidecar.example/") {
+                        (
+                            body["credentialKey"].as_str().unwrap().to_owned(),
+                            self.host_did.clone(),
+                        )
+                    } else {
+                        (
+                            body["credentialKey"].as_str().unwrap().to_owned(),
+                            space.authority.clone(),
+                        )
+                    };
+                    let token = atproto_spaces::tokens::mint_delegated_space_credential(
+                        &SpaceSigningKey::from_p256_secret(&self.signing, "#atproto"),
+                        &SpaceTokenClaims {
+                            iss: iss.clone(),
+                            sub: space.raw,
+                            aud: None,
+                            iat: NOW,
+                            exp: NOW + 600,
+                            jti: "flexible-test-credential".into(),
+                            cnf_kid: Some(kid),
+                        },
+                        &iss,
+                    )
+                    .unwrap();
+                    return Ok(response(json!({"credential": token})));
+                }
+                if nsid == "com.atproto.space.applyWrites" {
+                    return Ok(response(json!({"results": []})));
+                }
+
+                let (read_nsid, read_query, accept_sig) =
+                    if nsid == "blue.catbird.chat.relaySpaceRead" {
+                        let body: Value =
+                            serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                        (
+                            body["nsid"].as_str().unwrap().to_owned(),
+                            body["query"].as_str().unwrap().to_owned(),
+                            body["acceptSignature"].as_str().unwrap().to_owned(),
+                        )
+                    } else {
+                        (
+                            nsid.into(),
+                            query.into(),
+                            header(&request, ACCEPT_SIGNATURE_HEADER).into(),
+                        )
+                    };
+                let params = parse_query(&LabyrinthSpaceRequest::get(
+                    &read_nsid,
+                    format!("/xrpc/{read_nsid}?{read_query}"),
+                ))
+                .unwrap();
+                let space = SpaceUri::parse_hedged(required(&params, "space").unwrap()).unwrap();
+                let writer = params
+                    .get("repo")
+                    .map(String::as_str)
+                    .unwrap_or(space.authority.as_str());
+
+                let records_snapshot = self.records.lock().unwrap().clone();
+                if read_nsid == LIST_RECORDS {
+                    let exclude = params.get("excludeValues").map(String::as_str) == Some("true");
+                    let items: Vec<Value> = records_snapshot
+                        .iter()
+                        .map(|(rkey, val)| {
+                            let cid = compute_dagcbor_cid(&value_bytes(val)).to_string();
+                            let mut obj = json!({
+                                "collection": COLLECTION,
+                                "rkey": rkey,
+                                "cid": cid,
+                            });
+                            if !exclude {
+                                obj["value"] = val.clone();
+                            }
+                            obj
+                        })
+                        .collect();
+                    return Ok(response(json!({"records": items})));
+                }
+
+                if read_nsid == LIST_WRITERS {
+                    let (label, client_share) =
+                        parse_accept_signature(&accept_sig, MacProfile::Commit).unwrap();
+                    let secret = decapsulate_p256(&self.kem, &client_share).unwrap();
+                    let mut repo_hash = LtHash::empty();
+                    for (rkey, val) in &records_snapshot {
+                        let cid = compute_dagcbor_cid(&value_bytes(val));
+                        repo_hash.add_record(COLLECTION, rkey, &cid);
+                    }
+                    let repo_data = repo_hash.commitment();
+                    let writers = self.inventory_writers.lock().unwrap().clone();
+                    let mut inv_hash = LtHash::empty();
+                    let mut repos = Vec::with_capacity(writers.len());
+                    for (idx, (did, repo_rev)) in writers.iter().enumerate() {
+                        let space_rev = format!("3jzfcijpj{idx:04}a");
+                        inv_hash
+                            .add_inventory_entry(did, repo_rev, &space_rev, &repo_data)
+                            .unwrap();
+                        repos.push(json!({
+                            "$type": "com.atproto.space.defs#repoWrite",
+                            "repo": did,
+                            "repoRev": repo_rev,
+                            "spaceRev": space_rev,
+                            "data": {"$bytes": STANDARD.encode(repo_data)},
+                        }));
+                    }
+                    let inv_data = inv_hash.commitment();
+                    let (mac_headers, _) = sign_commit_mac(
+                        &secret,
+                        &client_share,
+                        &label,
+                        &space.raw,
+                        AUTHORITY,
+                        REV,
+                        &inv_data,
+                    )
+                    .unwrap();
+                    let mut out = response(json!({
+                        "repos": repos,
+                        "complete": true,
+                        "commit": {
+                            "space": space.raw,
+                            "repo": AUTHORITY,
+                            "rev": REV,
+                            "ver": 1,
+                            "data": {"$bytes": STANDARD.encode(inv_data)},
+                        }
+                    }));
+                    push_mac_headers(&mut out, mac_headers);
+                    return Ok(out);
+                }
+
+                if read_nsid == GET_RECORD {
+                    let mode = *self.get_record_mode.lock().unwrap();
+                    let rkey = params.get("rkey").map(String::as_str).unwrap();
+                    let rec_delay = if mode == "parallel_ordered_errors" && rkey == "rec-01" {
+                        35
+                    } else if mode == "parallel_ordered_errors" && rkey == "rec-05" {
+                        0
+                    } else {
+                        self.delay_ms
+                    };
+                    self.track_concurrency(rec_delay);
+                    let (label, client_share) =
+                        parse_accept_signature(&accept_sig, MacProfile::Record).unwrap();
+                    let secret = decapsulate_p256(&self.kem, &client_share).unwrap();
+                    let (_, val) = records_snapshot
+                        .iter()
+                        .find(|(k, _)| k == rkey)
+                        .expect("requested rkey exists");
+                    let val_to_serve = if mode == "cid_mismatch" {
+                        json!({"$type": "blue.catbird.partridge.test", "tampered": true})
+                    } else {
+                        val.clone()
+                    };
+                    let cid_str = compute_dagcbor_cid(&value_bytes(&val_to_serve)).to_string();
+                    let uri = space.record_uri(writer, COLLECTION, rkey).unwrap();
+                    let (mut mac_headers, _) =
+                        sign_record_mac(&secret, &client_share, &label, &uri, &cid_str).unwrap();
+                    let served_uri = if mode == "parallel_ordered_errors" && rkey == "rec-05" {
+                        format!("{uri}x")
+                    } else {
+                        uri
+                    };
+                    if mode == "parallel_ordered_errors" && rkey == "rec-01" {
+                        mac_headers.signature =
+                            format!("{label}=:{}:", STANDARD.encode([0u8; 32]));
+                    }
+                    let mut out = response(json!({
+                        "uri": served_uri,
+                        "cid": cid_str,
+                        "value": val_to_serve,
+                    }));
+                    push_mac_headers(&mut out, mac_headers);
+                    return Ok(out);
+                }
+
+                if read_nsid == GET_REPO {
+                    let mode = *self.get_repo_mode.lock().unwrap();
+                    if mode == "oversized" {
+                        return Ok(PlatformHttpResponse {
+                            status: 200,
+                            headers: vec![],
+                            body: vec![0u8; MAX_BODY + 1],
+                        });
+                    }
+                    if mode == "refused_501" {
+                        return Ok(PlatformHttpResponse {
+                            status: 501,
+                            headers: vec![],
+                            body: br#"{"error":"NotImplemented"}"#.to_vec(),
+                        });
+                    }
+                    if !self.inventory_writers.lock().unwrap().is_empty() {
+                        self.track_concurrency(self.delay_ms);
+                    }
+                    let (label, client_share) =
+                        parse_accept_signature(&accept_sig, MacProfile::Commit).unwrap();
+                    let secret = decapsulate_p256(&self.kem, &client_share).unwrap();
+                    let writer_rev = self
+                        .inventory_writers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(d, _)| d == writer)
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_else(|| REV.to_owned());
+                    let mut hash = LtHash::empty();
+                    let mut entries = Vec::with_capacity(records_snapshot.len());
+                    for (rkey, val) in &records_snapshot {
+                        let cbor = value_bytes(val);
+                        let cid = compute_dagcbor_cid(&cbor);
+                        hash.add_record(COLLECTION, rkey, &cid);
+                        entries.push(StarRecordEntry {
+                            path: format!("{COLLECTION}/{rkey}"),
+                            record_dagcbor: cbor,
+                        });
+                    }
+                    entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+                    let data = hash.commitment();
+                    let star_repo = self
+                        .star_repo_override
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| writer.to_owned());
+                    let (mac_headers, _) = sign_commit_mac(
+                        &secret,
+                        &client_share,
+                        &label,
+                        &space.raw,
+                        &star_repo,
+                        &writer_rev,
+                        &data,
+                    )
+                    .unwrap();
+                    let mut out = PlatformHttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: write_star_repo(&space.raw, &star_repo, &writer_rev, &data, &entries)
+                            .unwrap(),
+                    };
+                    push_mac_headers(&mut out, mac_headers);
+                    return Ok(out);
+                }
+
+                if read_nsid == LIST_OPS {
+                    if !self.inventory_writers.lock().unwrap().is_empty() {
+                        self.track_concurrency(self.delay_ms);
+                    }
+                    let (label, client_share) =
+                        parse_accept_signature(&accept_sig, MacProfile::Commit).unwrap();
+                    let secret = decapsulate_p256(&self.kem, &client_share).unwrap();
+                    let writer_rev = self
+                        .inventory_writers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(d, _)| d == writer)
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_else(|| REV.to_owned());
+                    let mut hash = LtHash::empty();
+                    let mut ops = Vec::with_capacity(records_snapshot.len());
+                    for (rkey, val) in &records_snapshot {
+                        let cid = compute_dagcbor_cid(&value_bytes(val));
+                        hash.add_record(COLLECTION, rkey, &cid);
+                        ops.push(json!({
+                            "collection": COLLECTION,
+                            "rkey": rkey,
+                            "cid": cid.to_string(),
+                            "rev": writer_rev,
+                        }));
+                    }
+                    let data = hash.commitment();
+                    let (mac_headers, _) = sign_commit_mac(
+                        &secret,
+                        &client_share,
+                        &label,
+                        &space.raw,
+                        writer,
+                        &writer_rev,
+                        &data,
+                    )
+                    .unwrap();
+                    let mut out = response(json!({
+                        "commit": {
+                            "space": space.raw,
+                            "repo": writer,
+                            "rev": writer_rev,
+                            "ver": 1,
+                            "data": {"$bytes": STANDARD.encode(data)},
+                        },
+                        "ops": ops,
+                    }));
+                    push_mac_headers(&mut out, mac_headers);
+                    return Ok(out);
+                }
+
+                panic!("unexpected XRPC {read_nsid}");
+            }
+
+            fn connect_realtime_stream(
+                &self,
+                _: String,
+                _: Option<i64>,
+            ) -> Result<(), crate::MLSError> {
+                Ok(())
+            }
+
+            fn disconnect_realtime_stream(&self) -> Result<(), crate::MLSError> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn owner_shard_list_records_uses_cached_star_snapshot_with_host_did_or_writer_did() {
+            let served = serde_json::to_value(served_record()).unwrap();
+            let host = FlexibleTestHost::new(
+                "did:web:spaces-sidecar.example",
+                vec![("batch-1".into(), served.clone())],
+                0,
+            );
+            let (_dir, gw) = host.gateway_with_host();
+            let owner_space = host.register_owner_shard(&gw);
+            let list_req = || {
+                let params = BTreeMap::from([
+                    ("space".into(), owner_space.raw.clone()),
+                    ("repo".into(), WRITER.into()),
+                    ("collection".into(), COLLECTION.into()),
+                ]);
+                LabyrinthSpaceRequest::get(LIST_RECORDS, query_path(LIST_RECORDS, &params))
+            };
+
+            // Case 1: sidecar stamps host_did into STAR metadata & commit MAC.
+            *host.star_repo_override.lock().unwrap() =
+                Some("did:web:spaces-sidecar.example".into());
+            let first = block_on_sync(gw.execute_authenticated_space(list_req())).unwrap();
+            assert_eq!(first.status, 200);
+            let body: Value = serde_json::from_slice(&first.body).unwrap();
+            assert_eq!(body["records"][0]["rkey"], "batch-1");
+            assert_eq!(body["records"][0]["value"], served);
+            let nsids_after_first = host.recorded_nsids();
+            assert_eq!(
+                nsids_after_first.iter().filter(|n| n.as_str() == GET_REPO).count(),
+                1
+            );
+            assert_eq!(
+                nsids_after_first.iter().filter(|n| n.as_str() == GET_RECORD).count(),
+                0
+            );
+            assert_eq!(
+                nsids_after_first.iter().filter(|n| n.as_str() == LIST_RECORDS).count(),
+                0
+            );
+
+            // Second listRecords is served from the operation-scoped cache with 0 new requests.
+            let second = block_on_sync(gw.execute_authenticated_space(list_req())).unwrap();
+            assert_eq!(second.body, first.body);
+            assert_eq!(
+                host.recorded_nsids().iter().filter(|n| n.as_str() == GET_REPO).count(),
+                1
+            );
+
+            // Case 2: POST write clears star_snapshots; next listRecords re-fetches getRepo,
+            // and writer_did in STAR metadata & commit MAC is also accepted.
+            *host.star_repo_override.lock().unwrap() = None;
+            let write_req = LabyrinthSpaceRequest {
+                method: "POST".into(),
+                nsid: "com.atproto.space.applyWrites".into(),
+                path: "/xrpc/com.atproto.space.applyWrites".into(),
+                headers: vec![],
+                body: Some(
+                    serde_json::to_vec(&json!({"space": owner_space.raw, "writes": []})).unwrap(),
+                ),
+                content_type: Some("application/json".into()),
+            };
+            block_on_sync(gw.execute_authenticated_space(write_req)).unwrap();
+            let third = block_on_sync(gw.execute_authenticated_space(list_req())).unwrap();
+            assert_eq!(third.body, first.body);
+            assert_eq!(
+                host.recorded_nsids().iter().filter(|n| n.as_str() == GET_REPO).count(),
+                2
+            );
+
+            // Case 3: reset_operation_caches clears star_snapshots; forged repo DID is rejected.
+            gw.reset_operation_caches();
+            *host.star_repo_override.lock().unwrap() = Some("did:web:attacker.example".into());
+            let err = block_on_sync(gw.execute_authenticated_space(list_req())).unwrap_err();
+            assert!(
+                err.starts_with("native_space_star_records:"),
+                "unexpected error for forged STAR repo DID: {err}"
+            );
+        }
+
+        #[test]
+        fn star_snapshot_falls_back_on_oversized_or_refused_get_repo_with_exclude_values_and_parallel_get_record() {
+            let records: Vec<(String, Value)> = (0..12)
+                .map(|idx| {
+                    let mut val = serde_json::to_value(served_record()).unwrap();
+                    val["createdAt"] = format!("2026-11-{:02}T00:00:00.000Z", idx + 1).into();
+                    (format!("rec-{idx:02}"), val)
+                })
+                .collect();
+
+            for (is_owner, mode) in [
+                (false, "oversized"),
+                (false, "refused_501"),
+                (true, "oversized"),
+                (true, "refused_501"),
+            ] {
+                let host = FlexibleTestHost::new(
+                    "did:web:spaces-sidecar.example",
+                    records.clone(),
+                    12,
+                );
+                *host.get_repo_mode.lock().unwrap() = mode;
+                let (_dir, gw) = host.gateway_with_host();
+                let (target_space, target_writer) = if is_owner {
+                    (host.register_owner_shard(&gw), WRITER)
+                } else {
+                    (space(true), ACCOUNT)
+                };
+
+                // Caller omits excludeValues (wants values in output).
+                let params = BTreeMap::from([
+                    ("space".into(), target_space.raw.clone()),
+                    ("repo".into(), target_writer.into()),
+                    ("collection".into(), COLLECTION.into()),
+                ]);
+                let resp = block_on_sync(gw.execute_authenticated_space(
+                    LabyrinthSpaceRequest::get(LIST_RECORDS, query_path(LIST_RECORDS, &params)),
+                ))
+                .unwrap();
+                assert_eq!(resp.status, 200);
+                let body: Value = serde_json::from_slice(&resp.body).unwrap();
+                let listed = body["records"].as_array().unwrap();
+                assert_eq!(listed.len(), records.len());
+                for (item, (expected_rkey, expected_val)) in listed.iter().zip(&records) {
+                    assert_eq!(item["rkey"], *expected_rkey);
+                    assert_eq!(item["value"], *expected_val);
+                }
+
+                // Outbound listRecords MUST have set excludeValues=true on the wire.
+                let list_reqs: Vec<String> = host
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.url.contains("/xrpc/com.atproto.space.listRecords?"))
+                    .map(|r| r.url.clone())
+                    .collect();
+                assert_eq!(list_reqs.len(), 1);
+                assert!(
+                    list_reqs[0].contains("excludeValues=true"),
+                    "outbound listRecords must request excludeValues=true: {}",
+                    list_reqs[0]
+                );
+
+                // getRecord ran concurrently up to READ_AHEAD_CONCURRENCY (6).
+                let peak = host.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    peak > 1 && peak <= READ_AHEAD_CONCURRENCY,
+                    "is_owner={is_owner} mode={mode}: expected 1 < peak <= {READ_AHEAD_CONCURRENCY}, got {peak}"
+                );
+
+                // Caller explicitly passing excludeValues=true gets records without inline values.
+                let mut exclude_params = params;
+                exclude_params.insert("excludeValues".into(), "true".into());
+                let excluded_resp = block_on_sync(gw.execute_authenticated_space(
+                    LabyrinthSpaceRequest::get(
+                        LIST_RECORDS,
+                        query_path(LIST_RECORDS, &exclude_params),
+                    ),
+                ))
+                .unwrap();
+                let excluded_body: Value = serde_json::from_slice(&excluded_resp.body).unwrap();
+                for item in excluded_body["records"].as_array().unwrap() {
+                    assert!(item.get("value").is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn star_snapshot_fetches_only_non_json_record_via_get_record() {
+            let mut rec1 = serde_json::to_value(served_record()).unwrap();
+            rec1["createdAt"] = "2026-11-01T00:00:00.000Z".into();
+            // No `$type` => `star_record_json` returns `None`, triggering single-record fallback.
+            let non_json = json!({"no": "type"});
+            assert!(star_record_json(&value_bytes(&non_json)).is_none());
+            let mut rec3 = serde_json::to_value(served_record()).unwrap();
+            rec3["createdAt"] = "2026-11-03T00:00:00.000Z".into();
+
+            let records = vec![
+                ("batch-1".into(), rec1.clone()),
+                ("batch-2".into(), non_json.clone()),
+                ("batch-3".into(), rec3.clone()),
+            ];
+            let host = FlexibleTestHost::new("did:web:spaces-sidecar.example", records, 0);
+            let (_dir, gw) = host.gateway_with_host();
+            let owner_space = host.register_owner_shard(&gw);
+            let params = BTreeMap::from([
+                ("space".into(), owner_space.raw.clone()),
+                ("repo".into(), WRITER.into()),
+                ("collection".into(), COLLECTION.into()),
+            ]);
+            let list_req = || {
+                LabyrinthSpaceRequest::get(LIST_RECORDS, query_path(LIST_RECORDS, &params))
+            };
+
+            let resp = block_on_sync(gw.execute_authenticated_space(list_req())).unwrap();
+            assert_eq!(resp.status, 200);
+            let body: Value = serde_json::from_slice(&resp.body).unwrap();
+            let listed = body["records"].as_array().unwrap();
+            assert_eq!(listed.len(), 3);
+            assert_eq!(listed[0]["rkey"], "batch-1");
+            assert_eq!(listed[0]["value"], rec1);
+            assert_eq!(listed[1]["rkey"], "batch-2");
+            assert_eq!(listed[1]["value"], non_json);
+            assert_eq!(listed[2]["rkey"], "batch-3");
+            assert_eq!(listed[2]["value"], rec3);
+
+            // Exactly 1 getRepo and 1 getRecord (only for batch-2), 0 listRecords.
+            let nsids = host.recorded_nsids();
+            assert_eq!(nsids.iter().filter(|n| n.as_str() == GET_REPO).count(), 1);
+            assert_eq!(nsids.iter().filter(|n| n.as_str() == GET_RECORD).count(), 1);
+            assert_eq!(nsids.iter().filter(|n| n.as_str() == LIST_RECORDS).count(), 0);
+            let get_record_urls: Vec<String> = host
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.contains("/xrpc/com.atproto.space.getRecord?"))
+                .map(|r| r.url.clone())
+                .collect();
+            assert_eq!(get_record_urls.len(), 1);
+            assert!(get_record_urls[0].contains("rkey=batch-2"));
+
+            // Negative control: tampered CID on the single fallback getRecord fails closed.
+            gw.reset_operation_caches();
+            *host.get_record_mode.lock().unwrap() = "cid_mismatch";
+            let err = block_on_sync(gw.execute_authenticated_space(list_req())).unwrap_err();
+            assert_eq!(err, "native_space_inventory_record_cid_mismatch");
+            assert!(
+                gw.star_snapshots.lock().unwrap().is_empty(),
+                "failed snapshot must not be cached"
+            );
+        }
+
+        #[test]
+        fn concurrent_verify_listed_records_propagates_first_error_in_page_order() {
+            let records: Vec<(String, Value)> = (0..8)
+                .map(|idx| {
+                    let mut val = serde_json::to_value(served_record()).unwrap();
+                    val["createdAt"] = format!("2026-11-{:02}T00:00:00.000Z", idx + 1).into();
+                    (format!("rec-{idx:02}"), val)
+                })
+                .collect();
+            let host = FlexibleTestHost::new("did:web:spaces-sidecar.example", records, 5);
+            *host.get_repo_mode.lock().unwrap() = "refused_501";
+            *host.get_record_mode.lock().unwrap() = "parallel_ordered_errors";
+            let (_dir, gw) = host.gateway_with_host();
+            let err = block_on_sync(gw.execute_authenticated_space(request(LIST_RECORDS, true)))
+                .unwrap_err();
+            // rec-01 has a delayed bad MAC while rec-05 fails immediately with wrong URI;
+            // page-order collection must report rec-01's MAC error deterministically.
+            assert!(
+                err.starts_with("native_space_record_mac:"),
+                "expected first-in-page-order MAC error from rec-01, got: {err}"
+            );
+        }
+
+        #[test]
+        fn concurrent_verify_inventory_runs_parallel_batches_persists_floors_and_detects_rollback() {
+            let served = serde_json::to_value(served_record()).unwrap();
+            let writers: Vec<(String, String)> = (0..12)
+                .map(|idx| {
+                    let high = char::from(b'a' + (idx / 26) as u8);
+                    let low = char::from(b'a' + (idx % 26) as u8);
+                    (
+                        format!("did:plc:parallelwriter22222222{high}{low}"),
+                        "3jzfcijpj2z2z".to_owned(),
+                    )
+                })
+                .collect();
+            let host = FlexibleTestHost::new(
+                "did:web:spaces-sidecar.example",
+                vec![("batch-1".into(), served.clone())],
+                12,
+            );
+            *host.inventory_writers.lock().unwrap() = writers.clone();
+            let (_dir, gw) = host.gateway_with_host();
+
+            let inv_resp =
+                block_on_sync(gw.execute_authenticated_space(request(LIST_WRITERS, false)))
+                    .unwrap();
+            assert_eq!(inv_resp.status, 200);
+
+            let peak = host.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                peak > 1 && peak <= READ_AHEAD_CONCURRENCY,
+                "expected concurrent inventory workers (1 < peak <= {READ_AHEAD_CONCURRENCY}), got {peak}"
+            );
+
+            // All 12 writers' revision floors were persisted in SQLite.
+            let conv_space = space(false);
+            let floors = gw.load_persisted_writer_rev_floors().unwrap();
+            for (did, rev) in &writers {
+                assert_eq!(
+                    floors.get(&(conv_space.raw.clone(), did.clone())),
+                    Some(rev),
+                    "missing persisted floor for {did}"
+                );
+            }
+
+            // Second inventory where writer #7 rolls back to an older rev must fail with WriterRollback.
+            let mut rolled_back = writers;
+            rolled_back[7].1 = "3jzfcijpj2z2a".to_owned();
+            *host.inventory_writers.lock().unwrap() = rolled_back;
+            gw.reset_operation_caches();
+            let err = block_on_sync(gw.execute_authenticated_space(request(LIST_WRITERS, false)))
+                .unwrap_err();
+            assert!(
+                err.starts_with("WriterRollback:"),
+                "expected WriterRollback for rolled-back writer #7, got: {err}"
+            );
+            assert!(err.contains("parallelwriter22222222ah"));
         }
     }
 }
