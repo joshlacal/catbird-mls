@@ -800,8 +800,6 @@ fn recovery961_retire_completed_replay_past_5m_bypasses_freshness_without_resign
                         status: None,
                         retryable: true,
                         message: "timed out after server commit".into(),
-                        retry_after_secs: None,
-                        protocol_code: None,
                     });
                 }
                 http_json(200, &answer)
@@ -895,8 +893,6 @@ fn recovery961_retire_transient_outage_past_5m_retains_pending_request() {
                             status: None,
                             retryable: true,
                             message: "network drop after commit".into(),
-                            retry_after_secs: None,
-                            protocol_code: None,
                         })
                     }
                     "outage_503" => http_json(503, &json!({"error": "ServiceUnavailable"})),
@@ -904,8 +900,6 @@ fn recovery961_retire_transient_outage_past_5m_retains_pending_request() {
                         status: None,
                         retryable: true,
                         message: "offline".into(),
-                        retry_after_secs: None,
-                        protocol_code: None,
                     }),
                     _ => {
                         if completed_for_revoke.lock().unwrap().as_ref() == Some(&sr) {
@@ -5051,9 +5045,9 @@ fn create_only_publication_reads_back_the_record_however_the_duplicate_is_refuse
             MLSError::Transport {
                 status: Some(500),
                 retryable: true,
-                ..
-            }
-        ) && failure.protocol_code() == Some("InternalServerError"),
+                message,
+            } if message.contains("InternalServerError")
+        ),
         "{failure:?}"
     );
 
@@ -5536,10 +5530,6 @@ fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable()
         &session_expired,
         MLSError::AuthRequired { reason } if reason == "AccountSessionExpired"
     ));
-    assert_eq!(
-        session_expired.protocol_code(),
-        Some("AccountSessionExpired")
-    );
     assert!(is_chat_ds_auth_error(&session_expired));
     assert!(!is_device_key_rejection(&session_expired));
     assert_eq!(
@@ -5549,25 +5539,27 @@ fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable()
         }
     );
 
-    // 429 RateLimited with Retry-After -> internal retryable Transport with exact Retry-After,
-    // lowering to the stable public MlsFfiError::Transport { status, retryable, message }.
+    // 429 RateLimited with Retry-After -> internal DecodedChatResponseError carries exact
+    // retry_after_secs & protocol_code, converting to stable 3-field MLSError::Transport and
+    // MlsFfiError::Transport { status, retryable, message }.
     let rate_limited_resp = json_resp(429, "RateLimited", Some("42"));
     let rate_limited_decoded = decode_chat_response_error(&rate_limited_resp);
     assert_eq!(rate_limited_decoded.kind, DecodedChatErrorKind::Transient);
     assert!(rate_limited_decoded.retryable);
     assert_eq!(rate_limited_decoded.retry_after_secs, Some(42));
-    let rate_limited = chat_response_error("POST /x", &rate_limited_resp);
+    assert_eq!(
+        rate_limited_decoded.protocol_code.as_deref(),
+        Some("RateLimited")
+    );
+    let rate_limited = rate_limited_decoded.to_mls_error("POST /x");
     assert!(matches!(
         &rate_limited,
         MLSError::Transport {
             status: Some(429),
             retryable: true,
-            retry_after_secs: Some(42),
-            protocol_code: Some(code),
-            ..
-        } if code == "RateLimited"
+            message,
+        } if message.contains("RateLimited")
     ));
-    assert_eq!(rate_limited.protocol_code(), Some("RateLimited"));
     assert_eq!(
         SyncFailureCode::from(&rate_limited),
         SyncFailureCode::Transport
@@ -5581,19 +5573,25 @@ fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable()
         }
     ));
 
-    // Oversized Retry-After is capped at MAX_RETRY_AFTER_SECS in internal metadata.
-    let capped = chat_response_error("POST /x", &json_resp(429, "RateLimited", Some("999999")));
+    // Oversized Retry-After is capped at MAX_RETRY_AFTER_SECS in DecodedChatResponseError.
+    let capped_resp = json_resp(429, "RateLimited", Some("999999"));
+    let capped_decoded = decode_chat_response_error(&capped_resp);
+    assert_eq!(capped_decoded.kind, DecodedChatErrorKind::Transient);
+    assert!(capped_decoded.retryable);
+    assert_eq!(capped_decoded.retry_after_secs, Some(MAX_RETRY_AFTER_SECS));
+    assert_eq!(capped_decoded.protocol_code.as_deref(), Some("RateLimited"));
+    let capped = capped_decoded.to_mls_error("POST /x");
     assert!(matches!(
         &capped,
         MLSError::Transport {
             status: Some(429),
             retryable: true,
-            retry_after_secs: Some(secs),
-            ..
-        } if *secs == MAX_RETRY_AFTER_SECS
+            message,
+        } if message.contains("RateLimited")
     ));
 
-    // 503 transient protocol codes -> retryable Transport with absent/supplied Retry-After preserved.
+    // 503 transient protocol codes -> retryable Transport with absent/supplied Retry-After preserved
+    // in DecodedChatResponseError before converting to stable 3-field MLSError::Transport.
     for (code, retry_after, expected_secs) in [
         ("CapacityUnavailable", Some("5"), Some(5)),
         ("RelationshipPolicyUnavailable", None, None),
@@ -5606,16 +5604,14 @@ fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable()
         assert_eq!(decoded.retry_after_secs, expected_secs);
         assert_eq!(decoded.protocol_code.as_deref(), Some(code));
 
-        let err = chat_response_error("POST /x", &resp);
-        assert_eq!(err.protocol_code(), Some(code));
+        let err = decoded.to_mls_error("POST /x");
         assert!(matches!(
             &err,
             MLSError::Transport {
                 status: Some(503),
                 retryable: true,
-                retry_after_secs,
-                ..
-            } if *retry_after_secs == expected_secs
+                message,
+            } if message.contains(code)
         ));
         assert_eq!(SyncFailureCode::from(&err), SyncFailureCode::Transport);
         assert!(matches!(
@@ -5714,16 +5710,18 @@ fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable()
     assert_eq!(internal_500_decoded.kind, DecodedChatErrorKind::ServerError);
     assert!(internal_500_decoded.retryable);
     assert_eq!(internal_500_decoded.retry_after_secs, None);
-    let internal_500 = chat_response_error("POST /x", &internal_500_resp);
-    assert_eq!(internal_500.protocol_code(), Some("InternalServerError"));
+    assert_eq!(
+        internal_500_decoded.protocol_code.as_deref(),
+        Some("InternalServerError")
+    );
+    let internal_500 = internal_500_decoded.to_mls_error("POST /x");
     assert!(matches!(
         &internal_500,
         MLSError::Transport {
             status: Some(500),
             retryable: true,
-            retry_after_secs: None,
-            ..
-        }
+            message,
+        } if message.contains("InternalServerError")
     ));
     assert!(matches!(
         MlsFfiError::from(internal_500),
@@ -5775,16 +5773,14 @@ fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable()
     assert!(decoded_502.retryable);
     assert_eq!(decoded_502.retry_after_secs, Some(17));
     assert_eq!(decoded_502.protocol_code, None);
-    let err_502 = chat_response_error("POST /x", &non_json_502);
+    let err_502 = decoded_502.to_mls_error("POST /x");
     assert!(matches!(
         &err_502,
         MLSError::Transport {
             status: Some(502),
             retryable: true,
-            retry_after_secs: Some(17),
-            protocol_code: None,
-            ..
-        }
+            message,
+        } if message.contains("bad gateway")
     ));
     assert!(matches!(
         MlsFfiError::from(err_502),

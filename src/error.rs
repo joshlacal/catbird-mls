@@ -276,15 +276,12 @@ pub enum MLSError {
     #[error("ArchiveRestorePending")]
     ArchiveRestorePending,
 
-    /// Network or HTTP transport failure with optional HTTP status, retryability,
-    /// server `Retry-After` backoff seconds, and optional structured protocol error code.
+    /// Network or HTTP transport failure with optional HTTP status and retryability.
     #[error("Transport error (status={status:?}, retryable={retryable}): {message}")]
     Transport {
         status: Option<u16>,
         retryable: bool,
         message: String,
-        retry_after_secs: Option<u64>,
-        protocol_code: Option<String>,
     },
 
     /// Emitted only by the local enrollment checks, never by mapping a protocol code.
@@ -319,32 +316,6 @@ impl From<crate::metadata::MetadataError> for MLSError {
 }
 
 impl MLSError {
-    /// Returns the exact protocol error code carried by a structured `mls-ds` error, if any.
-    ///
-    /// Never inspects free-form diagnostic strings or `MLSError::InvalidState`.
-    pub fn protocol_code(&self) -> Option<&str> {
-        match self {
-            Self::Transport { protocol_code, .. } => protocol_code.as_deref(),
-            Self::PendingDeviceAccess { .. } => Some("DevicePendingApproval"),
-            Self::AuthRequired { reason }
-                if matches!(reason.as_str(), "AccountSessionExpired" | "AuthRequired") =>
-            {
-                Some(reason.as_str())
-            }
-            Self::NotAuthorized { .. } => Some("NotAuthorized"),
-            Self::InvalidSignature { .. } => Some("InvalidSignature"),
-            Self::DeviceKeyMismatch { .. } => Some("DeviceKeyMismatch"),
-            Self::DeviceNotRegistered { .. } => Some("DeviceNotRegistered"),
-            Self::DeviceRevoked { .. } => Some("DeviceRevoked"),
-            Self::InsufficientPermissions { operation }
-                if operation == "InsufficientPermissions" =>
-            {
-                Some("InsufficientPermissions")
-            }
-            _ => None,
-        }
-    }
-
     /// Exact XRPC stale-coordinate classification; HTTP status alone is not a protocol code.
     pub(crate) fn is_stale_coordinates(&self) -> bool {
         matches!(self, Self::InvalidState(code) if code == "StaleCoordinates")
@@ -863,7 +834,6 @@ impl From<MLSError> for MlsFfiError {
                 status,
                 retryable,
                 message,
-                ..
             } => Self::Transport {
                 status,
                 retryable,
@@ -1000,8 +970,6 @@ impl From<PlatformCallbackError> for MLSError {
                 status,
                 retryable,
                 message,
-                retry_after_secs: None,
-                protocol_code: None,
             },
             PlatformCallbackError::Keystore { message } => MLSError::Internal(message),
             PlatformCallbackError::InvalidInput { message } => MLSError::InvalidInput { message },
@@ -1020,7 +988,6 @@ impl From<MLSError> for PlatformCallbackError {
                 status,
                 retryable,
                 message,
-                ..
             } => Self::Transport {
                 status,
                 retryable,
@@ -1320,8 +1287,6 @@ mod decrypt_class_tests {
                 status: Some(503),
                 retryable: true,
                 message: "x".into(),
-                retry_after_secs: Some(5),
-                protocol_code: Some("CapacityUnavailable".into()),
             },
             MLSError::EnrollmentDeviceIdentityMismatch,
         ];
@@ -1364,8 +1329,6 @@ mod decrypt_class_tests {
                 status: Some(401),
                 retryable: false,
                 message: code.into(),
-                retry_after_secs: None,
-                protocol_code: None,
             },
             MLSError::DeviceKeyMismatch {
                 reason: code.into(),
@@ -1638,24 +1601,12 @@ mod decrypt_class_tests {
                 status: Some(503),
                 retryable: true,
                 message: "service unavailable".into(),
-                retry_after_secs: Some(15),
-                protocol_code: Some("CapacityUnavailable".into()),
             }),
             MlsFfiError::Transport {
                 status: Some(503),
                 retryable: true,
                 message: "service unavailable".into(),
             }
-        );
-        assert_eq!(
-            SyncFailureCode::from(&MLSError::Transport {
-                status: Some(429),
-                retryable: true,
-                message: "rate limited".into(),
-                retry_after_secs: Some(30),
-                protocol_code: Some("RateLimited".into()),
-            }),
-            SyncFailureCode::Transport
         );
 
         assert_eq!(

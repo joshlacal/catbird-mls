@@ -365,10 +365,6 @@ pub(crate) fn probe_pds_supports_spaces(
                 "PDS Spaces capability probe returned HTTP {} (transient server error)",
                 response.status
             ),
-            retry_after_secs: crate::orchestrator::canonical_transport::retry_after_secs(
-                response.header("retry-after"),
-            ),
-            protocol_code: None,
         });
     }
     Ok(true)

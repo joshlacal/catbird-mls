@@ -214,9 +214,11 @@ fn assert_invite_create_can_restart_after_expiry(verified_baseline: bool) {
     ));
     assert!(matches!(
         alice.create_invite_link(input.clone()),
-        Err(ref err)
-            if matches!(err, MLSError::Transport { status: Some(503), retryable: true, .. })
-                && err.protocol_code() == Some("CapacityUnavailable")
+        Err(MLSError::Transport {
+            status: Some(503),
+            retryable: true,
+            ref message,
+        }) if message.contains("CapacityUnavailable")
     ));
     let staged: invite_link::PendingInviteLinkCreate =
         serde_json::from_str(&account_meta(&pending_key).expect("retained staged submission"))

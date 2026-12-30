@@ -9368,7 +9368,11 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
         Err(MLSError::DirectRequestPending {
             last_error_code, ..
         }) => last_error_code,
-        Err(ref err) if err.protocol_code().is_some() => err.protocol_code().unwrap().to_string(),
+        Err(MLSError::Transport { message, .. }) => message
+            .rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .map(str::to_owned)
+            .unwrap_or(message),
         other => panic!("expected a refusal, got {other:?}"),
     };
 
@@ -9494,9 +9498,11 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
     refuse(ACCEPT, "CapacityUnavailable", None);
     assert!(matches!(
         bob.accept_direct_request(&request_id),
-        Err(ref err)
-            if matches!(err, MLSError::Transport { retryable: true, .. })
-                && err.protocol_code() == Some("CapacityUnavailable")
+        Err(MLSError::Transport {
+            status: Some(503),
+            retryable: true,
+            ref message,
+        }) if message.contains("CapacityUnavailable")
     ));
     assert!(acceptance().is_some());
     bob.accept_direct_request(&request_id)
@@ -11155,8 +11161,19 @@ fn rate_limited_discovery_keeps_authorized_room_delivery_and_resumes_at_retry_af
         ] {
             assert!(
                 failures.iter().any(|f| f.conversation_id == cid
-                    && (f.error.protocol_code() == Some(code)
-                        || matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code))),
+                    && matches!(
+                        f.error.as_ref(),
+                        MLSError::InvalidState(reason) if reason == code
+                    )
+                    || (f.conversation_id == cid
+                        && matches!(
+                            f.error.as_ref(),
+                            MLSError::Transport {
+                                status: Some(429),
+                                retryable: true,
+                                message,
+                            } if message.contains(code)
+                        ))),
                 "{error}"
             );
         }
@@ -11241,8 +11258,8 @@ fn rate_limited_discovery_requires_both_http_status_and_protocol_code() {
         assert!(
             matches!(error, MLSError::SyncIncomplete { applied: 0, ref failures }
             if matches!(failures.as_slice(), [f] if f.conversation_id == "<conversation-inventory>"
-                && (f.error.protocol_code() == Some(code)
-                    || matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)))),
+                && (matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)
+                    || matches!(f.error.as_ref(), MLSError::Transport { retryable: true, message, .. } if message.contains(code))))),
             "{error}"
         );
         assert_eq!(last_seq(&bob, &cid), baseline);
@@ -16803,9 +16820,9 @@ fn enroll_device_only_adopts_own_device_on_device_already_exists_refusal() {
             MLSError::Transport {
                 status: Some(429),
                 retryable: true,
-                ..
-            }
-        ) && err.protocol_code() == Some("RateLimited"),
+                message,
+            } if message.contains("RateLimited")
+        ),
         "expected RateLimited refusal, got {err:?}"
     );
     let pds_writes = ds
@@ -17611,11 +17628,10 @@ fn c33_explicit_direct_request_and_server_verified_cancellation() {
             MLSError::Transport {
                 status: Some(503),
                 retryable: true,
-                retry_after_secs: Some(30),
-                ..
-            }
-        ) && err.protocol_code() == Some("CapacityUnavailable"),
-        "expected retryable CapacityUnavailable with Retry-After 30, got {err:?}"
+                message,
+            } if message.contains("CapacityUnavailable")
+        ),
+        "expected retryable CapacityUnavailable transport error, got {err:?}"
     );
 
     let status = alice
