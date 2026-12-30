@@ -4528,5 +4528,665 @@ async fn flush_queue_real_mls_archive_queue_reconciles_lost_ack_and_mixed_rows_a
     assert_eq!(bob_hist.messages[1].message_id, "msg-mlsq-2");
 }
 
+#[derive(Clone, Default)]
+struct OwnerFallbackFaultConfig {
+    /// Return `SpaceNotFound` for conversation Space queries/writes on these space substrings.
+    missing_conversation_space: bool,
+    /// Commit `OWNER_BATCH` writes to the mailbox, then return transient 503 (lost ack).
+    lost_ack_after_owner_commit: bool,
+    /// Fail `OWNER_BATCH` reads (`listRecords`) with transient 503.
+    fail_owner_reads_503: bool,
+}
+
+struct OwnerFallbackTestSpaceRpc {
+    inner: Arc<dyn labyrinth::store::space::SpaceRpc>,
+    config: Arc<Mutex<OwnerFallbackFaultConfig>>,
+    delivered_sender_items: Arc<std::sync::atomic::AtomicUsize>,
+    delivered_owner_items: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl OwnerFallbackTestSpaceRpc {
+    fn new(
+        inner: Arc<dyn labyrinth::store::space::SpaceRpc>,
+        config: Arc<Mutex<OwnerFallbackFaultConfig>>,
+        delivered_sender_items: Arc<std::sync::atomic::AtomicUsize>,
+        delivered_owner_items: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            inner,
+            config,
+            delivered_sender_items,
+            delivered_owner_items,
+        }
+    }
+
+    fn is_conversation_space(space_uri: Option<&str>) -> bool {
+        space_uri.is_some_and(|s| !s.contains(labyrinth::store::space::MAILBOX_SKEY))
+    }
+}
+
+#[async_trait::async_trait]
+impl labyrinth::store::space::SpaceRpc for OwnerFallbackTestSpaceRpc {
+    async fn query(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+    ) -> Result<Vec<u8>, labyrinth::store::space::SpaceError> {
+        let cfg = self.config.lock().unwrap().clone();
+        let space = params
+            .iter()
+            .find(|(k, _)| *k == "space")
+            .map(|(_, v)| v.as_str());
+        let collection = params
+            .iter()
+            .find(|(k, _)| *k == "collection")
+            .map(|(_, v)| v.as_str());
+        if cfg.missing_conversation_space && Self::is_conversation_space(space) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                400,
+                "SpaceNotFound",
+                "conversation Space is missing",
+            ));
+        }
+        if cfg.fail_owner_reads_503 && collection == Some(labyrinth::records::nsid::OWNER_BATCH) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                503,
+                "ServiceUnavailable",
+                "injected owner mailbox read outage",
+            ));
+        }
+        self.inner.query(nsid, params).await
+    }
+
+    async fn query_with_headers(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+        headers: &[(String, String)],
+    ) -> Result<(Vec<(String, String)>, Vec<u8>), labyrinth::store::space::SpaceError> {
+        let cfg = self.config.lock().unwrap().clone();
+        let space = params
+            .iter()
+            .find(|(k, _)| *k == "space")
+            .map(|(_, v)| v.as_str());
+        let collection = params
+            .iter()
+            .find(|(k, _)| *k == "collection")
+            .map(|(_, v)| v.as_str());
+        if cfg.missing_conversation_space && Self::is_conversation_space(space) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                400,
+                "SpaceNotFound",
+                "conversation Space is missing",
+            ));
+        }
+        if cfg.fail_owner_reads_503 && collection == Some(labyrinth::records::nsid::OWNER_BATCH) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                503,
+                "ServiceUnavailable",
+                "injected owner mailbox read outage",
+            ));
+        }
+        self.inner.query_with_headers(nsid, params, headers).await
+    }
+
+    async fn host_kem_did_key(
+        &self,
+        space: &str,
+    ) -> Result<Option<String>, labyrinth::store::space::SpaceError> {
+        self.inner.host_kem_did_key(space).await
+    }
+
+    fn authenticates_responses(&self) -> bool {
+        self.inner.authenticates_responses()
+    }
+
+    async fn procedure(
+        &self,
+        nsid: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, labyrinth::store::space::SpaceError> {
+        use std::sync::atomic::Ordering;
+
+        let cfg = self.config.lock().unwrap().clone();
+        let parsed = serde_json::from_slice::<serde_json::Value>(payload).ok();
+        let space = parsed.as_ref().and_then(|v| v["space"].as_str());
+        if cfg.missing_conversation_space && Self::is_conversation_space(space) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                400,
+                "SpaceNotFound",
+                "conversation Space is missing",
+            ));
+        }
+        let mut sender_items = 0usize;
+        let mut owner_items = 0usize;
+        if nsid.ends_with("applyWrites") {
+            if let Some(writes) = parsed.as_ref().and_then(|v| v["writes"].as_array()) {
+                for w in writes {
+                    let count = w["value"]["items"].as_array().map_or(0, Vec::len);
+                    match w["collection"].as_str() {
+                        Some(c) if c == labyrinth::records::nsid::BATCH => sender_items += count,
+                        Some(c) if c == labyrinth::records::nsid::OWNER_BATCH => {
+                            owner_items += count;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let out = self.inner.procedure(nsid, payload).await?;
+        if sender_items > 0 {
+            self.delivered_sender_items
+                .fetch_add(sender_items, Ordering::SeqCst);
+        }
+        if owner_items > 0 {
+            self.delivered_owner_items
+                .fetch_add(owner_items, Ordering::SeqCst);
+            if cfg.lost_ack_after_owner_commit {
+                return Err(labyrinth::store::space::SpaceError::named(
+                    503,
+                    "ServiceUnavailable",
+                    "injected lost acknowledgement after owner fallback commit",
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[tokio::test]
+async fn flush_queue_owner_fallback_reconciles_lost_ack_when_space_is_missing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:aliceownerlostack0000000";
+    let bob = "did:plc:bobownerlostack000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0101";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
+        missing_conversation_space: true,
+        lost_ack_after_owner_commit: true,
+        fail_owner_reads_503: false,
+    }));
+    let delivered_sender = Arc::new(AtomicUsize::new(0));
+    let delivered_owner = Arc::new(AtomicUsize::new(0));
+
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        60,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(OwnerFallbackTestSpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        cfg.clone(),
+        delivered_sender.clone(),
+        delivered_owner.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        61,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let _bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    let queue = MemoryQueueStore::default();
+    let row = PendingArchive::new(
+        alice,
+        conv_id,
+        "msg-owner-lost-ack-1",
+        1_700_001_001_000,
+        b"owner fallback committed before lost ack",
+    )
+    .with_mls_snapshot("bb11", 1, vec![alice.to_owned(), bob.to_owned()]);
+    assert!(enqueue(&queue, &row).expect("enqueue"));
+
+    // Attempt 1: conversation Space is missing (`SpaceNotFound`), so flush falls back
+    // to owner archival; the personal mailbox commits the owner batch, then returns 503.
+    let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("first flush_queue");
+    assert_eq!(first.archived, 0);
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(delivered_sender.load(Ordering::SeqCst), 0);
+    assert_eq!(delivered_owner.load(Ordering::SeqCst), 1);
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    let queued = queue.list(alice).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].inflight);
+    assert_eq!(queued[0].failures, 0);
+
+    // Attempt 2: conversation Space is still missing (so regular `has_archived` misses
+    // the owner copy), but owner-fallback reconciliation finds the committed owner copy
+    // and removes the row without repeating the owner write.
+    cfg.lock().unwrap().lost_ack_after_owner_commit = false;
+    let retry = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("retry flush_queue");
+    assert_eq!(retry.archived, 1);
+    assert_eq!(retry.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(
+        delivered_owner.load(Ordering::SeqCst),
+        1,
+        "confirmed owner-fallback item must not be written a second time"
+    );
+
+    let owner_page = alice_s1
+        .load_owner_history_page(conv_id)
+        .await
+        .expect("load_owner_history_page");
+    assert_eq!(owner_page.messages.len(), 1);
+    assert_eq!(owner_page.messages[0].message_id, "msg-owner-lost-ack-1");
+    assert_eq!(
+        owner_page.messages[0].frame,
+        b"owner fallback committed before lost ack"
+    );
+}
+
+#[tokio::test]
+async fn flush_queue_owner_fallback_match_checks_sender_payload_and_deletion_rules() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:aliceownermatch00000000";
+    let bob = "did:plc:bobownermatch0000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0102";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    // Alice is not in the DS roster, so flush routes directly to owner fallback.
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
+        missing_conversation_space: true,
+        lost_ack_after_owner_commit: false,
+        fail_owner_reads_503: false,
+    }));
+    let delivered_sender = Arc::new(AtomicUsize::new(0));
+    let delivered_owner = Arc::new(AtomicUsize::new(0));
+
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        62,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(OwnerFallbackTestSpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        cfg.clone(),
+        delivered_sender.clone(),
+        delivered_owner.clone(),
+    )));
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+
+    // Seed three owner-archive entries in Alice's mailbox:
+    // 1) wrong sender (`bob`), same payload -> must NOT match Alice's queued row
+    // 2) right sender (`alice`), different payload -> must NOT match Alice's queued row
+    // 3) right sender (`alice`), same payload, then deleted-for-me -> MUST match under deletion rules
+    alice_s1
+        .archive_owner_fallback(
+            conv_id,
+            &[
+                (
+                    "msg-wrong-sender".to_owned(),
+                    1_700_001_101_000,
+                    bob.to_owned(),
+                    b"same payload".to_vec(),
+                ),
+                (
+                    "msg-wrong-payload".to_owned(),
+                    1_700_001_102_000,
+                    alice.to_owned(),
+                    b"stale different payload".to_vec(),
+                ),
+                (
+                    "msg-deleted-for-me".to_owned(),
+                    1_700_001_103_000,
+                    alice.to_owned(),
+                    b"deleted payload".to_vec(),
+                ),
+            ],
+        )
+        .await
+        .expect("seed owner fallback outer")
+        .expect("seed owner fallback inner");
+    alice_s1
+        .delete_native_message_for_me(
+            conv_id,
+            "msg-deleted-for-me",
+            1_700_001_103_000,
+            Some(alice),
+        )
+        .await
+        .expect("delete_for_me outer")
+        .expect("delete_for_me inner");
+
+    let baseline_owner_writes = delivered_owner.load(Ordering::SeqCst);
+
+    // Queue all three as previously in-flight rows.
+    let queue = MemoryQueueStore::default();
+    let roster = vec![alice.to_owned(), bob.to_owned()];
+    for (id, ts, payload) in [
+        (
+            "msg-wrong-sender",
+            1_700_001_101_000,
+            b"same payload".as_slice(),
+        ),
+        (
+            "msg-wrong-payload",
+            1_700_001_102_000,
+            b"expected payload".as_slice(),
+        ),
+        (
+            "msg-deleted-for-me",
+            1_700_001_103_000,
+            b"deleted payload".as_slice(),
+        ),
+    ] {
+        let mut row = PendingArchive::new(alice, conv_id, id, ts, payload).with_mls_snapshot(
+            "bb22",
+            1,
+            roster.clone(),
+        );
+        row.inflight = true;
+        queue.put(&row).expect("put inflight row");
+    }
+
+    let report = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("flush_queue");
+    assert_eq!(report.archived, 3);
+    assert_eq!(report.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(
+        delivered_owner.load(Ordering::SeqCst) - baseline_owner_writes,
+        2,
+        "only mismatched sender/payload rows should be written; deleted-for-me item must not be replayed"
+    );
+}
+
+#[tokio::test]
+async fn flush_queue_mailbox_copy_never_substitutes_for_normal_sender_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:alicemailboxnosub000000";
+    let bob = "did:plc:bobmailboxnosub00000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0103";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig::default()));
+    let delivered_sender = Arc::new(AtomicUsize::new(0));
+    let delivered_owner = Arc::new(AtomicUsize::new(0));
+
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        64,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(OwnerFallbackTestSpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        cfg.clone(),
+        delivered_sender.clone(),
+        delivered_owner.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        65,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    // Seed an exact matching personal mailbox (`Owner`) copy before flushing.
+    alice_s1
+        .archive_owner_fallback(
+            conv_id,
+            &[(
+                "msg-mailbox-copy".to_owned(),
+                1_700_001_201_000,
+                alice.to_owned(),
+                b"must still write sender copy".to_vec(),
+            )],
+        )
+        .await
+        .expect("seed owner copy outer")
+        .expect("seed owner copy inner");
+    assert_eq!(delivered_sender.load(Ordering::SeqCst), 0);
+
+    // Queue the same message as previously in-flight on a healthy conversation Space.
+    let queue = MemoryQueueStore::default();
+    let mut row = PendingArchive::new(
+        alice,
+        conv_id,
+        "msg-mailbox-copy",
+        1_700_001_201_000,
+        b"must still write sender copy",
+    )
+    .with_mls_snapshot("bb33", 1, vec![alice.to_owned(), bob.to_owned()]);
+    row.inflight = true;
+    queue.put(&row).expect("put inflight row");
+
+    let report = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("flush_queue");
+    assert_eq!(report.archived, 1);
+    assert_eq!(report.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(
+        delivered_sender.load(Ordering::SeqCst),
+        1,
+        "personal mailbox copy must never substitute for a normal sender write"
+    );
+
+    let bob_hist = bob_s1
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(bob_hist.messages.len(), 1);
+    assert_eq!(bob_hist.messages[0].message_id, "msg-mailbox-copy");
+    assert_eq!(bob_hist.messages[0].frame, b"must still write sender copy");
+}
+
+#[tokio::test]
+async fn flush_queue_owner_reconcile_read_failure_defers_conversation_without_replay_or_session_reset(
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:aliceownerreadfail00000";
+    let bob = "did:plc:bobownerreadfail0000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_a = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0104";
+    let conv_b = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0105";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    // Alice is removed from conv_a (owner fallback), still a member of conv_b (normal sender).
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([
+            (conv_a.to_owned(), (ds_did.to_owned(), vec![bob.to_owned()])),
+            (
+                conv_b.to_owned(),
+                (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+            ),
+        ]),
+        ..Default::default()
+    }));
+
+    let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
+        missing_conversation_space: false,
+        lost_ack_after_owner_commit: true,
+        fail_owner_reads_503: false,
+    }));
+    let delivered_sender = Arc::new(AtomicUsize::new(0));
+    let delivered_owner = Arc::new(AtomicUsize::new(0));
+
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        66,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(OwnerFallbackTestSpaceRpc::new(
+        Arc::new(space_host.client(alice)),
+        cfg.clone(),
+        delivered_sender.clone(),
+        delivered_owner.clone(),
+    )));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        67,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let _bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+    let slot: crate::labyrinth::LabyrinthSlot = Arc::new(tokio::sync::Mutex::new(Some(alice_s1)));
+
+    let queue = Arc::new(MemoryQueueStore::default());
+    let roster = vec![alice.to_owned(), bob.to_owned()];
+    assert!(enqueue(
+        queue.as_ref(),
+        &PendingArchive::new(
+            alice,
+            conv_a,
+            "msg-owner-read-fail-1",
+            1_700_001_301_000,
+            b"already committed to owner mailbox",
+        )
+        .with_mls_snapshot("bb44", 1, roster.clone()),
+    )
+    .expect("enqueue conv_a"));
+
+    // Attempt 1: owner fallback commits then loses acknowledgement.
+    let first =
+        crate::labyrinth::queue::flush_in_slot(slot.clone(), alice_d1.clone(), queue.clone())
+            .await
+            .expect("first flush_in_slot");
+    assert_eq!(first.archived, 0);
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(delivered_owner.load(Ordering::SeqCst), 1);
+    assert!(
+        slot.lock().await.is_some(),
+        "session must stay intact after transient owner fallback failure"
+    );
+
+    // Enqueue an unrelated normal conversation (conv_b) and inject owner-history read 503.
+    assert!(enqueue(
+        queue.as_ref(),
+        &PendingArchive::new(
+            alice,
+            conv_b,
+            "msg-conv-b-1",
+            1_700_001_302_000,
+            b"healthy sibling conversation",
+        )
+        .with_mls_snapshot("bb55", 1, roster),
+    )
+    .expect("enqueue conv_b"));
+    {
+        let mut c = cfg.lock().unwrap();
+        c.lost_ack_after_owner_commit = false;
+        c.fail_owner_reads_503 = true;
+    }
+
+    // Attempt 2: owner history read fails with 503. conv_a must defer through existing
+    // failure reporting without replaying blindly or resetting the whole session, while
+    // conv_b drains normally.
+    let second =
+        crate::labyrinth::queue::flush_in_slot(slot.clone(), alice_d1.clone(), queue.clone())
+            .await
+            .expect("second flush_in_slot must return Ok(report), not reset session");
+    assert_eq!(second.failed_conversations, 1);
+    assert_eq!(second.archived, 1);
+    assert_eq!(delivered_sender.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        delivered_owner.load(Ordering::SeqCst),
+        1,
+        "owner read failure must not replay the owner fallback blindly"
+    );
+    assert!(
+        slot.lock().await.is_some(),
+        "owner read failure must not reset the whole session in LabyrinthSlot"
+    );
+    let remaining = queue.list(alice).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].message_id, "msg-owner-read-fail-1");
+    assert!(remaining[0].inflight);
+    assert_eq!(remaining[0].failures, 0);
+    assert!(remaining[0].last_error.is_some());
+
+    // Attempt 3: owner mailbox recovers; conv_a reconciles without re-writing.
+    cfg.lock().unwrap().fail_owner_reads_503 = false;
+    let third =
+        crate::labyrinth::queue::flush_in_slot(slot.clone(), alice_d1.clone(), queue.clone())
+            .await
+            .expect("third flush_in_slot");
+    assert_eq!(third.archived, 1);
+    assert_eq!(third.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(
+        delivered_owner.load(Ordering::SeqCst),
+        1,
+        "recovered owner reconcile must not duplicate the committed owner copy"
+    );
+}
+
 #[path = "stuck_revocation_tests.rs"]
 mod stuck_revocation;

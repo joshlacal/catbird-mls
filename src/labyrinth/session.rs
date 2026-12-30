@@ -3633,17 +3633,32 @@ impl LabyrinthSession {
         let did = self.did.clone();
         let raw = self.lab.load_message(conversation_id, message_id).await;
         let h = self.try_finish(raw)?;
-        // Another member's witness copy of my message is not my own archive write.
+        // Another member's witness copy or a personal mailbox copy is not a normal sender write.
         Ok(h.map(|h| {
             h.messages.iter().any(|m| {
-                m.message_id == message_id
-                    && m.source != labyrinth::client::MessageSource::Witness
+                m.thread_id == conversation_id
+                    && m.message_id == message_id
+                    && m.source == labyrinth::client::MessageSource::Sender
                     && m.sender.as_deref() == Some(did.as_str())
             }) || h
                 .redacted
                 .iter()
                 .any(|r| r.message_id == message_id && r.sender == did)
         }))
+    }
+
+    /// Loads this account's personal owner archive for `conversation_id` without
+    /// consulting the conversation Space or resetting session state on read failure.
+    pub(crate) async fn load_owner_thread_for_reconcile(
+        &mut self,
+        conversation_id: &str,
+    ) -> Result<labyrinth::Result<labyrinth::client::ThreadHistory>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab.load_owner_thread(conversation_id).await
+        }
+        .await;
+        self.try_finish(raw)
     }
 
     pub async fn archive_conversation(

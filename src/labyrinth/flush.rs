@@ -125,6 +125,7 @@ async fn flush_conversation(
     let epoch_before = session.latest_epoch();
     let did = session.did().to_owned();
     let mut todo = Vec::with_capacity(rows.len());
+    let mut previously_inflight = BTreeSet::new();
     let mut quarantined_legacy = false;
     for mut row in rows {
         let has_snapshot = row
@@ -144,14 +145,18 @@ async fn flush_conversation(
             continue;
         }
         if row.inflight {
+            previously_inflight.insert(row.message_id.clone());
             match session.has_archived(conversation, &row.message_id).await? {
                 Ok(true) => {
                     store.remove(&did, &row.message_id)?;
                     report.archived += 1;
                     continue;
                 }
-                // A deleted conversation holds no copy; the rescue below archives the row.
-                Ok(false) | Err(labyrinth::Error::NotFound("space" | "conversation")) => {}
+                // A deleted or inaccessible conversation Space holds no sender copy;
+                // the owner-fallback rescue below checks owner history before writing.
+                Ok(false)
+                | Err(labyrinth::Error::Forbidden)
+                | Err(labyrinth::Error::NotFound("space" | "conversation")) => {}
                 Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
             }
         } else {
@@ -191,6 +196,7 @@ async fn flush_conversation(
                 &did,
                 conversation,
                 &todo,
+                &previously_inflight,
                 epoch_before,
             )
             .await;
@@ -221,6 +227,7 @@ async fn flush_conversation(
                 &did,
                 conversation,
                 &todo,
+                &previously_inflight,
                 epoch_before,
             )
             .await;
@@ -241,6 +248,7 @@ async fn flush_conversation(
             &did,
             conversation,
             &todo,
+            &previously_inflight,
             epoch_before,
         )
         .await;
@@ -307,34 +315,20 @@ async fn flush_conversation(
                     count = chunk_rows.len(),
                     "labyrinth: Space write forbidden/missing (kicked or deleted mid-flush); rescuing chunk into personal mailbox Space"
                 );
-                let owner_items = chunk_rows
-                    .iter()
-                    .map(|r| {
-                        Ok((
-                            r.message_id.clone(),
-                            r.timestamp_ms,
-                            did.clone(),
-                            r.frame_bytes()?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                match session
-                    .archive_owner_fallback_exclusive(conversation, &owner_items)
-                    .await?
+                match rescue_as_owner(
+                    session,
+                    store,
+                    report,
+                    &did,
+                    conversation,
+                    &chunk_rows,
+                    &previously_inflight,
+                    epoch_before,
+                )
+                .await?
                 {
-                    ExclusiveArchiveResult::Busy => {
-                        return Ok(ConversationFlushOutcome::Deferred);
-                    }
-                    ExclusiveArchiveResult::Attempted(Ok(_)) => {
-                        for row in &chunk_rows {
-                            store.remove(&did, &row.message_id)?;
-                            report.archived += 1;
-                        }
-                        continue;
-                    }
-                    ExclusiveArchiveResult::Attempted(Err(e)) => {
-                        return Ok(failed_outcome(e, epoch_before, session));
-                    }
+                    ConversationFlushOutcome::Flushed => continue,
+                    other => return Ok(other),
                 }
             }
             ExclusiveArchiveResult::Attempted(Err(e)) => {
@@ -376,6 +370,34 @@ async fn flush_conversation(
     Ok(ConversationFlushOutcome::Flushed)
 }
 
+fn matches_owner_history(
+    history: &labyrinth::client::ThreadHistory,
+    conversation: &str,
+    did: &str,
+    row: &PendingArchive,
+    frame: &[u8],
+) -> bool {
+    history.messages.iter().any(|m| {
+        m.thread_id == conversation
+            && m.source == labyrinth::client::MessageSource::Owner
+            && m.sender.as_deref() == Some(did)
+            && m.message_id == row.message_id
+            && m.frame.as_slice() == frame
+    }) || history
+        .redacted
+        .iter()
+        .any(|r| r.message_id == row.message_id && r.sender == did)
+        || history
+            .deleted_for_me
+            .iter()
+            .any(|id| id == &row.message_id)
+        || history
+            .shredded
+            .iter()
+            .any(|s| s.message_id == row.message_id)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn rescue_as_owner(
     session: &mut LabyrinthSession,
     store: &dyn ArchiveQueueStore,
@@ -383,26 +405,64 @@ async fn rescue_as_owner(
     did: &str,
     conversation: &str,
     rows_to_rescue: &[PendingArchive],
+    previously_inflight: &BTreeSet<String>,
     epoch_before: u64,
 ) -> Result<ConversationFlushOutcome> {
-    let owner_items = rows_to_rescue
+    let has_previously_inflight = rows_to_rescue
         .iter()
-        .map(|r| {
-            Ok((
-                r.message_id.clone(),
-                r.timestamp_ms,
-                did.to_owned(),
-                r.frame_bytes()?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .any(|r| previously_inflight.contains(&r.message_id));
+    let owner_history = if has_previously_inflight {
+        match session
+            .load_owner_thread_for_reconcile(conversation)
+            .await?
+        {
+            Ok(history) => Some(history),
+            Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
+        }
+    } else {
+        None
+    };
+
+    let mut remaining_rows = Vec::with_capacity(rows_to_rescue.len());
+    let mut owner_items = Vec::with_capacity(rows_to_rescue.len());
+    for row in rows_to_rescue {
+        let frame = row.frame_bytes()?;
+        if let Some(history) = &owner_history {
+            if previously_inflight.contains(&row.message_id) {
+                if matches_owner_history(history, conversation, did, row, &frame) {
+                    store.remove(did, &row.message_id)?;
+                    report.archived += 1;
+                    continue;
+                }
+                if let Some(undecryptable) = history.undecryptable.iter().find(|u| {
+                    u.message_id == row.message_id && u.error != labyrinth::Error::NotRecipient
+                }) {
+                    return Ok(failed_outcome(
+                        undecryptable.error.clone(),
+                        epoch_before,
+                        session,
+                    ));
+                }
+            }
+        }
+        owner_items.push((
+            row.message_id.clone(),
+            row.timestamp_ms,
+            did.to_owned(),
+            frame,
+        ));
+        remaining_rows.push(row);
+    }
+    if remaining_rows.is_empty() {
+        return Ok(ConversationFlushOutcome::Flushed);
+    }
     match session
         .archive_owner_fallback_exclusive(conversation, &owner_items)
         .await?
     {
         ExclusiveArchiveResult::Busy => Ok(ConversationFlushOutcome::Deferred),
         ExclusiveArchiveResult::Attempted(Ok(_)) => {
-            for row in rows_to_rescue {
+            for row in remaining_rows {
                 store.remove(did, &row.message_id)?;
                 report.archived += 1;
             }
