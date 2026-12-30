@@ -1,0 +1,113 @@
+name: Cargo Dependency Updates
+
+on:
+  schedule:
+    - cron: '10 8 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cargo-dependency-updates-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
+jobs:
+  update:
+    name: Update and validate Cargo.lock files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      OSV_SCANNER_VERSION: "v2.8.1"
+      OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-deps.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Update Cargo.lock files
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo update
+          cargo update --manifest-path fuzz/Cargo.toml
+          cargo update --manifest-path tests/support/labyrinth-services/Cargo.toml
+
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny policy checks
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo-deny check
+          cargo-deny --config deny.toml --manifest-path fuzz/Cargo.toml check
+          cargo-deny --config deny.toml --manifest-path tests/support/labyrinth-services/Cargo.toml check advisories licenses sources
+
+      - name: Install verified osv-scanner
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" --version
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Run OSV-Scanner on Cargo.lock files
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
+          osv-scanner scan source --lockfile=fuzz/Cargo.lock --config=osv-scanner.toml
+          osv-scanner scan source --lockfile=tests/support/labyrinth-services/Cargo.lock --config=osv-scanner.toml
+
+      - name: Sync updated Cargo.lock files and prepare review artifacts
+        id: lockfile-diff
+        run: |
+          set -euo pipefail
+          cp "${CI_REPO}/Cargo.lock" ./Cargo.lock
+          cp "${CI_REPO}/fuzz/Cargo.lock" ./fuzz/Cargo.lock
+          cp "${CI_REPO}/tests/support/labyrinth-services/Cargo.lock" ./tests/support/labyrinth-services/Cargo.lock
+
+          python3 .github/scripts/cargo-lock-review-artifacts.py \
+            --output-dir "${RUNNER_TEMP}/cargo-dependency-updates" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --github-step-summary "${GITHUB_STEP_SUMMARY}" \
+            Cargo.lock \
+            fuzz/Cargo.lock \
+            tests/support/labyrinth-services/Cargo.lock
+
+      - name: Upload lockfile patch and crate change report
+        if: ${{ steps.lockfile-diff.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-dependency-updates
+          path: |
+            ${{ runner.temp }}/cargo-dependency-updates/cargo-lockfiles.patch
+            ${{ runner.temp }}/cargo-dependency-updates/crate-change-report.md
+          if-no-files-found: error
+          retention-days: 30

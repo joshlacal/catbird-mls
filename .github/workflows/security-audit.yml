@@ -4,6 +4,19 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - 'Cargo.toml'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '**/Cargo.lock'
+      - 'deny.toml'
+      - 'osv-scanner.toml'
+      - 'rust-toolchain.toml'
+      - '**/rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/checkout-siblings.sh'
+      - '.github/workflows/security-audit.yml'
   schedule:
     - cron: '0 9 * * 1'
   workflow_dispatch:
@@ -43,7 +56,7 @@ jobs:
           rustup install
           rustup show active-toolchain
 
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-deny
 

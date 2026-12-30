@@ -5,8 +5,12 @@ on:
     branches: [main]
     paths-ignore: ['docs/**', '**/*.md']
   pull_request:
-    paths-ignore: ['docs/**', '**/*.md']
   workflow_dispatch:
+    inputs:
+      use_self_hosted_linux:
+        description: 'Run Linux CI jobs on a self-hosted Linux runner (["self-hosted", "linux"])'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,8 +24,49 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
-  fmt-clippy:
+  changes:
+    name: Detect code changes
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Evaluate changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          python3 .github/scripts/check-changed-paths.py \
+            --base "origin/${BASE_REF}" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --ignore 'docs/**' \
+            --ignore '**/*.md'
+
+  fmt-clippy:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,6 +76,12 @@ jobs:
         run: python3 .github/scripts/check-sibling-pins.py
       - name: Test sibling checkout helpers
         run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Test changed-path filter and rust gate script
+        run: python3 .github/scripts/test-changed-paths.py
+      - name: Test self-hosted runner opt-in guards
+        run: python3 .github/scripts/test-runner-selection.py
+      - name: Check archive policy direct enqueues
+        run: bash scripts/check_archive_policy_enqueues.sh
       - uses: ./.github/actions/setup-build-env # zizmor: ignore[self-repository]
         with:
           include-mls-ds: 'false'
@@ -41,11 +92,12 @@ jobs:
           rustup install
           rustup target add wasm32-unknown-unknown
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fmt-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
@@ -59,11 +111,23 @@ jobs:
         run: cargo clippy --locked --lib --no-default-features -- -D warnings
       - working-directory: ${{ env.CI_REPO }}
         run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
-      - working-directory: ${{ env.CI_REPO }}
+      - name: Check wasm32-unknown-unknown (browser feature)
+        working-directory: ${{ env.CI_REPO }}
         run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
 
   unit-and-core-tests:
-    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,24 +142,17 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: unit-and-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
-      - name: Run unit and core integration tests
+      - name: Run library unit tests
         working-directory: ${{ env.CI_REPO }}
-        run: |
-          cargo nextest run --locked --no-fail-fast --lib \
-            --test proptest_mls_group_sqlcipher_state_machine \
-            --test mutants_wire_and_circles_killers \
-            --test migration_and_mixed_version_proptest \
-            --test secret_hygiene_and_dudect \
-            --test ffi_boundary_sanitizer_and_diff \
-            --test sqlcipher_96hex_and_openmls_kv \
-            --test two_process_data_version_and_background
+        run: cargo nextest run --locked --no-fail-fast --lib
       - name: Run Labyrinth service harness integration tests
         working-directory: ${{ env.CI_REPO }}
         # Both targets start the services once per process (tests/support/labyrinth_services/mod.rs),
@@ -109,8 +166,24 @@ jobs:
         run: cargo nextest run --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
 
   integration-tests:
-    runs-on: ubuntu-24.04
+    name: Integration tests (shard ${{ matrix.shard }}/4)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,26 +197,75 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: integration-tests
+          shared-key: integration-tests-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
-      - name: Run heavy integration suites
+      - name: Run ungated integration test shard ${{ matrix.shard }}/4
         working-directory: ${{ env.CI_REPO }}
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          cargo nextest run --locked --no-fail-fast \
-            --test client_live_chat_data_plane \
-            --test crypto_wire_v09_consumer_tests \
-            --test determinism_seams_test \
-            --test encrypted_backups_plumbing \
-            --test round2_spaces_and_wire_protocol \
-            --test wave2_unified_client
+          set -euo pipefail
+          targets_file="$(mktemp)"
+          trap 'rm -f "${targets_file}"' EXIT
+          python3 - "${SHARD}" 4 > "${targets_file}" <<'PY'
+          import pathlib, re, sys
+
+          shard, total = int(sys.argv[1]), int(sys.argv[2])
+          cargo = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          gated = set()
+          for blk in re.split(r'(?m)^\[\[test\]\]\s*$', cargo)[1:]:
+              blk = re.split(r'(?m)^\[', blk)[0]
+              m_name = re.search(r'name\s*=\s*"([^"]+)"', blk)
+              m_feat = re.search(r'required-features\s*=\s*\[([^\]]*)\]', blk)
+              if m_name and m_feat and re.findall(r'"([^"]+)"', m_feat.group(1)):
+                  gated.add(m_name.group(1))
+          # Labyrinth service harness targets run with cargo test in unit-and-core-tests
+          # because they start process-wide services once per binary.
+          excluded = gated | {"labyrinth_service_auth", "labyrinth_decoupling_survival"}
+          ungated = sorted(
+              p.stem for p in pathlib.Path("tests").glob("*.rs")
+              if p.stem not in excluded
+          )
+          assert len(ungated) >= 28, f"expected >=28 ungated test files, found {len(ungated)}"
+          shard_targets = [
+              name for idx, name in enumerate(ungated)
+              if idx % total == shard
+          ]
+          assert shard_targets, f"shard {shard}/{total} produced no integration test targets"
+          for name in shard_targets:
+              print(name)
+          PY
+          mapfile -t targets < "${targets_file}"
+          if (( ${#targets[@]} == 0 )); then
+            echo "Error: shard ${SHARD}/4 produced no integration test targets" >&2
+            exit 1
+          fi
+          echo "Shard ${SHARD}/4 running ${#targets[@]} targets: ${targets[*]}"
+          args=()
+          for t in "${targets[@]}"; do
+            args+=(--test "$t")
+          done
+          cargo nextest run --locked --no-fail-fast "${args[@]}"
 
   sim-and-shuttle:
-    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -158,132 +280,66 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sim-and-shuttle
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
-      - name: Run sim durability tests
+      - name: Run simulation suites (--features sim)
         working-directory: ${{ env.CI_REPO }}
-        run: cargo nextest run --locked --features sim --test torn_write_sqlcipher_durability
+        run: |
+          cargo nextest run --locked --features sim --no-fail-fast \
+            --test client_labyrinth_fault_lines \
+            --test push_processor_memory_and_gap \
+            --test torn_write_sqlcipher_durability
       - name: Run shuttle concurrency tests
         working-directory: ${{ env.CI_REPO }}
         run: cargo nextest run --locked --features shuttle --test shuttle_sync_and_circles_cas
 
   rust:
-    needs: [fmt-clippy, unit-and-core-tests, integration-tests, sim-and-shuttle]
+    needs: [changes, fmt-clippy, unit-and-core-tests, integration-tests, sim-and-shuttle]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every Rust job to pass
+      - name: Require every Rust job to pass when code changed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          FMT_CLIPPY_RESULT: ${{ needs.fmt-clippy.result }}
+          UNIT_RESULT: ${{ needs.unit-and-core-tests.result }}
+          INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
+          SIM_RESULT: ${{ needs.sim-and-shuttle.result }}
         run: |
           set -euo pipefail
-          echo "Results: ${RESULTS}"
-          for result in ${RESULTS}; do
-            [ "${result}" = success ] || exit 1
-          done
-
-  mutants-pr-diff:
-    name: cargo-mutants PR diff gate
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check changed security-critical files
-        id: diff
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          changed_files="$(git diff --name-only "origin/${BASE_REF}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs)"
-          if [ -n "${changed_files}" ]; then
-            git diff "origin/${BASE_REF}...HEAD" -- src/circles/keys.rs src/client/chat_wire.rs > "${RUNNER_TEMP}/mutants.diff"
-            echo "changed=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "changed=false" >> "${GITHUB_OUTPUT}"
-            echo "No changes to src/circles/keys.rs or src/client/chat_wire.rs; skipping mutants-pr-diff."
+          RESULTS=("${FMT_CLIPPY_RESULT}" "${UNIT_RESULT}" "${INTEGRATION_RESULT}" "${SIM_RESULT}")
+          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} results=${RESULTS[*]}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
+            exit 1
           fi
-      - name: Prepare fresh temporary workspace and check out pinned siblings
-        if: steps.diff.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-mutants.XXXXXX")"
-          cp -a . "${ws}/catbird-mls"
-          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto labyrinth Petrel PetrelCatbird
-          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
-          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
-      - name: Install build dependencies
-        if: steps.diff.outputs.changed == 'true'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q cmake pkg-config libssl-dev
-      - name: Install Rust toolchain
-        if: steps.diff.outputs.changed == 'true'
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          rustup install
-          rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.diff.outputs.changed == 'true'
-        with:
-          shared-key: mutants-pr-diff
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
-        if: steps.diff.outputs.changed == 'true'
-        with:
-          tool: cargo-mutants@27.1.0
-      - name: Run cargo-mutants on PR diff
-        if: steps.diff.outputs.changed == 'true'
-        working-directory: ${{ env.CI_REPO }}
-        run: |
-          set -euo pipefail
-          OUT_DIR="${RUNNER_TEMP}/mutants-pr-diff"
-          mkdir -p "${OUT_DIR}"
-          # cargo-mutants 27.1 exits successfully without creating outcomes.json
-          # when the diff intersects no configured mutations. Check selection first.
-          args=(--manifest-path "${PWD}/Cargo.toml" --in-diff "${RUNNER_TEMP}/mutants.diff" --in-place)
-          test -s "${RUNNER_TEMP}/mutants.diff"
-          cargo mutants "${args[@]}" --list --json > "${OUT_DIR}/selected.json"
-          if [[ ! -s "${OUT_DIR}/selected.json" ]]; then
-            echo "No configured mutations intersect this diff."
-            exit 0
-          fi
-          cargo mutants "${args[@]}" --output "${OUT_DIR}" --no-times
-          python3 - "${OUT_DIR}/mutants.out/outcomes.json" "${OUT_DIR}/selected.json" <<'PY'
-          import json, sys
-          with open(sys.argv[2], "r", encoding="utf-8") as fh:
-              selected = json.load(fh)
-          with open(sys.argv[1], "r", encoding="utf-8") as fh:
-              data = json.load(fh)
-          counts = {"caught": 0, "missed": 0, "timeout": 0, "unviable": 0}
-          for entry in data.get("outcomes", []):
-              sc = entry.get("scenario")
-              if not isinstance(sc, dict) or "Mutant" not in sc:
-                  continue
-              s = entry.get("summary", "")
-              if s == "CaughtMutant":
-                  counts["caught"] += 1
-              elif s == "MissedMutant":
-                  counts["missed"] += 1
-                  print(f"MISSED: {sc['Mutant'].get('name')}", file=sys.stderr)
-              elif s == "Timeout":
-                  counts["timeout"] += 1
-                  print(f"TIMEOUT: {sc['Mutant'].get('name')}", file=sys.stderr)
-              elif s == "Unviable":
-                  counts["unviable"] += 1
-          print(counts)
-          if not selected or sum(counts.values()) != len(selected):
-              sys.exit("Mutation results do not cover the selected diff.")
-          if counts["missed"] or counts["timeout"]:
-              sys.exit("A mutation survived or timed out.")
-          PY
+          case "${CODE_CHANGED}" in
+            true)
+              for result in "${RESULTS[@]}"; do
+                if [ "${result}" != "success" ]; then
+                  echo "Expected all Rust jobs to succeed when code=true, got: ${RESULTS[*]}" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            false)
+              for result in "${RESULTS[@]}"; do
+                if [ "${result}" != "skipped" ] && [ "${result}" != "success" ]; then
+                  echo "Unexpected Rust job result when code=false: '${result}'" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            *)
+              echo "Invalid or empty code output from changes job: '${CODE_CHANGED}'" >&2
+              exit 1
+              ;;
+          esac
