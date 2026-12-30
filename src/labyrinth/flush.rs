@@ -75,7 +75,14 @@ pub async fn flush_queue(
         )
         .await?
         {
-            session.discard_pending(&conversation);
+            if super::is_trust_failure(&error)
+                || matches!(
+                    error,
+                    labyrinth::Error::Forbidden | labyrinth::Error::NotFound(_)
+                )
+            {
+                session.discard_pending(&conversation);
+            }
             report.failed_conversations += 1;
             fail_rows(store, rows, &error, &mut report)?;
         }

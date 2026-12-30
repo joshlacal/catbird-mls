@@ -3624,7 +3624,14 @@ impl LabyrinthSession {
         }
         .await;
         let out = self.try_finish(raw);
-        if !matches!(out, Ok(Ok(_))) {
+        if matches!(
+            &out,
+            Err(_)
+                | Ok(Err(
+                    labyrinth::Error::Forbidden | labyrinth::Error::NotFound(_)
+                ))
+        ) || matches!(&out, Ok(Err(err)) if super::is_trust_failure(err))
+        {
             self.lab.discard_pending(conversation_id);
         }
         out
@@ -3643,7 +3650,6 @@ impl LabyrinthSession {
         if items.is_empty() {
             return Ok(Ok(0));
         }
-        self.lab.discard_pending(conversation_id);
         let raw = async {
             self.sync_epochs_healing_squats().await?;
             let mut count = 0usize;
@@ -3658,7 +3664,14 @@ impl LabyrinthSession {
         }
         .await;
         let out = self.try_finish(raw);
-        if !matches!(out, Ok(Ok(_))) {
+        if matches!(
+            &out,
+            Err(_)
+                | Ok(Err(
+                    labyrinth::Error::Forbidden | labyrinth::Error::NotFound(_)
+                ))
+        ) || matches!(&out, Ok(Err(err)) if super::is_trust_failure(err))
+        {
             self.lab.discard_pending(conversation_id);
         }
         out

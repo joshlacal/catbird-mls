@@ -173,8 +173,6 @@ pub(crate) fn is_trust_failure(error: &labyrinth::Error) -> bool {
         | E::EpochRollback { .. }
         | E::DirectoryFork { .. }
         | E::Unattested
-        | E::WrongEpoch
-        | E::RosterMismatch
         | E::MekMismatch
         | E::EpochSquatted { .. }
         | E::MemberTampered { .. }
@@ -198,6 +196,8 @@ pub(crate) fn is_operational_failure(error: &labyrinth::Error) -> bool {
         | E::Forbidden
         | E::Conflict
         | E::Rng
+        | E::WrongEpoch
+        | E::RosterMismatch
         | E::PendingWrites => true,
         E::Malformed(m) => UNREADABLE_ANSWER.contains(m),
         _ => false,
@@ -215,8 +215,6 @@ pub(crate) fn is_trust_failure_text(api_message: &str) -> bool {
         "invalid public key",
         "virtual device record names a non-virtual or active physical device",
         "epoch is not attested by one of the account's chat devices",
-        "epoch does not match the one the record names",
-        "MEK roster hash does not match its recipients",
         "MEK id does not match the MEK",
         "archived item commitment does not match sequencer receipt",
     ];
