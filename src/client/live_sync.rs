@@ -808,28 +808,14 @@ enum ResetActivationOutcome {
     AppliedOwn {
         migrated_to: Option<String>,
         decision: Option<SequencerPrecedenceDecision>,
-        alert_recorded: bool,
     },
     AppliedPeer {
         migrated_to: Option<String>,
         decision: Option<SequencerPrecedenceDecision>,
-        alert_recorded: bool,
     },
     KeptCurrentEquivocation {
         decision: SequencerPrecedenceDecision,
-        alert_recorded: bool,
     },
-}
-
-fn sequencer_equivocation_event(alert: &SequencerEquivocationAlert) -> PlatformChangeEvent {
-    PlatformChangeEvent::SequencerEquivocationDetected {
-        conversation_id: alert.conversation_id.clone(),
-        generation: alert.generation,
-        sequencer_term: alert.sequencer_term,
-        winning_sequencer_did: alert.winning_sequencer_did.clone(),
-        competing_sequencer_did: alert.competing_sequencer_did.clone(),
-        observed_at_ms: alert.observed_at_ms,
-    }
 }
 
 impl CatbirdMlsClient {
@@ -890,23 +876,13 @@ impl CatbirdMlsClient {
         match outcome {
             ResetActivationOutcome::AppliedOwn {
                 decision: Some(decision),
-                alert_recorded,
                 ..
             }
             | ResetActivationOutcome::AppliedPeer {
                 decision: Some(decision),
-                alert_recorded,
                 ..
             }
-            | ResetActivationOutcome::KeptCurrentEquivocation {
-                decision,
-                alert_recorded,
-            } => {
-                if alert_recorded {
-                    if let Some(alert) = decision.alert() {
-                        self.notify_change(sequencer_equivocation_event(alert));
-                    }
-                }
+            | ResetActivationOutcome::KeptCurrentEquivocation { decision } => {
                 self.notify_change(PlatformChangeEvent::ConversationsUpdated);
                 Ok(decision)
             }
@@ -1066,7 +1042,6 @@ impl CatbirdMlsClient {
                 return Ok(ResetActivationOutcome::AppliedOwn {
                     migrated_to: None,
                     decision: None,
-                    alert_recorded: false,
                 });
             }
             self.verify_peer_reset_old_group(cid, &prior)?;
@@ -1094,7 +1069,6 @@ impl CatbirdMlsClient {
             return Ok(ResetActivationOutcome::AppliedPeer {
                 migrated_to: None,
                 decision: None,
-                alert_recorded: false,
             });
         };
 
@@ -1218,7 +1192,6 @@ impl CatbirdMlsClient {
                 return Ok(ResetActivationOutcome::AppliedOwn {
                     migrated_to: Some(mig.new_sequencer_did),
                     decision: Some(decision),
-                    alert_recorded: false,
                 });
             }
             self.verify_peer_reset_old_group(cid, &prior)?;
@@ -1246,7 +1219,6 @@ impl CatbirdMlsClient {
             return Ok(ResetActivationOutcome::AppliedPeer {
                 migrated_to: Some(mig.new_sequencer_did),
                 decision: Some(decision),
-                alert_recorded: false,
             });
         }
 
@@ -1280,10 +1252,7 @@ impl CatbirdMlsClient {
                         &request_digest,
                     )?;
                     self.enqueue_control_marker_standalone(cid, verified_ctrl.as_ref());
-                    return Ok(ResetActivationOutcome::KeptCurrentEquivocation {
-                        decision,
-                        alert_recorded: false,
-                    });
+                    return Ok(ResetActivationOutcome::KeptCurrentEquivocation { decision });
                 }
                 SequencerPrecedenceDecision::KeepCurrentWithEquivocation { winner, alert } => {
                     let mp = migration_prior.ok_or_else(|| {
@@ -1316,8 +1285,8 @@ impl CatbirdMlsClient {
                         competing_sequencer = %alert.competing_sequencer_did,
                         "sequencer equivocation detected on competing resetActivationEntry; retaining lexicographically lower sequencer"
                     );
-                    let alert_recorded = self.db.write_tx(|tx| {
-                        let inserted = record_sequencer_equivocation_alert(tx, &alert, now_ms)?;
+                    self.db.write_tx(|tx| {
+                        let _ = record_sequencer_equivocation_alert(tx, &alert, now_ms)?;
                         if !allow_equal_or_lower_seq && entry_seq > local_convo.last_seq {
                             if let Some(mut c) = tx.get_conversation(cid)? {
                                 c.last_seq = c.last_seq.max(entry_seq);
@@ -1325,14 +1294,13 @@ impl CatbirdMlsClient {
                                 tx.upsert_conversation(&c)?;
                             }
                         }
-                        Ok(inserted)
+                        Ok(())
                     })?;
                     return Ok(ResetActivationOutcome::KeptCurrentEquivocation {
                         decision: SequencerPrecedenceDecision::KeepCurrentWithEquivocation {
                             winner,
                             alert,
                         },
-                        alert_recorded,
                     });
                 }
                 SequencerPrecedenceDecision::AdoptEquivocationWinner { winner, alert } => {
@@ -1403,7 +1371,7 @@ impl CatbirdMlsClient {
                                 "reset journal does not match the sequenced own migration".into(),
                             ));
                         }
-                        let alert_recorded = self.apply_reset_activation_with_options(
+                        self.apply_reset_activation_with_options(
                             cid,
                             &successor,
                             &manifest_roster,
@@ -1416,10 +1384,9 @@ impl CatbirdMlsClient {
                         return Ok(ResetActivationOutcome::AppliedOwn {
                             migrated_to: Some(mig.new_sequencer_did),
                             decision: Some(final_decision),
-                            alert_recorded,
                         });
                     }
-                    let alert_recorded = self.apply_reset_activation_with_options(
+                    self.apply_reset_activation_with_options(
                         cid,
                         &successor,
                         &manifest_roster,
@@ -1432,7 +1399,6 @@ impl CatbirdMlsClient {
                     return Ok(ResetActivationOutcome::AppliedPeer {
                         migrated_to: Some(mig.new_sequencer_did),
                         decision: Some(final_decision),
-                        alert_recorded,
                     });
                 }
                 SequencerPrecedenceDecision::AdoptIncoming { winner } => {
@@ -1507,7 +1473,6 @@ impl CatbirdMlsClient {
                         return Ok(ResetActivationOutcome::AppliedOwn {
                             migrated_to: Some(mig.new_sequencer_did),
                             decision: Some(final_decision),
-                            alert_recorded: false,
                         });
                     }
                     self.apply_reset_activation_with_options(
@@ -1523,7 +1488,6 @@ impl CatbirdMlsClient {
                     return Ok(ResetActivationOutcome::AppliedPeer {
                         migrated_to: Some(mig.new_sequencer_did),
                         decision: Some(final_decision),
-                        alert_recorded: false,
                     });
                 }
             }
@@ -1587,7 +1551,6 @@ impl CatbirdMlsClient {
         own: Option<(&crate::storage::KvWriteBatch, &Value)>,
     ) -> Result<(), MLSError> {
         self.apply_reset_activation_with_options(cid, successor, roster, cursor, own, None, None)
-            .map(|_| ())
     }
 
     /// Variant of [`Self::apply_reset_activation`] that also supports creating the local
@@ -1613,14 +1576,10 @@ impl CatbirdMlsClient {
             bootstrap_meta,
             None,
         )
-        .map(|_| ())
     }
 
     /// Full atomic reset activation commit supporting both zero-leaf bootstrap (`P1-3`) and
     /// admin-signed sequencer migration / equivocation resolution (`P2-5a`).
-    ///
-    /// Returns `Ok(true)` when a new [`SequencerEquivocationAlert`] was persisted during this
-    /// transaction, or `Ok(false)` otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_reset_activation_with_options(
         &self,
@@ -1631,7 +1590,7 @@ impl CatbirdMlsClient {
         own: Option<(&crate::storage::KvWriteBatch, &Value)>,
         bootstrap_meta: Option<(&str, Option<&str>)>,
         migration: Option<AppliedSequencerMigration>,
-    ) -> Result<bool, MLSError> {
+    ) -> Result<(), MLSError> {
         let successor_group = chat_wire::json_bytes(&successor["groupId"])?;
         let generation = successor["generation"]
             .as_i64()
@@ -1805,7 +1764,6 @@ impl CatbirdMlsClient {
                     }
                 }
             }
-            let mut alert_recorded = false;
             if let Some(mig) = migration.as_ref() {
                 write_sequencer_term(tx, cid, mig.new_sequencer_term, now_ms)?;
                 write_sequencer_migration_prior(
@@ -1820,7 +1778,7 @@ impl CatbirdMlsClient {
                     now_ms,
                 )?;
                 if let Some(alert) = mig.alert.as_ref() {
-                    alert_recorded = record_sequencer_equivocation_alert(tx, alert, now_ms)?;
+                    let _ = record_sequencer_equivocation_alert(tx, alert, now_ms)?;
                 }
             }
             tx.put_account_meta(
@@ -1832,8 +1790,7 @@ impl CatbirdMlsClient {
             tx.delete_account_meta(&chat_wire::verified_reset_request_key(cid))?;
             tx.delete_account_meta(&chat_wire::fork_detected_key(cid))?;
             clear_invite_links(tx, cid)?;
-            tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))?;
-            Ok(alert_recorded)
+            tx.delete_account_meta(&chat_wire::leaf_recovery_authorization_key(cid))
         })
     }
 
@@ -8088,31 +8045,11 @@ impl CatbirdMlsClient {
                         pass.max_seq = pass.max_seq.max(entry_seq);
                         continue;
                     }
-                    ResetActivationOutcome::KeptCurrentEquivocation {
-                        decision,
-                        alert_recorded,
-                    } => {
-                        if alert_recorded {
-                            if let Some(alert) = decision.alert() {
-                                self.notify_change(sequencer_equivocation_event(alert));
-                            }
-                        }
+                    ResetActivationOutcome::KeptCurrentEquivocation { .. } => {
                         pass.max_seq = pass.max_seq.max(entry_seq);
                         continue;
                     }
-                    ResetActivationOutcome::AppliedOwn {
-                        migrated_to,
-                        decision,
-                        alert_recorded,
-                    } => {
-                        if alert_recorded {
-                            if let Some(alert) = decision
-                                .as_ref()
-                                .and_then(SequencerPrecedenceDecision::alert)
-                            {
-                                self.notify_change(sequencer_equivocation_event(alert));
-                            }
-                        }
+                    ResetActivationOutcome::AppliedOwn { migrated_to, .. } => {
                         if migrated_to.is_some() {
                             if let Some(updated) = self.db.read_tx(|tx| tx.get_conversation(cid))? {
                                 *convo = updated;
@@ -8122,19 +8059,7 @@ impl CatbirdMlsClient {
                         pass.applied = pass.applied.saturating_add(1);
                         continue;
                     }
-                    ResetActivationOutcome::AppliedPeer {
-                        migrated_to,
-                        decision,
-                        alert_recorded,
-                    } => {
-                        if alert_recorded {
-                            if let Some(alert) = decision
-                                .as_ref()
-                                .and_then(SequencerPrecedenceDecision::alert)
-                            {
-                                self.notify_change(sequencer_equivocation_event(alert));
-                            }
-                        }
+                    ResetActivationOutcome::AppliedPeer { migrated_to, .. } => {
                         if migrated_to.is_some() {
                             if let Some(updated) = self.db.read_tx(|tx| tx.get_conversation(cid))? {
                                 *convo = updated;

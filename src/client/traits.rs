@@ -100,16 +100,6 @@ pub enum PlatformChangeEvent {
     OwnDeviceAddedWithRecoveryCode {
         device_id: String,
     },
-    /// High-urgency alert when two authenticated admin-signed sequencer migrations
-    /// target different delivery services at the same `(generation, sequencer_term)` (`P2-5a`).
-    SequencerEquivocationDetected {
-        conversation_id: String,
-        generation: i64,
-        sequencer_term: i64,
-        winning_sequencer_did: String,
-        competing_sequencer_did: String,
-        observed_at_ms: i64,
-    },
 }
 
 /// Platform key custody trait (`Spec §6.3`, `Gate 9`, `I8`).

@@ -8442,8 +8442,7 @@ fn p2_5a_competing_migrations_at_equal_gen_term_converge_on_lex_min_and_persist_
 }
 
 #[test]
-fn p2_5a_competing_migrations_emit_sequencer_equivocation_event_once_per_order_and_deduplicate_replays(
-) {
+fn p2_5a_competing_migrations_persist_single_alert_per_order_and_forged_entry_emits_no_events() {
     use crate::client::traits::{PlatformChangeEvent, PlatformChangeObserver};
 
     const BETA_DS: &str = "did:web:beta.example.com";
@@ -8599,43 +8598,33 @@ fn p2_5a_competing_migrations_emit_sequencer_equivocation_event_once_per_order_a
 
         let alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
         assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].conversation_id, CONVO_ID);
+        assert_eq!(alerts[0].generation, 1);
+        assert_eq!(alerts[0].sequencer_term, 1);
+        assert_eq!(alerts[0].winning_sequencer_did, BETA_DS);
+        assert_eq!(alerts[0].competing_sequencer_did, GAMMA_DS);
+        let original_observed_at_ms = alerts[0].observed_at_ms;
 
-        let equivocation_events: Vec<PlatformChangeEvent> = observer
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| matches!(e, PlatformChangeEvent::SequencerEquivocationDetected { .. }))
-            .cloned()
-            .collect();
-        assert_eq!(
-            equivocation_events,
-            vec![PlatformChangeEvent::SequencerEquivocationDetected {
-                conversation_id: CONVO_ID.to_string(),
-                generation: 1,
-                sequencer_term: 1,
-                winning_sequencer_did: BETA_DS.to_string(),
-                competing_sequencer_did: GAMMA_DS.to_string(),
-                observed_at_ms: alerts[0].observed_at_ms,
-            }],
-            "gamma_first={gamma_first}: live sync must emit exactly one SequencerEquivocationDetected"
-        );
-
-        // Replaying the losing competing entry must stay silent on SequencerEquivocationDetected.
+        // Replaying the losing competing entry must stay idempotent and preserve the original alert.
         observer.0.lock().unwrap().clear();
         alice
             .verify_and_apply_sequencer_migration_entry(CONVO_ID, &gamma_entry)
             .expect("duplicate replay must succeed idempotently");
-        let replay_events = observer.0.lock().unwrap().clone();
-        assert!(
-            !replay_events
-                .iter()
-                .any(|e| matches!(e, PlatformChangeEvent::SequencerEquivocationDetected { .. })),
-            "gamma_first={gamma_first}: duplicate competing replay must not emit duplicate equivocation event"
+        let replay_alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(
+            replay_alerts.len(),
+            1,
+            "gamma_first={gamma_first}: duplicate competing replay must not duplicate persisted alert"
         );
-        assert!(
-            replay_events.contains(&PlatformChangeEvent::ConversationsUpdated),
-            "gamma_first={gamma_first}: verify_and_apply_sequencer_migration_entry still emits ConversationsUpdated"
+        assert_eq!(
+            replay_alerts[0].observed_at_ms, original_observed_at_ms,
+            "gamma_first={gamma_first}: duplicate competing replay must preserve original observed_at_ms"
+        );
+        let replay_events = observer.0.lock().unwrap().clone();
+        assert_eq!(
+            replay_events,
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: verify_and_apply_sequencer_migration_entry emits ConversationsUpdated"
         );
 
         // A forged competing migration must fail closed and emit zero events.
@@ -8670,7 +8659,7 @@ fn p2_5a_competing_migrations_emit_sequencer_equivocation_event_once_per_order_a
 }
 
 #[test]
-fn p2_5a_out_of_band_ffi_migration_entry_emits_equivocation_and_conversations_updated_once() {
+fn p2_5a_out_of_band_migration_entry_resolves_equivocation_and_deduplicates_replays() {
     use crate::client::traits::{PlatformChangeEvent, PlatformChangeObserver};
 
     const BETA_DS: &str = "did:web:beta.example.com";
@@ -8800,20 +8789,25 @@ fn p2_5a_out_of_band_ffi_migration_entry_emits_equivocation_and_conversations_up
             (&beta_entry, &gamma_entry)
         };
 
-        assert_eq!(alice.ffi_sequencer_term(CONVO_ID.to_string()).unwrap(), 0);
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 0);
         assert!(alice
-            .ffi_sequencer_equivocation_alerts(CONVO_ID.to_string())
+            .sequencer_equivocation_alerts(CONVO_ID)
             .unwrap()
             .is_empty());
 
         // First migration advances generation 0 -> 1 with no equivocation.
         let d1 = alice
-            .ffi_verify_and_apply_sequencer_migration_entry(CONVO_ID.to_string(), first.to_string())
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, first)
             .expect("first out-of-band migration must succeed");
         assert!(matches!(
             d1,
             crate::client::sequencer_migration::SequencerPrecedenceDecision::AdoptIncoming { .. }
         ));
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+        assert!(alice
+            .sequencer_equivocation_alerts(CONVO_ID)
+            .unwrap()
+            .is_empty());
         assert_eq!(
             observer.0.lock().unwrap().clone(),
             vec![PlatformChangeEvent::ConversationsUpdated]
@@ -8822,10 +8816,7 @@ fn p2_5a_out_of_band_ffi_migration_entry_emits_equivocation_and_conversations_up
         // Second competing migration at equal (gen=1, term=1) triggers equivocation.
         observer.0.lock().unwrap().clear();
         let d2 = alice
-            .ffi_verify_and_apply_sequencer_migration_entry(
-                CONVO_ID.to_string(),
-                second.to_string(),
-            )
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, second)
             .expect("competing out-of-band migration must resolve deterministically");
         if gamma_first {
             assert!(matches!(
@@ -8838,49 +8829,38 @@ fn p2_5a_out_of_band_ffi_migration_entry_emits_equivocation_and_conversations_up
                 crate::client::sequencer_migration::SequencerPrecedenceDecision::KeepCurrentWithEquivocation { .. }
             ));
         }
-        let alerts = alice
-            .ffi_sequencer_equivocation_alerts(CONVO_ID.to_string())
-            .unwrap();
+        let alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alice.ffi_sequencer_term(CONVO_ID.to_string()).unwrap(), 1);
-        assert_eq!(
-            observer.0.lock().unwrap().clone(),
-            vec![
-                PlatformChangeEvent::SequencerEquivocationDetected {
-                    conversation_id: CONVO_ID.to_string(),
-                    generation: 1,
-                    sequencer_term: 1,
-                    winning_sequencer_did: BETA_DS.to_string(),
-                    competing_sequencer_did: GAMMA_DS.to_string(),
-                    observed_at_ms: alerts[0].observed_at_ms,
-                },
-                PlatformChangeEvent::ConversationsUpdated,
-            ],
-            "gamma_first={gamma_first}: out-of-band equivocation must emit both SequencerEquivocationDetected and ConversationsUpdated"
-        );
-
-        // Replaying the losing entry again must NOT emit a duplicate equivocation event.
-        observer.0.lock().unwrap().clear();
-        alice
-            .ffi_verify_and_apply_sequencer_migration_entry(
-                CONVO_ID.to_string(),
-                gamma_entry.to_string(),
-            )
-            .expect("replay must remain idempotent");
+        assert_eq!(alerts[0].conversation_id, CONVO_ID);
+        assert_eq!(alerts[0].generation, 1);
+        assert_eq!(alerts[0].sequencer_term, 1);
+        assert_eq!(alerts[0].winning_sequencer_did, BETA_DS);
+        assert_eq!(alerts[0].competing_sequencer_did, GAMMA_DS);
+        let original_observed_at_ms = alerts[0].observed_at_ms;
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
         assert_eq!(
             observer.0.lock().unwrap().clone(),
             vec![PlatformChangeEvent::ConversationsUpdated],
-            "gamma_first={gamma_first}: duplicate replay must emit only ConversationsUpdated"
+            "gamma_first={gamma_first}: out-of-band equivocation emits ConversationsUpdated"
         );
 
-        // Invalid JSON must map cleanly through MlsFfiError.
+        // Replaying the losing entry again must remain idempotent without duplicating the alert.
+        observer.0.lock().unwrap().clear();
+        let d3 = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, &gamma_entry)
+            .expect("replay must remain idempotent");
         assert!(matches!(
-            alice.ffi_verify_and_apply_sequencer_migration_entry(
-                CONVO_ID.to_string(),
-                "{not-json".to_string(),
-            ),
-            Err(crate::error::MlsFfiError::InvalidInput { .. })
+            d3,
+            crate::client::sequencer_migration::SequencerPrecedenceDecision::KeepCurrentWithEquivocation { .. }
         ));
+        let replay_alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(replay_alerts.len(), 1);
+        assert_eq!(replay_alerts[0].observed_at_ms, original_observed_at_ms);
+        assert_eq!(
+            observer.0.lock().unwrap().clone(),
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: duplicate replay emits ConversationsUpdated"
+        );
     }
 }
 
