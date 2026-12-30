@@ -1286,7 +1286,7 @@ impl CatbirdMlsClient {
                         "sequencer equivocation detected on competing resetActivationEntry; retaining lexicographically lower sequencer"
                     );
                     self.db.write_tx(|tx| {
-                        record_sequencer_equivocation_alert(tx, &alert, now_ms)?;
+                        let _ = record_sequencer_equivocation_alert(tx, &alert, now_ms)?;
                         if !allow_equal_or_lower_seq && entry_seq > local_convo.last_seq {
                             if let Some(mut c) = tx.get_conversation(cid)? {
                                 c.last_seq = c.last_seq.max(entry_seq);
@@ -1778,7 +1778,7 @@ impl CatbirdMlsClient {
                     now_ms,
                 )?;
                 if let Some(alert) = mig.alert.as_ref() {
-                    record_sequencer_equivocation_alert(tx, alert, now_ms)?;
+                    let _ = record_sequencer_equivocation_alert(tx, alert, now_ms)?;
                 }
             }
             tx.put_account_meta(

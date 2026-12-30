@@ -8442,6 +8442,429 @@ fn p2_5a_competing_migrations_at_equal_gen_term_converge_on_lex_min_and_persist_
 }
 
 #[test]
+fn p2_5a_competing_migrations_persist_single_alert_per_order_and_forged_entry_emits_no_events() {
+    use crate::client::traits::{PlatformChangeEvent, PlatformChangeObserver};
+
+    const BETA_DS: &str = "did:web:beta.example.com";
+    const GAMMA_DS: &str = "did:web:gamma.example.com";
+
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+    impl PlatformChangeObserver for RecordingObserver {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    for gamma_first in [true, false] {
+        let (transport, state) = PlaneMockTransport::new();
+        let observer = Arc::new(RecordingObserver::default());
+        let dir_a = tempfile::tempdir().unwrap();
+        let alice = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                account_did: ALICE_DID.to_string(),
+                device_id: DEV_A1.to_string(),
+                storage_root: dir_a.path().to_string_lossy().into_owned(),
+                home_ds_did: SEQUENCER_DID.to_string(),
+                home_ds_endpoint: DS_URL.to_string(),
+                pds_endpoint: PDS_URL.to_string(),
+            },
+            Arc::new(PlaneMemKeyStore::new()),
+            transport.clone(),
+            Some(observer.clone()),
+        )
+        .unwrap();
+        let alice_signer = alice
+            .hooks
+            .signature_keypair(CIPHERSUITE.signature_algorithm())
+            .unwrap();
+        {
+            let signer_json = serde_json::to_string(&alice_signer).unwrap();
+            let key_id = derive_key_id(alice_signer.public());
+            let now_ms = alice.hooks.now_ms();
+            alice
+                .db
+                .write_tx(|tx| {
+                    tx.put_account_meta("enrolled_signer_json", &signer_json, now_ms)?;
+                    tx.put_account_meta("enrolled_device_id", DEV_A1, now_ms)?;
+                    tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)?;
+                    tx.put_account_meta("auth_generation", "1", now_ms)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+        let (_dir_c, _carol, carol_signer) = new_plane_client(CAROL_DID, DEV_C1, transport.clone());
+        let (beta_key, gamma_key) = {
+            let mut st = state.lock().unwrap();
+            register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+            register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+            register_pds_device(&mut st, CAROL_DID, DEV_C1, carol_signer.public());
+            let beta_k = register_authority_ds(&mut st, BETA_DS, 91);
+            let gamma_k = register_authority_ds(&mut st, GAMMA_DS, 92);
+            (beta_k, gamma_k)
+        };
+        let (_gid, prior_coords) =
+            seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+        let now_ms = alice.hooks.now_ms();
+        alice
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+                tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                    conversation_id: CONVO_ID.to_string(),
+                    generation: 0,
+                    coordinator_did: SEQUENCER_DID.to_string(),
+                    peer_home_ds_did: SEQUENCER_DID.to_string(),
+                    peer_did: Some(BOB_DID.to_string()),
+                    pinned_at_ms: now_ms,
+                })?;
+                crate::client::live_sync::store_roster(
+                    tx,
+                    CONVO_ID,
+                    &json!({
+                        ALICE_DID: { "role": "admin", "status": "active" },
+                        BOB_DID: { "role": "admin", "status": "active" },
+                        CAROL_DID: { "role": "admin", "status": "active" },
+                    }),
+                    now_ms,
+                )
+            })
+            .unwrap();
+
+        let participants = json!([
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "admin", "status": "active" },
+            { "userDid": CAROL_DID, "role": "admin", "status": "active" },
+        ]);
+
+        let (gamma_entry, _) = build_signed_reset_activation_entry(
+            BOB_DID,
+            DEV_B1,
+            &bob_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x81,
+            if gamma_first { 2 } else { 3 },
+            "10000000-0000-4000-8000-000000000031",
+            "20000000-0000-4000-8000-000000000031",
+            "30000000-0000-4000-8000-000000000031",
+            Some(GAMMA_DS),
+            Some(1),
+            GAMMA_DS,
+            &gamma_key,
+        );
+        let (beta_entry, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x82,
+            if gamma_first { 3 } else { 2 },
+            "10000000-0000-4000-8000-000000000032",
+            "20000000-0000-4000-8000-000000000032",
+            "30000000-0000-4000-8000-000000000032",
+            Some(BETA_DS),
+            Some(1),
+            BETA_DS,
+            &beta_key,
+        );
+        let entries = if gamma_first {
+            vec![gamma_entry.clone(), beta_entry.clone()]
+        } else {
+            vec![beta_entry.clone(), gamma_entry.clone()]
+        };
+        {
+            let mut st = state.lock().unwrap();
+            st.route_handlers.push((
+                "/xrpc/blue.catbird.chat.getEntries".to_string(),
+                Box::new(move |_| http_json(200, &json!({ "entries": entries }))),
+            ));
+        }
+
+        let convo = alice
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap();
+        alice
+            .sync_conversation_entries(DEV_A1, &alice_signer, &convo)
+            .expect("competing equal-(gen, term) migrations must converge");
+
+        let alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].conversation_id, CONVO_ID);
+        assert_eq!(alerts[0].generation, 1);
+        assert_eq!(alerts[0].sequencer_term, 1);
+        assert_eq!(alerts[0].winning_sequencer_did, BETA_DS);
+        assert_eq!(alerts[0].competing_sequencer_did, GAMMA_DS);
+        let original_observed_at_ms = alerts[0].observed_at_ms;
+
+        // Replaying the losing competing entry must stay idempotent and preserve the original alert.
+        observer.0.lock().unwrap().clear();
+        alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, &gamma_entry)
+            .expect("duplicate replay must succeed idempotently");
+        let replay_alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(
+            replay_alerts.len(),
+            1,
+            "gamma_first={gamma_first}: duplicate competing replay must not duplicate persisted alert"
+        );
+        assert_eq!(
+            replay_alerts[0].observed_at_ms, original_observed_at_ms,
+            "gamma_first={gamma_first}: duplicate competing replay must preserve original observed_at_ms"
+        );
+        let replay_events = observer.0.lock().unwrap().clone();
+        assert_eq!(
+            replay_events,
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: verify_and_apply_sequencer_migration_entry emits ConversationsUpdated"
+        );
+
+        // A forged competing migration must fail closed and emit zero events.
+        observer.0.lock().unwrap().clear();
+        let (forged_delta, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x89,
+            4,
+            "10000000-0000-4000-8000-000000000039",
+            "20000000-0000-4000-8000-000000000039",
+            "30000000-0000-4000-8000-000000000039",
+            Some("did:web:aaa-forged.example.com"),
+            Some(1),
+            GAMMA_DS, // wrong receipt authority
+            &gamma_key,
+        );
+        assert!(matches!(
+            alice.verify_and_apply_sequencer_migration_entry(CONVO_ID, &forged_delta),
+            Err(MLSError::Cryptography(_))
+        ));
+        assert!(
+            observer.0.lock().unwrap().is_empty(),
+            "gamma_first={gamma_first}: forged competing migration must emit zero observer events"
+        );
+    }
+}
+
+#[test]
+fn p2_5a_out_of_band_migration_entry_resolves_equivocation_and_deduplicates_replays() {
+    use crate::client::traits::{PlatformChangeEvent, PlatformChangeObserver};
+
+    const BETA_DS: &str = "did:web:beta.example.com";
+    const GAMMA_DS: &str = "did:web:gamma.example.com";
+
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+    impl PlatformChangeObserver for RecordingObserver {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    for gamma_first in [true, false] {
+        let (transport, state) = PlaneMockTransport::new();
+        let observer = Arc::new(RecordingObserver::default());
+        let dir_a = tempfile::tempdir().unwrap();
+        let alice = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                account_did: ALICE_DID.to_string(),
+                device_id: DEV_A1.to_string(),
+                storage_root: dir_a.path().to_string_lossy().into_owned(),
+                home_ds_did: SEQUENCER_DID.to_string(),
+                home_ds_endpoint: DS_URL.to_string(),
+                pds_endpoint: PDS_URL.to_string(),
+            },
+            Arc::new(PlaneMemKeyStore::new()),
+            transport.clone(),
+            Some(observer.clone()),
+        )
+        .unwrap();
+        let alice_signer = alice
+            .hooks
+            .signature_keypair(CIPHERSUITE.signature_algorithm())
+            .unwrap();
+        {
+            let signer_json = serde_json::to_string(&alice_signer).unwrap();
+            let key_id = derive_key_id(alice_signer.public());
+            let now_ms = alice.hooks.now_ms();
+            alice
+                .db
+                .write_tx(|tx| {
+                    tx.put_account_meta("enrolled_signer_json", &signer_json, now_ms)?;
+                    tx.put_account_meta("enrolled_device_id", DEV_A1, now_ms)?;
+                    tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)?;
+                    tx.put_account_meta("auth_generation", "1", now_ms)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+        let (_dir_c, _carol, carol_signer) = new_plane_client(CAROL_DID, DEV_C1, transport.clone());
+        let (beta_key, gamma_key) = {
+            let mut st = state.lock().unwrap();
+            register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+            register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+            register_pds_device(&mut st, CAROL_DID, DEV_C1, carol_signer.public());
+            let beta_k = register_authority_ds(&mut st, BETA_DS, 93);
+            let gamma_k = register_authority_ds(&mut st, GAMMA_DS, 94);
+            (beta_k, gamma_k)
+        };
+        let (_gid, prior_coords) =
+            seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+        let now_ms = alice.hooks.now_ms();
+        alice
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+                crate::client::live_sync::store_roster(
+                    tx,
+                    CONVO_ID,
+                    &json!({
+                        ALICE_DID: { "role": "admin", "status": "active" },
+                        BOB_DID: { "role": "admin", "status": "active" },
+                        CAROL_DID: { "role": "admin", "status": "active" },
+                    }),
+                    now_ms,
+                )
+            })
+            .unwrap();
+
+        let participants = json!([
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "admin", "status": "active" },
+            { "userDid": CAROL_DID, "role": "admin", "status": "active" },
+        ]);
+        let (gamma_entry, _) = build_signed_reset_activation_entry(
+            BOB_DID,
+            DEV_B1,
+            &bob_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x85,
+            2,
+            "10000000-0000-4000-8000-000000000041",
+            "20000000-0000-4000-8000-000000000041",
+            "30000000-0000-4000-8000-000000000041",
+            Some(GAMMA_DS),
+            Some(1),
+            GAMMA_DS,
+            &gamma_key,
+        );
+        let (beta_entry, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x86,
+            2,
+            "10000000-0000-4000-8000-000000000042",
+            "20000000-0000-4000-8000-000000000042",
+            "30000000-0000-4000-8000-000000000042",
+            Some(BETA_DS),
+            Some(1),
+            BETA_DS,
+            &beta_key,
+        );
+
+        let (first, second) = if gamma_first {
+            (&gamma_entry, &beta_entry)
+        } else {
+            (&beta_entry, &gamma_entry)
+        };
+
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 0);
+        assert!(alice
+            .sequencer_equivocation_alerts(CONVO_ID)
+            .unwrap()
+            .is_empty());
+
+        // First migration advances generation 0 -> 1 with no equivocation.
+        let d1 = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, first)
+            .expect("first out-of-band migration must succeed");
+        assert!(matches!(
+            d1,
+            crate::client::sequencer_migration::SequencerPrecedenceDecision::AdoptIncoming { .. }
+        ));
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+        assert!(alice
+            .sequencer_equivocation_alerts(CONVO_ID)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            observer.0.lock().unwrap().clone(),
+            vec![PlatformChangeEvent::ConversationsUpdated]
+        );
+
+        // Second competing migration at equal (gen=1, term=1) triggers equivocation.
+        observer.0.lock().unwrap().clear();
+        let d2 = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, second)
+            .expect("competing out-of-band migration must resolve deterministically");
+        if gamma_first {
+            assert!(matches!(
+                d2,
+                crate::client::sequencer_migration::SequencerPrecedenceDecision::AdoptEquivocationWinner { .. }
+            ));
+        } else {
+            assert!(matches!(
+                d2,
+                crate::client::sequencer_migration::SequencerPrecedenceDecision::KeepCurrentWithEquivocation { .. }
+            ));
+        }
+        let alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].conversation_id, CONVO_ID);
+        assert_eq!(alerts[0].generation, 1);
+        assert_eq!(alerts[0].sequencer_term, 1);
+        assert_eq!(alerts[0].winning_sequencer_did, BETA_DS);
+        assert_eq!(alerts[0].competing_sequencer_did, GAMMA_DS);
+        let original_observed_at_ms = alerts[0].observed_at_ms;
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+        assert_eq!(
+            observer.0.lock().unwrap().clone(),
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: out-of-band equivocation emits ConversationsUpdated"
+        );
+
+        // Replaying the losing entry again must remain idempotent without duplicating the alert.
+        observer.0.lock().unwrap().clear();
+        let d3 = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, &gamma_entry)
+            .expect("replay must remain idempotent");
+        assert!(matches!(
+            d3,
+            crate::client::sequencer_migration::SequencerPrecedenceDecision::KeepCurrentWithEquivocation { .. }
+        ));
+        let replay_alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(replay_alerts.len(), 1);
+        assert_eq!(replay_alerts[0].observed_at_ms, original_observed_at_ms);
+        assert_eq!(
+            observer.0.lock().unwrap().clone(),
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: duplicate replay emits ConversationsUpdated"
+        );
+    }
+}
+
+#[test]
 fn p2_5a_direct_conversation_without_stored_roster_authorizes_accepted_peer_and_rejects_pending() {
     const BETA_DS: &str = "did:web:beta.example.com";
     let (transport, state) = PlaneMockTransport::new();
