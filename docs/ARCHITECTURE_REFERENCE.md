@@ -386,6 +386,7 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 | `plant_p1` … `plant_p17` | Planted-bug calibrations for `catbird-sim` (each implies `sim`) |
 | `test-utils` | OpenMLS test utilities; also compiles the offline archive harness |
 | `e2e-aad` | In-process AAD emitters for cross-repo container tests; never UniFFI-exported |
+| `fork-resolution` | Gates `recover_fork_by_readding`. Does NOT toggle OpenMLS's own `fork-resolution` feature (that's enabled unconditionally) |
 
 **Target-conditional:**
 - Non-WASM: `openmls_sqlite_storage`, `rusqlite` (bundled-sqlcipher), Tokio `rt-multi-thread`
@@ -396,7 +397,7 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 
 | # | Gap | Priority | Status |
 |---|-----|----------|--------|
-| 1 | ~~`recover_fork_by_readding` returns `OperationNotSupported`~~ | DONE | Implemented under `legacy-orchestrator` (`src/mls_engine_context.rs`, `src/orchestrator/recovery.rs`); OpenMLS `fork-resolution` is enabled unconditionally |
+| 1 | ~~`recover_fork_by_readding` returns `OperationNotSupported`~~ | DONE | Implemented, gated behind the `fork-resolution` cargo feature (`src/mls_engine_context.rs`, `src/orchestrator/recovery.rs`) |
 | 2 | ~~`cleanup_epoch_secrets_if_needed` never called~~ | DONE | Called after merges in `groups.rs`, `staged_commit.rs`, `recovery.rs`, `messaging.rs` |
 | 3 | External Join Authorizer is a stub | LOW (HIGH for federation) | Server enforces membership today |
 | 4 | `swap_members()` not used for device rotation (two commits instead of one) | HIGH | Implement in the crate-private MLS engine (`src/mls_engine_context.rs`) |

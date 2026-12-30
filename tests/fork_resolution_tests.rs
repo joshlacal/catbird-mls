@@ -20,7 +20,9 @@ use e2e_harness::mock_api_client::MockDeliveryService;
 use e2e_harness::mock_credentials::MockCredentials;
 use e2e_harness::mock_storage::MockStorage;
 use e2e_harness::{TestClient, TestWorld};
+#[cfg(feature = "fork-resolution")]
 use openmls::prelude::{MlsMessageIn, Welcome};
+#[cfg(feature = "fork-resolution")]
 use tls_codec::Deserialize as _;
 
 /// Canonical requests carry their payload as `{"signedRequest": {"body": …}}`, `{"body": …}`,
@@ -535,6 +537,7 @@ async fn trigger_fork_detection<A>(
     }
 }
 
+#[cfg(feature = "fork-resolution")]
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_readd_stages_server_submit_ready_commit_without_merging_first() {
     let (world, group_id) = setup_alice_bob_group("fork-direct-staging").await;
@@ -590,6 +593,7 @@ async fn fork_readd_stages_server_submit_ready_commit_without_merging_first() {
     assert_eq!(merged_epoch.new_epoch, source_epoch + 1);
 }
 
+#[cfg(feature = "fork-resolution")]
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_readd_orchestrator_submits_then_merges_and_clears_state() {
     let (world, group_id) = setup_alice_bob_group("fork-orchestrator-success").await;
@@ -634,6 +638,7 @@ async fn fork_readd_orchestrator_submits_then_merges_and_clears_state() {
     );
 }
 
+#[cfg(feature = "fork-resolution")]
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_readd_resolves_rotated_stable_conversation_to_active_group() {
     let (world, group_id) = setup_alice_bob_group("fork-rotated-stable").await;
@@ -736,6 +741,7 @@ async fn recovery_vote_authenticator_ignores_stale_legacy_group_state() {
     );
 }
 
+#[cfg(feature = "fork-resolution")]
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_readd_does_not_merge_and_falls_to_rejoin_when_submit_fails() {
     let (world, group_id) = setup_alice_bob_group("fork-orchestrator-failure").await;

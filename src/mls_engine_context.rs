@@ -9235,7 +9235,8 @@ impl MlsCryptoContext for MLSContext {
         .map(|_| ())
     }
 
-    /// Fork resolution via readd (legacy orchestrator).
+    /// Fork resolution via readd -- gated behind fork-resolution feature.
+    #[cfg(feature = "fork-resolution")]
     fn recover_fork_by_readding(
         &self,
         group_id: Vec<u8>,

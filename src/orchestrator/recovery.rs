@@ -5706,6 +5706,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "fork-resolution")]
     use base64::engine::general_purpose::STANDARD;
 
     #[test]
@@ -5720,6 +5721,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "fork-resolution")]
     async fn fork_readd_fixture(
         label: &str,
     ) -> (crate::recovery_e2e_harness::TestWorld, String, String, u64) {
@@ -5804,6 +5806,7 @@ mod tests {
         (world, group.conversation_id, group.group_id, epoch)
     }
 
+    #[cfg(feature = "fork-resolution")]
     fn canonical_transition_submission_count(
         world: &crate::recovery_e2e_harness::TestWorld,
     ) -> usize {
@@ -5843,6 +5846,7 @@ mod tests {
             .expect("valid metadata snapshot base64")
     }
 
+    #[cfg(feature = "fork-resolution")]
     #[tokio::test(flavor = "multi_thread")]
     async fn fork_readd_entry_refuses_reset_recorded_after_fork_projection() {
         let (world, conversation_id, group_id, source_epoch) =
@@ -5908,6 +5912,7 @@ mod tests {
         let _ = group_id;
     }
 
+    #[cfg(feature = "fork-resolution")]
     #[tokio::test(flavor = "multi_thread")]
     async fn fork_readd_entry_fails_closed_when_reset_authority_is_unreadable() {
         let (world, conversation_id, group_id, source_epoch) =
@@ -5948,6 +5953,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "fork-resolution")]
     #[tokio::test(flavor = "multi_thread")]
     async fn fork_readd_missing_group_projection_escalates_without_submitting() {
         let (world, conversation_id, _group_id, source_epoch) =
@@ -5994,6 +6000,7 @@ mod tests {
         assert!(alice.storage.has_rejoin_flag(&conversation_id));
     }
 
+    #[cfg(feature = "fork-resolution")]
     #[tokio::test(flavor = "multi_thread")]
     async fn fork_readd_group_state_write_failure_does_not_publish_success() {
         let (world, conversation_id, group_id, source_epoch) =

@@ -446,6 +446,8 @@ voice = ["dep:audiopus", "dep:audiopus_sys", "dep:ogg"]
 # Retained with its exported APIs and tests until downstream consumers (BIRDaemon at af7e49d7,
 # mls-ds #198) complete migration off legacy-orchestrator.
 legacy-orchestrator = ["dep:scopeguard"]
+# Enables Catbird's fork-recovery orchestration paths.
+fork-resolution = []
 # Routes public DID/PDS reads through the platform transport callback instead of the native
 # HTTPS client. Test-only: enabled by host-language fixture suites (CatbirdMLSCore nightly local
 # FFI), never by default, release or published builds.
