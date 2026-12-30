@@ -18,7 +18,6 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use labyrinth::protocol::bindings::RecoveryCustodianBinding;
-use labyrinth::protocol::transcripts::push_len_prefixed;
 use labyrinth::protocol::ProtocolError;
 use labyrinth::recovery_share::{RecoveryShare, ShareStore};
 use labyrinth::virtual_device::Mechanism;
@@ -29,6 +28,7 @@ use labyrinth_protocol::limits::{
 use labyrinth_protocol::recovery_transit::{
     RecoveryTransitKeypair, RECOVERY_SHARE_PQ_SUITE, RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
 };
+pub use labyrinth_protocol::{witness_custodian_signing_bytes, WITNESS_CUSTODIAN_DOMAIN_V1};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -40,9 +40,6 @@ const PUT_NSID: &str = "blue.catbird.partridge.putRecoveryShare";
 const GET_NSID: &str = "blue.catbird.partridge.getRecoveryShare";
 const DELETE_NSID: &str = "blue.catbird.partridge.deleteRecoveryShare";
 pub(crate) const EXPECTED_SUITE: &str = RECOVERY_SHARE_PQ_SUITE;
-
-/// Domain separator used by `#labyrinth_witness` when co-signing a [`RecoveryCustodianBinding`].
-pub const WITNESS_CUSTODIAN_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-CUSTODIAN-V1\0";
 
 pub(crate) fn custodian_pin_key(did: &str) -> String {
     format!("recovery_custodian_binding:{did}")
@@ -65,26 +62,6 @@ pub struct WitnessedCustodianBinding {
     pub witness_signature: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witness_verifying_key: Option<[u8; 32]>,
-}
-
-/// Canonical domain-separated bytes co-signed by `#labyrinth_witness` over a [`RecoveryCustodianBinding`].
-pub fn witness_custodian_signing_bytes(
-    witness_did: &str,
-    binding: &RecoveryCustodianBinding,
-) -> Vec<u8> {
-    let canonical = binding.canonical_signable_bytes();
-    let mut out = Vec::with_capacity(
-        WITNESS_CUSTODIAN_DOMAIN_V1.len()
-            + witness_did.len()
-            + canonical.len()
-            + binding.signature.len()
-            + 16,
-    );
-    out.extend_from_slice(WITNESS_CUSTODIAN_DOMAIN_V1);
-    push_len_prefixed(&mut out, witness_did.as_bytes());
-    push_len_prefixed(&mut out, &canonical);
-    push_len_prefixed(&mut out, &binding.signature);
-    out
 }
 
 fn is_bare_did(did: &str) -> bool {

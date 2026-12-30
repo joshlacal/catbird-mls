@@ -50,7 +50,6 @@ use labyrinth::mailbox::EpochPublic;
 use labyrinth::protocol::bindings::{
     MemberDeviceKeyBinding, RecoveryCustodianBinding, SequencerReceiptKeyBinding,
 };
-use labyrinth::protocol::transcripts::push_len_prefixed;
 use labyrinth::protocol::{EpochPublicHeader, ProtocolError};
 use labyrinth::records::{
     datetime_from_ms, ms_from_datetime, nsid, AuthorRedaction, Batch, Device, EpochMember,
@@ -71,6 +70,7 @@ use labyrinth::store::{
 use labyrinth::virtual_device::OtcPayload;
 use labyrinth::virtual_device::{seal_virtual_device_with_share, Mechanism};
 use labyrinth::{Error, Result};
+pub use labyrinth_protocol::{witness_epoch_signing_bytes, WITNESS_EPOCH_DOMAIN_V1};
 use p256_spaces::elliptic_curve::Generate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -88,7 +88,6 @@ use crate::orchestrator::canonical_transport::encode_query;
 
 pub const THREAD_META_COLLECTION: &str = "blue.catbird.partridge.threadMeta";
 pub const CUSTODIAN_META_COLLECTION: &str = "blue.catbird.partridge.custodianMeta";
-pub const WITNESS_EPOCH_DOMAIN_V1: &[u8] = b"CATBIRD-LABYRINTH-WITNESS-EPOCH-V1\0";
 const SPACE_CREDENTIAL_EXPIRY_MARGIN_SECS: u64 = 30;
 const REGISTER_CAPABILITY_NSID: &str = "com.atproto.space.registerCapability";
 const PUT_RECORD_NSID: &str = "com.atproto.space.putRecord";
@@ -2024,27 +2023,6 @@ impl ThreadStore for ShardedCapabilityThreadStore {
 // ---------------------------------------------------------------------------
 // Primitive 2: `WitnessDirectoryClient` (`CB-47`)
 // ---------------------------------------------------------------------------
-
-/// Canonical domain-separated bytes co-signed by `#labyrinth_witness` for an `EpochPublicHeader`.
-pub fn witness_epoch_signing_bytes(
-    witness_did: &str,
-    account_did: &str,
-    header: &EpochPublicHeader,
-) -> Vec<u8> {
-    let canonical = header.canonical_bytes();
-    let mut out = Vec::with_capacity(
-        WITNESS_EPOCH_DOMAIN_V1.len()
-            + witness_did.len()
-            + account_did.len()
-            + canonical.len()
-            + 16,
-    );
-    out.extend_from_slice(WITNESS_EPOCH_DOMAIN_V1);
-    push_len_prefixed(&mut out, witness_did.as_bytes());
-    push_len_prefixed(&mut out, account_did.as_bytes());
-    push_len_prefixed(&mut out, &canonical);
-    out
-}
 
 /// Independent `#labyrinth_witness` HTTP client implementing [`MailboxDirectory`]
 /// and [`KeyPublisher`] (`CB-47`). Talks ONLY to `labyrinth-witness`, never `mls-ds`.
