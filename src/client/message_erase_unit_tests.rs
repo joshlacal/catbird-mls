@@ -509,3 +509,417 @@ fn erase_does_not_lower_unread_count_for_own_or_non_displayable_rows() {
     assert!(!reaction.unread_changed);
     assert_eq!(unread_count(&db), 1);
 }
+
+#[test]
+fn cross_client_fixture_delivery_non_author_noop_and_repeated_retries_preserve_unread_count() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/cross_client_retraction_fixtures.json"
+    ))
+    .expect("parse cross-client retraction fixture");
+    let cid = fixture["conversation"]["conversation_id_uuid"]
+        .as_str()
+        .unwrap();
+    let alice = fixture["actors"]["alice_did"].as_str().unwrap();
+    let eve = fixture["actors"]["eve_did"].as_str().unwrap();
+    let originals = fixture["original_messages"].as_array().unwrap();
+
+    let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+    db.write_tx(|tx| {
+        tx.upsert_conversation(&crate::storage::ConversationRow {
+            conversation_id: cid.into(),
+            group_id: vec![0u8; 32],
+            sequencer_did: "did:web:chat.catbird.blue".into(),
+            space_uri: None,
+            generation: 1,
+            epoch: 3,
+            last_seq: 12,
+            unread_count: 2,
+            title: None,
+            updated_at_ms: 1,
+        })?;
+        // Read watermark covers seq 9 ("read_message"); seq 10 and seq 11 are unread.
+        tx.put_account_meta(&format!("{LOCAL_READ_WATERMARK_PREFIX}{cid}"), "9", 1)?;
+        for msg in originals {
+            let seq = msg["seq"].as_i64().unwrap();
+            let mid = msg["message_id_uuid"].as_str().unwrap();
+            let sender = msg["sender_did"].as_str().unwrap();
+            let plaintext = if msg["kind"].as_str() == Some("edit") {
+                serde_json::json!({
+                    "version": 1,
+                    "messageType": "edit",
+                    "edit": {
+                        "targetMessageId": msg["target_message_id_uuid"].as_str().unwrap(),
+                        "newText": msg["text"].as_str().unwrap(),
+                    }
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "version": 1,
+                    "messageType": "text",
+                    "text": msg["text"].as_str().unwrap(),
+                })
+                .to_string()
+            };
+            tx.insert_message(&MessageRow {
+                message_id: mid.into(),
+                conversation_id: cid.into(),
+                group_id: vec![0u8; 32],
+                epoch: 3,
+                seq,
+                sender_did: sender.into(),
+                sender_device_id: "dev".into(),
+                plaintext_json: plaintext,
+                created_at_ms: seq * 1000,
+                is_own: false,
+            })?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let convo_unread = || {
+        db.read_tx(|tx| tx.get_conversation(cid))
+            .unwrap()
+            .unwrap()
+            .unread_count
+    };
+
+    // 1. Non-author no-op: Eve attempting to retract Alice's seq 10 message leaves row & unread intact.
+    let n2b_target_id = fixture["cases"]["native_to_browser_delivery"]["resolved_target"]
+        ["target_message_id_uuid"]
+        .as_str()
+        .unwrap();
+    let noop = db
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                cid,
+                n2b_target_id,
+                Some(eve),
+                EraseKind::Unsent("unsent-peer"),
+                20,
+            )
+        })
+        .unwrap();
+    assert!(!noop.existed);
+    assert!(!noop.unread_changed);
+    assert!(db
+        .read_tx(|tx| tx.get_conversation_message(cid, n2b_target_id))
+        .unwrap()
+        .is_some());
+    assert_eq!(convo_unread(), 2);
+
+    // 2. Native-to-browser delivery + retries / repeated delivery:
+    // First delivery erases seq 10 (and its edit at seq 12) and drops unread_count 2 -> 1.
+    let first = db
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                cid,
+                n2b_target_id,
+                Some(alice),
+                EraseKind::Unsent("unsent-peer"),
+                21,
+            )
+        })
+        .unwrap();
+    assert!(first.existed);
+    assert!(first.unread_changed);
+    assert_eq!(convo_unread(), 1);
+    let edit_id = originals
+        .iter()
+        .find(|m| m["label"] == "edit_of_seq_10")
+        .unwrap()["message_id_uuid"]
+        .as_str()
+        .unwrap();
+    assert!(db
+        .read_tx(|tx| tx.get_conversation_message(cid, edit_id))
+        .unwrap()
+        .is_none());
+
+    // Repeated deliveries / retries must be idempotent with unchanged unread_count.
+    for attempt in 2..=3 {
+        let retry = db
+            .write_tx(|tx| {
+                erase_message_content(
+                    tx,
+                    cid,
+                    n2b_target_id,
+                    Some(alice),
+                    EraseKind::Unsent("unsent-peer"),
+                    20 + attempt,
+                )
+            })
+            .unwrap();
+        assert!(
+            !retry.existed,
+            "retry {attempt} must report existed == false"
+        );
+        assert!(
+            !retry.unread_changed,
+            "retry {attempt} must not report unread_changed"
+        );
+        assert_eq!(
+            convo_unread(),
+            1,
+            "retry {attempt} must leave unread_count unchanged"
+        );
+    }
+
+    // 3. Browser-to-native delivery: erases seq 11 and drops unread_count 1 -> 0; retry keeps 0.
+    let b2n_target_id = fixture["cases"]["browser_to_native_delivery"]["expected_native_target"]
+        ["target_message_id_uuid"]
+        .as_str()
+        .unwrap();
+    let b2n = db
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                cid,
+                b2n_target_id,
+                Some(alice),
+                EraseKind::Unsent("unsent-peer"),
+                25,
+            )
+        })
+        .unwrap();
+    assert!(b2n.existed);
+    assert!(b2n.unread_changed);
+    assert_eq!(convo_unread(), 0);
+
+    let b2n_retry = db
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                cid,
+                b2n_target_id,
+                Some(alice),
+                EraseKind::Unsent("unsent-peer"),
+                26,
+            )
+        })
+        .unwrap();
+    assert!(!b2n_retry.existed);
+    assert!(!b2n_retry.unread_changed);
+    assert_eq!(convo_unread(), 0);
+}
+
+#[test]
+fn cross_client_retraction_fixtures_conform_to_tombstone_lexicon_and_round_trip_both_directions() {
+    use base64::Engine;
+    use serde_json::{json, Value};
+
+    fn uuid_str_to_16_bytes(id: &str) -> Result<[u8; 16], String> {
+        let parsed = uuid::Uuid::parse_str(id).map_err(|e| format!("invalid UUID '{id}': {e}"))?;
+        Ok(*parsed.as_bytes())
+    }
+
+    fn bytes_16_to_uuid_str(bytes: &[u8]) -> Result<String, String> {
+        let arr: [u8; 16] = bytes
+            .try_into()
+            .map_err(|_| format!("expected 16 UUID bytes, got {}", bytes.len()))?;
+        Ok(uuid::Uuid::from_bytes(arr).hyphenated().to_string())
+    }
+
+    fn native_retraction_to_tombstone_frame(
+        frame_message_id_uuid: &str,
+        context: &Value,
+        native_payload: &Value,
+        resolved_target_seq: u64,
+    ) -> Result<Value, String> {
+        if native_payload.get("messageType").and_then(Value::as_str) != Some("unsend") {
+            return Err("expected native payload with messageType == 'unsend'".into());
+        }
+        let target_uuid = native_payload
+            .pointer("/unsend/messageId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing /unsend/messageId".to_string())?;
+        if resolved_target_seq < 1 {
+            return Err("targetSeq must be >= 1".into());
+        }
+        let b64 = base64::engine::general_purpose::STANDARD;
+        Ok(json!({
+            "protocol": "blue.catbird.chat.application",
+            "version": 1,
+            "messageId": { "$bytes": b64.encode(uuid_str_to_16_bytes(frame_message_id_uuid)?) },
+            "context": context,
+            "body": {
+                "$type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+                "tombstone": {
+                    "target": {
+                        "targetSeq": resolved_target_seq,
+                        "targetMessageId": { "$bytes": b64.encode(uuid_str_to_16_bytes(target_uuid)?) }
+                    }
+                }
+            }
+        }))
+    }
+
+    fn tombstone_frame_to_native_target(frame: &Value) -> Result<(u64, String), String> {
+        crate::orchestrator::canonical_application_content(frame)
+            .map_err(|e| format!("invalid applicationFrame: {e}"))?;
+        if frame.pointer("/body/$type").and_then(Value::as_str)
+            != Some("blue.catbird.chat.defs#tombstoneFrameVariant")
+        {
+            return Err("expected blue.catbird.chat.defs#tombstoneFrameVariant".into());
+        }
+        let target_seq = frame
+            .pointer("/body/tombstone/target/targetSeq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing targetSeq".to_string())?;
+        let target_b64 = frame
+            .pointer("/body/tombstone/target/targetMessageId/$bytes")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing targetMessageId.$bytes".to_string())?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(target_b64)
+            .map_err(|e| format!("invalid base64 targetMessageId: {e}"))?;
+        Ok((target_seq, bytes_16_to_uuid_str(&raw)?))
+    }
+
+    fn resolve_earlier_original_message<'a>(
+        originals: &'a [Value],
+        frame_seq: u64,
+        sender_did: &str,
+        target_seq: u64,
+        target_uuid: &str,
+    ) -> Option<&'a Value> {
+        if target_seq >= frame_seq {
+            return None;
+        }
+        originals.iter().find(|msg| {
+            msg.get("kind").and_then(Value::as_str) == Some("message")
+                && msg.get("seq").and_then(Value::as_u64) == Some(target_seq)
+                && msg.get("message_id_uuid").and_then(Value::as_str) == Some(target_uuid)
+                && msg.get("sender_did").and_then(Value::as_str) == Some(sender_did)
+        })
+    }
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/cross_client_retraction_fixtures.json"
+    ))
+    .expect("parse fixture json");
+    let context = &fixture["conversation"]["context"];
+    let originals = fixture["original_messages"].as_array().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD;
+
+    // Verify UUID <-> 16-byte $bytes consistency in fixture.
+    assert_eq!(
+        b64.encode(
+            uuid_str_to_16_bytes(
+                fixture["conversation"]["conversation_id_uuid"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap()
+        ),
+        fixture["conversation"]["conversation_id_bytes_b64"]
+            .as_str()
+            .unwrap()
+    );
+    for msg in originals {
+        assert_eq!(
+            b64.encode(uuid_str_to_16_bytes(msg["message_id_uuid"].as_str().unwrap()).unwrap()),
+            msg["message_id_bytes_b64"].as_str().unwrap()
+        );
+    }
+
+    // 1. Native-to-browser translation matches canonical DAG-CBOR byte-for-byte.
+    let n2b = &fixture["cases"]["native_to_browser_delivery"];
+    let translated = native_retraction_to_tombstone_frame(
+        n2b["frame_message_id_uuid"].as_str().unwrap(),
+        context,
+        &n2b["native_legacy_payload"],
+        n2b["resolved_target"]["target_seq"].as_u64().unwrap(),
+    )
+    .expect("native -> browser translation");
+    let translated_cbor = crate::orchestrator::canonical_application_content(&translated)
+        .expect("translated DAG-CBOR");
+    let fixture_cbor =
+        crate::orchestrator::canonical_application_content(&n2b["canonical_application_frame"])
+            .expect("fixture DAG-CBOR");
+    assert_eq!(translated_cbor, fixture_cbor);
+    let (n2b_seq, n2b_uuid) =
+        tombstone_frame_to_native_target(&translated).expect("browser -> native round-trip");
+    assert_eq!(
+        n2b_seq,
+        n2b["resolved_target"]["target_seq"].as_u64().unwrap()
+    );
+    assert_eq!(
+        n2b_uuid,
+        n2b["resolved_target"]["target_message_id_uuid"]
+            .as_str()
+            .unwrap()
+    );
+    assert!(resolve_earlier_original_message(
+        originals,
+        n2b["frame_seq"].as_u64().unwrap(),
+        n2b["sender_did"].as_str().unwrap(),
+        n2b_seq,
+        &n2b_uuid,
+    )
+    .is_some());
+
+    // 2. Browser-to-native translation validates DAG-CBOR and yields exact (targetSeq, UUIDv4).
+    let b2n = &fixture["cases"]["browser_to_native_delivery"];
+    let (b2n_seq, b2n_uuid) = tombstone_frame_to_native_target(&b2n["canonical_application_frame"])
+        .expect("browser -> native translation");
+    assert_eq!(
+        b2n_seq,
+        b2n["expected_native_target"]["target_seq"]
+            .as_u64()
+            .unwrap()
+    );
+    assert_eq!(
+        b2n_uuid,
+        b2n["expected_native_target"]["target_message_id_uuid"]
+            .as_str()
+            .unwrap()
+    );
+    assert!(resolve_earlier_original_message(
+        originals,
+        b2n["frame_seq"].as_u64().unwrap(),
+        b2n["sender_did"].as_str().unwrap(),
+        b2n_seq,
+        &b2n_uuid,
+    )
+    .is_some());
+
+    // 3. Non-author tombstone is schema-valid on the wire, but rejected as a no-op by author check.
+    let non_author = &fixture["cases"]["non_author_noop"];
+    let (na_seq, na_uuid) =
+        tombstone_frame_to_native_target(&non_author["canonical_application_frame"])
+            .expect("non-author frame is structurally valid DAG-CBOR");
+    assert!(resolve_earlier_original_message(
+        originals,
+        non_author["frame_seq"].as_u64().unwrap(),
+        non_author["sender_did"].as_str().unwrap(),
+        na_seq,
+        &na_uuid,
+    )
+    .is_none());
+
+    // 4. Targeting an edit mutation (seq 12) rather than an original message is rejected.
+    let edit_entry = originals
+        .iter()
+        .find(|m| m["label"] == "edit_of_seq_10")
+        .unwrap();
+    assert!(resolve_earlier_original_message(
+        originals,
+        16,
+        edit_entry["sender_did"].as_str().unwrap(),
+        edit_entry["seq"].as_u64().unwrap(),
+        edit_entry["message_id_uuid"].as_str().unwrap(),
+    )
+    .is_none());
+
+    // 5. Invalid frames (non-16-byte targetMessageId, targetSeq == 0) fail canonical schema validation.
+    for invalid in fixture["invalid_frames"].as_array().unwrap() {
+        let label = invalid["label"].as_str().unwrap();
+        assert!(
+            crate::orchestrator::canonical_application_content(&invalid["frame"]).is_err(),
+            "invalid fixture '{label}' must fail canonical_application_content"
+        );
+    }
+}

@@ -7160,16 +7160,15 @@ impl CatbirdMlsClient {
                 |label| label == crate::chat_v2::wire::APPLICATION_ENTRY_KIND,
             );
             if entry_seq > convo.last_seq && entry_seq == expected_next_seq && is_application {
-                let (batch_applied, batch_unread_changed) = self
-                    .try_apply_inbound_application_batch(
-                        cid,
-                        canonical_dev_id,
-                        &convo.sequencer_did,
-                        &sorted_entries[index..],
-                        expected_next_seq,
-                        |seq| pending_receipts.contains_key(&seq),
-                        &flat_auth_keys,
-                    )?;
+                let batch_applied = self.try_apply_inbound_application_batch(
+                    cid,
+                    canonical_dev_id,
+                    &convo.sequencer_did,
+                    &sorted_entries[index..],
+                    expected_next_seq,
+                    |seq| pending_receipts.contains_key(&seq),
+                    &flat_auth_keys,
+                )?;
                 if batch_applied > 0 {
                     let last_applied_seq = expected_next_seq
                         .checked_add((batch_applied as i64) - 1)
@@ -7185,9 +7184,6 @@ impl CatbirdMlsClient {
                     self.notify_change(PlatformChangeEvent::MessagesUpdated {
                         conversation_id: cid.to_string(),
                     });
-                    if batch_unread_changed {
-                        self.notify_change(PlatformChangeEvent::ConversationsUpdated);
-                    }
                     continue;
                 }
             }
@@ -9422,8 +9418,7 @@ impl CatbirdMlsClient {
                     )? {
                         c.last_seq = c.last_seq.max(entry_seq);
                         c.updated_at_ms = now_ms;
-                        tx.upsert_conversation(&c)?;
-                        return Ok(false);
+                        return tx.upsert_conversation(&c);
                     }
                     // An edit of a message erased here for the same sender: verified above,
                     // stored nowhere (no row, evidence or witness copy carries its new text).
@@ -9432,8 +9427,7 @@ impl CatbirdMlsClient {
                     )? {
                         c.last_seq = c.last_seq.max(entry_seq);
                         c.updated_at_ms = now_ms;
-                        tx.upsert_conversation(&c)?;
-                        return Ok(false);
+                        return tx.upsert_conversation(&c);
                     }
                     let inner =
                         crate::messaging::receive::PrivateMessagePlaintextEnvelope::from_padded_bytes(
@@ -9441,33 +9435,10 @@ impl CatbirdMlsClient {
                         )?;
                     let canonical_frame = String::from_utf8(inner.canonical_payload_bytes)
                         .map_err(|e| MLSError::Cryptography(format!("archive frame UTF-8: {e}")))?;
-                    let payload = serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(
+                    serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(
                         &canonical_frame,
                     )
                     .map_err(|e| MLSError::Cryptography(format!("archive frame payload: {e}")))?;
-                    if payload.message_type == crate::orchestrator::MLSMessageType::Unsend {
-                        c.last_seq = c.last_seq.max(entry_seq);
-                        c.updated_at_ms = now_ms;
-                        tx.upsert_conversation(&c)?;
-                        let mut unread_changed = false;
-                        if let Some(target_id) = payload
-                            .unsend
-                            .as_ref()
-                            .map(|u| u.message_id.as_str())
-                            .filter(|id| !id.trim().is_empty())
-                        {
-                            let erased = super::message_erase::erase_message_content(
-                                tx,
-                                cid,
-                                target_id,
-                                Some(sender_did),
-                                super::message_erase::EraseKind::Unsent("unsent-peer"),
-                                now_ms,
-                            )?;
-                            unread_changed = erased.unread_changed;
-                        }
-                        return Ok(unread_changed);
-                    }
                     let archive = QueuedLabyrinthArchivePayload {
                         version: 1,
                         message_id: msg_id.to_owned(),
@@ -9530,8 +9501,7 @@ impl CatbirdMlsClient {
                         c.unread_count = c.unread_count.saturating_add(1);
                     }
                     c.updated_at_ms = now_ms;
-                    tx.upsert_conversation(&c)?;
-                    Ok(false)
+                    tx.upsert_conversation(&c)
                 });
                 #[cfg(feature = "sim")]
                 if decrypt_result.is_err()
@@ -9584,14 +9554,11 @@ impl CatbirdMlsClient {
                     pass.applied = pass.applied.saturating_add(1);
                     continue;
                 }
-                let unread_changed = decrypt_result?;
+                decrypt_result?;
 
                 self.notify_change(PlatformChangeEvent::MessagesUpdated {
                     conversation_id: cid.to_string(),
                 });
-                if unread_changed {
-                    self.notify_change(PlatformChangeEvent::ConversationsUpdated);
-                }
                 pass.max_seq = pass.max_seq.max(entry_seq);
                 pass.applied = pass.applied.saturating_add(1);
                 continue;
@@ -9812,13 +9779,13 @@ impl CatbirdMlsClient {
         start_expected_seq: i64,
         has_pending_receipt: impl Fn(i64) -> bool,
         flat_auth_keys: &[AuthorizedPeerDeviceKey],
-    ) -> Result<(usize, bool), MLSError> {
+    ) -> Result<usize, MLSError> {
         if crate::planted::is_planted_bug_active(
             crate::planted::PlantedBug::P9AutomatedForcedRejoinOnDecryptFailure,
         ) || crate::planted::is_planted_bug_active(
             crate::planted::PlantedBug::P13AdvanceSeqCursorBeforeDurableStore,
         ) {
-            return Ok((0, false));
+            return Ok(0);
         }
         #[cfg(feature = "sim")]
         if self.sim_reopened
@@ -9826,7 +9793,7 @@ impl CatbirdMlsClient {
                 crate::planted::PlantedBug::P12SkipMessageIdDedupeAfterCrashRestart,
             )
         {
-            return Ok((0, false));
+            return Ok(0);
         }
 
         struct PreparedInboundApp<'a> {
@@ -9988,13 +9955,13 @@ impl CatbirdMlsClient {
         }
 
         if prepared.is_empty() {
-            return Ok((0, false));
+            return Ok(0);
         }
 
         let now_ms = self.hooks.now_ms();
         self.db.write_tx(|tx| {
             let Some(mut c) = tx.get_conversation(cid)? else {
-                return Ok((0, false));
+                return Ok(0);
             };
             let local_coords_opt: Option<(i64, Value, Vec<u8>, Vec<u8>)> =
                 if let Some(raw) = tx.get_account_meta(&format!("conversation_coords:{cid}"))? {
@@ -10012,7 +9979,6 @@ impl CatbirdMlsClient {
                 };
             let c_group_hex = hex::encode(&c.group_id);
             let mut applied = 0usize;
-            let mut any_unread_changed = false;
 
             for prep in &prepared {
                 if prep.entry_seq <= c.last_seq {
@@ -10065,7 +10031,7 @@ impl CatbirdMlsClient {
                     .map_err(|e| map_rusqlite_err("SAVEPOINT app_batch_sp", &e))?;
 
                 let mut entry_c = c.clone();
-                let step_res = (|| -> Result<bool, MLSError> {
+                let step_res = (|| -> Result<(), MLSError> {
                     if super::send_counter::has_own_receipt_mismatch_at_entry(
                         tx,
                         cid,
@@ -10279,8 +10245,7 @@ impl CatbirdMlsClient {
                     )? {
                         entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
                         entry_c.updated_at_ms = now_ms;
-                        tx.upsert_conversation(&entry_c)?;
-                        return Ok(false);
+                        return tx.upsert_conversation(&entry_c);
                     }
                     if super::message_erase::is_frame_erased(
                         tx,
@@ -10291,8 +10256,7 @@ impl CatbirdMlsClient {
                     )? {
                         entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
                         entry_c.updated_at_ms = now_ms;
-                        tx.upsert_conversation(&entry_c)?;
-                        return Ok(false);
+                        return tx.upsert_conversation(&entry_c);
                     }
                     let inner =
                         crate::messaging::receive::PrivateMessagePlaintextEnvelope::from_padded_bytes(
@@ -10300,38 +10264,10 @@ impl CatbirdMlsClient {
                         )?;
                     let canonical_frame = String::from_utf8(inner.canonical_payload_bytes)
                         .map_err(|e| MLSError::Cryptography(format!("archive frame UTF-8: {e}")))?;
-                    let payload = serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(
+                    serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(
                         &canonical_frame,
                     )
                     .map_err(|e| MLSError::Cryptography(format!("archive frame payload: {e}")))?;
-                    if payload.message_type == crate::orchestrator::MLSMessageType::Unsend {
-                        entry_c.last_seq = entry_c.last_seq.max(prep.entry_seq);
-                        entry_c.updated_at_ms = now_ms;
-                        tx.upsert_conversation(&entry_c)?;
-                        let mut unread_changed = false;
-                        if let Some(target_id) = payload
-                            .unsend
-                            .as_ref()
-                            .map(|u| u.message_id.as_str())
-                            .filter(|id| !id.trim().is_empty())
-                        {
-                            let erased = super::message_erase::erase_message_content(
-                                tx,
-                                cid,
-                                target_id,
-                                Some(sender_did),
-                                super::message_erase::EraseKind::Unsent("unsent-peer"),
-                                now_ms,
-                            )?;
-                            unread_changed = erased.unread_changed;
-                            if unread_changed {
-                                if let Some(updated) = tx.get_conversation(cid)? {
-                                    entry_c.unread_count = updated.unread_count;
-                                }
-                            }
-                        }
-                        return Ok(unread_changed);
-                    }
                     let archive = QueuedLabyrinthArchivePayload {
                         version: 1,
                         message_id: prep.msg_id.to_owned(),
@@ -10391,19 +10327,17 @@ impl CatbirdMlsClient {
                         entry_c.unread_count = entry_c.unread_count.saturating_add(1);
                     }
                     entry_c.updated_at_ms = now_ms;
-                    tx.upsert_conversation(&entry_c)?;
-                    Ok(false)
+                    tx.upsert_conversation(&entry_c)
                 })();
 
                 match step_res {
-                    Ok(unread_changed) => {
+                    Ok(()) => {
                         tx.conn()
                             .prepare_cached("RELEASE SAVEPOINT app_batch_sp;")
                             .and_then(|mut s| s.execute([]))
                             .map_err(|e| map_rusqlite_err("RELEASE SAVEPOINT app_batch_sp", &e))?;
                         c = entry_c;
                         applied += 1;
-                        any_unread_changed |= unread_changed;
                     }
                     Err(_) => {
                         let _ = tx.conn().execute_batch(
@@ -10415,7 +10349,7 @@ impl CatbirdMlsClient {
                 }
             }
 
-            Ok((applied, any_unread_changed))
+            Ok(applied)
         })
     }
 
@@ -10744,7 +10678,7 @@ impl CatbirdMlsClient {
                     return self.sync_conversation(&cid);
                 }
 
-                let (applied, _) = self.try_apply_inbound_application_batch(
+                let applied = self.try_apply_inbound_application_batch(
                     &cid,
                     &canonical_dev_id,
                     &convo.sequencer_did,

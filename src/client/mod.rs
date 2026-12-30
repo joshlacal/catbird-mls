@@ -3294,7 +3294,6 @@ pub(crate) mod native_client {
                 convo.updated_at_ms = now_ms;
                 tx.upsert_conversation(&convo)?;
 
-                let is_unsend_control = super::message_erase::is_unsend_control_frame(&frame_json);
                 let row = MessageRow {
                     message_id: message_id.to_string(),
                     conversation_id: conversation_id.to_string(),
@@ -3307,45 +3306,42 @@ pub(crate) mod native_client {
                     created_at_ms: now_ms,
                     is_own: true,
                 };
-                if !is_unsend_control {
-                    tx.insert_message(&row)?;
+                tx.insert_message(&row)?;
 
-                    let group_id_hex = hex::encode(&convo.group_id);
-                    let queued_payload = QueuedLabyrinthArchivePayload {
-                        version: 1,
-                        message_id: message_id.to_string(),
-                        conversation_id: conversation_id.to_string(),
-                        group_id_hex: group_id_hex.clone(),
-                        epoch: convo.epoch,
-                        expected_member_dids: group
-                            .members()
-                            .map(|member| {
-                                let scoped = String::from_utf8(
-                                    member.credential.serialized_content().to_vec(),
-                                )
-                                .map_err(|_| {
-                                    MLSError::Cryptography("invalid member identity".into())
-                                })?;
-                                Ok(scoped.split('#').next().unwrap_or(&scoped).to_owned())
-                            })
-                            .collect::<Result<std::collections::BTreeSet<_>, MLSError>>()?
-                            .into_iter()
-                            .collect(),
-                        seq: next_seq,
-                        sender_did: self.normalized_did.clone(),
-                        sender_device_id: self.config.device_id.clone(),
-                        sequencer_did: convo.sequencer_did.clone(),
-                        space_uri: convo.space_uri.clone(),
-                        plaintext_json: frame_json.clone(),
-                        labyrinth_frame_json: frame_json.clone(),
-                        mls_ciphertext_b64: BASE64_STANDARD.encode(&ciphertext_bytes),
-                        frame_nonce_b64: Some(BASE64_STANDARD.encode(frame_nonce)),
-                        sequencer_receipt_json: None,
-                        original_sender_attestation_json: None,
-                        created_at_ms: now_ms,
-                    };
-                    super::archive_policy::enqueue(tx, &queued_payload)?;
-                }
+                let group_id_hex = hex::encode(&convo.group_id);
+                let queued_payload = QueuedLabyrinthArchivePayload {
+                    version: 1,
+                    message_id: message_id.to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    group_id_hex: group_id_hex.clone(),
+                    epoch: convo.epoch,
+                    expected_member_dids: group
+                        .members()
+                        .map(|member| {
+                            let scoped =
+                                String::from_utf8(member.credential.serialized_content().to_vec())
+                                    .map_err(|_| {
+                                        MLSError::Cryptography("invalid member identity".into())
+                                    })?;
+                            Ok(scoped.split('#').next().unwrap_or(&scoped).to_owned())
+                        })
+                        .collect::<Result<std::collections::BTreeSet<_>, MLSError>>()?
+                        .into_iter()
+                        .collect(),
+                    seq: next_seq,
+                    sender_did: self.normalized_did.clone(),
+                    sender_device_id: self.config.device_id.clone(),
+                    sequencer_did: convo.sequencer_did.clone(),
+                    space_uri: convo.space_uri.clone(),
+                    plaintext_json: frame_json.clone(),
+                    labyrinth_frame_json: frame_json.clone(),
+                    mls_ciphertext_b64: BASE64_STANDARD.encode(&ciphertext_bytes),
+                    frame_nonce_b64: Some(BASE64_STANDARD.encode(frame_nonce)),
+                    sequencer_receipt_json: None,
+                    original_sender_attestation_json: None,
+                    created_at_ms: now_ms,
+                };
+                super::archive_policy::enqueue(tx, &queued_payload)?;
 
                 Ok(row)
             })?;

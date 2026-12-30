@@ -833,8 +833,6 @@ pub struct MLSMessagePayload {
     pub delivery_ack: Option<MLSDeliveryAckPayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_request: Option<MLSRecoveryRequestPayload>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsend: Option<MLSUnsendPayload>,
 }
 
 /// Message type discriminator, matching iOS MLSMessageType.
@@ -854,18 +852,8 @@ pub enum MLSMessageType {
     System,
     DeliveryAck,
     RecoveryRequest,
-    Unsend,
     #[serde(other)]
     Unknown,
-}
-
-/// Authenticated live message retraction — emitted by the original sender so live
-/// peers erase their local copy immediately without waiting for archive restore.
-/// Serializes as `{"messageId": "..."}` matching `/unsend/messageId`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MLSUnsendPayload {
-    pub message_id: String,
 }
 
 /// Delivery acknowledgement — emitted after a device successfully decrypts
@@ -1010,7 +998,6 @@ impl MLSMessagePayload {
             reaction: None,
             delivery_ack: None,
             recovery_request: None,
-            unsend: None,
         }
     }
 
@@ -1025,7 +1012,6 @@ impl MLSMessagePayload {
             reaction: None,
             delivery_ack: None,
             recovery_request: None,
-            unsend: None,
         }
     }
 
@@ -1049,7 +1035,6 @@ impl MLSMessagePayload {
             reaction: None,
             delivery_ack: None,
             recovery_request: None,
-            unsend: None,
         }
     }
 
@@ -1064,7 +1049,6 @@ impl MLSMessagePayload {
             reaction: None,
             delivery_ack: None,
             recovery_request: None,
-            unsend: None,
         }
     }
 
@@ -1083,24 +1067,6 @@ impl MLSMessagePayload {
             }),
             delivery_ack: None,
             recovery_request: None,
-            unsend: None,
-        }
-    }
-
-    /// Create a live unsend control payload targeting an earlier message.
-    pub fn unsend(message_id: &str) -> Self {
-        Self {
-            version: 1,
-            message_type: MLSMessageType::Unsend,
-            text: None,
-            embed: None,
-            reply_to: None,
-            reaction: None,
-            delivery_ack: None,
-            recovery_request: None,
-            unsend: Some(MLSUnsendPayload {
-                message_id: message_id.to_string(),
-            }),
         }
     }
 
@@ -1195,7 +1161,6 @@ impl MLSMessagePayload {
             | MLSMessageType::AdminAction
             | MLSMessageType::DeliveryAck
             | MLSMessageType::RecoveryRequest
-            | MLSMessageType::Unsend
             | MLSMessageType::Unknown => false,
         }
     }
@@ -1210,7 +1175,6 @@ impl MLSMessagePayload {
                 | MLSMessageType::AdminAction
                 | MLSMessageType::DeliveryAck
                 | MLSMessageType::RecoveryRequest
-                | MLSMessageType::Unsend
         )
     }
 
@@ -1486,34 +1450,6 @@ mod tests {
         assert!(!payload.is_displayable());
         assert!(payload.is_known_control());
         assert!(payload.display_text().is_empty());
-    }
-
-    #[test]
-    fn unsend_is_known_control_not_displayable_and_matches_pointer_layout() {
-        let payload = MLSMessagePayload::unsend("msg-unsend-1");
-        assert_eq!(payload.message_type, MLSMessageType::Unsend);
-        assert!(!payload.is_displayable());
-        assert!(payload.is_known_control());
-        assert!(payload.display_text().is_empty());
-
-        let encoded = payload.encode().expect("encode unsend");
-        let value: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
-        assert_eq!(value["messageType"], "unsend");
-        assert_eq!(
-            value.pointer("/unsend/messageId"),
-            Some(&serde_json::json!("msg-unsend-1"))
-        );
-
-        let decoded = MLSMessagePayload::decode(&encoded).expect("decode unsend");
-        assert_eq!(decoded.message_type, MLSMessageType::Unsend);
-        assert_eq!(
-            decoded.unsend,
-            Some(MLSUnsendPayload {
-                message_id: "msg-unsend-1".to_string()
-            })
-        );
-        assert!(!decoded.is_displayable());
-        assert!(decoded.is_known_control());
     }
 
     #[test]

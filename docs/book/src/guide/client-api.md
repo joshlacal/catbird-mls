@@ -55,7 +55,7 @@ Free helper: `parse_invite_link_url(raw_url_or_fragment)`.
 | Method | Does |
 |---|---|
 | `send_message(conversation_id, message_id, text)` | Sends a message |
-| `unsend_message(conversation_id, message_id)` | Broadcasts an authenticated live MLS unsend frame to peers, erases the local copy, and redacts the Labyrinth archive when history backup is enabled (succeeds for live peers even when backup is off) |
+| `unsend_message(conversation_id, message_id)` | Unsends one of your messages |
 | `upload_conversation_attachment(conversation_id, bytes, mime_type)` | Encrypts and uploads an attachment; returns what to embed in the message |
 | `acknowledge_entries_up_to(conversation_id, seq)` | Tells the delivery service which entries this device has |
 | `get_read_state`, `advance_read_state`, `list_read_states` | Read positions, synced across the account's devices |

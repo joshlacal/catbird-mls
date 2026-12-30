@@ -4703,21 +4703,7 @@ impl CatbirdMlsClient {
                 None => Ok(true),
             }
         })?;
-        // Broadcast an authenticated live MLS unsend control frame with `noBackup: true` so live
-        // peer devices erase their copies immediately regardless of backup settings.
-        let unsend_frame = serde_json::json!({
-            "version": 1,
-            "messageType": "unsend",
-            "unsend": {
-                "messageId": message_id,
-            },
-            "noBackup": true,
-        });
-        let unsend_frame_id = self.hooks.uuid_v4().to_string();
-        self.send_canonical_frame(conversation_id, &unsend_frame_id, &unsend_frame.to_string())?;
-
-        let should_redact_archive = !local_only && self.labyrinth_status()?.backup_enabled;
-        let (count, erased) = if !should_redact_archive {
+        if local_only {
             // Marker and erase commit together: the row, its evidence and queued copies go.
             let erased = self.db.write_tx(|tx| {
                 erase_message_content(
@@ -4729,38 +4715,48 @@ impl CatbirdMlsClient {
                     self.hooks.now_ms(),
                 )
             })?;
-            (0u32, erased)
-        } else {
-            self.pin_native_conversation(conversation_id)?;
-            self.native_archive_run(async {
-                let mut session = self
-                    .native_archive_deps()?
-                    .enable()
-                    .await
-                    .map_err(native_archive_error)?;
-                let count = session
-                    .unsend_native_message(conversation_id, message_id)
-                    .await
-                    .map_err(native_archive_error)?
-                    .map_err(|error| MLSError::Cryptography(format!("Labyrinth unsend: {error}")))?;
-                // The redaction is durable. Erase the local content and write the marker in one
-                // transaction: no later flush, kick rescue, restore or reindex brings it back. The
-                // marker replaces the evidence for own-echo recognition in sync.
-                let erased = self.db.write_tx(|tx| {
-                    erase_message_content(
-                        tx,
-                        conversation_id,
-                        message_id,
-                        Some(&self.normalized_did),
-                        EraseKind::Unsent("unsent"),
-                        self.hooks.now_ms(),
-                    )
-                })?;
-                let count = u32::try_from(count)
-                    .map_err(|_| MLSError::Internal("unsend count overflow".into()))?;
-                Ok::<_, MLSError>((count, erased))
-            })?
-        };
+            self.notify(PlatformChangeEvent::MessagesUpdated {
+                conversation_id: conversation_id.to_owned(),
+            });
+            if erased.unread_changed {
+                self.notify(PlatformChangeEvent::ConversationsUpdated);
+            }
+            return Ok(0);
+        }
+        if !self.labyrinth_status()?.backup_enabled {
+            return Err(MLSError::InvalidState(
+                "LabyrinthBackupDisabled".to_string(),
+            ));
+        }
+        self.pin_native_conversation(conversation_id)?;
+        let (count, erased) = self.native_archive_run(async {
+            let mut session = self
+                .native_archive_deps()?
+                .enable()
+                .await
+                .map_err(native_archive_error)?;
+            let count = session
+                .unsend_native_message(conversation_id, message_id)
+                .await
+                .map_err(native_archive_error)?
+                .map_err(|error| MLSError::Cryptography(format!("Labyrinth unsend: {error}")))?;
+            // The redaction is durable. Erase the local content and write the marker in one
+            // transaction: no later flush, kick rescue, restore or reindex brings it back. The
+            // marker replaces the evidence for own-echo recognition in sync.
+            let erased = self.db.write_tx(|tx| {
+                erase_message_content(
+                    tx,
+                    conversation_id,
+                    message_id,
+                    Some(&self.normalized_did),
+                    EraseKind::Unsent("unsent"),
+                    self.hooks.now_ms(),
+                )
+            })?;
+            let count = u32::try_from(count)
+                .map_err(|_| MLSError::Internal("unsend count overflow".into()))?;
+            Ok::<_, MLSError>((count, erased))
+        })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
             conversation_id: conversation_id.to_owned(),
         });

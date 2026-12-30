@@ -173,12 +173,6 @@ pub(crate) fn is_frame_erased(
 /// independent of Labyrinth backup state.
 pub(crate) const LOCAL_READ_WATERMARK_PREFIX: &str = "local.read_watermark:";
 
-/// True when `frame_json` is a live `MLSMessageType::Unsend` control frame.
-pub(crate) fn is_unsend_control_frame(frame_json: &str) -> bool {
-    serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(frame_json)
-        .is_ok_and(|p| p.message_type == crate::orchestrator::MLSMessageType::Unsend)
-}
-
 /// Read the highest stored read watermark for `conversation_id` across Labyrinth mailbox
 /// watermarks, queued read-state advances, and local `mark_conversation_read` watermarks.
 fn stored_read_watermark(tx: &SqlReadTx<'_>, conversation_id: &str) -> Result<i64, MLSError> {

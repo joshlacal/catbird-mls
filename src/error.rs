@@ -737,10 +737,6 @@ pub enum MlsFfiError {
     /// error string with the same spelling does not constitute this result.
     #[error("EnrollmentDeviceIdentityMismatch")]
     EnrollmentDeviceIdentityMismatch,
-
-    /// A backup-only operation was called while user Labyrinth backup is disabled.
-    #[error("Labyrinth backup is disabled")]
-    LabyrinthBackupDisabled,
 }
 
 impl From<MLSError> for MlsFfiError {
@@ -877,9 +873,6 @@ impl From<MLSError> for MlsFfiError {
             | MLSError::AdmissionProofUnavailable { .. }) => Self::Cryptography {
                 message: e.to_string(),
             },
-            MLSError::InvalidState(ref s) if s == "LabyrinthBackupDisabled" => {
-                Self::LabyrinthBackupDisabled
-            }
             MLSError::Internal(message) => Self::Internal { message },
             e @ (MLSError::ContextNotInitialized
             | MLSError::InvalidContext
@@ -1637,11 +1630,6 @@ mod decrypt_class_tests {
             MlsFfiError::Internal {
                 message: "boom".into(),
             }
-        );
-
-        assert_eq!(
-            MlsFfiError::from(MLSError::InvalidState("LabyrinthBackupDisabled".into())),
-            MlsFfiError::LabyrinthBackupDisabled
         );
 
         // PlatformCallbackError -> MLSError -> MlsFfiError round-trip

@@ -1681,7 +1681,7 @@ pub fn process_push_notification_with_hooks(
                         )?;
                     let frame = std::str::from_utf8(&inner.canonical_payload_bytes)
                         .map_err(|e| MLSError::Cryptography(format!("push archive frame UTF-8: {e}")))?;
-                    let payload = serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(frame)
+                    serde_json::from_str::<crate::orchestrator::MLSMessagePayload>(frame)
                         .map_err(|e| MLSError::Cryptography(format!("push archive payload: {e}")))?;
                     let commitment = commitment_opt.ok_or_else(|| {
                         MLSError::Cryptography(
@@ -1813,44 +1813,6 @@ pub fn process_push_notification_with_hooks(
                     )? {
                         // Foreground verifies the canonical receipt and advances the cursor.
                         return Err(foreground_sync_required());
-                    }
-                    if payload.message_type == crate::orchestrator::MLSMessageType::Unsend {
-                        current_convo.last_seq = current_convo.last_seq.max(entry.seq);
-                        current_convo.updated_at_ms = now_ms;
-                        tx.upsert_conversation(&current_convo)?;
-                        if let Some(target_id) = payload
-                            .unsend
-                            .as_ref()
-                            .map(|u| u.message_id.as_str())
-                            .filter(|id| !id.trim().is_empty())
-                        {
-                            crate::client::message_erase::erase_message_content(
-                                tx,
-                                &wake.conversation_id,
-                                target_id,
-                                Some(&verified_sender_did),
-                                crate::client::message_erase::EraseKind::Unsent("unsent-peer"),
-                                now_ms,
-                            )?;
-                            if let Some(updated) = tx.get_conversation(&wake.conversation_id)? {
-                                current_convo.unread_count = updated.unread_count;
-                            }
-                        }
-                        if entry.seq == wake.entry_seq
-                            || supplied_message_id.is_some_and(|supplied| supplied == message_id)
-                            || target_decrypted.is_none()
-                        {
-                            target_decrypted = Some((
-                                message_id,
-                                verified_sender_did,
-                                verified_device_id,
-                                body,
-                                false,
-                                msg_epoch,
-                                entry.seq,
-                            ));
-                        }
-                        continue;
                     }
                     // The full archive payload with the authenticated receive-time roster; the
                     // app enqueues it once the entry's I13 receipt verifies.
