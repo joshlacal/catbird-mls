@@ -1656,5 +1656,31 @@ mod decrypt_class_tests {
                 message: "keychain locked".into(),
             }
         );
+
+        // Current exported interface retains message-bearing MlsFfiError mappings for
+        // last-admin failures so existing native message-text matchers (e.g. Android
+        // MlsSdkManager.isLastAdminLeaveError) continue to work until companion native
+        // integrations migrate to typed variants.
+        assert_eq!(
+            MlsFfiError::from(MLSError::InvalidState("LastAdminCannotLeave".into())),
+            MlsFfiError::Internal {
+                message: "Invalid state: LastAdminCannotLeave".into(),
+            }
+        );
+        assert_eq!(
+            MlsFfiError::from(MLSError::InvalidState(
+                "LastAdminRequired: cannot demote the last active admin".into()
+            )),
+            MlsFfiError::Internal {
+                message: "Invalid state: LastAdminRequired: cannot demote the last active admin"
+                    .into(),
+            }
+        );
+        assert_eq!(
+            MlsFfiError::from(MLSError::CannotRemoveLastAdmin),
+            MlsFfiError::InvalidInput {
+                message: "Cannot remove last admin from group".into(),
+            }
+        );
     }
 }
