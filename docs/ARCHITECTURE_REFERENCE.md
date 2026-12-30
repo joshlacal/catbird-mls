@@ -53,12 +53,6 @@ cargo run --bin uniffi-bindgen generate \
 ```
 Reads NDK from `~/Library/Android/sdk/ndk` (auto-detected). Linkers configured in `.cargo/config.toml`.
 
-### Echo-bot (optional)
-
-```bash
-cargo build --bin echo-bot --features echo-bot
-```
-
 ## Source Map
 
 All source is in `src/`. Single crate, no workspace.
@@ -391,7 +385,6 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 | `plant_p1` … `plant_p17` | Planted-bug calibrations for `catbird-sim` (each implies `sim`) |
 | `test-utils` | OpenMLS test utilities; also compiles the offline archive harness |
 | `e2e-aad` | In-process AAD emitters for cross-repo container tests; never UniFFI-exported |
-| `echo-bot` | Enables the echo-bot binary (adds `reqwest`, `clap`, `tracing-subscriber`) |
 
 **Target-conditional:**
 - Non-WASM: `openmls_sqlite_storage`, `rusqlite` (bundled-sqlcipher), Tokio `rt-multi-thread`

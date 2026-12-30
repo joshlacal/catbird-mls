@@ -2,3 +2,9 @@
 [[profile.default.overrides]]
 filter = 'binary(secret_hygiene_and_dudect) or test(under_50ms)'
 threads-required = "num-test-threads"
+
+# The extension writer has a 1.5 s busy timeout. Keep unrelated tests and
+# nested builds off the runner while the six stress workers race each other.
+[[profile.default.overrides]]
+filter = 'binary(=ffi_boundary_sanitizer_and_diff) and test(=tsan_concurrent_client_sqlcipher_and_ffi_stress)'
+threads-required = "num-test-threads"
