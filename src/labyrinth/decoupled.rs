@@ -4031,12 +4031,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use atproto_spaces::kem::decapsulate_p256;
-    use atproto_spaces::mac::{parse_accept_signature, sign_record_mac};
-    use atproto_spaces::tokens::mint_delegated_space_credential;
     use labyrinth::deletion::Redaction;
     use labyrinth::records::{Bytes, MekSenderDef, SealedMessageDef, TransportSenderDef};
     use labyrinth::sign::TransportSigner;
+    use petrel_core::{AtUri, Cid as PetrelCid, Nsid, RecordKey};
+    use petrel_spaces::kem::{decapsulate_p256, generate_p256_keypair};
+    use petrel_spaces::mac_header::parse_accept_signature_for_profile;
+    use petrel_spaces::mint_credential_token;
     use tokio::sync::{Barrier, Notify};
 
     struct TestSigner(EdSigningKey);
@@ -4064,17 +4065,22 @@ mod tests {
         service_did: String,
         endpoint: String,
         signing_key: SpaceSigningKey,
-        kem_secret: P256SecretKey,
+        kem_secret: Zeroizing<[u8; 32]>,
+        kem_did_key: String,
         records: Mutex<Vec<MockRecord>>,
     }
 
     impl MockHost {
         fn new(name: &str) -> Self {
+            let (kem_secret, kem_did_key) =
+                generate_p256_keypair().expect("generate mock P-256 KEM keypair");
             Self {
                 service_did: format!("did:web:{name}.example.test"),
                 endpoint: format!("https://{name}.example.test"),
-                signing_key: SpaceSigningKey::random_p256(),
-                kem_secret: P256SecretKey::generate(),
+                signing_key: SpaceSigningKey::generate_p256()
+                    .expect("generate mock P-256 signing key"),
+                kem_secret,
+                kem_did_key,
                 records: Mutex::new(Vec::new()),
             }
         }
@@ -4083,17 +4089,19 @@ mod tests {
             SpaceHostInfo {
                 service_did: self.service_did.clone(),
                 endpoint: self.endpoint.clone(),
-                atproto_key: Some(self.signing_key.verifying_key()),
-                atproto_kem_did_key: Some(encode_p256_did_key(&self.kem_secret.public_key())),
+                atproto_key: Some(self.signing_key.public_key()),
+                atproto_kem_did_key: Some(self.kem_did_key.clone()),
             }
         }
 
         fn insert_record(&self, collection: &str, rkey: &str, rev: &str, value: Value) {
+            let cid = PetrelCid::for_dag_cbor(format!("{collection}/{rkey}/{rev}").as_bytes())
+                .to_string();
             self.records.lock().unwrap().push(MockRecord {
                 collection: collection.to_owned(),
                 rkey: rkey.to_owned(),
                 rev: rev.to_owned(),
-                cid: format!("bafyreimock{rkey}"),
+                cid,
                 value,
             });
         }
@@ -4220,18 +4228,18 @@ mod tests {
                         .ok_or("missing credentialKey")?
                         .to_owned();
                     let now = now_unix_secs();
-                    let jwt = mint_delegated_space_credential(
+                    let iss = Did::parse(&host.service_did).map_err(|e| e.to_string())?;
+                    let sub = PetrelSpaceRef::parse(&space).map_err(|e| e.to_string())?;
+                    let jti = Uuid::new_v4().to_string();
+                    let jwt = mint_credential_token(
                         &host.signing_key,
-                        &SpaceTokenClaims {
-                            iss: host.service_did.clone(),
-                            sub: space,
-                            aud: None,
-                            iat: now,
-                            exp: now + 300,
-                            jti: Uuid::new_v4().to_string(),
-                            cnf_kid: Some(cred_kid),
-                        },
-                        &host.service_did,
+                        &iss,
+                        &sub,
+                        &cred_kid,
+                        now as i64,
+                        (now + 300) as i64,
+                        Some(&jti),
+                        None,
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(HttpResponse {
@@ -4343,25 +4351,46 @@ mod tests {
                         });
                     };
 
-                    let uri = format!("at://{repo}/{collection}/{rkey}");
+                    let uri = if let Some(space) = query.get("space") {
+                        let space_ref =
+                            PetrelSpaceRef::parse(space).map_err(|e| format!("space ref: {e}"))?;
+                        let author = Did::parse(&repo).map_err(|e| format!("repo did: {e}"))?;
+                        let nsid = Nsid::parse(&collection)
+                            .map_err(|e| format!("collection nsid: {e}"))?;
+                        let rkey_parsed =
+                            RecordKey::parse(&rkey).map_err(|e| format!("rkey: {e}"))?;
+                        space_ref
+                            .record_uri(&author, &nsid, &rkey_parsed)
+                            .map_err(|e| format!("record_uri: {e}"))?
+                            .as_str()
+                            .to_owned()
+                    } else {
+                        format!("at://{repo}/{collection}/{rkey}")
+                    };
                     let mut resp_headers = Vec::new();
                     if let Some((_, accept)) = req
                         .headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case(ACCEPT_SIGNATURE_HEADER))
                     {
-                        let (label, key_share) = parse_accept_signature(accept, MacProfile::Record)
-                            .map_err(|e| format!("parse Accept-Signature: {e}"))?;
-                        let shared = decapsulate_p256(&host.kem_secret, &key_share)
+                        let mac_req =
+                            parse_accept_signature_for_profile(accept, MacProfile::Record)
+                                .map_err(|e| format!("parse Accept-Signature: {e}"))?;
+                        let shared = decapsulate_p256(&host.kem_secret, mac_req.keyid())
                             .map_err(|e| format!("decapsulate_p256: {e}"))?;
-                        let (mac_hdrs, _) =
-                            sign_record_mac(&shared, &key_share, &label, &uri, &rec.cid)
-                                .map_err(|e| format!("sign_record_mac: {e}"))?;
-                        let hmap = mac_hdrs.to_header_map().map_err(|e| e.to_string())?;
-                        for (k, v) in hmap.iter() {
-                            resp_headers
-                                .push((k.as_str().to_owned(), v.to_str().unwrap().to_owned()));
-                        }
+                        let at_uri = AtUri::parse(&uri).map_err(|e| format!("AtUri: {e}"))?;
+                        let petrel_cid =
+                            PetrelCid::parse(&rec.cid).map_err(|e| format!("Cid: {e}"))?;
+                        let mac_hdrs = mac_req
+                            .sign_record(&shared, &at_uri, &petrel_cid)
+                            .map_err(|e| format!("sign_record_mac: {e}"))?;
+                        resp_headers.push((
+                            MacProfile::Record.response_header().to_owned(),
+                            mac_hdrs.covered_signature,
+                        ));
+                        resp_headers
+                            .push((SIGNATURE_INPUT_HEADER.to_owned(), mac_hdrs.signature_input));
+                        resp_headers.push((SIGNATURE_HEADER.to_owned(), mac_hdrs.signature));
                     }
 
                     if let Some((target, ref completed, ref notify)) =
