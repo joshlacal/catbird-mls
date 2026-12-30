@@ -12,4 +12,4 @@ pre-commit:
       run: cargo fmt --all -- --check
     clippy:
       glob: "*.rs"
-      run: cargo clippy --locked --lib -- -D warnings
+      run: cargo clippy --locked --all-targets -- -D warnings

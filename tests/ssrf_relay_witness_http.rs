@@ -493,25 +493,43 @@ fn spaces_probe_deployment_compatibility_400_401_unsupported_limit_and_timeout()
             headers: vec![],
             body: br#"{"error":"MethodNotImplemented"}"#.to_vec(),
         }),
-        // 9. 503 Service Unavailable -> PdsDoesNotSupportSpaces
+        // 9. 500 Internal Server Error -> retryable Transport error
+        Ok(PlatformHttpResponse {
+            status: 500,
+            headers: vec![],
+            body: br#"{"error":"InternalServerError"}"#.to_vec(),
+        }),
+        // 10. 502 Bad Gateway -> retryable Transport error
+        Ok(PlatformHttpResponse {
+            status: 502,
+            headers: vec![],
+            body: b"Bad Gateway".to_vec(),
+        }),
+        // 11. 503 Service Unavailable -> retryable Transport error
         Ok(PlatformHttpResponse {
             status: 503,
             headers: vec![],
             body: br#"{"error":"UpstreamUnavailable"}"#.to_vec(),
         }),
-        // 10. Exact 64 KiB response -> accepted
+        // 12. 504 Gateway Timeout -> retryable Transport error
+        Ok(PlatformHttpResponse {
+            status: 504,
+            headers: vec![],
+            body: b"Gateway Timeout".to_vec(),
+        }),
+        // 13. Exact 64 KiB response -> accepted
         Ok(PlatformHttpResponse {
             status: 400,
             headers: vec![],
             body: vec![b' '; 64 * 1024],
         }),
-        // 11. 64 KiB + 1 byte response -> rejected by request_public byte cap
+        // 14. 64 KiB + 1 byte response -> rejected by request_public byte cap
         Ok(PlatformHttpResponse {
             status: 400,
             headers: vec![],
             body: vec![b' '; 64 * 1024 + 1],
         }),
-        // 12. Timeout outcome from request_public -> propagates MLSError::Internal
+        // 15. Timeout outcome from request_public -> propagates MLSError::Internal
         Err(MLSError::Internal(
             "anonymous public HTTP request: deadline has elapsed".to_string(),
         )),
@@ -572,7 +590,6 @@ fn spaces_probe_deployment_compatibility_400_401_unsupported_limit_and_timeout()
         "501",
         "400-XRPCNotSupported",
         "400-MethodNotImplemented",
-        "503",
     ] {
         let status = probe_and_check_spaces_eligibility(
             "did:plc:alice",
@@ -588,6 +605,27 @@ fn spaces_probe_deployment_compatibility_400_401_unsupported_limit_and_timeout()
             "{label} must map to PdsDoesNotSupportSpaces"
         );
         assert!(status.bluesky_dms_available);
+    }
+
+    for expected_status in [500u16, 502, 503, 504] {
+        let err = probe_and_check_spaces_eligibility(
+            "did:plc:alice",
+            "https://pds.catbird.blue",
+            &all_scopes,
+            transport.as_ref(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MLSError::Transport {
+                    status: Some(code),
+                    retryable: true,
+                    ..
+                } if code == expected_status
+            ),
+            "HTTP {expected_status} must map to retryable Transport error, got {err:?}"
+        );
     }
 
     let exact_64k = probe_and_check_spaces_eligibility(
@@ -625,7 +663,7 @@ fn spaces_probe_deployment_compatibility_400_401_unsupported_limit_and_timeout()
 
     // Every probe request must be an anonymous GET to /xrpc/com.atproto.space.getSpace.
     let recorded = inner.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 12);
+    assert_eq!(recorded.len(), 15);
     for req in recorded.iter() {
         assert_eq!(req.method, "GET");
         assert_eq!(
@@ -866,4 +904,248 @@ fn spaces_probe_cache_and_retry_behavior_with_request_public_transport() {
     let cached_401 = client.check_spaces_eligibility(&all_scopes).unwrap();
     assert!(cached_401.eligible);
     assert_eq!(inner.probes.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn catbird_mls_client_spaces_probe_503_propagates_retryable_transport_without_event() {
+    use catbird_mls::client::spaces_gate::{
+        SpacesUnavailableReason, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    };
+    use catbird_mls::client::traits::{
+        PlatformChangeEvent, PlatformChangeObserver, PlatformKeyStore,
+    };
+    use catbird_mls::client::{CatbirdMlsClient, CatbirdMlsClientConfig};
+    use catbird_mls::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks};
+    use catbird_mls::MlsFfiError;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+
+    struct MemoryKeyStore {
+        db_keys: Mutex<HashMap<String, Vec<u8>>>,
+        signers: Mutex<HashMap<String, Vec<u8>>>,
+        dpop: Mutex<HashMap<String, String>>,
+    }
+
+    impl MemoryKeyStore {
+        fn new() -> Self {
+            Self {
+                db_keys: Mutex::new(HashMap::new()),
+                signers: Mutex::new(HashMap::new()),
+                dpop: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl PlatformKeyStore for MemoryKeyStore {
+        fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+            Ok(self
+                .db_keys
+                .lock()
+                .unwrap()
+                .entry(account_did_hash)
+                .or_insert_with(|| vec![0x42u8; 32])
+                .clone())
+        }
+
+        fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+            Ok(self.signers.lock().unwrap().get(&key_id).cloned())
+        }
+
+        fn store_signature_keypair(&self, key_id: String, bytes: Vec<u8>) -> Result<(), MLSError> {
+            self.signers.lock().unwrap().insert(key_id, bytes);
+            Ok(())
+        }
+
+        fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
+            self.db_keys.lock().unwrap().remove(&account_did_hash);
+            Ok(())
+        }
+
+        fn load_cached_chat_dpop_token(
+            &self,
+            account_did_hash: String,
+        ) -> Result<Option<String>, MLSError> {
+            Ok(self.dpop.lock().unwrap().get(&account_did_hash).cloned())
+        }
+
+        fn store_cached_chat_dpop_token(
+            &self,
+            account_did_hash: String,
+            token: String,
+            _expires_at_ms: i64,
+        ) -> Result<(), MLSError> {
+            self.dpop.lock().unwrap().insert(account_did_hash, token);
+            Ok(())
+        }
+    }
+
+    struct SequencedProbeTransport {
+        responses: Mutex<VecDeque<Result<PlatformHttpResponse, MLSError>>>,
+        probes: AtomicUsize,
+    }
+
+    impl SequencedProbeTransport {
+        fn new(responses: Vec<Result<PlatformHttpResponse, MLSError>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                probes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PlatformTransport for SequencedProbeTransport {
+        fn execute_http(&self, _: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted probe response")
+        }
+
+        fn connect_realtime_stream(&self, _: String, _: Option<i64>) -> Result<(), MLSError> {
+            Ok(())
+        }
+
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+
+    impl PlatformChangeObserver for RecordingObserver {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let all_scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let clock = Arc::new(FixedStepClock::new(1_700_000_000_000, 0));
+    let hooks = SimClientHooks::new(clock, Arc::new(OsSimEntropy));
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+
+    let http_503 = || {
+        Ok(PlatformHttpResponse {
+            status: 503,
+            headers: vec![],
+            body: br#"{"error":"UpstreamUnavailable"}"#.to_vec(),
+        })
+    };
+
+    let inner = Arc::new(SequencedProbeTransport::new(vec![
+        // 1. check_spaces_eligibility -> 503 Transport error, no event, not cached
+        http_503(),
+        // 2. enroll_device -> 503 Transport error (not InsufficientPermissions), no event
+        http_503(),
+        // 3. ffi_check_spaces_eligibility -> MlsFfiError::Transport(503, retryable: true), no event
+        http_503(),
+        // 4. ffi_enroll_device -> MlsFfiError::Transport(503, retryable: true), no event
+        http_503(),
+        // 5. Recovery: healthy 400 response succeeds and emits SpacesEligibilityChanged { eligible: true }
+        Ok(PlatformHttpResponse {
+            status: 400,
+            headers: vec![],
+            body: br#"{"error":"InvalidRequest"}"#.to_vec(),
+        }),
+    ]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = CatbirdMlsClient::open_with_hooks(
+        CatbirdMlsClientConfig {
+            storage_root: dir.path().display().to_string(),
+            account_did: "did:plc:alice0000000000000000000".to_string(),
+            device_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            home_ds_did: "did:web:chat.catbird.blue".to_string(),
+            home_ds_endpoint: "https://chat.catbird.blue".to_string(),
+            pds_endpoint: "https://pds.catbird.blue".to_string(),
+        },
+        Arc::new(MemoryKeyStore::new()),
+        in_memory_public_reads(inner.clone()),
+        Some(observer.clone()),
+        hooks,
+    )
+    .expect("open CatbirdMlsClient");
+
+    let check_err = client.check_spaces_eligibility(&all_scopes).unwrap_err();
+    assert!(
+        matches!(
+            check_err,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                ..
+            }
+        ),
+        "expected retryable 503 Transport error from check_spaces_eligibility, got {check_err:?}"
+    );
+    assert_eq!(inner.probes.load(Ordering::SeqCst), 1);
+
+    let enroll_err = client.enroll_device(&all_scopes).unwrap_err();
+    assert!(
+        matches!(
+            enroll_err,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                ..
+            }
+        ),
+        "expected retryable 503 Transport error from enroll_device, got {enroll_err:?}"
+    );
+    assert_eq!(inner.probes.load(Ordering::SeqCst), 2);
+
+    let ffi_check_err = client
+        .ffi_check_spaces_eligibility(all_scopes.clone())
+        .unwrap_err();
+    assert!(
+        matches!(
+            ffi_check_err,
+            MlsFfiError::Transport {
+                status: Some(503),
+                retryable: true,
+                ..
+            }
+        ),
+        "expected retryable 503 MlsFfiError::Transport from ffi_check_spaces_eligibility, got {ffi_check_err:?}"
+    );
+    assert_eq!(inner.probes.load(Ordering::SeqCst), 3);
+
+    let ffi_enroll_err = client.ffi_enroll_device(all_scopes.clone()).unwrap_err();
+    assert!(
+        matches!(
+            ffi_enroll_err,
+            MlsFfiError::Transport {
+                status: Some(503),
+                retryable: true,
+                ..
+            }
+        ),
+        "expected retryable 503 MlsFfiError::Transport from ffi_enroll_device, got {ffi_enroll_err:?}"
+    );
+    assert_eq!(inner.probes.load(Ordering::SeqCst), 4);
+
+    // None of the 503 failures may emit SpacesEligibilityChanged.
+    assert!(
+        !observer
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, PlatformChangeEvent::SpacesEligibilityChanged { .. })),
+        "transient 503 probe must not emit SpacesEligibilityChanged"
+    );
+
+    // Once the PDS recovers, eligibility succeeds and emits SpacesEligibilityChanged { eligible: true }.
+    let recovered = client.check_spaces_eligibility(&all_scopes).unwrap();
+    assert!(recovered.eligible);
+    assert_eq!(recovered.reason, SpacesUnavailableReason::Available);
+    assert_eq!(inner.probes.load(Ordering::SeqCst), 5);
+    assert!(observer.0.lock().unwrap().iter().any(|event| matches!(
+        event,
+        PlatformChangeEvent::SpacesEligibilityChanged { eligible: true }
+    )));
 }

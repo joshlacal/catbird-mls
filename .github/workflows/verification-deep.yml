@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '37 7 * * *'
   workflow_dispatch:
+    inputs:
+      use_self_hosted_linux:
+        description: 'Run Linux verification jobs on a self-hosted Linux runner (["self-hosted", "linux"])'
+        type: boolean
+        default: false
+      use_self_hosted_macos:
+        description: 'Run macOS verification job on a self-hosted Apple Silicon macOS runner (["self-hosted", "macOS", "ARM64"])'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +28,16 @@ env:
 jobs:
   kani:
     name: Kani CBMC proofs
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,6 +54,7 @@ jobs:
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
@@ -45,7 +64,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
           shared-key: kani
@@ -73,7 +93,16 @@ jobs:
 
   miri:
     name: Miri strict provenance & aliasing
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,6 +119,7 @@ jobs:
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
@@ -97,7 +127,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
           shared-key: miri
@@ -127,7 +158,16 @@ jobs:
 
   mutants:
     name: cargo-mutants security gate (shard ${{ matrix.shard }}/16)
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -148,6 +188,7 @@ jobs:
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
@@ -157,7 +198,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
           shared-key: mutants
@@ -211,7 +253,16 @@ jobs:
 
   fuzz:
     name: cargo-fuzz (60s/target)
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -228,6 +279,7 @@ jobs:
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/fuzz/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
@@ -236,7 +288,8 @@ jobs:
           set -euo pipefail
           rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src
           cargo install --locked cargo-fuzz
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls/fuzz
           shared-key: fuzz
@@ -269,7 +322,16 @@ jobs:
 
   proptest-deep:
     name: High-case proptest (PROPTEST_CASES=2000)
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_linux
+        && fromJSON('["self-hosted", "linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -286,6 +348,7 @@ jobs:
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
       - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake pkg-config libssl-dev
@@ -295,7 +358,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
           shared-key: proptest
@@ -312,7 +376,16 @@ jobs:
 
   sanitizers-and-dudect-macos:
     name: ASan/UBSan + TSan + leaks + FFI diff + WAL chaos + dudect (macOS)
-    runs-on: macos-15
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_macos
+        && fromJSON('["self-hosted", "macOS", "ARM64"]')
+        || 'macos-15'
+      }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -328,10 +401,12 @@ jobs:
           ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
-      - name: Install Homebrew LLVM and nightly toolchain
+      - name: Install Homebrew LLVM
+        if: runner.environment == 'github-hosted'
+        run: brew install llvm
+      - name: Install nightly toolchain
         run: |
           set -euo pipefail
-          brew install llvm
           rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src
       - name: Install Rust toolchain
         working-directory: ${{ env.CI_REPO }}
@@ -339,7 +414,8 @@ jobs:
           set -euo pipefail
           rustup install
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-mls
           shared-key: macos-san-dudect
