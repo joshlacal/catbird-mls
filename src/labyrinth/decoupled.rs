@@ -18,7 +18,7 @@
 //!   [`SequencerReceiptKeyBinding`] & [`MemberDeviceKeyBinding`] inside
 //!   personal mailbox metadata (`blue.catbird.partridge.threadMeta`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -1298,6 +1298,75 @@ impl SpaceRpc for SpacesdOwnerSpaceRpc {
 // Primitive 1: `ShardedCapabilityThreadStore` (`CB-45`)
 // ---------------------------------------------------------------------------
 
+/// Default maximum number of writer shards polled concurrently during history
+/// restore or MEK probing.
+const SHARD_FANOUT_CONCURRENCY: usize = 8;
+
+/// Default maximum number of MAC-authenticated `getRecord` or `deleteRecord`
+/// requests in flight per shard.
+const RECORD_FETCH_CONCURRENCY: usize = 8;
+
+/// Store-wide ceiling on concurrent in-flight HTTP requests so large
+/// conversations do not exhaust sockets or trigger Space host rate limits.
+const MAX_IN_FLIGHT_HTTP_REQUESTS: usize = 32;
+
+/// Runs `make_future` over `items` with at most `concurrency` futures polled in flight,
+/// returning outputs in the exact input order. Works on both native and `wasm32` without
+/// requiring an async runtime dependency.
+async fn map_bounded<'a, I, O, F, Fut>(
+    items: Vec<I>,
+    concurrency: usize,
+    mut make_future: F,
+) -> Result<Vec<O>>
+where
+    F: FnMut(I) -> Fut,
+    Fut: core::future::Future<Output = Result<O>> + 'a,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = concurrency.max(1);
+    let len = items.len();
+    let mut results: Vec<Option<O>> = (0..len).map(|_| None).collect();
+    let mut iter = items.into_iter().enumerate();
+    let mut in_flight = Vec::with_capacity(len.min(limit));
+
+    while in_flight.len() < limit {
+        let Some((idx, item)) = iter.next() else {
+            break;
+        };
+        in_flight.push((idx, Box::pin(make_future(item))));
+    }
+
+    while !in_flight.is_empty() {
+        let (done_pos, outcome) = core::future::poll_fn(|cx| {
+            for (pos, (_, fut)) in in_flight.iter_mut().enumerate() {
+                if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    return core::task::Poll::Ready((pos, res));
+                }
+            }
+            core::task::Poll::Pending
+        })
+        .await;
+        let (idx, _) = in_flight.swap_remove(done_pos);
+        results[idx] = Some(outcome?);
+        if let Some((new_idx, item)) = iter.next() {
+            in_flight.push((new_idx, Box::pin(make_future(item))));
+        }
+    }
+
+    Ok(results
+        .into_iter()
+        .map(|slot| slot.expect("every bounded fan-out slot completes"))
+        .collect())
+}
+
+#[derive(Default)]
+struct ShardIndex {
+    max_rev: Option<String>,
+    entries: Vec<(String, String)>,
+}
+
 #[derive(Clone)]
 struct ThreadShardEntry {
     generation: u64,
@@ -1332,6 +1401,7 @@ pub struct ShardedCapabilityThreadStore {
     floors: WriterRevFloors,
     device_tag: [u8; 4],
     tid_counter: std::sync::atomic::AtomicU64,
+    request_semaphore: tokio::sync::Semaphore,
 }
 
 impl ShardedCapabilityThreadStore {
@@ -1359,6 +1429,7 @@ impl ShardedCapabilityThreadStore {
             floors: WriterRevFloors::new(),
             device_tag,
             tid_counter: std::sync::atomic::AtomicU64::new(1),
+            request_semaphore: tokio::sync::Semaphore::new(MAX_IN_FLIGHT_HTTP_REQUESTS),
         }
     }
 
@@ -1528,17 +1599,24 @@ impl ShardedCapabilityThreadStore {
             }
         }
         let host = self.writer_host(writer_did)?;
-        let cred = exchange_capability_credential(
-            self.http.as_ref(),
-            &self.self_did,
-            &space_uri,
-            thread_id,
-            entry.generation,
-            &entry.gen_secret,
-            &host,
-            now,
-        )
-        .await?;
+        let cred = {
+            let _permit = self
+                .request_semaphore
+                .acquire()
+                .await
+                .map_err(|_| Error::Backend("request semaphore closed".into()))?;
+            exchange_capability_credential(
+                self.http.as_ref(),
+                &self.self_did,
+                &space_uri,
+                thread_id,
+                entry.generation,
+                &entry.gen_secret,
+                &host,
+                now,
+            )
+            .await?
+        };
         self.cred_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1558,12 +1636,25 @@ impl ShardedCapabilityThreadStore {
         let cred = self
             .read_credential_for(writer_did, thread_id, entry, false)
             .await?;
-        match authenticated_space_get(self.http.as_ref(), &cred, nsid, params, &[], profile).await {
+        let first = {
+            let _permit = self
+                .request_semaphore
+                .acquire()
+                .await
+                .map_err(|_| Error::Backend("request semaphore closed".into()))?;
+            authenticated_space_get(self.http.as_ref(), &cred, nsid, params, &[], profile).await
+        };
+        match first {
             Ok((_, body)) => Ok(body),
             Err(err) if err.status == 401 => {
                 let fresh = self
                     .read_credential_for(writer_did, thread_id, entry, true)
                     .await?;
+                let _permit = self
+                    .request_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::Backend("request semaphore closed".into()))?;
                 authenticated_space_get(self.http.as_ref(), &fresh, nsid, params, &[], profile)
                     .await
                     .map(|(_, body)| body)
@@ -1613,87 +1704,17 @@ impl ShardedCapabilityThreadStore {
         Ok(rkey.to_owned())
     }
 
-    async fn list_shard_records<T: serde::de::DeserializeOwned>(
+    async fn list_shard_index(
         &self,
         writer_did: &str,
         thread_id: &str,
         entry: &ThreadShardEntry,
-        collection: &str,
-    ) -> Result<Vec<(String, T)>> {
+        collection: Option<&str>,
+    ) -> Result<ShardIndex> {
         let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
         let mut cursor: Option<String> = None;
         let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for _ in 0..256 {
-            let mut params = vec![
-                ("space", space_uri.clone()),
-                ("repo", writer_did.to_owned()),
-                ("collection", collection.to_owned()),
-                ("limit", "100".to_owned()),
-            ];
-            if let Some(ref c) = cursor {
-                params.push(("cursor", c.clone()));
-            }
-            let body = self
-                .shard_get(
-                    writer_did,
-                    thread_id,
-                    entry,
-                    endpoint::LIST_RECORDS,
-                    &params,
-                    None,
-                )
-                .await?;
-            let page: Value =
-                serde_json::from_slice(&body).map_err(|_| Error::Malformed("listRecords JSON"))?;
-            let records = page["records"]
-                .as_array()
-                .ok_or(Error::Malformed("listRecords missing records"))?;
-            for rec in records {
-                let rkey = rec["rkey"]
-                    .as_str()
-                    .ok_or(Error::Malformed("listRecords missing rkey"))?;
-                // Verify each listed record via MAC-authenticated `getRecord`.
-                let get_body = self
-                    .shard_get(
-                        writer_did,
-                        thread_id,
-                        entry,
-                        endpoint::GET_RECORD,
-                        &[
-                            ("space", space_uri.clone()),
-                            ("repo", writer_did.to_owned()),
-                            ("collection", collection.to_owned()),
-                            ("rkey", rkey.to_owned()),
-                        ],
-                        Some(MacProfile::Record),
-                    )
-                    .await?;
-                let get_val: Value = serde_json::from_slice(&get_body)
-                    .map_err(|_| Error::Malformed("getRecord JSON"))?;
-                let parsed: T = serde_json::from_value(get_val["value"].clone())
-                    .map_err(|_| Error::Malformed("space record"))?;
-                out.push((rkey.to_owned(), parsed));
-            }
-            match page["cursor"].as_str().filter(|s| !s.is_empty()) {
-                Some(next) if seen.insert(next.to_owned()) => cursor = Some(next.to_owned()),
-                Some(_) => return Err(Error::Backend("cursor cycle".into())),
-                None => return Ok(out),
-            }
-        }
-        Err(Error::Backend("shard listing too long".into()))
-    }
-
-    async fn observe_shard_head_rev(
-        &self,
-        writer_did: &str,
-        thread_id: &str,
-        entry: &ThreadShardEntry,
-    ) -> Result<()> {
-        let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
-        let mut cursor: Option<String> = None;
-        let mut seen = BTreeSet::new();
-        let mut max_rev: Option<String> = None;
+        let mut index = ShardIndex::default();
         for _ in 0..256 {
             let mut params = vec![
                 ("space", space_uri.clone()),
@@ -1701,6 +1722,9 @@ impl ShardedCapabilityThreadStore {
                 ("excludeValues", "true".to_owned()),
                 ("limit", "100".to_owned()),
             ];
+            if let Some(col) = collection {
+                params.push(("collection", col.to_owned()));
+            }
             if let Some(ref c) = cursor {
                 params.push(("cursor", c.clone()));
             }
@@ -1721,21 +1745,90 @@ impl ShardedCapabilityThreadStore {
                 .ok_or(Error::Malformed("listRecords missing records"))?;
             for rec in records {
                 if let Some(rev) = rec["rev"].as_str() {
-                    if max_rev.as_deref().is_none_or(|cur| rev > cur) {
-                        max_rev = Some(rev.to_owned());
+                    if index.max_rev.as_deref().is_none_or(|cur| rev > cur) {
+                        index.max_rev = Some(rev.to_owned());
                     }
                 }
+                let rec_collection = rec["collection"]
+                    .as_str()
+                    .or(collection)
+                    .ok_or(Error::Malformed("listRecords missing collection"))?;
+                let rkey = rec["rkey"]
+                    .as_str()
+                    .ok_or(Error::Malformed("listRecords missing rkey"))?;
+                index
+                    .entries
+                    .push((rec_collection.to_owned(), rkey.to_owned()));
             }
             match page["cursor"].as_str().filter(|s| !s.is_empty()) {
                 Some(next) if seen.insert(next.to_owned()) => cursor = Some(next.to_owned()),
                 Some(_) => return Err(Error::Backend("cursor cycle".into())),
-                None => break,
+                None => return Ok(index),
             }
         }
-        if let Some(head_rev) = max_rev {
-            self.floors.observe(&space_uri, writer_did, &head_rev)?;
+        Err(Error::Backend("shard listing too long".into()))
+    }
+
+    async fn fetch_shard_records<T: serde::de::DeserializeOwned + MaybeSend>(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        collection: &str,
+        rkeys: Vec<String>,
+    ) -> Result<Vec<(String, T)>> {
+        if rkeys.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(())
+        // Pre-warm the shard credential once before fanning out concurrent `getRecord`
+        // calls so a cold `cred_cache` never triggers duplicate `authorizeSpaceSync`
+        // exchanges for the same `(writer_did, space_uri)`.
+        let _ = self
+            .read_credential_for(writer_did, thread_id, entry, false)
+            .await?;
+        let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
+        map_bounded(rkeys, RECORD_FETCH_CONCURRENCY, |rkey| {
+            let space_uri = space_uri.clone();
+            async move {
+                // Verify each listed record via MAC-authenticated `getRecord`.
+                let get_body = self
+                    .shard_get(
+                        writer_did,
+                        thread_id,
+                        entry,
+                        endpoint::GET_RECORD,
+                        &[
+                            ("space", space_uri),
+                            ("repo", writer_did.to_owned()),
+                            ("collection", collection.to_owned()),
+                            ("rkey", rkey.clone()),
+                        ],
+                        Some(MacProfile::Record),
+                    )
+                    .await?;
+                let get_val: Value = serde_json::from_slice(&get_body)
+                    .map_err(|_| Error::Malformed("getRecord JSON"))?;
+                let parsed: T = serde_json::from_value(get_val["value"].clone())
+                    .map_err(|_| Error::Malformed("space record"))?;
+                Ok((rkey, parsed))
+            }
+        })
+        .await
+    }
+
+    async fn list_shard_records<T: serde::de::DeserializeOwned + MaybeSend>(
+        &self,
+        writer_did: &str,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        collection: &str,
+    ) -> Result<Vec<(String, T)>> {
+        let index = self
+            .list_shard_index(writer_did, thread_id, entry, Some(collection))
+            .await?;
+        let rkeys = index.entries.into_iter().map(|(_, rkey)| rkey).collect();
+        self.fetch_shard_records(writer_did, thread_id, entry, collection, rkeys)
+            .await
     }
 
     async fn read_shard_batches(
@@ -1745,10 +1838,24 @@ impl ShardedCapabilityThreadStore {
         entry: &ThreadShardEntry,
         range: TimeRange,
     ) -> Result<Vec<Stored<Batch>>> {
-        self.observe_shard_head_rev(writer_did, thread_id, entry)
+        let space_uri = Self::shard_space_uri(writer_did, thread_id, entry.generation);
+        let index = self
+            .list_shard_index(writer_did, thread_id, entry, None)
             .await?;
+        if let Some(head_rev) = index.max_rev {
+            self.floors.observe(&space_uri, writer_did, &head_rev)?;
+        }
+        let mut batch_rkeys = Vec::new();
+        let mut redaction_rkeys = Vec::new();
+        for (collection, rkey) in index.entries {
+            match collection.as_str() {
+                nsid::BATCH => batch_rkeys.push(rkey),
+                nsid::AUTHOR_REDACTION => redaction_rkeys.push(rkey),
+                _ => {}
+            }
+        }
         let mut batches: Vec<Stored<Batch>> = self
-            .list_shard_records::<Batch>(writer_did, thread_id, entry, nsid::BATCH)
+            .fetch_shard_records::<Batch>(writer_did, thread_id, entry, nsid::BATCH, batch_rkeys)
             .await?
             .into_iter()
             .map(|(rkey, value)| Stored {
@@ -1759,27 +1866,35 @@ impl ShardedCapabilityThreadStore {
             })
             .collect();
         let redactions: Vec<(String, AuthorRedaction)> = self
-            .list_shard_records::<AuthorRedaction>(
+            .fetch_shard_records::<AuthorRedaction>(
                 writer_did,
                 thread_id,
                 entry,
                 nsid::AUTHOR_REDACTION,
+                redaction_rkeys,
             )
             .await?;
-        for (rkey, record) in redactions {
-            if record.thread_id != thread_id || record.rkey() != rkey {
-                return Err(Error::Malformed("authorRedaction coordinates or rkey"));
+        if !redactions.is_empty() {
+            let mut item_index: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+            for (batch_idx, batch) in batches.iter().enumerate() {
+                for (item_idx, item) in batch.value.items.iter().enumerate() {
+                    item_index
+                        .entry(item.message_id.clone())
+                        .or_default()
+                        .push((batch_idx, item_idx));
+                }
             }
-            let redaction = record.to_redaction()?;
-            redaction.verify(writer_did, thread_id, &record.message_id)?;
-            for batch in &mut batches {
-                for item in batch
-                    .value
-                    .items
-                    .iter_mut()
-                    .filter(|item| item.message_id == record.message_id)
-                {
-                    item.redaction = Some(record.redaction.clone());
+            for (rkey, record) in redactions {
+                if record.thread_id != thread_id || record.rkey() != rkey {
+                    return Err(Error::Malformed("authorRedaction coordinates or rkey"));
+                }
+                let redaction = record.to_redaction()?;
+                redaction.verify(writer_did, thread_id, &record.message_id)?;
+                if let Some(positions) = item_index.get(&record.message_id) {
+                    for &(batch_idx, item_idx) in positions {
+                        batches[batch_idx].value.items[item_idx].redaction =
+                            Some(record.redaction.clone());
+                    }
                 }
             }
         }
@@ -1835,6 +1950,31 @@ impl ShardedCapabilityThreadStore {
             Err(Error::NotFound("record" | "repo" | "space")) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    async fn probe_writers_mek_bounded(
+        &self,
+        writer_dids: Vec<String>,
+        thread_id: &str,
+        entry: &ThreadShardEntry,
+        rkey: &str,
+    ) -> Result<Vec<Stored<MekDistribution>>> {
+        let outcomes = map_bounded(
+            writer_dids,
+            SHARD_FANOUT_CONCURRENCY,
+            |writer_did| async move {
+                match self
+                    .probe_writer_mek(&writer_did, thread_id, entry, rkey)
+                    .await
+                {
+                    Ok(opt) => Ok(opt),
+                    Err(err) if Self::is_shard_reachability_failure(&err) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            },
+        )
+        .await?;
+        Ok(outcomes.into_iter().flatten().collect())
     }
 
     fn is_shard_reachability_failure(err: &Error) -> bool {
@@ -1893,22 +2033,14 @@ impl ThreadStore for ShardedCapabilityThreadStore {
     ) -> Result<Vec<Stored<MekDistribution>>> {
         let entry = self.thread_entry(thread_id)?;
         let rkey = hex::encode(mek_id);
-        let mut out = Vec::new();
-        for writer_did in &entry.writer_dids {
-            if writer_did == excluded_author {
-                continue;
-            }
-            match self
-                .probe_writer_mek(writer_did, thread_id, &entry, &rkey)
-                .await
-            {
-                Ok(Some(hit)) => out.push(hit),
-                Ok(None) => {}
-                Err(err) if Self::is_shard_reachability_failure(&err) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(out)
+        let candidates: Vec<String> = entry
+            .writer_dids
+            .iter()
+            .filter(|w| w.as_str() != excluded_author)
+            .cloned()
+            .collect();
+        self.probe_writers_mek_bounded(candidates, thread_id, &entry, &rkey)
+            .await
     }
 
     async fn find_meks_with_hint(
@@ -1928,20 +2060,16 @@ impl ThreadStore for ShardedCapabilityThreadStore {
                 Err(err) => return Err(err),
             }
         }
-        for writer_did in &entry.writer_dids {
-            if preferred_author == Some(writer_did.as_str()) {
-                continue;
-            }
-            match self
-                .probe_writer_mek(writer_did, thread_id, &entry, &rkey)
-                .await
-            {
-                Ok(Some(hit)) => out.push(hit),
-                Ok(None) => {}
-                Err(err) if Self::is_shard_reachability_failure(&err) => continue,
-                Err(err) => return Err(err),
-            }
-        }
+        let remaining: Vec<String> = entry
+            .writer_dids
+            .iter()
+            .filter(|w| preferred_author != Some(w.as_str()))
+            .cloned()
+            .collect();
+        out.extend(
+            self.probe_writers_mek_bounded(remaining, thread_id, &entry, &rkey)
+                .await?,
+        );
         Ok(out)
     }
 
@@ -1978,41 +2106,76 @@ impl ThreadStore for ShardedCapabilityThreadStore {
         sender: Option<&str>,
         range: TimeRange,
     ) -> Result<(Vec<Stored<Batch>>, Vec<AuthorQuarantine>)> {
+        enum ShardReadOutcome {
+            Ok {
+                writer_did: String,
+                batches: Vec<Stored<Batch>>,
+            },
+            ReachabilityFailure {
+                writer_did: String,
+                error: String,
+            },
+        }
+
         let entry = self.thread_entry(thread_id)?;
+        let writer_dids: Vec<String> = entry
+            .writer_dids
+            .iter()
+            .filter(|w| sender.is_none_or(|s| s == w.as_str()))
+            .cloned()
+            .collect();
+        let outcomes = map_bounded(writer_dids, SHARD_FANOUT_CONCURRENCY, |writer_did| {
+            let entry = &entry;
+            async move {
+                match self
+                    .read_shard_batches(&writer_did, thread_id, entry, range)
+                    .await
+                {
+                    Ok(batches) => Ok(ShardReadOutcome::Ok {
+                        writer_did,
+                        batches,
+                    }),
+                    Err(err) if Self::is_shard_reachability_failure(&err) => {
+                        Ok(ShardReadOutcome::ReachabilityFailure {
+                            writer_did,
+                            error: err.to_string(),
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        })
+        .await?;
+
         let mut out = Vec::new();
         let mut quarantined = Vec::new();
-        let mut statuses = Vec::new();
-        for writer_did in &entry.writer_dids {
-            if sender.is_some_and(|s| s != writer_did.as_str()) {
-                continue;
-            }
-            match self
-                .read_shard_batches(writer_did, thread_id, &entry, range)
-                .await
-            {
-                Ok(batches) => {
+        let mut statuses = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            match outcome {
+                ShardReadOutcome::Ok {
+                    writer_did,
+                    batches,
+                } => {
                     statuses.push(ShardReadStatus {
-                        writer_did: writer_did.clone(),
+                        writer_did,
                         ok: true,
                         error: None,
                     });
                     out.extend(batches);
                 }
-                Err(err) if Self::is_shard_reachability_failure(&err) => {
-                    let msg = err.to_string();
+                ShardReadOutcome::ReachabilityFailure { writer_did, error } => {
                     statuses.push(ShardReadStatus {
                         writer_did: writer_did.clone(),
                         ok: false,
-                        error: Some(msg.clone()),
+                        error: Some(error.clone()),
                     });
                     push_quarantine(
                         &mut quarantined,
-                        writer_did.clone(),
+                        writer_did,
                         QuarantineReason::WithheldRepository,
-                        msg,
+                        error,
                     );
                 }
-                Err(err) => return Err(err),
             }
         }
         self.last_statuses
@@ -2076,16 +2239,39 @@ impl ThreadStore for ShardedCapabilityThreadStore {
         Ok(count)
     }
 
+    /// Delete all `MEK`, `BATCH`, and `ATTACHMENT_MANIFEST` records from this
+    /// writer's own shard space for `thread_id`.
+    ///
+    /// Returns `Ok(())` only when the shard index is empty or when the shard
+    /// space/repo is absent (`Error::NotFound("space" | "repo")`). All other
+    /// listing errors (transport, auth, HTTP 5xx, malformed responses, or
+    /// interrupted multi-page listings) propagate to the caller.
     async fn clear_records(&self, thread_id: &str) -> Result<()> {
         let entry = self.thread_entry(thread_id)?;
         let own_host = self.writer_host(&self.self_did)?;
         let space_uri = Self::shard_space_uri(&self.self_did, thread_id, entry.generation);
-        for collection in [nsid::MEK, nsid::BATCH, nsid::ATTACHMENT_MANIFEST] {
-            let records = self
-                .list_shard_records::<Value>(&self.self_did, thread_id, &entry, collection)
-                .await
-                .unwrap_or_default();
-            for (rkey, _) in records {
+        let index = match self
+            .list_shard_index(&self.self_did, thread_id, &entry, None)
+            .await
+        {
+            Ok(index) => index,
+            Err(Error::NotFound("space" | "repo")) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let to_delete: Vec<(String, String)> = index
+            .entries
+            .into_iter()
+            .filter(|(collection, _)| {
+                matches!(
+                    collection.as_str(),
+                    nsid::MEK | nsid::BATCH | nsid::ATTACHMENT_MANIFEST
+                )
+            })
+            .collect();
+        map_bounded(to_delete, RECORD_FETCH_CONCURRENCY, |(collection, rkey)| {
+            let space_uri = space_uri.clone();
+            let own_host = own_host.clone();
+            async move {
                 let body = serde_json::to_vec(&json!({
                     "space": space_uri,
                     "repo": self.self_did,
@@ -2093,6 +2279,11 @@ impl ThreadStore for ShardedCapabilityThreadStore {
                     "rkey": rkey,
                 }))
                 .map_err(|e| Error::Backend(format!("encode deleteRecord: {e}")))?;
+                let _permit = self
+                    .request_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::Backend("request semaphore closed".into()))?;
                 authenticated_owner_post(
                     self.http.as_ref(),
                     &self.self_did,
@@ -2104,8 +2295,10 @@ impl ThreadStore for ShardedCapabilityThreadStore {
                 )
                 .await
                 .map_err(map_space_error)?;
+                Ok(())
             }
-        }
+        })
+        .await?;
         Ok(())
     }
 
@@ -3831,4 +4024,1054 @@ pub async fn load_resilient_sharded_history(
 fn _protocol_compat_marker() -> Option<ProtocolError> {
     let _ = ms_from_datetime("2026-12-13T00:00:00Z");
     None
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use atproto_spaces::kem::decapsulate_p256;
+    use atproto_spaces::mac::{parse_accept_signature, sign_record_mac};
+    use atproto_spaces::tokens::mint_delegated_space_credential;
+    use labyrinth::deletion::Redaction;
+    use labyrinth::records::{Bytes, MekSenderDef, SealedMessageDef, TransportSenderDef};
+    use labyrinth::sign::TransportSigner;
+    use tokio::sync::{Barrier, Notify};
+
+    struct TestSigner(EdSigningKey);
+
+    impl TransportSigner for TestSigner {
+        fn transport_public_key(&self) -> [u8; 32] {
+            self.0.verifying_key().to_bytes()
+        }
+
+        fn sign_transport(&self, message: &[u8]) -> [u8; 64] {
+            self.0.sign(message).to_bytes()
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockRecord {
+        collection: String,
+        rkey: String,
+        rev: String,
+        cid: String,
+        value: Value,
+    }
+
+    struct MockHost {
+        service_did: String,
+        endpoint: String,
+        signing_key: SpaceSigningKey,
+        kem_secret: P256SecretKey,
+        records: Mutex<Vec<MockRecord>>,
+    }
+
+    impl MockHost {
+        fn new(name: &str) -> Self {
+            Self {
+                service_did: format!("did:web:{name}.example.test"),
+                endpoint: format!("https://{name}.example.test"),
+                signing_key: SpaceSigningKey::random_p256(),
+                kem_secret: P256SecretKey::generate(),
+                records: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn host_info(&self) -> SpaceHostInfo {
+            SpaceHostInfo {
+                service_did: self.service_did.clone(),
+                endpoint: self.endpoint.clone(),
+                atproto_key: Some(self.signing_key.verifying_key()),
+                atproto_kem_did_key: Some(encode_p256_did_key(&self.kem_secret.public_key())),
+            }
+        }
+
+        fn insert_record(&self, collection: &str, rkey: &str, rev: &str, value: Value) {
+            self.records.lock().unwrap().push(MockRecord {
+                collection: collection.to_owned(),
+                rkey: rkey.to_owned(),
+                rev: rev.to_owned(),
+                cid: format!("bafyreimock{rkey}"),
+                value,
+            });
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        host_endpoint: String,
+        nsid: String,
+        query: BTreeMap<String, String>,
+        headers: Vec<(String, String)>,
+    }
+
+    fn url_decode_test(s: &str) -> String {
+        let mut out = Vec::with_capacity(s.len());
+        let mut bytes = s.bytes();
+        while let Some(b) = bytes.next() {
+            match b {
+                b'%' => {
+                    let h = bytes
+                        .next()
+                        .and_then(|c| (c as char).to_digit(16))
+                        .unwrap_or(0);
+                    let l = bytes
+                        .next()
+                        .and_then(|c| (c as char).to_digit(16))
+                        .unwrap_or(0);
+                    out.push(((h << 4) | l) as u8);
+                }
+                b'+' => out.push(b' '),
+                _ => out.push(b),
+            }
+        }
+        String::from_utf8(out).unwrap_or_default()
+    }
+
+    fn parse_request_url(url: &str) -> (String, String, BTreeMap<String, String>) {
+        let (base_and_path, raw_query) = url.split_once('?').unwrap_or((url, ""));
+        let (host_endpoint, nsid) = base_and_path
+            .split_once("/xrpc/")
+            .expect("xrpc request url");
+        let mut query = BTreeMap::new();
+        for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            query.insert(url_decode_test(k), url_decode_test(v));
+        }
+        (host_endpoint.to_owned(), nsid.to_owned(), query)
+    }
+
+    struct MockSpaceTransport {
+        hosts: BTreeMap<String, Arc<MockHost>>,
+        requests: Mutex<Vec<RecordedRequest>>,
+        list_barrier: Option<Arc<Barrier>>,
+        get_barrier: Option<Arc<Barrier>>,
+        delete_barrier: Option<Arc<Barrier>>,
+        mek_barrier: Option<(BTreeSet<String>, Arc<Barrier>)>,
+        stalled_host: Option<(String, Arc<Notify>)>,
+        release_stalled_after_healthy: Option<(usize, Arc<AtomicUsize>, Arc<Notify>)>,
+        list_page_size: Option<usize>,
+        list_call_count: AtomicUsize,
+        list_failures: BTreeMap<usize, std::result::Result<HttpResponse, String>>,
+        in_flight_gets: AtomicUsize,
+        peak_in_flight_gets: AtomicUsize,
+    }
+
+    impl MockSpaceTransport {
+        fn new(hosts: Vec<Arc<MockHost>>) -> Self {
+            let mut map = BTreeMap::new();
+            for host in hosts {
+                map.insert(host.endpoint.clone(), host);
+            }
+            Self {
+                hosts: map,
+                requests: Mutex::new(Vec::new()),
+                list_barrier: None,
+                get_barrier: None,
+                delete_barrier: None,
+                mek_barrier: None,
+                stalled_host: None,
+                release_stalled_after_healthy: None,
+                list_page_size: None,
+                list_call_count: AtomicUsize::new(0),
+                list_failures: BTreeMap::new(),
+                in_flight_gets: AtomicUsize::new(0),
+                peak_in_flight_gets: AtomicUsize::new(0),
+            }
+        }
+
+        fn recorded(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for MockSpaceTransport {
+        async fn send(&self, req: HttpRequest) -> std::result::Result<HttpResponse, String> {
+            let (host_endpoint, nsid, query) = parse_request_url(&req.url);
+            self.requests.lock().unwrap().push(RecordedRequest {
+                host_endpoint: host_endpoint.clone(),
+                nsid: nsid.clone(),
+                query: query.clone(),
+                headers: req.headers.clone(),
+            });
+
+            if let Some((ref stalled_ep, ref notify)) = self.stalled_host {
+                if &host_endpoint == stalled_ep {
+                    notify.notified().await;
+                    return Err("simulated stalled host timeout".to_owned());
+                }
+            }
+
+            let host = self
+                .hosts
+                .get(&host_endpoint)
+                .ok_or_else(|| format!("unknown mock host {host_endpoint}"))?;
+
+            match nsid.as_str() {
+                AUTHORIZE_SPACE_SYNC_NSID => {
+                    let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}"))
+                        .map_err(|e| e.to_string())?;
+                    let space = body["space"].as_str().ok_or("missing space")?.to_owned();
+                    let cred_kid = body["credentialKey"]
+                        .as_str()
+                        .ok_or("missing credentialKey")?
+                        .to_owned();
+                    let now = now_unix_secs();
+                    let jwt = mint_delegated_space_credential(
+                        &host.signing_key,
+                        &SpaceTokenClaims {
+                            iss: host.service_did.clone(),
+                            sub: space,
+                            aud: None,
+                            iat: now,
+                            exp: now + 300,
+                            jti: Uuid::new_v4().to_string(),
+                            cnf_kid: Some(cred_kid),
+                        },
+                        &host.service_did,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&json!({ "credential": jwt })).unwrap(),
+                    })
+                }
+                endpoint::LIST_RECORDS => {
+                    if let Some(ref barrier) = self.list_barrier {
+                        barrier.wait().await;
+                    }
+                    let call_idx = self.list_call_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(failure) = self.list_failures.get(&call_idx) {
+                        return failure.clone();
+                    }
+                    let collection_filter = query.get("collection").map(String::as_str);
+                    let exclude_values = matches!(
+                        query.get("excludeValues").map(String::as_str),
+                        Some("true" | "1")
+                    );
+                    let all_records: Vec<Value> = host
+                        .records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| {
+                            collection_filter.is_none_or(|col| r.collection.as_str() == col)
+                        })
+                        .map(|r| {
+                            let mut obj = json!({
+                                "cid": r.cid,
+                                "collection": r.collection,
+                                "rkey": r.rkey,
+                                "rev": r.rev,
+                            });
+                            if !exclude_values {
+                                obj["value"] = r.value.clone();
+                            }
+                            obj
+                        })
+                        .collect();
+                    let (records, next_cursor) = if let Some(page_size) = self.list_page_size {
+                        let start = query
+                            .get("cursor")
+                            .and_then(|c| c.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let end = start.saturating_add(page_size).min(all_records.len());
+                        let slice = if start < all_records.len() {
+                            all_records[start..end].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let cursor = (end < all_records.len()).then(|| end.to_string());
+                        (slice, cursor)
+                    } else {
+                        (all_records, None)
+                    };
+                    let mut resp_body = json!({ "records": records });
+                    if let Some(cursor) = next_cursor {
+                        resp_body["cursor"] = Value::String(cursor);
+                    }
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&resp_body).unwrap(),
+                    })
+                }
+                endpoint::GET_RECORD => {
+                    let cur = self.in_flight_gets.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak_in_flight_gets.fetch_max(cur, Ordering::SeqCst);
+
+                    let collection = query.get("collection").cloned().unwrap_or_default();
+                    let rkey = query.get("rkey").cloned().unwrap_or_default();
+                    let repo = query.get("repo").cloned().unwrap_or_default();
+
+                    if collection == nsid::BATCH {
+                        if let Some(ref barrier) = self.get_barrier {
+                            barrier.wait().await;
+                        }
+                    }
+                    if collection == nsid::MEK {
+                        if let Some((ref gated_hosts, ref barrier)) = self.mek_barrier {
+                            if gated_hosts.contains(&host_endpoint) {
+                                barrier.wait().await;
+                            }
+                        }
+                    }
+
+                    let found = host
+                        .records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r.collection == collection && r.rkey == rkey)
+                        .cloned();
+
+                    self.in_flight_gets.fetch_sub(1, Ordering::SeqCst);
+
+                    let Some(rec) = found else {
+                        return Ok(HttpResponse {
+                            status: 404,
+                            headers: Vec::new(),
+                            body: serde_json::to_vec(&json!({
+                                "error": "RecordNotFound",
+                                "message": "not found",
+                            }))
+                            .unwrap(),
+                        });
+                    };
+
+                    let uri = format!("at://{repo}/{collection}/{rkey}");
+                    let mut resp_headers = Vec::new();
+                    if let Some((_, accept)) = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(ACCEPT_SIGNATURE_HEADER))
+                    {
+                        let (label, key_share) = parse_accept_signature(accept, MacProfile::Record)
+                            .map_err(|e| format!("parse Accept-Signature: {e}"))?;
+                        let shared = decapsulate_p256(&host.kem_secret, &key_share)
+                            .map_err(|e| format!("decapsulate_p256: {e}"))?;
+                        let (mac_hdrs, _) =
+                            sign_record_mac(&shared, &key_share, &label, &uri, &rec.cid)
+                                .map_err(|e| format!("sign_record_mac: {e}"))?;
+                        let hmap = mac_hdrs.to_header_map().map_err(|e| e.to_string())?;
+                        for (k, v) in hmap.iter() {
+                            resp_headers
+                                .push((k.as_str().to_owned(), v.to_str().unwrap().to_owned()));
+                        }
+                    }
+
+                    if let Some((target, ref completed, ref notify)) =
+                        self.release_stalled_after_healthy
+                    {
+                        if completed.fetch_add(1, Ordering::SeqCst) + 1 >= target {
+                            notify.notify_waiters();
+                        }
+                    }
+
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: resp_headers,
+                        body: serde_json::to_vec(&json!({
+                            "uri": uri,
+                            "cid": rec.cid,
+                            "value": rec.value,
+                        }))
+                        .unwrap(),
+                    })
+                }
+                DELETE_RECORD_NSID => {
+                    if let Some(ref barrier) = self.delete_barrier {
+                        barrier.wait().await;
+                    }
+                    let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}"))
+                        .map_err(|e| e.to_string())?;
+                    let col = body["collection"].as_str().unwrap_or_default();
+                    let rkey = body["rkey"].as_str().unwrap_or_default();
+                    host.records
+                        .lock()
+                        .unwrap()
+                        .retain(|r| !(r.collection == col && r.rkey == rkey));
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: b"{}".to_vec(),
+                    })
+                }
+                other => Err(format!("unexpected XRPC endpoint {other}")),
+            }
+        }
+    }
+
+    fn make_batch(thread_id: &str, message_id: &str, seq: u64, timestamp: u64) -> Batch {
+        Batch {
+            type_: nsid::BATCH.to_owned(),
+            thread_id: thread_id.to_owned(),
+            items: vec![SealedMessageDef {
+                message_id: message_id.to_owned(),
+                seq: Some(seq),
+                timestamp,
+                mek_id: Bytes(vec![1u8; 12]),
+                sender_transport_pubkey: Bytes(vec![2u8; 32]),
+                signed_enc_message: Bytes(vec![3u8; 48]),
+                sequencer_receipt: None,
+                redaction: None,
+            }],
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+        }
+    }
+
+    fn make_mek(thread_id: &str, mek_id: [u8; 12]) -> MekDistribution {
+        MekDistribution {
+            type_: nsid::MEK.to_owned(),
+            thread_id: thread_id.to_owned(),
+            mek_id: Bytes::from_slice(&mek_id),
+            roster_hash: Bytes(vec![7u8; 32]),
+            sender: MekSenderDef::Transport(TransportSenderDef {
+                transport_pubkey: Bytes(vec![4u8; 32]),
+                ephemeral_auth_pubkey: Bytes(vec![5u8; 32]),
+                sig: Bytes(vec![6u8; 64]),
+            }),
+            recipients: Vec::new(),
+            created_at: "2026-12-29T00:00:00Z".to_owned(),
+        }
+    }
+
+    fn test_owner_signer() -> OwnerJwtSigner {
+        OwnerJwtSigner::Ed25519(EdSigningKey::from_bytes(&[9u8; 32]))
+    }
+
+    #[tokio::test]
+    async fn list_batches_quarantined_fans_out_shards_concurrently_without_stalled_host_blocking() {
+        let host_a = Arc::new(MockHost::new("writer-a"));
+        let host_b = Arc::new(MockHost::new("writer-b"));
+        let host_c = Arc::new(MockHost::new("writer-c"));
+
+        host_a.insert_record(
+            nsid::BATCH,
+            "0000000000000001-aaaa-tid1",
+            "3l2222222222a",
+            serde_json::to_value(make_batch("thread-1", "msg-a1", 1, 1000)).unwrap(),
+        );
+        host_c.insert_record(
+            nsid::BATCH,
+            "0000000000000002-cccc-tid2",
+            "3l2222222222c",
+            serde_json::to_value(make_batch("thread-1", "msg-c1", 2, 2000)).unwrap(),
+        );
+
+        let release_stalled = Arc::new(Notify::new());
+        let mut mock = MockSpaceTransport::new(vec![
+            Arc::clone(&host_a),
+            Arc::clone(&host_b),
+            Arc::clone(&host_c),
+        ]);
+        // Both healthy hosts must arrive at listRecords concurrently to proceed.
+        mock.list_barrier = Some(Arc::new(Barrier::new(2)));
+        // Host B stalls until BOTH healthy hosts have completed their MAC-verified getRecord.
+        mock.stalled_host = Some((host_b.endpoint.clone(), Arc::clone(&release_stalled)));
+        mock.release_stalled_after_healthy =
+            Some((2, Arc::new(AtomicUsize::new(0)), release_stalled));
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-a",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_writer_host("did:plc:writer-b", host_b.host_info());
+        store.register_writer_host("did:plc:writer-c", host_c.host_info());
+        store.register_thread_shard(
+            "thread-1",
+            1,
+            &[42u8; 32],
+            vec![
+                "did:plc:writer-c".to_owned(),
+                "did:plc:writer-b".to_owned(),
+                "did:plc:writer-a".to_owned(),
+            ],
+        );
+
+        let (batches, quarantined) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.list_batches_quarantined("thread-1", None, TimeRange::default()),
+        )
+        .await
+        .expect("healthy shards must run concurrently without blocking on stalled host")
+        .expect("list_batches_quarantined succeeds with partial quarantine");
+
+        let authors: Vec<&str> = batches.iter().map(|b| b.author.as_str()).collect();
+        assert_eq!(authors, vec!["did:plc:writer-a", "did:plc:writer-c"]);
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(quarantined[0].author, "did:plc:writer-b");
+
+        let statuses = store.last_shard_statuses("thread-1");
+        let status_summary: Vec<(&str, bool)> = statuses
+            .iter()
+            .map(|s| (s.writer_did.as_str(), s.ok))
+            .collect();
+        assert_eq!(
+            status_summary,
+            vec![
+                ("did:plc:writer-a", true),
+                ("did:plc:writer-b", false),
+                ("did:plc:writer-c", true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_shard_batches_uses_single_exclude_values_pass_parallel_mac_gets_and_redaction_index(
+    ) {
+        let host_a = Arc::new(MockHost::new("writer-a"));
+        for i in 1..=4u64 {
+            let rev_char = (b'a' + (i as u8)) as char;
+            host_a.insert_record(
+                nsid::BATCH,
+                &format!("{i:016x}-aaaa-tid{i}"),
+                &format!("3l2222222222{rev_char}"),
+                serde_json::to_value(make_batch(
+                    "thread-single-pass",
+                    &format!("msg-{i}"),
+                    i,
+                    i * 1000,
+                ))
+                .unwrap(),
+            );
+        }
+
+        // Add a real signed AuthorRedaction targeting msg-3.
+        let signer = TestSigner(EdSigningKey::from_bytes(&[77u8; 32]));
+        let redaction = Redaction::sign("did:plc:writer-a", "thread-single-pass", "msg-3", &signer);
+        let redaction_rec = AuthorRedaction::new(
+            "thread-single-pass",
+            "msg-3",
+            &redaction,
+            "2026-12-29T00:00:05Z".to_owned(),
+        );
+        host_a.insert_record(
+            nsid::AUTHOR_REDACTION,
+            &redaction_rec.rkey(),
+            "3l2222222222z",
+            serde_json::to_value(&redaction_rec).unwrap(),
+        );
+
+        let mut mock = MockSpaceTransport::new(vec![Arc::clone(&host_a)]);
+        // All 4 Batch getRecord calls must be in flight concurrently to pass the barrier.
+        mock.get_barrier = Some(Arc::new(Barrier::new(4)));
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-a",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_thread_shard("thread-single-pass", 1, &[55u8; 32], Vec::new());
+
+        let (batches, quarantined) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.list_batches_quarantined("thread-single-pass", None, TimeRange::default()),
+        )
+        .await
+        .expect("4 batch getRecord calls must fan out concurrently")
+        .expect("read_shard_batches succeeds");
+
+        assert!(quarantined.is_empty());
+        assert_eq!(batches.len(), 4);
+
+        // Verify redaction was applied to msg-3 only.
+        for b in &batches {
+            let item = &b.value.items[0];
+            if item.message_id == "msg-3" {
+                assert!(item.redaction.is_some(), "msg-3 must be redacted");
+            } else {
+                assert!(
+                    item.redaction.is_none(),
+                    "{} must not be redacted",
+                    item.message_id
+                );
+            }
+        }
+
+        // Verify WriterRevFloors observed the max_rev from the single listing pass.
+        let floors = store.export_writer_rev_floors();
+        let space_uri = ShardedCapabilityThreadStore::shard_space_uri(
+            "did:plc:writer-a",
+            "thread-single-pass",
+            1,
+        );
+        assert_eq!(
+            floors
+                .get(&(space_uri, "did:plc:writer-a".to_owned()))
+                .map(String::as_str),
+            Some("3l2222222222z")
+        );
+
+        let recorded = transport.recorded();
+        let list_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(
+            list_reqs.len(),
+            1,
+            "read_shard_batches must perform exactly one listRecords pass per shard"
+        );
+        assert_eq!(
+            list_reqs[0].query.get("excludeValues").map(String::as_str),
+            Some("true"),
+            "listRecords must pass excludeValues=true"
+        );
+        assert!(
+            !list_reqs[0].query.contains_key("collection"),
+            "single-pass listRecords must omit collection filter"
+        );
+
+        let auth_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == AUTHORIZE_SPACE_SYNC_NSID)
+            .collect();
+        assert_eq!(
+            auth_reqs.len(),
+            1,
+            "cold cred_cache must trigger only one authorizeSpaceSync exchange"
+        );
+
+        let get_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::GET_RECORD)
+            .collect();
+        assert_eq!(
+            get_reqs.len(),
+            5,
+            "4 Batch + 1 AuthorRedaction getRecord calls"
+        );
+        for req in &get_reqs {
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(ACCEPT_SIGNATURE_HEADER)
+                        && v.contains("atproto-space-record")),
+                "every getRecord must negotiate MacProfile::Record via Accept-Signature"
+            );
+        }
+        assert!(
+            transport.peak_in_flight_gets.load(Ordering::SeqCst) >= 4,
+            "getRecord calls must execute concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_meks_probes_writers_concurrently_and_preserves_preferred_author_fast_path() {
+        let host_a = Arc::new(MockHost::new("writer-a"));
+        let host_b = Arc::new(MockHost::new("writer-b"));
+        let host_c = Arc::new(MockHost::new("writer-c"));
+
+        let mek_id = [0xabu8; 12];
+        let rkey = hex::encode(mek_id);
+        let mek = make_mek("thread-mek", mek_id);
+        host_a.insert_record(
+            nsid::MEK,
+            &rkey,
+            "3rev-1",
+            serde_json::to_value(&mek).unwrap(),
+        );
+        host_c.insert_record(
+            nsid::MEK,
+            &rkey,
+            "3rev-1",
+            serde_json::to_value(&mek).unwrap(),
+        );
+
+        let mut gated = BTreeSet::new();
+        gated.insert(host_b.endpoint.clone());
+        gated.insert(host_c.endpoint.clone());
+
+        let mut mock = MockSpaceTransport::new(vec![
+            Arc::clone(&host_a),
+            Arc::clone(&host_b),
+            Arc::clone(&host_c),
+        ]);
+        // writer-b and writer-c must be probed concurrently to pass the 2-party barrier.
+        mock.mek_barrier = Some((gated, Arc::new(Barrier::new(2))));
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-a",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_writer_host("did:plc:writer-b", host_b.host_info());
+        store.register_writer_host("did:plc:writer-c", host_c.host_info());
+        store.register_thread_shard(
+            "thread-mek",
+            1,
+            &[11u8; 32],
+            vec![
+                "did:plc:writer-a".to_owned(),
+                "did:plc:writer-b".to_owned(),
+                "did:plc:writer-c".to_owned(),
+            ],
+        );
+
+        // 1. find_meks_excluding_author excludes writer-a and probes writer-b & writer-c concurrently.
+        let excluded_hits = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.find_meks_excluding_author("thread-mek", "did:plc:writer-a", &mek_id),
+        )
+        .await
+        .expect("find_meks_excluding_author must probe writers concurrently")
+        .expect("find_meks_excluding_author succeeds");
+        assert_eq!(excluded_hits.len(), 1);
+        assert_eq!(excluded_hits[0].author, "did:plc:writer-c");
+
+        // 2. find_meks_with_hint probes preferred_author (writer-a) first, then fans out writer-b & writer-c concurrently.
+        let before_hint = transport.recorded().len();
+        let hint_hits = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.find_meks_with_hint("thread-mek", &mek_id, Some("did:plc:writer-a")),
+        )
+        .await
+        .expect("find_meks_with_hint must probe remaining writers concurrently")
+        .expect("find_meks_with_hint succeeds");
+        let authors: Vec<&str> = hint_hits.iter().map(|m| m.author.as_str()).collect();
+        assert_eq!(authors, vec!["did:plc:writer-a", "did:plc:writer-c"]);
+
+        let hint_get_hosts: Vec<String> = transport.recorded()[before_hint..]
+            .iter()
+            .filter(|r| r.nsid == endpoint::GET_RECORD)
+            .map(|r| r.host_endpoint.clone())
+            .collect();
+        assert_eq!(
+            hint_get_hosts.first().map(String::as_str),
+            Some(host_a.endpoint.as_str()),
+            "preferred_author must be probed first before fanning out remaining writers"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_records_uses_exclude_values_zero_get_record_and_parallel_deletes() {
+        let host_a = Arc::new(MockHost::new("writer-a"));
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-1",
+            "3rev-1",
+            serde_json::to_value(make_batch("thread-clear", "m1", 1, 1000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-2",
+            "3rev-2",
+            serde_json::to_value(make_batch("thread-clear", "m2", 2, 2000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::MEK,
+            "010101010101010101010101",
+            "3rev-3",
+            serde_json::to_value(make_mek("thread-clear", [1u8; 12])).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::ATTACHMENT_MANIFEST,
+            "att-1",
+            "3rev-4",
+            json!({ "$type": nsid::ATTACHMENT_MANIFEST }),
+        );
+        // AuthorRedaction is not in the cleared collection set and should remain untouched.
+        host_a.insert_record(
+            nsid::AUTHOR_REDACTION,
+            "red-1",
+            "3rev-5",
+            json!({ "$type": nsid::AUTHOR_REDACTION }),
+        );
+
+        let mut mock = MockSpaceTransport::new(vec![Arc::clone(&host_a)]);
+        // All 4 deleteRecord calls must run concurrently to pass the barrier.
+        mock.delete_barrier = Some(Arc::new(Barrier::new(4)));
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-a",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_thread_shard("thread-clear", 1, &[22u8; 32], Vec::new());
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.clear_records("thread-clear"),
+        )
+        .await
+        .expect("clear_records must issue deleteRecord calls concurrently")
+        .expect("clear_records succeeds");
+
+        let recorded = transport.recorded();
+        let list_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(list_reqs.len(), 1);
+        assert_eq!(
+            list_reqs[0].query.get("excludeValues").map(String::as_str),
+            Some("true"),
+            "clear_records must pass excludeValues=true on listRecords"
+        );
+
+        let get_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::GET_RECORD)
+            .collect();
+        assert!(
+            get_reqs.is_empty(),
+            "clear_records must issue zero getRecord calls"
+        );
+
+        let delete_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == DELETE_RECORD_NSID)
+            .collect();
+        assert_eq!(delete_reqs.len(), 4);
+
+        let remaining: Vec<String> = host_a
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}/{}", r.collection, r.rkey))
+            .collect();
+        assert_eq!(remaining, vec![format!("{}/red-1", nsid::AUTHOR_REDACTION)]);
+    }
+
+    #[tokio::test]
+    async fn clear_records_succeeds_on_empty_index_and_absent_space() {
+        // Case 1: actually empty shard index returns Ok(()) with zero deletes.
+        let empty_host = Arc::new(MockHost::new("writer-empty"));
+        let empty_transport = Arc::new(MockSpaceTransport::new(vec![Arc::clone(&empty_host)]));
+        let empty_store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-empty",
+            test_owner_signer(),
+            empty_host.host_info(),
+            empty_transport.clone(),
+        );
+        empty_store.register_thread_shard("thread-empty", 1, &[23u8; 32], Vec::new());
+
+        empty_store
+            .clear_records("thread-empty")
+            .await
+            .expect("empty shard index must succeed");
+
+        let empty_recorded = empty_transport.recorded();
+        let empty_list_reqs: Vec<&RecordedRequest> = empty_recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(empty_list_reqs.len(), 1);
+        assert_eq!(
+            empty_list_reqs[0]
+                .query
+                .get("excludeValues")
+                .map(String::as_str),
+            Some("true"),
+        );
+        assert!(empty_recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+
+        // Case 2: explicitly absent space (404 SpaceNotFound) returns Ok(()) with zero deletes.
+        let absent_host = Arc::new(MockHost::new("writer-absent"));
+        let mut absent_mock = MockSpaceTransport::new(vec![Arc::clone(&absent_host)]);
+        absent_mock.list_failures.insert(
+            1,
+            Ok(HttpResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({
+                    "error": "SpaceNotFound",
+                    "message": "space does not exist",
+                }))
+                .unwrap(),
+            }),
+        );
+        let absent_transport = Arc::new(absent_mock);
+        let absent_store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-absent",
+            test_owner_signer(),
+            absent_host.host_info(),
+            absent_transport.clone(),
+        );
+        absent_store.register_thread_shard("thread-absent", 1, &[24u8; 32], Vec::new());
+
+        absent_store
+            .clear_records("thread-absent")
+            .await
+            .expect("explicitly absent space must succeed");
+
+        let absent_recorded = absent_transport.recorded();
+        assert_eq!(
+            absent_recorded
+                .iter()
+                .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+                .count(),
+            1
+        );
+        assert!(absent_recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+    }
+
+    #[tokio::test]
+    async fn clear_records_propagates_failed_first_list_page() {
+        let host_a = Arc::new(MockHost::new("writer-fail-first"));
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-1",
+            "3rev-1",
+            serde_json::to_value(make_batch("thread-fail-first", "m1", 1, 1000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::MEK,
+            "010101010101010101010101",
+            "3rev-2",
+            serde_json::to_value(make_mek("thread-fail-first", [1u8; 12])).unwrap(),
+        );
+
+        let mut mock = MockSpaceTransport::new(vec![Arc::clone(&host_a)]);
+        mock.list_failures.insert(
+            1,
+            Ok(HttpResponse {
+                status: 500,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({
+                    "error": "InternalServerError",
+                    "message": "listRecords failed on first page",
+                }))
+                .unwrap(),
+            }),
+        );
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-fail-first",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_thread_shard("thread-fail-first", 1, &[25u8; 32], Vec::new());
+
+        let err = store
+            .clear_records("thread-fail-first")
+            .await
+            .expect_err("failed first listRecords page must propagate error");
+        assert!(
+            matches!(err, Error::Backend(ref msg) if msg.contains("500")),
+            "expected backend 500 error, got: {err:?}"
+        );
+
+        let recorded = transport.recorded();
+        let list_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(list_reqs.len(), 1);
+        assert_eq!(
+            list_reqs[0].query.get("excludeValues").map(String::as_str),
+            Some("true"),
+        );
+        assert!(recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+        assert_eq!(host_a.records.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn clear_records_propagates_failed_later_list_page() {
+        let host_a = Arc::new(MockHost::new("writer-fail-later"));
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-1",
+            "3rev-1",
+            serde_json::to_value(make_batch("thread-fail-later", "m1", 1, 1000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::BATCH,
+            "batch-2",
+            "3rev-2",
+            serde_json::to_value(make_batch("thread-fail-later", "m2", 2, 2000)).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::MEK,
+            "010101010101010101010101",
+            "3rev-3",
+            serde_json::to_value(make_mek("thread-fail-later", [1u8; 12])).unwrap(),
+        );
+        host_a.insert_record(
+            nsid::ATTACHMENT_MANIFEST,
+            "att-1",
+            "3rev-4",
+            json!({ "$type": nsid::ATTACHMENT_MANIFEST }),
+        );
+
+        let mut mock = MockSpaceTransport::new(vec![Arc::clone(&host_a)]);
+        mock.list_page_size = Some(2);
+        mock.list_failures.insert(
+            2,
+            Ok(HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&json!({
+                    "error": "ServiceUnavailable",
+                    "message": "listRecords interrupted on page 2",
+                }))
+                .unwrap(),
+            }),
+        );
+        let transport = Arc::new(mock);
+
+        let store = ShardedCapabilityThreadStore::with_transport(
+            "did:plc:writer-fail-later",
+            test_owner_signer(),
+            host_a.host_info(),
+            transport.clone(),
+        );
+        store.register_thread_shard("thread-fail-later", 1, &[26u8; 32], Vec::new());
+
+        let err = store
+            .clear_records("thread-fail-later")
+            .await
+            .expect_err("failed later listRecords page must propagate error");
+        assert!(
+            matches!(err, Error::Backend(ref msg) if msg.contains("503")),
+            "expected backend 503 error, got: {err:?}"
+        );
+
+        let recorded = transport.recorded();
+        let list_reqs: Vec<&RecordedRequest> = recorded
+            .iter()
+            .filter(|r| r.nsid == endpoint::LIST_RECORDS)
+            .collect();
+        assert_eq!(list_reqs.len(), 2);
+        assert_eq!(list_reqs[0].query.get("cursor"), None);
+        assert_eq!(
+            list_reqs[1].query.get("cursor").map(String::as_str),
+            Some("2"),
+            "second page must pass the cursor returned by the first page"
+        );
+        assert!(list_reqs
+            .iter()
+            .all(|r| r.query.get("excludeValues").map(String::as_str) == Some("true")));
+        assert!(recorded
+            .iter()
+            .all(|r| r.nsid != endpoint::GET_RECORD && r.nsid != DELETE_RECORD_NSID));
+        assert_eq!(
+            host_a.records.lock().unwrap().len(),
+            4,
+            "interrupted listing must not delete any records or report success"
+        );
+    }
 }

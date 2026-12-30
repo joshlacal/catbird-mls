@@ -97,7 +97,7 @@ jobs:
         with:
           shared-key: fmt-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
@@ -111,7 +111,8 @@ jobs:
         run: cargo clippy --locked --lib --no-default-features -- -D warnings
       - working-directory: ${{ env.CI_REPO }}
         run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
-      - working-directory: ${{ env.CI_REPO }}
+      - name: Check wasm32-unknown-unknown (browser feature)
+        working-directory: ${{ env.CI_REPO }}
         run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
 
   unit-and-core-tests:
@@ -146,20 +147,12 @@ jobs:
         with:
           shared-key: unit-and-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
-      - name: Run unit and core integration tests
+      - name: Run library unit tests
         working-directory: ${{ env.CI_REPO }}
-        run: |
-          cargo nextest run --locked --no-fail-fast --lib \
-            --test proptest_mls_group_sqlcipher_state_machine \
-            --test mutants_wire_and_circles_killers \
-            --test migration_and_mixed_version_proptest \
-            --test secret_hygiene_and_dudect \
-            --test ffi_boundary_sanitizer_and_diff \
-            --test sqlcipher_96hex_and_openmls_kv \
-            --test two_process_data_version_and_background
+        run: cargo nextest run --locked --no-fail-fast --lib
       - name: Run Labyrinth service harness integration tests
         working-directory: ${{ env.CI_REPO }}
         # Both targets start the services once per process (tests/support/labyrinth_services/mod.rs),
@@ -173,6 +166,7 @@ jobs:
         run: cargo nextest run --locked --lib --features state-v4-compat checkpoint_and_session_save_use_the_same_state_format
 
   integration-tests:
+    name: Integration tests (shard ${{ matrix.shard }}/4)
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
     runs-on: >-
@@ -186,6 +180,10 @@ jobs:
         || 'ubuntu-24.04'
       }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,21 +200,58 @@ jobs:
       - if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: integration-tests
+          shared-key: integration-tests-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
-      - name: Run heavy integration suites
+      - name: Run ungated integration test shard ${{ matrix.shard }}/4
         working-directory: ${{ env.CI_REPO }}
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          cargo nextest run --locked --no-fail-fast \
-            --test client_live_chat_data_plane \
-            --test crypto_wire_v09_consumer_tests \
-            --test determinism_seams_test \
-            --test encrypted_backups_plumbing \
-            --test round2_spaces_and_wire_protocol \
-            --test wave2_unified_client
+          set -euo pipefail
+          targets_file="$(mktemp)"
+          trap 'rm -f "${targets_file}"' EXIT
+          python3 - "${SHARD}" 4 > "${targets_file}" <<'PY'
+          import pathlib, re, sys
+
+          shard, total = int(sys.argv[1]), int(sys.argv[2])
+          cargo = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          gated = set()
+          for blk in re.split(r'(?m)^\[\[test\]\]\s*$', cargo)[1:]:
+              blk = re.split(r'(?m)^\[', blk)[0]
+              m_name = re.search(r'name\s*=\s*"([^"]+)"', blk)
+              m_feat = re.search(r'required-features\s*=\s*\[([^\]]*)\]', blk)
+              if m_name and m_feat and re.findall(r'"([^"]+)"', m_feat.group(1)):
+                  gated.add(m_name.group(1))
+          # Labyrinth service harness targets run with cargo test in unit-and-core-tests
+          # because they start process-wide services once per binary.
+          excluded = gated | {"labyrinth_service_auth", "labyrinth_decoupling_survival"}
+          ungated = sorted(
+              p.stem for p in pathlib.Path("tests").glob("*.rs")
+              if p.stem not in excluded
+          )
+          assert len(ungated) >= 28, f"expected >=28 ungated test files, found {len(ungated)}"
+          shard_targets = [
+              name for idx, name in enumerate(ungated)
+              if idx % total == shard
+          ]
+          assert shard_targets, f"shard {shard}/{total} produced no integration test targets"
+          for name in shard_targets:
+              print(name)
+          PY
+          mapfile -t targets < "${targets_file}"
+          if (( ${#targets[@]} == 0 )); then
+            echo "Error: shard ${SHARD}/4 produced no integration test targets" >&2
+            exit 1
+          fi
+          echo "Shard ${SHARD}/4 running ${#targets[@]} targets: ${targets[*]}"
+          args=()
+          for t in "${targets[@]}"; do
+            args+=(--test "$t")
+          done
+          cargo nextest run --locked --no-fail-fast "${args[@]}"
 
   sim-and-shuttle:
     needs: [changes]
@@ -250,12 +285,16 @@ jobs:
         with:
           shared-key: sim-and-shuttle
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
-      - name: Run sim durability tests
+      - name: Run simulation suites (--features sim)
         working-directory: ${{ env.CI_REPO }}
-        run: cargo nextest run --locked --features sim --test torn_write_sqlcipher_durability
+        run: |
+          cargo nextest run --locked --features sim --no-fail-fast \
+            --test client_labyrinth_fault_lines \
+            --test push_processor_memory_and_gap \
+            --test torn_write_sqlcipher_durability
       - name: Run shuttle concurrency tests
         working-directory: ${{ env.CI_REPO }}
         run: cargo nextest run --locked --features shuttle --test shuttle_sync_and_circles_cas
