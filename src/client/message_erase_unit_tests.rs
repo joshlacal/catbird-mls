@@ -923,3 +923,178 @@ fn cross_client_retraction_fixtures_conform_to_tombstone_lexicon_and_round_trip_
         );
     }
 }
+
+#[test]
+fn erase_pre_upgrade_without_local_watermark_reconciles_unread_and_preserves_unread_on_read_delete()
+{
+    let displayable = r#"{"version":1,"messageType":"text","text":"hello"}"#;
+
+    // Case 1: Pre-upgrade conversation read locally with backup disabled:
+    // seq 8 is read, seq 9 is the only unread peer message, and no read watermark key exists.
+    // Deleting seq 9 must drop unread_count from 1 to 0.
+    let db_delete_unread = MlsAccountDb::open_in_memory_for_test().unwrap();
+    seed_conversation_with_unread(&db_delete_unread, 1);
+    db_delete_unread
+        .write_tx(|tx| {
+            tx.insert_message(&MessageRow {
+                seq: 8,
+                plaintext_json: displayable.into(),
+                ..row("m-read-8")
+            })?;
+            tx.insert_message(&MessageRow {
+                seq: 9,
+                plaintext_json: displayable.into(),
+                ..row("m-unread-9")
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        db_delete_unread
+            .read_tx(|tx| stored_read_watermark(tx, CID))
+            .unwrap(),
+        0,
+        "pre-upgrade DB has no stored read watermark"
+    );
+
+    let erased_9 = db_delete_unread
+        .write_tx(|tx| {
+            erase_message_content(
+                tx,
+                CID,
+                "m-unread-9",
+                Some(BOB),
+                EraseKind::Unsent("unsent-peer"),
+                10,
+            )
+        })
+        .unwrap();
+    assert!(erased_9.existed);
+    assert!(
+        erased_9.unread_changed,
+        "deleting the only unread peer message (seq 9) must lower unread_count"
+    );
+    assert_eq!(unread_count(&db_delete_unread), 0);
+
+    // Case 2 (paired): Same pre-upgrade state, but deleting the already-read seq 8 must keep
+    // seq 9 unread (unread_count stays 1, unread_changed == false).
+    let db_delete_read = MlsAccountDb::open_in_memory_for_test().unwrap();
+    seed_conversation_with_unread(&db_delete_read, 1);
+    db_delete_read
+        .write_tx(|tx| {
+            tx.insert_message(&MessageRow {
+                seq: 8,
+                plaintext_json: displayable.into(),
+                ..row("m-read-8")
+            })?;
+            tx.insert_message(&MessageRow {
+                seq: 9,
+                plaintext_json: displayable.into(),
+                ..row("m-unread-9")
+            })
+        })
+        .unwrap();
+
+    let erased_8 = db_delete_read
+        .write_tx(|tx| erase_message_content(tx, CID, "m-read-8", Some(BOB), DFM, 10))
+        .unwrap();
+    assert!(erased_8.existed);
+    assert!(
+        !erased_8.unread_changed,
+        "deleting an already-read peer message (seq 8) must keep seq 9 unread"
+    );
+    assert_eq!(unread_count(&db_delete_read), 1);
+
+    // Case 3: Legacy pre-upgrade rows with is_displayable IS NULL also infer the read watermark.
+    let db_legacy = MlsAccountDb::open_in_memory_for_test().unwrap();
+    seed_conversation_with_unread(&db_legacy, 1);
+    db_legacy
+        .write_tx(|tx| {
+            tx.insert_message(&MessageRow {
+                seq: 8,
+                plaintext_json: displayable.into(),
+                ..row("m-legacy-8")
+            })?;
+            tx.insert_message(&MessageRow {
+                seq: 9,
+                plaintext_json: displayable.into(),
+                ..row("m-legacy-9")
+            })?;
+            tx.conn()
+                .execute(
+                    "UPDATE messages SET is_displayable = NULL WHERE conversation_id = ?1",
+                    [CID],
+                )
+                .map_err(|e| MLSError::Internal(e.to_string()))?;
+            Ok(())
+        })
+        .unwrap();
+    let erased_legacy = db_legacy
+        .write_tx(|tx| erase_message_content(tx, CID, "m-legacy-9", Some(BOB), DFM, 11))
+        .unwrap();
+    assert!(erased_legacy.existed);
+    assert!(erased_legacy.unread_changed);
+    assert_eq!(unread_count(&db_legacy), 0);
+}
+
+#[test]
+fn stored_read_watermark_verifies_conversation_id_for_archived_and_queued_entries() {
+    let db = MlsAccountDb::open_in_memory_for_test().unwrap();
+    db.write_tx(|tx| {
+        tx.put_account_meta(
+            &format!("native.read_watermark:{CID}"),
+            &serde_json::json!({
+                "conversation_id": "other-conv",
+                "read_through_seq": 50,
+                "updated_at": 1
+            })
+            .to_string(),
+            1,
+        )?;
+        tx.put_pending_op(
+            "native_read_state_advance",
+            CID,
+            &serde_json::json!({
+                "conversation_id": "other-conv",
+                "read_through_seq": 60
+            })
+            .to_string(),
+            1,
+        )
+    })
+    .unwrap();
+
+    // Mismatched conversation_id payloads must be ignored.
+    assert_eq!(db.read_tx(|tx| stored_read_watermark(tx, CID)).unwrap(), 0);
+
+    // Matching archived watermark is accepted; mismatched queued payload stays ignored.
+    db.write_tx(|tx| {
+        tx.put_account_meta(
+            &format!("native.read_watermark:{CID}"),
+            &serde_json::json!({
+                "conversation_id": CID,
+                "read_through_seq": 12,
+                "updated_at": 2
+            })
+            .to_string(),
+            2,
+        )
+    })
+    .unwrap();
+    assert_eq!(db.read_tx(|tx| stored_read_watermark(tx, CID)).unwrap(), 12);
+
+    // Matching queued payload advances the watermark.
+    db.write_tx(|tx| {
+        tx.put_pending_op(
+            "native_read_state_advance",
+            CID,
+            &serde_json::json!({
+                "conversation_id": CID,
+                "read_through_seq": 15
+            })
+            .to_string(),
+            3,
+        )
+    })
+    .unwrap();
+    assert_eq!(db.read_tx(|tx| stored_read_watermark(tx, CID)).unwrap(), 15);
+}

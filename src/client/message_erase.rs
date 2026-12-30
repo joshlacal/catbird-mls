@@ -16,6 +16,7 @@
 //! Engine (`field_encryption`) rows and `sequencer_receipts` are not touched: the native
 //! message path stores no content there, and the hmac chain must keep verifying.
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::error::MLSError;
@@ -175,6 +176,9 @@ pub(crate) const LOCAL_READ_WATERMARK_PREFIX: &str = "local.read_watermark:";
 
 /// Read the highest stored read watermark for `conversation_id` across Labyrinth mailbox
 /// watermarks, queued read-state advances, and local `mark_conversation_read` watermarks.
+///
+/// Mirrors `read_watermark_tx` and `maybe_enqueue_pending_read_state_tx` by verifying that
+/// decoded archived and queued JSON payloads name `conv_id_db` in `conversation_id`.
 fn stored_read_watermark(tx: &SqlReadTx<'_>, conversation_id: &str) -> Result<i64, MLSError> {
     let conv_id_db = super::CatbirdMlsClient::normalize_conversation_id(conversation_id);
     if conv_id_db.is_empty() {
@@ -183,15 +187,19 @@ fn stored_read_watermark(tx: &SqlReadTx<'_>, conversation_id: &str) -> Result<i6
     let mut seq = 0i64;
     if let Some(raw) = tx.get_account_meta(&format!("native.read_watermark:{conv_id_db}"))? {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(v) = val.get("read_through_seq").and_then(|v| v.as_u64()) {
-                seq = seq.max(i64::try_from(v).unwrap_or(i64::MAX));
+            if val.get("conversation_id").and_then(|v| v.as_str()) == Some(conv_id_db.as_str()) {
+                if let Some(v) = val.get("read_through_seq").and_then(|v| v.as_u64()) {
+                    seq = seq.max(i64::try_from(v).unwrap_or(i64::MAX));
+                }
             }
         }
     }
     if let Some(raw) = tx.get_pending_op("native_read_state_advance", &conv_id_db)? {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(v) = val.get("read_through_seq").and_then(|v| v.as_u64()) {
-                seq = seq.max(i64::try_from(v).unwrap_or(i64::MAX));
+            if val.get("conversation_id").and_then(|v| v.as_str()) == Some(conv_id_db.as_str()) {
+                if let Some(v) = val.get("read_through_seq").and_then(|v| v.as_u64()) {
+                    seq = seq.max(i64::try_from(v).unwrap_or(i64::MAX));
+                }
             }
         }
     }
@@ -201,6 +209,87 @@ fn stored_read_watermark(tx: &SqlReadTx<'_>, conversation_id: &str) -> Result<i6
         }
     }
     Ok(seq)
+}
+
+/// Infer a read watermark for a pre-upgrade conversation that was read locally before
+/// `local.read_watermark:` existed (e.g. with Labyrinth backup disabled, or after a stale
+/// archived watermark).
+///
+/// Must be called **before** deleting the target message row. With `unread_count = U > 0`,
+/// the `U` highest-sequence displayable peer rows are unread and the next displayable peer
+/// row below them (if any) is the highest known already-read sequence.
+fn infer_pre_upgrade_read_watermark(
+    tx: &SqlReadTx<'_>,
+    conversation_id: &str,
+) -> Result<i64, MLSError> {
+    let conv_id_db = super::CatbirdMlsClient::normalize_conversation_id(conversation_id);
+    if conv_id_db.is_empty() {
+        return Ok(0);
+    }
+    let current_unread: Option<i64> = tx
+        .conn()
+        .prepare_cached("SELECT unread_count FROM conversations WHERE conversation_id = ?1;")
+        .and_then(|mut s| {
+            s.query_row(rusqlite::params![&conv_id_db], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|e| MLSError::Internal(format!("read unread_count: {e}")))?;
+    let Some(unread) = current_unread else {
+        return Ok(0);
+    };
+    if unread <= 0 {
+        return Ok(0);
+    }
+    let mut stmt = tx
+        .conn()
+        .prepare_cached(
+            "SELECT seq, is_displayable, plaintext_json FROM messages \
+             WHERE conversation_id = ?1 AND is_own = 0 \
+               AND (is_displayable IS NULL OR is_displayable = 1) \
+             ORDER BY seq DESC;",
+        )
+        .map_err(|e| MLSError::Internal(format!("infer read watermark: {e}")))?;
+    let mut rows = stmt
+        .query(rusqlite::params![&conv_id_db])
+        .map_err(|e| MLSError::Internal(format!("infer read watermark query: {e}")))?;
+    let mut seen_unread = 0i64;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| MLSError::Internal(format!("infer read watermark row: {e}")))?
+    {
+        let seq: i64 = row
+            .get(0)
+            .map_err(|e| MLSError::Internal(format!("infer read watermark seq: {e}")))?;
+        let is_displayable: Option<i64> = row
+            .get(1)
+            .map_err(|e| MLSError::Internal(format!("infer read watermark flag: {e}")))?;
+        let visible = match is_displayable {
+            Some(v) => v != 0,
+            None => {
+                let body: String = row
+                    .get(2)
+                    .map_err(|e| MLSError::Internal(format!("infer read watermark body: {e}")))?;
+                crate::messaging::receive::classify_canonical_message_body(body.as_bytes())
+                    .is_ok_and(|parsed| parsed.is_displayable)
+            }
+        };
+        if !visible {
+            continue;
+        }
+        if seen_unread == unread {
+            return Ok(seq.max(0));
+        }
+        seen_unread += 1;
+    }
+    Ok(0)
+}
+
+/// Compute the effective read watermark before erasing a displayable peer row, combining
+/// persisted watermarks with the pre-upgrade inferred watermark.
+fn effective_read_watermark(tx: &SqlReadTx<'_>, conversation_id: &str) -> Result<i64, MLSError> {
+    let stored = stored_read_watermark(tx, conversation_id)?;
+    let inferred = infer_pre_upgrade_read_watermark(tx, conversation_id)?;
+    Ok(stored.max(inferred))
 }
 
 /// What [`erase_message_content`] removed.
@@ -389,14 +478,18 @@ pub(crate) fn erase_message_content(
         _ => true,
     };
     if !foreign_row {
+        let read_through_seq = if was_non_own_displayable {
+            Some(effective_read_watermark(tx, conversation_id)?)
+        } else {
+            None
+        };
         tx.conn()
             .execute(
                 "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
                 rusqlite::params![conversation_id, message_id],
             )
             .map_err(|e| MLSError::Internal(format!("erase message row: {e}")))?;
-        if was_non_own_displayable {
-            let read_through_seq = stored_read_watermark(tx, conversation_id)?;
+        if let Some(read_through_seq) = read_through_seq {
             if super::CatbirdMlsClient::reconcile_local_read_state_tx(
                 tx,
                 conversation_id,
