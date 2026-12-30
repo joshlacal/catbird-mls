@@ -602,8 +602,9 @@ pub(crate) fn decode_chat_response_error(resp: &PlatformHttpResponse) -> Decoded
                 }
             });
 
-            // Preserve legacy/gateway auth codes and server `protocol_http_status` codes
-            // that are not yet variants of the exported closed `ChatErrorCode` enum.
+            // Preserve legacy/gateway auth codes, server `protocol_http_status` codes not yet
+            // in the exported closed `ChatErrorCode` enum, and explicit transport-only 5xx
+            // server error codes emitted when no protocol code applies.
             let extra_classification = match code_str {
                 "AuthRequired" => Some((DecodedChatErrorKind::AuthRequired, false, None)),
                 "InsufficientPermissions" => {
@@ -617,6 +618,9 @@ pub(crate) fn decode_chat_response_error(resp: &PlatformHttpResponse) -> Decoded
                 "DeviceUnattested" => Some((DecodedChatErrorKind::DeviceUnattested, false, None)),
                 "FederationRelayUnavailable" => {
                     Some((DecodedChatErrorKind::Transient, true, retry_after))
+                }
+                "InternalServerError" | "ServiceUnavailable" if (500..=599).contains(&status) => {
+                    Some((DecodedChatErrorKind::ServerError, true, retry_after))
                 }
                 _ => None,
             };
@@ -659,9 +663,9 @@ pub(crate) fn decode_chat_response_error(resp: &PlatformHttpResponse) -> Decoded
                     ChatErrorClass::Transient => {
                         (DecodedChatErrorKind::Transient, true, retry_after)
                     }
-                    _ if (500..=599).contains(&status) => {
-                        (DecodedChatErrorKind::ServerError, true, retry_after)
-                    }
+                    // Keep the typed protocol code authoritative regardless of HTTP status:
+                    // unknown codes stay terminal and stale-coordinate/conflict codes stay
+                    // non-retryable so callers trigger state refresh instead of an unchanged retry.
                     _ => (DecodedChatErrorKind::Protocol, false, None),
                 },
             };

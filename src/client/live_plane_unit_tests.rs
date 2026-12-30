@@ -5704,33 +5704,118 @@ fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable()
         );
     }
 
-    // 500 InternalServerError JSON -> retryable Transport (not InvalidState / MlsFfiError::Internal).
-    let internal_500_resp = json_resp(500, "InternalServerError", None);
-    let internal_500_decoded = decode_chat_response_error(&internal_500_resp);
-    assert_eq!(internal_500_decoded.kind, DecodedChatErrorKind::ServerError);
-    assert!(internal_500_decoded.retryable);
-    assert_eq!(internal_500_decoded.retry_after_secs, None);
-    assert_eq!(
-        internal_500_decoded.protocol_code.as_deref(),
-        Some("InternalServerError")
-    );
-    let internal_500 = internal_500_decoded.to_mls_error("POST /x");
-    assert!(matches!(
-        &internal_500,
-        MLSError::Transport {
-            status: Some(500),
-            retryable: true,
-            message,
-        } if message.contains("InternalServerError")
-    ));
-    assert!(matches!(
-        MlsFfiError::from(internal_500),
-        MlsFfiError::Transport {
-            status: Some(500),
-            retryable: true,
-            ..
-        }
-    ));
+    // Explicit transport-only 5xx server error codes -> retryable Transport (not InvalidState).
+    for (status, code, retry_after, expected_secs) in [
+        (500u16, "InternalServerError", None, None),
+        (503u16, "ServiceUnavailable", Some("9"), Some(9)),
+    ] {
+        let resp = json_resp(status, code, retry_after);
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::ServerError);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, expected_secs);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                message,
+            } if *actual_status == status && message.contains(code)
+        ));
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                ..
+            } if actual_status == status
+        ));
+    }
+
+    // Known transient positive case on both 500 and 503 with Retry-After -> retryable Transport.
+    for status in [500u16, 503] {
+        let resp = json_resp(status, "CapacityUnavailable", Some("11"));
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::Transient);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, Some(11));
+        assert_eq!(
+            decoded.protocol_code.as_deref(),
+            Some("CapacityUnavailable")
+        );
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                message,
+            } if *actual_status == status && message.contains("CapacityUnavailable")
+        ));
+        assert_eq!(SyncFailureCode::from(&err), SyncFailureCode::Transport);
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                ..
+            } if actual_status == status
+        ));
+    }
+
+    // Typed protocol codes remain authoritative on 500 and 503 even with Retry-After:
+    // unknown codes fail closed (terminal), and StaleCoordinates stays non-retryable so
+    // `is_stale_coordinates()` triggers state refresh instead of an unchanged retry.
+    for status in [500u16, 503] {
+        let unknown_resp = json_resp(status, "SomeFutureUnknownCode", Some("15"));
+        let unknown_decoded = decode_chat_response_error(&unknown_resp);
+        assert_eq!(unknown_decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!unknown_decoded.retryable);
+        assert_eq!(unknown_decoded.retry_after_secs, None);
+        assert_eq!(
+            unknown_decoded.protocol_code.as_deref(),
+            Some("SomeFutureUnknownCode")
+        );
+        let unknown_err = unknown_decoded.to_mls_error("POST /x");
+        assert!(
+            matches!(&unknown_err, MLSError::InvalidState(actual) if actual == "SomeFutureUnknownCode")
+        );
+        assert!(!unknown_err.is_stale_coordinates());
+        assert_eq!(
+            SyncFailureCode::from(&unknown_err),
+            SyncFailureCode::Internal
+        );
+        assert_eq!(
+            MlsFfiError::from(unknown_err),
+            MlsFfiError::Internal {
+                message: "Invalid state: SomeFutureUnknownCode".into(),
+            }
+        );
+
+        let stale_resp = json_resp(status, "StaleCoordinates", Some("15"));
+        let stale_decoded = decode_chat_response_error(&stale_resp);
+        assert_eq!(stale_decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!stale_decoded.retryable);
+        assert_eq!(stale_decoded.retry_after_secs, None);
+        assert_eq!(
+            stale_decoded.protocol_code.as_deref(),
+            Some("StaleCoordinates")
+        );
+        let stale_err = stale_decoded.to_mls_error("POST /x");
+        assert!(
+            matches!(&stale_err, MLSError::InvalidState(actual) if actual == "StaleCoordinates")
+        );
+        assert!(stale_err.is_stale_coordinates());
+        assert_eq!(SyncFailureCode::from(&stale_err), SyncFailureCode::Internal);
+        assert_eq!(
+            MlsFfiError::from(stale_err),
+            MlsFfiError::Internal {
+                message: "Invalid state: StaleCoordinates".into(),
+            }
+        );
+    }
 
     // Other structured 4xx and unknown protocol codes -> internally classified as non-retryable
     // Protocol while keeping existing InvalidState / MlsFfiError::Internal payload stable.
