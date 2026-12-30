@@ -152,11 +152,13 @@ async fn flush_conversation(
                     report.archived += 1;
                     continue;
                 }
-                // A deleted or inaccessible conversation Space holds no sender copy;
+                // A deleted or missing conversation Space holds no sender copy;
                 // the owner-fallback rescue below checks owner history before writing.
-                Ok(false)
-                | Err(labyrinth::Error::Forbidden)
-                | Err(labyrinth::Error::NotFound("space" | "conversation")) => {}
+                // `load_message` already degrades a denied conversation Space read to
+                // `space_readable = false`, so `Err(Forbidden)` here comes from the
+                // subsequent personal mailbox read and must fail/retry rather than
+                // fall through to a duplicate sender append.
+                Ok(false) | Err(labyrinth::Error::NotFound("space" | "conversation")) => {}
                 Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
             }
         } else {
@@ -370,22 +372,26 @@ async fn flush_conversation(
     Ok(ConversationFlushOutcome::Flushed)
 }
 
-fn matches_owner_history(
+enum OwnerReconcileMatch {
+    /// Confirmed in verified owner history (exact non-conflicting owner copy,
+    /// or verified author redaction / delete-for-me tombstone / hard-shred cut).
+    Confirmed,
+    /// No owner-history entry exists for this `message_id`; safe to append.
+    Absent,
+    /// An owner-history entry already exists for this `message_id` (conflicting
+    /// copy, mismatched sender/timestamp/payload, or undecryptable record);
+    /// preserve and report the row without blindly appending again.
+    Ambiguous(labyrinth::Error),
+}
+
+fn reconcile_owner_history(
     history: &labyrinth::client::ThreadHistory,
     conversation: &str,
     did: &str,
     row: &PendingArchive,
     frame: &[u8],
-) -> bool {
-    history.messages.iter().any(|m| {
-        !m.conflict
-            && m.thread_id == conversation
-            && m.source == labyrinth::client::MessageSource::Owner
-            && m.sender.as_deref() == Some(did)
-            && m.message_id == row.message_id
-            && m.timestamp == row.timestamp_ms
-            && m.frame.as_slice() == frame
-    }) || history
+) -> OwnerReconcileMatch {
+    if history
         .redacted
         .iter()
         .any(|r| r.message_id == row.message_id && r.sender == did)
@@ -397,6 +403,46 @@ fn matches_owner_history(
             .shredded
             .iter()
             .any(|s| s.message_id == row.message_id)
+    {
+        return OwnerReconcileMatch::Confirmed;
+    }
+
+    let mut existing = history.messages.iter().filter(|m| {
+        m.thread_id == conversation
+            && m.source == labyrinth::client::MessageSource::Owner
+            && m.message_id == row.message_id
+    });
+    if let Some(first) = existing.next() {
+        let has_multiple = existing.next().is_some();
+        let exact_unconflicted = !has_multiple
+            && !first.conflict
+            && first.sender.as_deref() == Some(did)
+            && first.timestamp == row.timestamp_ms
+            && first.frame.as_slice() == frame;
+        if exact_unconflicted {
+            return OwnerReconcileMatch::Confirmed;
+        }
+        let reason = if first.conflict || has_multiple {
+            "owner archive contains conflicting copies for message"
+        } else if first.sender.as_deref() != Some(did) {
+            "owner archive copy sender mismatch"
+        } else if first.timestamp != row.timestamp_ms {
+            "owner archive copy timestamp mismatch"
+        } else {
+            "owner archive copy payload mismatch"
+        };
+        return OwnerReconcileMatch::Ambiguous(labyrinth::Error::Malformed(reason));
+    }
+
+    if let Some(undecryptable) = history
+        .undecryptable
+        .iter()
+        .find(|u| u.message_id == row.message_id && u.error != labyrinth::Error::NotRecipient)
+    {
+        return OwnerReconcileMatch::Ambiguous(undecryptable.error.clone());
+    }
+
+    OwnerReconcileMatch::Absent
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,23 +473,24 @@ async fn rescue_as_owner(
 
     let mut remaining_rows = Vec::with_capacity(rows_to_rescue.len());
     let mut owner_items = Vec::with_capacity(rows_to_rescue.len());
+    let mut first_ambiguous: Option<labyrinth::Error> = None;
     for row in rows_to_rescue {
         let frame = row.frame_bytes()?;
         if let Some(history) = &owner_history {
             if previously_inflight.contains(&row.message_id) {
-                if matches_owner_history(history, conversation, did, row, &frame) {
-                    store.remove(did, &row.message_id)?;
-                    report.archived += 1;
-                    continue;
-                }
-                if let Some(undecryptable) = history.undecryptable.iter().find(|u| {
-                    u.message_id == row.message_id && u.error != labyrinth::Error::NotRecipient
-                }) {
-                    return Ok(failed_outcome(
-                        undecryptable.error.clone(),
-                        epoch_before,
-                        session,
-                    ));
+                match reconcile_owner_history(history, conversation, did, row, &frame) {
+                    OwnerReconcileMatch::Confirmed => {
+                        store.remove(did, &row.message_id)?;
+                        report.archived += 1;
+                        continue;
+                    }
+                    OwnerReconcileMatch::Ambiguous(err) => {
+                        if first_ambiguous.is_none() {
+                            first_ambiguous = Some(err);
+                        }
+                        continue;
+                    }
+                    OwnerReconcileMatch::Absent => {}
                 }
             }
         }
@@ -454,6 +501,9 @@ async fn rescue_as_owner(
             frame,
         ));
         remaining_rows.push(row);
+    }
+    if let Some(err) = first_ambiguous {
+        return Ok(failed_outcome(err, epoch_before, session));
     }
     if remaining_rows.is_empty() {
         return Ok(ConversationFlushOutcome::Flushed);

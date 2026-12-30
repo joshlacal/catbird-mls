@@ -4570,16 +4570,21 @@ struct OwnerFallbackFaultConfig {
     /// Allow conversation Space reads while returning `Forbidden` on conversation Space writes
     /// (exercises readable-Space + mid-write owner fallback).
     forbid_conversation_space_writes: bool,
+    /// Commit `BATCH` (sender) writes to the conversation Space, then return transient 503 (lost ack).
+    lost_ack_after_sender_commit: bool,
     /// Commit `OWNER_BATCH` writes to the mailbox, then return transient 503 (lost ack).
     lost_ack_after_owner_commit: bool,
     /// Fail `OWNER_BATCH` reads (`listRecords`) with transient 503.
     fail_owner_reads_503: bool,
+    /// Fail `OWNER_BATCH` reads (`listRecords`) with `403 Forbidden`.
+    forbid_owner_reads: bool,
 }
 
 struct OwnerFallbackTestSpaceRpc {
     inner: Arc<dyn labyrinth::store::space::SpaceRpc>,
     config: Arc<Mutex<OwnerFallbackFaultConfig>>,
     delivered_sender_items: Arc<std::sync::atomic::AtomicUsize>,
+    delivered_sender_appends: Arc<std::sync::atomic::AtomicUsize>,
     delivered_owner_items: Arc<std::sync::atomic::AtomicUsize>,
     delivered_owner_appends: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -4595,9 +4600,18 @@ impl OwnerFallbackTestSpaceRpc {
             inner,
             config,
             delivered_sender_items,
+            delivered_sender_appends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             delivered_owner_items,
             delivered_owner_appends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    fn with_sender_appends(
+        mut self,
+        delivered_sender_appends: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.delivered_sender_appends = delivered_sender_appends;
+        self
     }
 
     fn with_owner_appends(
@@ -4636,6 +4650,13 @@ impl labyrinth::store::space::SpaceRpc for OwnerFallbackTestSpaceRpc {
                 "conversation Space is missing",
             ));
         }
+        if cfg.forbid_owner_reads && collection == Some(labyrinth::records::nsid::OWNER_BATCH) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                403,
+                "Forbidden",
+                "injected owner mailbox read forbidden",
+            ));
+        }
         if cfg.fail_owner_reads_503 && collection == Some(labyrinth::records::nsid::OWNER_BATCH) {
             return Err(labyrinth::store::space::SpaceError::named(
                 503,
@@ -4666,6 +4687,13 @@ impl labyrinth::store::space::SpaceRpc for OwnerFallbackTestSpaceRpc {
                 400,
                 "SpaceNotFound",
                 "conversation Space is missing",
+            ));
+        }
+        if cfg.forbid_owner_reads && collection == Some(labyrinth::records::nsid::OWNER_BATCH) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                403,
+                "Forbidden",
+                "injected owner mailbox read forbidden",
             ));
         }
         if cfg.fail_owner_reads_503 && collection == Some(labyrinth::records::nsid::OWNER_BATCH) {
@@ -4731,8 +4759,16 @@ impl labyrinth::store::space::SpaceRpc for OwnerFallbackTestSpaceRpc {
         }
         let out = self.inner.procedure(nsid, payload).await?;
         if sender_items > 0 {
+            self.delivered_sender_appends.fetch_add(1, Ordering::SeqCst);
             self.delivered_sender_items
                 .fetch_add(sender_items, Ordering::SeqCst);
+            if cfg.lost_ack_after_sender_commit {
+                return Err(labyrinth::store::space::SpaceError::named(
+                    503,
+                    "ServiceUnavailable",
+                    "injected lost acknowledgement after sender commit",
+                ));
+            }
         }
         if owner_items > 0 {
             self.delivered_owner_appends.fetch_add(1, Ordering::SeqCst);
@@ -4771,9 +4807,8 @@ async fn flush_queue_owner_fallback_reconciles_lost_ack_when_space_is_missing() 
 
     let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
         missing_conversation_space: true,
-        forbid_conversation_space_writes: false,
         lost_ack_after_owner_commit: true,
-        fail_owner_reads_503: false,
+        ..Default::default()
     }));
     let delivered_sender = Arc::new(AtomicUsize::new(0));
     let delivered_owner = Arc::new(AtomicUsize::new(0));
@@ -4893,12 +4928,11 @@ async fn flush_queue_owner_fallback_match_checks_sender_payload_and_deletion_rul
 
     let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
         missing_conversation_space: true,
-        forbid_conversation_space_writes: false,
-        lost_ack_after_owner_commit: false,
-        fail_owner_reads_503: false,
+        ..Default::default()
     }));
     let delivered_sender = Arc::new(AtomicUsize::new(0));
     let delivered_owner = Arc::new(AtomicUsize::new(0));
+    let delivered_owner_appends = Arc::new(AtomicUsize::new(0));
 
     let mut alice_d1 = build_deps(
         alice,
@@ -4909,22 +4943,26 @@ async fn flush_queue_owner_fallback_match_checks_sender_payload_and_deletion_rul
         &pds_host,
         None,
     );
-    alice_d1.space = Some(Arc::new(OwnerFallbackTestSpaceRpc::new(
-        Arc::new(space_host.client(alice)),
-        cfg.clone(),
-        delivered_sender.clone(),
-        delivered_owner.clone(),
-    )));
+    alice_d1.space = Some(Arc::new(
+        OwnerFallbackTestSpaceRpc::new(
+            Arc::new(space_host.client(alice)),
+            cfg.clone(),
+            delivered_sender.clone(),
+            delivered_owner.clone(),
+        )
+        .with_owner_appends(delivered_owner_appends.clone()),
+    ));
 
     let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
 
     // Seed owner-archive entries in Alice's mailbox:
-    // 1) wrong sender (`bob`), same payload/ts -> must NOT match Alice's queued row
-    // 2) right sender (`alice`), different payload -> must NOT match Alice's queued row
-    // 3) right sender (`alice`), different timestamp -> must NOT match Alice's queued row
+    // 1) wrong sender (`bob`), same payload/ts -> AMBIGUOUS (preserve & report, do not append)
+    // 2) right sender (`alice`), different payload -> AMBIGUOUS (preserve & report, do not append)
+    // 3) right sender (`alice`), different timestamp -> AMBIGUOUS (preserve & report, do not append)
     // 4) conflicted message_id (Alice's exact copy + a differing copy => `m.conflict == true`)
-    //    -> must NOT match under existing conflict rules
-    // 5) right sender (`alice`), same payload, then deleted-for-me -> MUST match under deletion rules
+    //    -> AMBIGUOUS (preserve & report, do not append)
+    // 5) right sender (`alice`), same payload, then deleted-for-me -> CONFIRMED under deletion rules
+    // 6) right sender (`alice`), exact id/sender/ts/payload -> CONFIRMED
     alice_s1
         .archive_owner_fallback(
             conv_id,
@@ -4959,6 +4997,12 @@ async fn flush_queue_owner_fallback_match_checks_sender_payload_and_deletion_rul
                     alice.to_owned(),
                     b"deleted payload".to_vec(),
                 ),
+                (
+                    "msg-exact-match".to_owned(),
+                    1_700_001_106_000,
+                    alice.to_owned(),
+                    b"exact payload".to_vec(),
+                ),
             ],
         )
         .await
@@ -4989,36 +5033,103 @@ async fn flush_queue_owner_fallback_match_checks_sender_payload_and_deletion_rul
         .expect("delete_for_me outer")
         .expect("delete_for_me inner");
 
-    let baseline_owner_writes = delivered_owner.load(Ordering::SeqCst);
-
-    // Queue all five as previously in-flight rows.
-    let queue = MemoryQueueStore::default();
     let roster = vec![alice.to_owned(), bob.to_owned()];
-    for (id, ts, payload) in [
+
+    // Each ambiguous case must be preserved in the queue and reported as a conversation
+    // failure WITHOUT blindly appending another copy to the owner mailbox.
+    for (id, ts, payload, expected_err_substr) in [
         (
             "msg-wrong-sender",
             1_700_001_101_000,
             b"same payload".as_slice(),
+            "sender mismatch",
         ),
         (
             "msg-wrong-payload",
             1_700_001_102_000,
             b"expected payload".as_slice(),
+            "payload mismatch",
         ),
         (
             "msg-wrong-timestamp",
             1_700_001_103_999,
             b"same payload wrong ts".as_slice(),
+            "timestamp mismatch",
         ),
         (
             "msg-conflicted",
             1_700_001_104_000,
             b"conflicted payload".as_slice(),
+            "conflicting copies",
         ),
+    ] {
+        let appends_before = delivered_owner_appends.load(Ordering::SeqCst);
+        let items_before = delivered_owner.load(Ordering::SeqCst);
+        let queue = MemoryQueueStore::default();
+        let mut row = PendingArchive::new(alice, conv_id, id, ts, payload).with_mls_snapshot(
+            "bb22",
+            1,
+            roster.clone(),
+        );
+        row.inflight = true;
+        queue.put(&row).expect("put inflight row");
+
+        let report = flush_queue(&mut alice_s1, &alice_d1, &queue)
+            .await
+            .expect("flush_queue");
+        assert_eq!(
+            report.archived, 0,
+            "ambiguous row {id} must not be archived"
+        );
+        assert_eq!(
+            report.failed_conversations, 1,
+            "ambiguous row {id} must report a conversation failure"
+        );
+        assert_eq!(
+            delivered_owner_appends.load(Ordering::SeqCst) - appends_before,
+            0,
+            "ambiguous row {id} must not blindly append again"
+        );
+        assert_eq!(
+            delivered_owner.load(Ordering::SeqCst) - items_before,
+            0,
+            "ambiguous row {id} must not write any owner item"
+        );
+        let retained = queue.list(alice).unwrap();
+        assert_eq!(retained.len(), 1, "ambiguous row {id} must be preserved");
+        assert_eq!(retained[0].message_id, id);
+        assert!(retained[0].inflight);
+        assert_eq!(retained[0].failures, 1);
+        assert!(
+            retained[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains(expected_err_substr)),
+            "expected error containing {expected_err_substr:?}, got {:?}",
+            retained[0].last_error
+        );
+    }
+
+    // Confirmed exact match + deleted-for-me tombstone reconcile without appending;
+    // a genuinely absent previously-inflight row appends exactly once.
+    let appends_before = delivered_owner_appends.load(Ordering::SeqCst);
+    let items_before = delivered_owner.load(Ordering::SeqCst);
+    let queue = MemoryQueueStore::default();
+    for (id, ts, payload) in [
         (
             "msg-deleted-for-me",
             1_700_001_105_000,
             b"deleted payload".as_slice(),
+        ),
+        (
+            "msg-exact-match",
+            1_700_001_106_000,
+            b"exact payload".as_slice(),
+        ),
+        (
+            "msg-genuinely-absent",
+            1_700_001_107_000,
+            b"absent payload".as_slice(),
         ),
     ] {
         let mut row = PendingArchive::new(alice, conv_id, id, ts, payload).with_mls_snapshot(
@@ -5029,17 +5140,21 @@ async fn flush_queue_owner_fallback_match_checks_sender_payload_and_deletion_rul
         row.inflight = true;
         queue.put(&row).expect("put inflight row");
     }
-
     let report = flush_queue(&mut alice_s1, &alice_d1, &queue)
         .await
-        .expect("flush_queue");
-    assert_eq!(report.archived, 5);
+        .expect("flush_queue confirmed+absent");
+    assert_eq!(report.archived, 3);
     assert_eq!(report.failed_conversations, 0);
     assert!(queue.list(alice).unwrap().is_empty());
     assert_eq!(
-        delivered_owner.load(Ordering::SeqCst) - baseline_owner_writes,
-        4,
-        "mismatched sender/payload/timestamp and conflicted rows should be written; deleted-for-me item must not be replayed"
+        delivered_owner_appends.load(Ordering::SeqCst) - appends_before,
+        1,
+        "only the genuinely absent row should trigger one owner append"
+    );
+    assert_eq!(
+        delivered_owner.load(Ordering::SeqCst) - items_before,
+        1,
+        "exact match and deleted-for-me must not be replayed"
     );
 }
 
@@ -5170,10 +5285,8 @@ async fn flush_queue_owner_reconcile_read_failure_defers_conversation_without_re
     }));
 
     let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
-        missing_conversation_space: false,
-        forbid_conversation_space_writes: false,
         lost_ack_after_owner_commit: true,
-        fail_owner_reads_503: false,
+        ..Default::default()
     }));
     let delivered_sender = Arc::new(AtomicUsize::new(0));
     let delivered_owner = Arc::new(AtomicUsize::new(0));
@@ -5316,10 +5429,9 @@ async fn flush_queue_owner_fallback_mid_write_and_readable_space_tombstones_do_n
     }));
 
     let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
-        missing_conversation_space: false,
         forbid_conversation_space_writes: true,
         lost_ack_after_owner_commit: true,
-        fail_owner_reads_503: false,
+        ..Default::default()
     }));
     let delivered_sender = Arc::new(AtomicUsize::new(0));
     let delivered_owner = Arc::new(AtomicUsize::new(0));
@@ -5465,9 +5577,8 @@ async fn flush_queue_real_sqlite_account_db_owner_fallback_lost_ack_across_reope
 
     let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
         missing_conversation_space: true,
-        forbid_conversation_space_writes: false,
         lost_ack_after_owner_commit: true,
-        fail_owner_reads_503: false,
+        ..Default::default()
     }));
     let delivered_sender = Arc::new(AtomicUsize::new(0));
     let delivered_owner = Arc::new(AtomicUsize::new(0));
@@ -5692,9 +5803,8 @@ async fn flush_queue_real_mls_archive_queue_owner_fallback_lost_ack_across_reope
 
     let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
         missing_conversation_space: true,
-        forbid_conversation_space_writes: false,
         lost_ack_after_owner_commit: true,
-        fail_owner_reads_503: false,
+        ..Default::default()
     }));
     let delivered_sender = Arc::new(AtomicUsize::new(0));
     let delivered_owner = Arc::new(AtomicUsize::new(0));
@@ -5867,6 +5977,174 @@ async fn flush_queue_real_mls_archive_queue_owner_fallback_lost_ack_across_reope
     assert_eq!(
         bob_hist.messages[0].message_id,
         "msg-mlsq-sender-after-return"
+    );
+}
+
+#[tokio::test]
+async fn flush_queue_denied_mailbox_read_during_has_archived_does_not_duplicate_sender_append() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice = "did:plc:alicemailboxforbid00000";
+    let bob = "did:plc:bobmailboxforbid0000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_a = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0111";
+    let conv_b = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0112";
+    let roster = vec![alice.to_owned(), bob.to_owned()];
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([
+            (conv_a.to_owned(), (ds_did.to_owned(), roster.clone())),
+            (conv_b.to_owned(), (ds_did.to_owned(), roster.clone())),
+        ]),
+        ..Default::default()
+    }));
+
+    let cfg = Arc::new(Mutex::new(OwnerFallbackFaultConfig {
+        lost_ack_after_sender_commit: true,
+        ..Default::default()
+    }));
+    let delivered_sender_items = Arc::new(AtomicUsize::new(0));
+    let delivered_sender_appends = Arc::new(AtomicUsize::new(0));
+    let delivered_owner_items = Arc::new(AtomicUsize::new(0));
+
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        74,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(
+        OwnerFallbackTestSpaceRpc::new(
+            Arc::new(space_host.client(alice)),
+            cfg.clone(),
+            delivered_sender_items.clone(),
+            delivered_owner_items.clone(),
+        )
+        .with_sender_appends(delivered_sender_appends.clone()),
+    ));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        75,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    let queue = MemoryQueueStore::default();
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_a,
+            "msg-sender-forbid-1",
+            1_700_001_701_000,
+            b"committed sender copy before lost ack",
+        )
+        .with_mls_snapshot("ee11", 1, roster.clone()),
+    )
+    .expect("enqueue conv_a"));
+
+    // Attempt 1: normal sender append commits to conv_a's Space, then its reply is lost (503).
+    let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("first flush_queue");
+    assert_eq!(first.archived, 0);
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(delivered_sender_appends.load(Ordering::SeqCst), 1);
+    assert_eq!(delivered_sender_items.load(Ordering::SeqCst), 1);
+    let queued = queue.list(alice).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].inflight);
+
+    // Attempt 2: conversation Space read succeeds, but the subsequent mailbox read inside
+    // `has_archived` (`load_message`) returns `Forbidden`, while unrelated conv_b is queued.
+    // conv_a must fail via `failed_outcome` (1 committed sender append, 1 retained row,
+    // 1 reported failure) without triggering a second sender append, while conv_b drains.
+    {
+        let mut c = cfg.lock().unwrap();
+        c.lost_ack_after_sender_commit = false;
+        c.forbid_owner_reads = true;
+    }
+    assert!(enqueue(
+        &queue,
+        &PendingArchive::new(
+            alice,
+            conv_b,
+            "msg-conv-b-drain-1",
+            1_700_001_702_000,
+            b"unrelated conversation drains normally",
+        )
+        .with_mls_snapshot("ee22", 1, roster),
+    )
+    .expect("enqueue conv_b"));
+
+    let second = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("second flush_queue");
+    assert_eq!(
+        second.failed_conversations, 1,
+        "denied mailbox read during has_archived must report a failure for conv_a"
+    );
+    assert_eq!(
+        second.archived, 1,
+        "unrelated conv_b must drain while conv_a is deferred"
+    );
+    // 1 sender append from Attempt 1 (conv_a) + 1 sender append from Attempt 2 (conv_b) = 2 total.
+    assert_eq!(
+        delivered_sender_appends.load(Ordering::SeqCst),
+        2,
+        "conv_a must not receive a second sender append when mailbox read is Forbidden"
+    );
+    assert_eq!(delivered_sender_items.load(Ordering::SeqCst), 2);
+    let retained = queue.list(alice).unwrap();
+    assert_eq!(retained.len(), 1, "conv_a row must be retained");
+    assert_eq!(retained[0].conversation_id, conv_a);
+    assert_eq!(retained[0].message_id, "msg-sender-forbid-1");
+    assert!(retained[0].inflight);
+    assert_eq!(retained[0].failures, 1);
+    assert!(retained[0].last_error.is_some());
+
+    let bob_b = bob_s1
+        .load_history(conv_b, TimeRange::ALL)
+        .await
+        .expect("bob load conv_b");
+    assert_eq!(bob_b.messages.len(), 1);
+    assert_eq!(bob_b.messages[0].message_id, "msg-conv-b-drain-1");
+
+    // Attempt 3: mailbox access returns -> next flush removes conv_a's row without another append.
+    cfg.lock().unwrap().forbid_owner_reads = false;
+    let third = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("third flush_queue");
+    assert_eq!(third.archived, 1);
+    assert_eq!(third.failed_conversations, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(
+        delivered_sender_appends.load(Ordering::SeqCst),
+        2,
+        "recovering mailbox access must reconcile conv_a without another sender append"
+    );
+    assert_eq!(delivered_sender_items.load(Ordering::SeqCst), 2);
+
+    let bob_a = bob_s1
+        .load_history(conv_a, TimeRange::ALL)
+        .await
+        .expect("bob load conv_a");
+    assert_eq!(bob_a.messages.len(), 1);
+    assert_eq!(bob_a.messages[0].message_id, "msg-sender-forbid-1");
+    assert_eq!(
+        bob_a.messages[0].frame,
+        b"committed sender copy before lost ack"
     );
 }
 
