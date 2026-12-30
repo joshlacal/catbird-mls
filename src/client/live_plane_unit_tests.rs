@@ -5040,7 +5040,14 @@ fn create_only_publication_reads_back_the_record_however_the_duplicate_is_refuse
         .publish_pds_record_create_only(COLLECTION, "self", b"{}".to_vec(), |_| true)
         .unwrap_err();
     assert!(
-        matches!(&failure, MLSError::InvalidState(code) if code == "InternalServerError"),
+        matches!(
+            &failure,
+            MLSError::Transport {
+                status: Some(500),
+                retryable: true,
+                message,
+            } if message.contains("InternalServerError")
+        ),
         "{failure:?}"
     );
 
@@ -5488,6 +5495,399 @@ fn chat_response_error_and_auth_classifiers_use_typed_variants() {
         }
     ));
     assert!(!is_chat_ds_auth_error(&raw_503));
+}
+
+#[test]
+fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable() {
+    use crate::error::{MlsFfiError, SyncFailureCode};
+    use crate::orchestrator::canonical_transport::MAX_RETRY_AFTER_SECS;
+
+    let json_resp = |status: u16, error: &str, retry_after: Option<&str>| PlatformHttpResponse {
+        status,
+        headers: retry_after
+            .map(|v| {
+                vec![crate::client::PlatformHttpHeader {
+                    name: "Retry-After".to_string(),
+                    value: v.to_string(),
+                }]
+            })
+            .unwrap_or_default(),
+        body: serde_json::to_vec(&json!({ "error": error, "message": error })).unwrap(),
+    };
+
+    // 401 AccountSessionExpired -> AuthRequired; auth error = true, device key rejection = false.
+    let session_resp = json_resp(401, "AccountSessionExpired", None);
+    let session_decoded = decode_chat_response_error(&session_resp);
+    assert_eq!(session_decoded.kind, DecodedChatErrorKind::AuthRequired);
+    assert!(!session_decoded.retryable);
+    assert_eq!(session_decoded.retry_after_secs, None);
+    assert_eq!(
+        session_decoded.protocol_code.as_deref(),
+        Some("AccountSessionExpired")
+    );
+    let session_expired = chat_response_error("POST /x", &session_resp);
+    assert!(matches!(
+        &session_expired,
+        MLSError::AuthRequired { reason } if reason == "AccountSessionExpired"
+    ));
+    assert!(is_chat_ds_auth_error(&session_expired));
+    assert!(!is_device_key_rejection(&session_expired));
+    assert_eq!(
+        MlsFfiError::from(session_expired),
+        MlsFfiError::AuthRequired {
+            reason: "AccountSessionExpired".into(),
+        }
+    );
+
+    // 429 RateLimited with Retry-After -> internal DecodedChatResponseError carries exact
+    // retry_after_secs & protocol_code, converting to stable 3-field MLSError::Transport and
+    // MlsFfiError::Transport { status, retryable, message }.
+    let rate_limited_resp = json_resp(429, "RateLimited", Some("42"));
+    let rate_limited_decoded = decode_chat_response_error(&rate_limited_resp);
+    assert_eq!(rate_limited_decoded.kind, DecodedChatErrorKind::Transient);
+    assert!(rate_limited_decoded.retryable);
+    assert_eq!(rate_limited_decoded.retry_after_secs, Some(42));
+    assert_eq!(
+        rate_limited_decoded.protocol_code.as_deref(),
+        Some("RateLimited")
+    );
+    let rate_limited = rate_limited_decoded.to_mls_error("POST /x");
+    assert!(matches!(
+        &rate_limited,
+        MLSError::Transport {
+            status: Some(429),
+            retryable: true,
+            message,
+        } if message.contains("RateLimited")
+    ));
+    assert_eq!(
+        SyncFailureCode::from(&rate_limited),
+        SyncFailureCode::Transport
+    );
+    assert!(matches!(
+        MlsFfiError::from(rate_limited),
+        MlsFfiError::Transport {
+            status: Some(429),
+            retryable: true,
+            ..
+        }
+    ));
+
+    // Oversized Retry-After is capped at MAX_RETRY_AFTER_SECS in DecodedChatResponseError.
+    let capped_resp = json_resp(429, "RateLimited", Some("999999"));
+    let capped_decoded = decode_chat_response_error(&capped_resp);
+    assert_eq!(capped_decoded.kind, DecodedChatErrorKind::Transient);
+    assert!(capped_decoded.retryable);
+    assert_eq!(capped_decoded.retry_after_secs, Some(MAX_RETRY_AFTER_SECS));
+    assert_eq!(capped_decoded.protocol_code.as_deref(), Some("RateLimited"));
+    let capped = capped_decoded.to_mls_error("POST /x");
+    assert!(matches!(
+        &capped,
+        MLSError::Transport {
+            status: Some(429),
+            retryable: true,
+            message,
+        } if message.contains("RateLimited")
+    ));
+
+    // 503 transient protocol codes -> retryable Transport with absent/supplied Retry-After preserved
+    // in DecodedChatResponseError before converting to stable 3-field MLSError::Transport.
+    for (code, retry_after, expected_secs) in [
+        ("CapacityUnavailable", Some("5"), Some(5)),
+        ("RelationshipPolicyUnavailable", None, None),
+        ("FederationRelayUnavailable", Some("12"), Some(12)),
+    ] {
+        let resp = json_resp(503, code, retry_after);
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::Transient);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, expected_secs);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                message,
+            } if message.contains(code)
+        ));
+        assert_eq!(SyncFailureCode::from(&err), SyncFailureCode::Transport);
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(503),
+                retryable: true,
+                ..
+            }
+        ));
+    }
+
+    // 403 AccountTakedown -> internally classified as AccountTakedown (non-retryable, non-auth),
+    // keeping existing public InvalidState / MlsFfiError::Internal payload stable.
+    let takedown_resp = json_resp(403, "AccountTakedown", None);
+    let takedown_decoded = decode_chat_response_error(&takedown_resp);
+    assert_eq!(takedown_decoded.kind, DecodedChatErrorKind::AccountTakedown);
+    assert!(!takedown_decoded.retryable);
+    assert_eq!(takedown_decoded.retry_after_secs, None);
+    let takedown = chat_response_error("POST /x", &takedown_resp);
+    assert!(matches!(&takedown, MLSError::InvalidState(code) if code == "AccountTakedown"));
+    assert!(!is_chat_ds_auth_error(&takedown));
+    assert!(!is_device_key_rejection(&takedown));
+    assert_eq!(SyncFailureCode::from(&takedown), SyncFailureCode::Internal);
+    assert_eq!(
+        MlsFfiError::from(takedown),
+        MlsFfiError::Internal {
+            message: "Invalid state: AccountTakedown".into(),
+        }
+    );
+
+    // Relationship policy denials -> internally classified as RelationshipPolicyDenied (non-retryable),
+    // ignoring Retry-After and keeping existing public InvalidState / MlsFfiError::Internal stable.
+    for code in [
+        "BlockedRelationship",
+        "MessagesDisabled",
+        "GroupInvitesDisabled",
+        "NotFollowedByRecipient",
+    ] {
+        let resp = json_resp(400, code, Some("30"));
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::RelationshipPolicyDenied);
+        assert!(!decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, None);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+
+        let denied = chat_response_error("POST /x", &resp);
+        assert!(matches!(&denied, MLSError::InvalidState(actual) if actual == code));
+        assert_eq!(SyncFailureCode::from(&denied), SyncFailureCode::Internal);
+        assert_eq!(
+            MlsFfiError::from(denied),
+            MlsFfiError::Internal {
+                message: format!("Invalid state: {code}"),
+            }
+        );
+    }
+
+    // Device lifecycle refusals -> internally classified by exact kind and recognized as
+    // auth errors without triggering device-key rejection, while keeping public FFI stable.
+    for (status, code, expected_kind) in [
+        (
+            401,
+            "DeviceBindingMismatch",
+            DecodedChatErrorKind::DeviceBindingMismatch,
+        ),
+        (
+            401,
+            "DeviceTombstoned",
+            DecodedChatErrorKind::DeviceTombstoned,
+        ),
+        (
+            403,
+            "DeviceUnattested",
+            DecodedChatErrorKind::DeviceUnattested,
+        ),
+    ] {
+        let resp = json_resp(status, code, None);
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, expected_kind);
+        assert!(!decoded.retryable);
+        let err = chat_response_error("POST /x", &resp);
+        assert!(matches!(&err, MLSError::InvalidState(actual) if actual == code));
+        assert!(is_chat_ds_auth_error(&err));
+        assert!(!is_device_key_rejection(&err));
+        assert_eq!(
+            MlsFfiError::from(err),
+            MlsFfiError::Internal {
+                message: format!("Invalid state: {code}"),
+            }
+        );
+    }
+
+    // Explicit transport-only 5xx server error codes -> retryable Transport (not InvalidState).
+    for (status, code, retry_after, expected_secs) in [
+        (500u16, "InternalServerError", None, None),
+        (503u16, "ServiceUnavailable", Some("9"), Some(9)),
+    ] {
+        let resp = json_resp(status, code, retry_after);
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::ServerError);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, expected_secs);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                message,
+            } if *actual_status == status && message.contains(code)
+        ));
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                ..
+            } if actual_status == status
+        ));
+    }
+
+    // Known transient positive case on both 500 and 503 with Retry-After -> retryable Transport.
+    for status in [500u16, 503] {
+        let resp = json_resp(status, "CapacityUnavailable", Some("11"));
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::Transient);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, Some(11));
+        assert_eq!(
+            decoded.protocol_code.as_deref(),
+            Some("CapacityUnavailable")
+        );
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                message,
+            } if *actual_status == status && message.contains("CapacityUnavailable")
+        ));
+        assert_eq!(SyncFailureCode::from(&err), SyncFailureCode::Transport);
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                ..
+            } if actual_status == status
+        ));
+    }
+
+    // Typed protocol codes remain authoritative on 500 and 503 even with Retry-After:
+    // unknown codes fail closed (terminal), and StaleCoordinates stays non-retryable so
+    // `is_stale_coordinates()` triggers state refresh instead of an unchanged retry.
+    for status in [500u16, 503] {
+        let unknown_resp = json_resp(status, "SomeFutureUnknownCode", Some("15"));
+        let unknown_decoded = decode_chat_response_error(&unknown_resp);
+        assert_eq!(unknown_decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!unknown_decoded.retryable);
+        assert_eq!(unknown_decoded.retry_after_secs, None);
+        assert_eq!(
+            unknown_decoded.protocol_code.as_deref(),
+            Some("SomeFutureUnknownCode")
+        );
+        let unknown_err = unknown_decoded.to_mls_error("POST /x");
+        assert!(
+            matches!(&unknown_err, MLSError::InvalidState(actual) if actual == "SomeFutureUnknownCode")
+        );
+        assert!(!unknown_err.is_stale_coordinates());
+        assert_eq!(
+            SyncFailureCode::from(&unknown_err),
+            SyncFailureCode::Internal
+        );
+        assert_eq!(
+            MlsFfiError::from(unknown_err),
+            MlsFfiError::Internal {
+                message: "Invalid state: SomeFutureUnknownCode".into(),
+            }
+        );
+
+        let stale_resp = json_resp(status, "StaleCoordinates", Some("15"));
+        let stale_decoded = decode_chat_response_error(&stale_resp);
+        assert_eq!(stale_decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!stale_decoded.retryable);
+        assert_eq!(stale_decoded.retry_after_secs, None);
+        assert_eq!(
+            stale_decoded.protocol_code.as_deref(),
+            Some("StaleCoordinates")
+        );
+        let stale_err = stale_decoded.to_mls_error("POST /x");
+        assert!(
+            matches!(&stale_err, MLSError::InvalidState(actual) if actual == "StaleCoordinates")
+        );
+        assert!(stale_err.is_stale_coordinates());
+        assert_eq!(SyncFailureCode::from(&stale_err), SyncFailureCode::Internal);
+        assert_eq!(
+            MlsFfiError::from(stale_err),
+            MlsFfiError::Internal {
+                message: "Invalid state: StaleCoordinates".into(),
+            }
+        );
+    }
+
+    // Other structured 4xx and unknown protocol codes -> internally classified as non-retryable
+    // Protocol while keeping existing InvalidState / MlsFfiError::Internal payload stable.
+    for code in [
+        "StaleCoordinates",
+        "IdempotencyConflict",
+        "ConversationNotFound",
+        "ResetAlreadyPending",
+        "InvalidRequest",
+        "SomeFutureUnknownCode",
+    ] {
+        let resp = json_resp(400, code, Some("10"));
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, None);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+
+        let proto = chat_response_error("POST /x", &resp);
+        assert!(matches!(&proto, MLSError::InvalidState(actual) if actual == code));
+        assert_eq!(
+            MlsFfiError::from(proto),
+            MlsFfiError::Internal {
+                message: format!("Invalid state: {code}"),
+            }
+        );
+    }
+
+    // Non-JSON transport fallback preserves retryability and Retry-After filtering.
+    let non_json_502 = PlatformHttpResponse {
+        status: 502,
+        headers: vec![crate::client::PlatformHttpHeader {
+            name: "Retry-After".to_string(),
+            value: "17".to_string(),
+        }],
+        body: b"bad gateway".to_vec(),
+    };
+    let decoded_502 = decode_chat_response_error(&non_json_502);
+    assert_eq!(decoded_502.kind, DecodedChatErrorKind::NonJsonTransport);
+    assert!(decoded_502.retryable);
+    assert_eq!(decoded_502.retry_after_secs, Some(17));
+    assert_eq!(decoded_502.protocol_code, None);
+    let err_502 = decoded_502.to_mls_error("POST /x");
+    assert!(matches!(
+        &err_502,
+        MLSError::Transport {
+            status: Some(502),
+            retryable: true,
+            message,
+        } if message.contains("bad gateway")
+    ));
+    assert!(matches!(
+        MlsFfiError::from(err_502),
+        MlsFfiError::Transport {
+            status: Some(502),
+            retryable: true,
+            ..
+        }
+    ));
+
+    let non_json_400 = PlatformHttpResponse {
+        status: 400,
+        headers: vec![crate::client::PlatformHttpHeader {
+            name: "Retry-After".to_string(),
+            value: "17".to_string(),
+        }],
+        body: b"plain bad request".to_vec(),
+    };
+    let decoded_400 = decode_chat_response_error(&non_json_400);
+    assert_eq!(decoded_400.kind, DecodedChatErrorKind::NonJsonTransport);
+    assert!(!decoded_400.retryable);
+    assert_eq!(decoded_400.retry_after_secs, None);
 }
 
 #[test]
