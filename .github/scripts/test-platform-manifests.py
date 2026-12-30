@@ -246,8 +246,17 @@ class ReadOnlyWorkflowContractTests(unittest.TestCase):
         self.assertNotRegex(text, r"(?m)^  push:")
         self.assertNotRegex(text, r"(?m)^\s+tags:")
 
-        # Strictly read-only permissions (no write permissions anywhere).
+        # Strictly read-only permissions (no write permissions anywhere, and no actions: read).
         self.assertNotRegex(text, r"(?m)^\s*[a-z-]+:\s*write\b")
+        self.assertNotRegex(text, r"(?m)^\s*actions:\s*read\b")
+
+        # Same-run artifacts must use immutable pinned actions/download-artifact steps per directory.
+        self.assertNotIn("gh run download", text)
+        self.assertNotIn("GH_TOKEN", text)
+        self.assertEqual(
+            len(re.findall(r"uses:\s+actions/download-artifact@[0-9a-f]{40}\b", text)),
+            3,
+        )
 
         # No GitHub Release or tag publishing commands.
         self.assertNotIn("gh release", text)
