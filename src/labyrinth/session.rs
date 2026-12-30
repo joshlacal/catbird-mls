@@ -3610,10 +3610,15 @@ impl LabyrinthSession {
         members: &[String],
         items: &[(String, u64, Vec<u8>)],
     ) -> Result<labyrinth::Result<Vec<RosterExclusion>>> {
+        let epoch_before = self.lab.latest_epoch();
         let raw = async {
             self.sync_epochs_healing_squats().await?;
             let members: Vec<&str> = members.iter().map(String::as_str).collect();
             let r = self.lab.resolve_roster_report(&members).await?;
+            // Clear any prior uncommitted in-memory buffer for this conversation
+            // before re-queuing `items` so retries from `ArchiveQueueStore` never
+            // deliver duplicates.
+            self.lab.discard_pending(conversation_id);
             for (message_id, ts, frame) in items {
                 self.lab
                     .archive_outgoing(conversation_id, &r.roster, message_id, *ts, frame)
@@ -3624,14 +3629,16 @@ impl LabyrinthSession {
         }
         .await;
         let out = self.try_finish(raw);
-        if matches!(
-            &out,
-            Err(_)
-                | Ok(Err(
-                    labyrinth::Error::Forbidden | labyrinth::Error::NotFound(_)
-                ))
-        ) || matches!(&out, Ok(Err(err)) if super::is_trust_failure(err))
-        {
+        let forward_rotation_observed = self.lab.latest_epoch() > epoch_before;
+        let disposition = match &out {
+            Ok(Ok(_)) => None,
+            Err(_) => Some(super::PendingFlushDisposition::DiscardTerminal),
+            Ok(Err(err)) => Some(super::classify_pending_flush_error(
+                err,
+                forward_rotation_observed,
+            )),
+        };
+        if disposition.is_some_and(super::PendingFlushDisposition::should_discard_pending) {
             self.lab.discard_pending(conversation_id);
         }
         out
@@ -3650,8 +3657,13 @@ impl LabyrinthSession {
         if items.is_empty() {
             return Ok(Ok(0));
         }
+        let epoch_before = self.lab.latest_epoch();
         let raw = async {
             self.sync_epochs_healing_squats().await?;
+            // Clear any prior uncommitted in-memory buffer for this conversation
+            // before re-queuing `items` so retries from `ArchiveQueueStore` never
+            // deliver duplicates.
+            self.lab.discard_pending(conversation_id);
             let mut count = 0usize;
             for (message_id, ts, sender_did, frame) in items {
                 self.lab
@@ -3664,14 +3676,16 @@ impl LabyrinthSession {
         }
         .await;
         let out = self.try_finish(raw);
-        if matches!(
-            &out,
-            Err(_)
-                | Ok(Err(
-                    labyrinth::Error::Forbidden | labyrinth::Error::NotFound(_)
-                ))
-        ) || matches!(&out, Ok(Err(err)) if super::is_trust_failure(err))
-        {
+        let forward_rotation_observed = self.lab.latest_epoch() > epoch_before;
+        let disposition = match &out {
+            Ok(Ok(_)) => None,
+            Err(_) => Some(super::PendingFlushDisposition::DiscardTerminal),
+            Ok(Err(err)) => Some(super::classify_pending_flush_error(
+                err,
+                forward_rotation_observed,
+            )),
+        };
+        if disposition.is_some_and(super::PendingFlushDisposition::should_discard_pending) {
             self.lab.discard_pending(conversation_id);
         }
         out
@@ -3679,6 +3693,11 @@ impl LabyrinthSession {
 
     pub fn discard_pending(&mut self, conversation_id: &str) {
         self.lab.discard_pending(conversation_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self, conversation_id: &str) -> usize {
+        self.lab.pending(conversation_id)
     }
 
     /// Publish the author's immutable message-scoped redaction through the

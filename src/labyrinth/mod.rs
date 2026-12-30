@@ -173,6 +173,8 @@ pub(crate) fn is_trust_failure(error: &labyrinth::Error) -> bool {
         | E::EpochRollback { .. }
         | E::DirectoryFork { .. }
         | E::Unattested
+        | E::WrongEpoch
+        | E::RosterMismatch
         | E::MekMismatch
         | E::EpochSquatted { .. }
         | E::MemberTampered { .. }
@@ -196,11 +198,69 @@ pub(crate) fn is_operational_failure(error: &labyrinth::Error) -> bool {
         | E::Forbidden
         | E::Conflict
         | E::Rng
-        | E::WrongEpoch
-        | E::RosterMismatch
         | E::PendingWrites => true,
         E::Malformed(m) => UNREADABLE_ANSWER.contains(m),
         _ => false,
+    }
+}
+
+/// Typed disposition for a failed pending-outbox flush attempt.
+///
+/// Isolates retryable forward epoch/roster rotations and transient operational
+/// errors from terminal conversation errors and cryptographic verification
+/// failures, while preserving [`is_trust_failure`] for `WrongEpoch` and
+/// `RosterMismatch` everywhere else in the crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingFlushDisposition {
+    /// A forward epoch or roster rotation raced or is still backfilling; keep
+    /// queued rows for retry without treating the failure as a trust violation.
+    RetryForwardRotation,
+    /// A transient operational/network/store error; keep queued rows for retry.
+    RetryOperational,
+    /// The conversation or Space is terminally inaccessible (`Forbidden`,
+    /// `NotFound`) or session persistence failed; discard buffered pending
+    /// outbox items.
+    DiscardTerminal,
+    /// Cryptographic or directory verification failed (trust failure); discard
+    /// buffered pending outbox items and surface the failure.
+    DiscardVerificationFailure,
+}
+
+impl PendingFlushDisposition {
+    pub(crate) const fn should_discard_pending(self) -> bool {
+        matches!(
+            self,
+            Self::DiscardTerminal | Self::DiscardVerificationFailure
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_retryable(self) -> bool {
+        matches!(self, Self::RetryForwardRotation | Self::RetryOperational)
+    }
+}
+
+/// Classify a failed pending-outbox flush error into a typed
+/// [`PendingFlushDisposition`].
+///
+/// `forward_rotation_observed` is `true` only when the session's own verified
+/// epoch advanced during the flush attempt. Without an observed forward
+/// rotation, `WrongEpoch` and `RosterMismatch` remain
+/// [`PendingFlushDisposition::DiscardVerificationFailure`].
+pub(crate) fn classify_pending_flush_error(
+    error: &labyrinth::Error,
+    forward_rotation_observed: bool,
+) -> PendingFlushDisposition {
+    use labyrinth::Error as E;
+    match error {
+        E::DirectoryIncomplete { .. } => PendingFlushDisposition::RetryForwardRotation,
+        E::WrongEpoch | E::RosterMismatch if forward_rotation_observed => {
+            PendingFlushDisposition::RetryForwardRotation
+        }
+        e if is_trust_failure(e) => PendingFlushDisposition::DiscardVerificationFailure,
+        E::Forbidden | E::NotFound(_) => PendingFlushDisposition::DiscardTerminal,
+        e if is_operational_failure(e) => PendingFlushDisposition::RetryOperational,
+        _ => PendingFlushDisposition::DiscardTerminal,
     }
 }
 
@@ -215,6 +275,8 @@ pub(crate) fn is_trust_failure_text(api_message: &str) -> bool {
         "invalid public key",
         "virtual device record names a non-virtual or active physical device",
         "epoch is not attested by one of the account's chat devices",
+        "epoch does not match the one the record names",
+        "MEK roster hash does not match its recipients",
         "MEK id does not match the MEK",
         "archived item commitment does not match sequencer receipt",
     ];

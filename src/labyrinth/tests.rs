@@ -2948,5 +2948,532 @@ async fn workstream_d_explicit_hard_shred_compaction_cut_and_ggm_vault_key_table
     );
 }
 
+#[test]
+fn pending_flush_disposition_isolates_forward_rotation_from_verification_failures() {
+    use super::{
+        classify_pending_flush_error, is_operational_failure, is_trust_failure,
+        is_trust_failure_text, map_error, PendingFlushDisposition as D,
+    };
+    use labyrinth::Error as E;
+
+    // Preserve existing trust handling for WrongEpoch and RosterMismatch elsewhere.
+    for err in [E::WrongEpoch, E::RosterMismatch] {
+        assert!(
+            is_trust_failure(&err),
+            "{err:?} must remain a trust failure outside forward-rotation flush"
+        );
+        assert!(
+            !is_operational_failure(&err),
+            "{err:?} must not be globally operational"
+        );
+        let crate::orchestrator::error::OrchestratorError::Api(rendered) = map_error(err.clone())
+        else {
+            panic!("expected Api error for {err:?}");
+        };
+        assert!(
+            is_trust_failure_text(&rendered),
+            "rendered text for {err:?} must remain a trust failure"
+        );
+        // Without an observed forward rotation, they are verification failures and discard pending.
+        let disp_no_rot = classify_pending_flush_error(&err, false);
+        assert_eq!(disp_no_rot, D::DiscardVerificationFailure);
+        assert!(disp_no_rot.should_discard_pending());
+        assert!(!disp_no_rot.is_retryable());
+        // With an observed forward rotation, they isolate as RetryForwardRotation.
+        let disp_rot = classify_pending_flush_error(&err, true);
+        assert_eq!(disp_rot, D::RetryForwardRotation);
+        assert!(!disp_rot.should_discard_pending());
+        assert!(disp_rot.is_retryable());
+    }
+
+    // DirectoryIncomplete during chat-side rotation backfill is always RetryForwardRotation.
+    let incomplete = E::DirectoryIncomplete {
+        pds_present: false,
+        ds_present: true,
+    };
+    assert_eq!(
+        classify_pending_flush_error(&incomplete, false),
+        D::RetryForwardRotation
+    );
+    assert!(!classify_pending_flush_error(&incomplete, false).should_discard_pending());
+
+    // Genuine cryptographic/directory verification failures ALWAYS discard pending, even if
+    // a forward rotation was also observed.
+    for trust_err in [
+        E::EpochRollback {
+            pinned: 2,
+            offered: 1,
+        },
+        E::DirectoryFork { pds: 2, ds: 3 },
+        E::BadSignature,
+        E::DeviceTampered,
+        E::Unattested,
+        E::MekMismatch,
+        E::ReceiptCommitmentMismatch,
+        E::Malformed("directory epoch gap too long"),
+    ] {
+        let disp = classify_pending_flush_error(&trust_err, true);
+        assert_eq!(
+            disp,
+            D::DiscardVerificationFailure,
+            "{trust_err:?} must stay DiscardVerificationFailure"
+        );
+        assert!(disp.should_discard_pending());
+    }
+
+    // Terminal conversation/Space errors discard pending.
+    for terminal_err in [
+        E::Forbidden,
+        E::NotFound("space"),
+        E::NotFound("conversation"),
+    ] {
+        let disp = classify_pending_flush_error(&terminal_err, false);
+        assert_eq!(disp, D::DiscardTerminal);
+        assert!(disp.should_discard_pending());
+    }
+
+    // Transient operational errors keep pending for retry.
+    for op_err in [
+        E::Backend("xrpc 503: unavailable".into()),
+        E::Conflict,
+        E::Rng,
+        E::PendingWrites,
+    ] {
+        let disp = classify_pending_flush_error(&op_err, false);
+        assert_eq!(disp, D::RetryOperational);
+        assert!(!disp.should_discard_pending());
+        assert!(disp.is_retryable());
+    }
+}
+
+struct CountingFlakySpaceRpc {
+    inner: Arc<dyn labyrinth::store::space::SpaceRpc>,
+    fail_batch_writes: Arc<std::sync::atomic::AtomicBool>,
+    delivered_batch_items: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl labyrinth::store::space::SpaceRpc for CountingFlakySpaceRpc {
+    async fn query(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+    ) -> Result<Vec<u8>, labyrinth::store::space::SpaceError> {
+        self.inner.query(nsid, params).await
+    }
+
+    async fn query_with_headers(
+        &self,
+        nsid: &str,
+        params: &[(&str, String)],
+        headers: &[(String, String)],
+    ) -> Result<(Vec<(String, String)>, Vec<u8>), labyrinth::store::space::SpaceError> {
+        self.inner.query_with_headers(nsid, params, headers).await
+    }
+
+    async fn host_kem_did_key(
+        &self,
+        space: &str,
+    ) -> Result<Option<String>, labyrinth::store::space::SpaceError> {
+        self.inner.host_kem_did_key(space).await
+    }
+
+    fn authenticates_responses(&self) -> bool {
+        self.inner.authenticates_responses()
+    }
+
+    async fn procedure(
+        &self,
+        nsid: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, labyrinth::store::space::SpaceError> {
+        use std::sync::atomic::Ordering;
+        let batch_items_in_payload: usize = if nsid.ends_with("applyWrites") {
+            serde_json::from_slice::<serde_json::Value>(payload)
+                .ok()
+                .map(|parsed| {
+                    parsed["writes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|w| {
+                            w["collection"]
+                                .as_str()
+                                .is_some_and(|c| c == labyrinth::records::nsid::BATCH)
+                        })
+                        .map(|w| w["value"]["items"].as_array().map_or(0, Vec::len))
+                        .sum()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if batch_items_in_payload > 0 && self.fail_batch_writes.load(Ordering::SeqCst) {
+            return Err(labyrinth::store::space::SpaceError::named(
+                503,
+                "ServiceUnavailable",
+                "injected transient write outage",
+            ));
+        }
+        let out = self.inner.procedure(nsid, payload).await?;
+        if batch_items_in_payload > 0 {
+            self.delivered_batch_items
+                .fetch_add(batch_items_in_payload, Ordering::SeqCst);
+        }
+        Ok(out)
+    }
+}
+
+#[tokio::test]
+async fn flush_queue_retries_across_forward_rotation_and_delivers_each_item_once() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let alice = "did:plc:alicerotretry00000000000";
+    let bob = "did:plc:bobrotretry0000000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        41,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc {
+        inner: Arc::new(space_host.client(alice)),
+        fail_batch_writes: fail_writes.clone(),
+        delivered_batch_items: delivered_batch_items.clone(),
+    }));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        42,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let mut bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+    let recovery_code = alice_s1
+        .create_recovery_code()
+        .await
+        .expect("alice recovery code");
+    let alice_d2 = build_deps(
+        alice,
+        "dev-a2",
+        43,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    let mut alice_s2 = alice_d2
+        .restore_with_recovery_code(&recovery_code)
+        .await
+        .expect("alice sibling restore");
+
+    let queue = MemoryQueueStore::default();
+    for (id, ts, body) in [
+        (
+            "msg-rot-1",
+            1_700_000_201_000u64,
+            b"first queued message".as_slice(),
+        ),
+        (
+            "msg-rot-2",
+            1_700_000_202_000u64,
+            b"second queued message".as_slice(),
+        ),
+    ] {
+        let row = PendingArchive::new(alice, conv_id, id, ts, body).with_mls_snapshot(
+            "aa22",
+            1,
+            vec![alice.to_owned(), bob.to_owned()],
+        );
+        assert!(enqueue(&queue, &row).expect("enqueue"));
+    }
+
+    // Attempt 1: transient 503 during flush keeps both queued rows and preserves in-memory pending.
+    fail_writes.store(true, Ordering::SeqCst);
+    let first = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("first flush_queue");
+    assert_eq!(first.archived, 0);
+    assert_eq!(first.failed_conversations, 1);
+    assert_eq!(first.quarantined, 0);
+    let queued_after_first = queue.list(alice).unwrap();
+    assert_eq!(queued_after_first.len(), 2);
+    assert!(
+        queued_after_first.iter().all(|r| r.failures == 0),
+        "transient outage must not increment failure counter: {queued_after_first:?}"
+    );
+    assert_eq!(
+        alice_s1.pending_count(conv_id),
+        2,
+        "retryable flush error must not discard buffered pending items"
+    );
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 0);
+
+    // Forward rotation between queue/attempt 1 and retry: both Alice's sibling device and Bob
+    // rotate their epochs forward.
+    alice_s2
+        .rotate_epoch()
+        .await
+        .expect("alice sibling forward rotation");
+    bob_s1.rotate_epoch().await.expect("bob forward rotation");
+
+    // Attempt 2: outage clears; retry syncs across the forward rotation and delivers each item ONCE.
+    fail_writes.store(false, Ordering::SeqCst);
+    let retry = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("retry flush_queue");
+    assert_eq!(retry.archived, 2);
+    assert_eq!(retry.failed_conversations, 0);
+    assert_eq!(retry.quarantined, 0);
+    assert!(queue.list(alice).unwrap().is_empty());
+    assert_eq!(alice_s1.pending_count(conv_id), 0);
+    assert_eq!(
+        delivered_batch_items.load(Ordering::SeqCst),
+        2,
+        "each queued item must be delivered to the Space exactly once on retry"
+    );
+
+    let bob_hist = bob_s1
+        .load_history(conv_id, TimeRange::ALL)
+        .await
+        .expect("bob load_history");
+    assert_eq!(bob_hist.messages.len(), 2);
+    assert_eq!(bob_hist.messages[0].message_id, "msg-rot-1");
+    assert_eq!(bob_hist.messages[0].frame, b"first queued message");
+    assert_eq!(bob_hist.messages[1].message_id, "msg-rot-2");
+    assert_eq!(bob_hist.messages[1].frame, b"second queued message");
+}
+
+#[tokio::test]
+async fn archive_conversation_discards_pending_on_terminal_error() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let alice = "did:plc:alicetermdisc00000000000";
+    let bob = "did:plc:bobtermdisc0000000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0002";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        44,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc {
+        inner: Arc::new(space_host.client(alice)),
+        fail_batch_writes: Arc::new(AtomicBool::new(false)),
+        delivered_batch_items: delivered_batch_items.clone(),
+    }));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        45,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let _bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    let convo_space =
+        labyrinth::store::space::SpaceRef::conversation(ds_did, &format!("{conv_id}-0"));
+    space_host.revoke_space_member(&convo_space, alice);
+
+    let res = alice_s1
+        .archive_conversation(
+            conv_id,
+            &[alice.to_owned(), bob.to_owned()],
+            &[
+                (
+                    "msg-term-1".into(),
+                    1_700_000_301_000,
+                    b"discard me 1".to_vec(),
+                ),
+                (
+                    "msg-term-2".into(),
+                    1_700_000_302_000,
+                    b"discard me 2".to_vec(),
+                ),
+            ],
+        )
+        .await
+        .expect("try_finish");
+    assert!(
+        matches!(res, Err(labyrinth::Error::Forbidden)),
+        "expected Forbidden, got {res:?}"
+    );
+    assert_eq!(
+        alice_s1.pending_count(conv_id),
+        0,
+        "terminal Forbidden error must discard buffered pending items"
+    );
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 0);
+
+    // Restoring access and archiving 1 new item delivers only that 1 item.
+    space_host.grant_space_member(&convo_space, alice);
+    let ok = alice_s1
+        .archive_conversation(
+            conv_id,
+            &[alice.to_owned(), bob.to_owned()],
+            &[(
+                "msg-term-3".into(),
+                1_700_000_303_000,
+                b"deliver only me".to_vec(),
+            )],
+        )
+        .await
+        .expect("try_finish after grant");
+    assert!(ok.is_ok());
+    assert_eq!(delivered_batch_items.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn flush_queue_discards_pending_and_writes_nothing_on_verification_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let alice = "did:plc:aliceverfail000000000000";
+    let bob = "did:plc:bobverfail00000000000000";
+    let intruder = "did:plc:intruderverfail000000000";
+    let ds_did = "did:web:ds.catbird.test";
+    let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0003";
+
+    let space_host = MemorySpaceHost::default();
+    let pds_host = MemoryPublicRepoHost::default();
+    let ds_state = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            conv_id.to_owned(),
+            (ds_did.to_owned(), vec![alice.to_owned(), bob.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let delivered_batch_items = Arc::new(AtomicUsize::new(0));
+    let mut alice_d1 = build_deps(
+        alice,
+        "dev-a1",
+        46,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+    alice_d1.space = Some(Arc::new(CountingFlakySpaceRpc {
+        inner: Arc::new(space_host.client(alice)),
+        fail_batch_writes: fail_writes.clone(),
+        delivered_batch_items: delivered_batch_items.clone(),
+    }));
+    let bob_d1 = build_deps(
+        bob,
+        "dev-b1",
+        47,
+        ds_state.clone(),
+        &space_host,
+        &pds_host,
+        None,
+    );
+
+    let mut alice_s1 = alice_d1.clone().enable().await.expect("alice enable");
+    let _bob_s1 = bob_d1.clone().enable().await.expect("bob enable");
+
+    let queue = MemoryQueueStore::default();
+    let row = PendingArchive::new(
+        alice,
+        conv_id,
+        "msg-verify-fail-1",
+        1_700_000_401_000,
+        b"never write on verification failure",
+    )
+    .with_mls_snapshot("aa33", 1, vec![alice.to_owned(), bob.to_owned()]);
+    assert!(enqueue(&queue, &row).expect("enqueue"));
+
+    // First flush hits a transient 503 so `alice_s1` holds 1 buffered in-memory pending item.
+    fail_writes.store(true, Ordering::SeqCst);
+    let transient = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("transient flush_queue");
+    assert_eq!(transient.failed_conversations, 1);
+    assert_eq!(alice_s1.pending_count(conv_id), 1);
+
+    // Clear the 503 and tamper the DS conversation roster with an unauthorized non-MLS participant
+    // so the next flush hits a verification/trust failure (`ds roster contains non-mls participant`).
+    fail_writes.store(false, Ordering::SeqCst);
+    ds_state.lock().unwrap().conversations.insert(
+        conv_id.to_owned(),
+        (
+            ds_did.to_owned(),
+            vec![alice.to_owned(), bob.to_owned(), intruder.to_owned()],
+        ),
+    );
+
+    let failed = flush_queue(&mut alice_s1, &alice_d1, &queue)
+        .await
+        .expect("verification failure flush_queue");
+    assert_eq!(failed.archived, 0);
+    assert_eq!(failed.failed_conversations, 1);
+    assert_eq!(
+        alice_s1.pending_count(conv_id),
+        0,
+        "verification failure must discard buffered pending items"
+    );
+    assert_eq!(
+        delivered_batch_items.load(Ordering::SeqCst),
+        0,
+        "verification failure must write zero ciphertext to the Space"
+    );
+    let remaining = queue.list(alice).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].failures, 1,
+        "verification failure must increment the failure count"
+    );
+    assert!(
+        remaining[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("ds roster contains non-mls participant")),
+        "last_error should record the verification failure: {:?}",
+        remaining[0].last_error
+    );
+}
+
 #[path = "stuck_revocation_tests.rs"]
 mod stuck_revocation;
