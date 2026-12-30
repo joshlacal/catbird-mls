@@ -1,0 +1,298 @@
+name: Cache cleanup
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: '15 4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Report caches that would be deleted without deleting them'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: cache-cleanup-${{ github.event.pull_request.number || github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Clean up GitHub Actions caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Delete caches for closed pull request
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          set -euo pipefail
+          if [ "${IS_FORK}" = "true" ]; then
+            echo "Skipping cache deletion for fork PR #${PR_NUMBER} (handled by scheduled cleanup)."
+            exit 0
+          fi
+          if [[ ! "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid pull request number: ${PR_NUMBER}" >&2
+            exit 1
+          fi
+          ref="refs/pull/${PR_NUMBER}/merge"
+          echo "Checking caches for ${ref} in ${GITHUB_REPOSITORY}..."
+          ids="$(gh api --paginate \
+            "/repos/${GITHUB_REPOSITORY}/actions/caches?ref=${ref}&per_page=100" \
+            --jq '.actions_caches[].id')"
+          if [ -z "${ids}" ]; then
+            echo "No active caches found for ${ref}."
+            exit 0
+          fi
+          deleted=0
+          while IFS= read -r id; do
+            [ -z "${id}" ] && continue
+            if gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/actions/caches/${id}" >/dev/null 2>&1; then
+              deleted=$((deleted + 1))
+            else
+              echo "Cache ${id} could not be deleted (may already be evicted)."
+            fi
+          done <<< "${ids}"
+          echo "Deleted ${deleted} cache(s) for ${ref}."
+
+      - name: Prune stale and excess GitHub Actions caches
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          HIGH_WATERMARK_BYTES: '8053063680'
+          LOW_WATERMARK_BYTES: '7516192768'
+          QUOTA_BYTES: '10737418240'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from collections import Counter, defaultdict
+
+          GIB = 1024 ** 3
+          MIB = 1024 ** 2
+          PR_REF_RE = re.compile(r"^refs/pull/(\d+)/merge$")
+          RUST_CACHE_HASH_RE = re.compile(r"-[0-9a-f]{8}-[0-9a-f]{8}$")
+          GENERIC_HASH_RE = re.compile(r"-[0-9a-f]{8,}$")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+          high_watermark = int(os.environ["HIGH_WATERMARK_BYTES"])
+          low_watermark = int(os.environ["LOW_WATERMARK_BYTES"])
+          quota_bytes = int(os.environ["QUOTA_BYTES"])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+
+          def gh_api(endpoint: str, *, paginate: bool = False, jq: str | None = None, method: str | None = None) -> str:
+              cmd = ["gh", "api"]
+              if method:
+                  cmd.extend(["--method", method])
+              if paginate:
+                  cmd.append("--paginate")
+              cmd.append(endpoint)
+              if jq:
+                  cmd.extend(["--jq", jq])
+              proc = subprocess.run(cmd, check=True, text=True, capture_output=True)
+              return proc.stdout
+
+
+          def get_usage() -> tuple[int, int]:
+              data = json.loads(gh_api(f"/repos/{repo}/actions/cache/usage"))
+              return int(data.get("active_caches_size_in_bytes") or 0), int(data.get("active_caches_count") or 0)
+
+
+          def list_caches() -> list[dict]:
+              out = gh_api(
+                  f"/repos/{repo}/actions/caches?per_page=100&sort=last_accessed_at&direction=asc",
+                  paginate=True,
+                  jq=".actions_caches[] | @json",
+              )
+              caches: list[dict] = []
+              seen: set[int] = set()
+              for line in out.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  entry = json.loads(line)
+                  cid = int(entry["id"])
+                  if cid in seen:
+                      continue
+                  seen.add(cid)
+                  caches.append(entry)
+              return caches
+
+
+          def list_open_prs() -> set[int] | None:
+              try:
+                  out = gh_api(
+                      f"/repos/{repo}/pulls?state=open&per_page=100",
+                      paginate=True,
+                      jq=".[].number",
+                  )
+              except subprocess.CalledProcessError as exc:
+                  print(
+                      f"::warning::Could not list open pull requests ({exc.stderr.strip() or exc}); skipping closed-PR cache pruning.",
+                      file=sys.stderr,
+                  )
+                  return None
+              return {int(line.strip()) for line in out.splitlines() if line.strip().isdigit()}
+
+
+          def cache_key_prefix(key: str) -> str:
+              if RUST_CACHE_HASH_RE.search(key):
+                  return RUST_CACHE_HASH_RE.sub("", key)
+              if GENERIC_HASH_RE.search(key):
+                  return GENERIC_HASH_RE.sub("", key)
+              return key
+
+
+          def fmt_gib(num_bytes: int) -> str:
+              return f"{num_bytes / GIB:.2f} GiB"
+
+
+          def fmt_pct(num_bytes: int) -> str:
+              return f"{(num_bytes / quota_bytes) * 100:.1f}%"
+
+
+          before_bytes, before_count = get_usage()
+          caches = list_caches()
+          open_prs = list_open_prs()
+
+          main_by_prefix: dict[str, list[dict]] = defaultdict(list)
+          for entry in caches:
+              key = entry.get("key") or ""
+              ref = entry.get("ref") or ""
+              if ref == "refs/heads/main" and not key.startswith("buildkit-blob-1-"):
+                  main_by_prefix[cache_key_prefix(key)].append(entry)
+
+          protected_main_ids: set[int] = set()
+          for prefix, entries in main_by_prefix.items():
+              entries.sort(
+                  key=lambda e: (
+                      e.get("created_at") or "",
+                      e.get("last_accessed_at") or "",
+                      int(e["id"]),
+                  ),
+                  reverse=True,
+              )
+              protected_main_ids.add(int(entries[0]["id"]))
+
+          planned: list[tuple[dict, str]] = []
+          planned_ids: set[int] = set()
+
+
+          def mark_for_deletion(entry: dict, reason: str) -> None:
+              cid = int(entry["id"])
+              if cid in planned_ids or cid in protected_main_ids:
+                  return
+              planned_ids.add(cid)
+              planned.append((entry, reason))
+
+
+          for entry in caches:
+              key = entry.get("key") or ""
+              ref = entry.get("ref") or ""
+              if key.startswith("buildkit-blob-1-"):
+                  mark_for_deletion(entry, "legacy-buildkit")
+                  continue
+              pr_match = PR_REF_RE.match(ref)
+              if pr_match and open_prs is not None and int(pr_match.group(1)) not in open_prs:
+                  mark_for_deletion(entry, "closed-pr")
+                  continue
+              if ref == "refs/heads/main" and int(entry["id"]) not in protected_main_ids:
+                  mark_for_deletion(entry, "superseded-main")
+
+          planned_bytes = sum(int(entry.get("size_in_bytes") or 0) for entry, _ in planned)
+          projected_bytes = max(0, before_bytes - planned_bytes)
+
+          if projected_bytes > high_watermark:
+              evictable = [
+                  entry
+                  for entry in caches
+                  if int(entry["id"]) not in planned_ids and int(entry["id"]) not in protected_main_ids
+              ]
+              evictable.sort(
+                  key=lambda e: (
+                      e.get("last_accessed_at") or e.get("created_at") or "",
+                      e.get("created_at") or "",
+                      int(e["id"]),
+                  )
+              )
+              for entry in evictable:
+                  if projected_bytes < low_watermark:
+                      break
+                  mark_for_deletion(entry, "quota-eviction")
+                  size = int(entry.get("size_in_bytes") or 0)
+                  planned_bytes += size
+                  projected_bytes = max(0, projected_bytes - size)
+
+          reason_counts = Counter(reason for _, reason in planned)
+          deleted_count = 0
+          failed_count = 0
+
+          print(f"Repository: {repo} (mode={'dry-run' if dry_run else 'active'})")
+          print(f"Before: {fmt_gib(before_bytes)} ({fmt_pct(before_bytes)} of 10 GiB), {before_count} cache(s)")
+          print(f"Protected newest main caches: {len(protected_main_ids)}")
+          print(f"Selected for deletion: {len(planned)} cache(s), {fmt_gib(planned_bytes)}")
+
+          for entry, reason in planned:
+              cid = int(entry["id"])
+              size_mib = int(entry.get("size_in_bytes") or 0) / MIB
+              ref = entry.get("ref") or "<unknown>"
+              key = entry.get("key") or "<unknown>"
+              if dry_run:
+                  print(f"[dry-run] Would delete cache {cid} ({size_mib:.1f} MiB, reason={reason}, ref={ref}, key={key})")
+                  continue
+              try:
+                  gh_api(f"/repos/{repo}/actions/caches/{cid}", method="DELETE")
+                  deleted_count += 1
+                  print(f"Deleted cache {cid} ({size_mib:.1f} MiB, reason={reason}, ref={ref}, key={key})")
+              except subprocess.CalledProcessError:
+                  failed_count += 1
+                  print(f"Cache {cid} could not be deleted (may already be evicted).")
+
+          if dry_run:
+              after_bytes = projected_bytes
+              after_count = max(0, before_count - len(planned))
+              after_label = "After (projected dry-run)"
+          else:
+              after_bytes, after_count = get_usage()
+              after_label = "After"
+
+          print(f"{after_label}: {fmt_gib(after_bytes)} ({fmt_pct(after_bytes)} of 10 GiB), {after_count} cache(s)")
+
+          if summary_path:
+              lines = [
+                  f"### GitHub Actions Cache Cleanup ({'Dry Run' if dry_run else 'Active'})",
+                  "",
+                  "| Stage | Usage | Quota % | Cache Count |",
+                  "| --- | ---: | ---: | ---: |",
+                  f"| Before | {fmt_gib(before_bytes)} | {fmt_pct(before_bytes)} | {before_count} |",
+                  f"| {after_label} | {fmt_gib(after_bytes)} | {fmt_pct(after_bytes)} | {after_count} |",
+                  "",
+                  "| Category | Count |",
+                  "| --- | ---: |",
+                  f"| Closed PR caches | {reason_counts['closed-pr']} |",
+                  f"| Legacy `buildkit-blob-1-*` caches | {reason_counts['legacy-buildkit']} |",
+                  f"| Superseded `main` caches | {reason_counts['superseded-main']} |",
+                  f"| Quota-evicted (> 7.5 GiB -> < 7.0 GiB) | {reason_counts['quota-eviction']} |",
+                  f"| Protected newest `main` caches | {len(protected_main_ids)} |",
+              ]
+              if not dry_run:
+                  lines.append(f"| Deleted (failed/already evicted) | {deleted_count} ({failed_count}) |")
+              lines.append("")
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          PY
