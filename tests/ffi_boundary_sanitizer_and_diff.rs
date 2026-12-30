@@ -25,8 +25,7 @@ use catbird_mls::ffi::circles_ffi::{
 };
 use catbird_mls::ffi::uniffi_exports::{
     ffi_account_did_hash_hex, ffi_decode_opus_to_pcm, ffi_evaluate_spaces_eligibility,
-    ffi_parse_invite_link_url, ffi_prepare_voice_message, ffi_process_push_notification,
-    ffi_should_inline_push_ciphertext,
+    ffi_parse_invite_link_url, ffi_process_push_notification, ffi_should_inline_push_ciphertext,
 };
 use catbird_mls::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessagePlaintextEnvelope,
@@ -373,70 +372,78 @@ fn asan_ubsan_libopus_c_voice_ffi_roundtrip_and_adversarial() {
     }
     std::fs::write(&pcm_path, &pcm_bytes).unwrap();
 
-    let prepared = ffi_prepare_voice_message(pcm_path.display().to_string(), 48_000)
-        .expect("ffi_prepare_voice_message");
-    assert!(!prepared.opus_data.is_empty());
-    assert!(!prepared.encrypted_blob.is_empty());
-    assert_eq!(prepared.key.len(), 32);
-    assert_eq!(prepared.iv.len(), 12);
-    assert_eq!(prepared.waveform.len(), 64);
-    assert!(prepared.duration_ms >= 350);
+    let encoded = catbird_mls::voice::encode_voice_message(&pcm_path.display().to_string(), 48_000)
+        .expect("encode_voice_message");
+    assert!(!encoded.opus_data.is_empty());
+    assert_eq!(encoded.waveform.len(), 64);
+    assert!(encoded.duration_ms >= 350);
+
+    let encrypted =
+        catbird_mls::blob_crypto::encrypt_blob(&encoded.opus_data).expect("encrypt_blob");
+    assert!(!encrypted.ciphertext.is_empty());
+    assert_eq!(encrypted.key.len(), 32);
+    assert_eq!(encrypted.iv.len(), 12);
 
     let decoded =
-        ffi_decode_opus_to_pcm(prepared.opus_data.clone()).expect("ffi_decode_opus_to_pcm");
+        ffi_decode_opus_to_pcm(encoded.opus_data.clone()).expect("ffi_decode_opus_to_pcm");
     assert!(!decoded.is_empty());
     assert_eq!(decoded.len() % 2, 0);
 
     // Standalone decrypt_blob and ffi_decrypt_and_decode_voice_blob round-trip + tamper checks.
     let decrypted_opus = catbird_mls::ffi_decrypt_blob(
-        prepared.encrypted_blob.clone(),
-        prepared.key.clone(),
-        prepared.iv.clone(),
-        prepared.sha256.clone(),
+        encrypted.ciphertext.clone(),
+        encrypted.key.clone(),
+        encrypted.iv.clone(),
+        encrypted.sha256.clone(),
     )
     .expect("ffi_decrypt_blob");
-    assert_eq!(decrypted_opus, prepared.opus_data);
+    assert_eq!(decrypted_opus, encoded.opus_data);
 
     let decoded_from_sealed = catbird_mls::ffi_decrypt_and_decode_voice_blob(
-        prepared.encrypted_blob.clone(),
-        prepared.key.clone(),
-        prepared.iv.clone(),
-        prepared.sha256.clone(),
+        encrypted.ciphertext.clone(),
+        encrypted.key.clone(),
+        encrypted.iv.clone(),
+        encrypted.sha256.clone(),
     )
     .expect("ffi_decrypt_and_decode_voice_blob");
     assert_eq!(decoded_from_sealed, decoded);
 
-    let mut tampered = prepared.encrypted_blob.clone();
+    let mut tampered = encrypted.ciphertext.clone();
     tampered[0] ^= 0xff;
     assert!(matches!(
         catbird_mls::ffi_decrypt_blob(
             tampered.clone(),
-            prepared.key.clone(),
-            prepared.iv.clone(),
-            prepared.sha256.clone(),
+            encrypted.key.clone(),
+            encrypted.iv.clone(),
+            encrypted.sha256.clone(),
         ),
         Err(catbird_mls::MlsFfiError::Cryptography { .. })
     ));
     assert!(matches!(
         catbird_mls::ffi_decrypt_and_decode_voice_blob(
             tampered,
-            prepared.key.clone(),
-            prepared.iv.clone(),
-            prepared.sha256.clone(),
+            encrypted.key.clone(),
+            encrypted.iv.clone(),
+            encrypted.sha256.clone(),
         ),
         Err(catbird_mls::MlsFfiError::Cryptography { .. })
     ));
 
     // Adversarial libopus C boundary inputs: must fail closed with zero UB/overflow/leak.
-    assert!(ffi_prepare_voice_message(pcm_path.display().to_string(), 11_025).is_err());
-    assert!(ffi_prepare_voice_message(
-        dir.path().join("missing.pcm").display().to_string(),
+    assert!(
+        catbird_mls::voice::encode_voice_message(&pcm_path.display().to_string(), 11_025).is_err()
+    );
+    assert!(catbird_mls::voice::encode_voice_message(
+        &dir.path().join("missing.pcm").display().to_string(),
         48_000
     )
     .is_err());
     let empty_path = dir.path().join("empty.pcm");
     std::fs::write(&empty_path, b"").unwrap();
-    assert!(ffi_prepare_voice_message(empty_path.display().to_string(), 48_000).is_err());
+    assert!(
+        catbird_mls::voice::encode_voice_message(&empty_path.display().to_string(), 48_000)
+            .is_err()
+    );
 
     for bad_opus in [
         vec![],
@@ -953,8 +960,8 @@ fn tsan_concurrent_client_sqlcipher_and_ffi_stress() {
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for iter in 0..8usize {
-                let prep = ffi_prepare_voice_message(pcm.clone(), 48_000).unwrap();
-                let decoded = ffi_decode_opus_to_pcm(prep.opus_data).unwrap();
+                let encoded = catbird_mls::voice::encode_voice_message(&pcm, 48_000).unwrap();
+                let decoded = ffi_decode_opus_to_pcm(encoded.opus_data).unwrap();
                 assert!(!decoded.is_empty());
 
                 let mut s1 = CircleOwnerState::without_roster(

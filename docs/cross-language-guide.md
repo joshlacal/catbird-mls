@@ -553,7 +553,7 @@ Or build from source:
 
 ```bash
 cd catbird-mls
-wasm-pack build --target web --features browser
+wasm-pack build --target web --features labyrinth
 ```
 
 ### Initialization

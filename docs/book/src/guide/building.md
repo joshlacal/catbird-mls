@@ -43,9 +43,7 @@ cargo test --release --features shuttle --test shuttle_sync_and_circles_cas
 | Feature | Effect |
 |---|---|
 | `labyrinth` (default) | History backup (`blue.catbird.partridge.*`), Circles crypto, and their FFI methods. Production apps always build with it. |
-| `browser` | Enables `labyrinth` for the `wasm32` web build. |
 | `legacy-orchestrator` | Compiles the previous client (`orchestrator`, `engine`). Not used by production apps. |
-| `fork-resolution` | Legacy fork recovery by re-adding. |
 | `echo-bot` | The `echo-bot` test binary (implies `legacy-orchestrator`). |
 | `test-utils`, `e2e-aad` | Test harnesses and `pq_0x0010` vector generators. Never shipped. |
 | `fixture-public-reads` | Routes `get_public` / `request_public` (including the Spaces capability probe) through `PlatformTransport::execute_http` and permits plaintext loopback endpoints for host-language FFI test suites. Never shipped. |
@@ -78,7 +76,7 @@ It builds `arm64-v8a`, `armeabi-v7a`, `x86` and `x86_64` (API 21 linkers, 16 KiB
 ## Web
 
 ```bash
-cargo build --target wasm32-unknown-unknown --no-default-features --features browser
+cargo build --target wasm32-unknown-unknown --no-default-features --features labyrinth
 ```
 
 The FFI layer, SQLCipher, the voice codec (`audiopus_sys`) and the legacy engine are left out on `wasm32`. The JavaScript-facing wrapper, `WasmMlsClient`, lives in the separate `catbird-mls-web` repository, which supplies the encrypted OPFS SQLite VFS driver.

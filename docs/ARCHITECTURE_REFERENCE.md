@@ -386,15 +386,12 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 | Flag | Effect |
 |------|--------|
 | `labyrinth` (default) | Partridge / Labyrinth 1.1 history (`blue.catbird.partridge.*`) & Circles over Spaces (`dep:labyrinth`, path `../labyrinth`) |
-| `browser` | Enables `labyrinth` |
 | `sim` | Deterministic simulation hooks (`buggify!`, `SimClock` KeyPackage lifetimes, `TornWriteVfs`, `openmls/unchecked-conversions`); also compiles the test-only offline archive harness |
 | `shuttle` | Deterministic concurrency schedule exploration via Shuttle (`0.8.1`, `shuttle_sync_and_circles_cas`) |
 | `plant_p1` … `plant_p17` | Planted-bug calibrations for `catbird-sim` (each implies `sim`) |
 | `test-utils` | OpenMLS test utilities; also compiles the offline archive harness |
 | `e2e-aad` | In-process AAD emitters for cross-repo container tests; never UniFFI-exported |
 | `echo-bot` | Enables the echo-bot binary (adds `reqwest`, `clap`, `tracing-subscriber`) |
-| `fork-resolution` | Gates `recover_fork_by_readding`. Does NOT toggle OpenMLS's own `fork-resolution` feature (that's enabled unconditionally) |
-| `android` | Reserved, unused |
 
 **Target-conditional:**
 - Non-WASM: `openmls_sqlite_storage`, `rusqlite` (bundled-sqlcipher), Tokio `rt-multi-thread`
@@ -405,7 +402,7 @@ Outgoing ciphertext padded to buckets `[512, 1024, 2048, 4096, 8192]` bytes usin
 
 | # | Gap | Priority | Status |
 |---|-----|----------|--------|
-| 1 | ~~`recover_fork_by_readding` returns `OperationNotSupported`~~ | DONE | Implemented, gated behind the `fork-resolution` cargo feature (`src/mls_engine_context.rs`, `src/orchestrator/recovery.rs`) |
+| 1 | ~~`recover_fork_by_readding` returns `OperationNotSupported`~~ | DONE | Implemented under `legacy-orchestrator` (`src/mls_engine_context.rs`, `src/orchestrator/recovery.rs`); OpenMLS `fork-resolution` is enabled unconditionally |
 | 2 | ~~`cleanup_epoch_secrets_if_needed` never called~~ | DONE | Called after merges in `groups.rs`, `staged_commit.rs`, `recovery.rs`, `messaging.rs` |
 | 3 | External Join Authorizer is a stub | LOW (HIGH for federation) | Server enforces membership today |
 | 4 | `swap_members()` not used for device rotation (two commits instead of one) | HIGH | Implement in the crate-private MLS engine (`src/mls_engine_context.rs`) |

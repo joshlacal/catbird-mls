@@ -1,4 +1,4 @@
-use crate::blob_crypto::{encrypt_blob, BlobCryptoError};
+use crate::blob_crypto::BlobCryptoError;
 use audiopus::{
     coder::{Decoder, Encoder},
     Application, Channels, MutSignals, SampleRate,
@@ -57,28 +57,8 @@ const COMPRESSOR_RELEASE_MS: f32 = 50.0; // Moderate release
 const COMPRESSOR_MAKEUP_GAIN_DB: f32 = 6.0; // Boost after compression
 const TARGET_LUFS: f32 = -16.0; // Loudness target (similar to Discord/podcasts)
 
-/// Result of legacy voice message preparation (`prepare_voice_message` / `ffi_prepare_voice_message`).
-///
-/// **Legacy note:** [`Self::encrypted_blob`] is already AES-256-GCM encrypted. Do **not** pass
-/// `encrypted_blob` to `CatbirdMlsClient::upload_conversation_attachment`, which unconditionally
-/// encrypts its input and would double-encrypt the voice payload. Prefer
-/// `CatbirdMlsClient::upload_voice_message` for new callers.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
-pub struct VoicePrepareResult {
-    pub opus_data: Vec<u8>,
-    /// Legacy pre-encrypted AES-256-GCM ciphertext of `opus_data`.
-    /// Must **not** be passed to `CatbirdMlsClient::upload_conversation_attachment`.
-    pub encrypted_blob: Vec<u8>,
-    pub key: Vec<u8>,
-    pub iv: Vec<u8>,
-    pub sha256: String,
-    pub duration_ms: u64,
-    pub waveform: Vec<f32>,
-    pub size: u64,
-}
-
-pub(crate) struct EncodedVoiceMessage {
+pub struct EncodedVoiceMessage {
     pub opus_data: Vec<u8>,
     pub duration_ms: u64,
     pub waveform: Vec<f32>,
@@ -447,16 +427,14 @@ fn encode_opus_ogg(pcm_48k: &[i16]) -> Result<Vec<u8>, VoiceError> {
     Ok(ogg_buf)
 }
 
-/// Encode PCM file to Opus, extract waveform, encrypt blob.
-///
-/// The platform records audio natively, decodes to 16-bit LE mono PCM,
-/// writes to a temp file, and passes the path here.
 /// Encode a recorded 16-bit LE mono PCM file to plaintext Opus-in-OGG and extract duration + 64-bar waveform.
 ///
-/// Unlike [`prepare_voice_message`], this helper does **not** encrypt the Opus payload so callers
-/// such as `CatbirdMlsClient::upload_voice_message` can hand the plaintext directly to
-/// `upload_conversation_attachment` and encrypt exactly once.
-pub(crate) fn encode_voice_message(
+/// The platform records audio natively, decodes to 16-bit LE mono PCM,
+/// writes to a temp file, and passes the path here. This helper does **not**
+/// encrypt the Opus payload so callers such as `CatbirdMlsClient::upload_voice_message`
+/// can hand the plaintext directly to `upload_conversation_attachment` and encrypt
+/// exactly once.
+pub fn encode_voice_message(
     pcm_path: &str,
     sample_rate: u32,
 ) -> Result<EncodedVoiceMessage, VoiceError> {
@@ -532,32 +510,6 @@ pub(crate) fn encode_voice_message(
         opus_data,
         duration_ms,
         waveform,
-    })
-}
-
-/// Legacy voice message preparation: encodes PCM to Opus-in-OGG, extracts waveform, and seals an AES-256-GCM blob.
-///
-/// **Legacy note:** `VoicePrepareResult.encrypted_blob` is already encrypted and must **not** be
-/// passed to `CatbirdMlsClient::upload_conversation_attachment`. Prefer
-/// `CatbirdMlsClient::upload_voice_message` for Space-backed voice attachments.
-pub fn prepare_voice_message(
-    pcm_path: &str,
-    sample_rate: u32,
-) -> Result<VoicePrepareResult, VoiceError> {
-    let encoded = encode_voice_message(pcm_path, sample_rate)?;
-
-    // Encrypt blob (same AES-256-GCM as images)
-    let encrypted = encrypt_blob(&encoded.opus_data)?;
-
-    Ok(VoicePrepareResult {
-        size: encoded.opus_data.len() as u64,
-        opus_data: encoded.opus_data,
-        encrypted_blob: encrypted.ciphertext,
-        key: encrypted.key,
-        iv: encrypted.iv,
-        sha256: encrypted.sha256,
-        duration_ms: encoded.duration_ms,
-        waveform: encoded.waveform,
     })
 }
 
@@ -850,37 +802,33 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_voice_message_full_pipeline() {
+    fn test_encode_voice_message_full_pipeline() {
         let pcm = generate_sine_pcm(440.0, 2.0, 48000);
         let file = write_pcm_file(&pcm);
 
-        let result = prepare_voice_message(file.path().to_str().unwrap(), 48000).unwrap();
+        let result = encode_voice_message(file.path().to_str().unwrap(), 48000).unwrap();
 
         assert!(!result.opus_data.is_empty());
-        assert!(!result.encrypted_blob.is_empty());
-        assert_eq!(result.key.len(), 32);
-        assert_eq!(result.iv.len(), 12);
-        assert!(!result.sha256.is_empty());
         assert_eq!(result.waveform.len(), WAVEFORM_SAMPLES);
         assert!((result.duration_ms as i64 - 2000).abs() < 100);
-        assert!(result.size < pcm.len() as u64 * 2);
+        assert!((result.opus_data.len() as u64) < pcm.len() as u64 * 2);
     }
 
     #[test]
-    fn test_prepare_voice_message_44100_input() {
+    fn test_encode_voice_message_44100_input() {
         let pcm = generate_sine_pcm(440.0, 1.0, 44100);
         let file = write_pcm_file(&pcm);
 
-        let result = prepare_voice_message(file.path().to_str().unwrap(), 44100).unwrap();
+        let result = encode_voice_message(file.path().to_str().unwrap(), 44100).unwrap();
 
         assert!(!result.opus_data.is_empty());
         assert!((result.duration_ms as i64 - 1000).abs() < 100);
     }
 
     #[test]
-    fn test_prepare_rejects_empty() {
+    fn test_encode_rejects_empty() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let err = prepare_voice_message(file.path().to_str().unwrap(), 48000);
+        let err = encode_voice_message(file.path().to_str().unwrap(), 48000);
         assert!(matches!(err, Err(VoiceError::EmptyInput)));
     }
 
@@ -888,17 +836,18 @@ mod tests {
     fn test_encrypted_blob_decrypts_to_opus() {
         let pcm = generate_sine_pcm(440.0, 0.5, 48000);
         let file = write_pcm_file(&pcm);
-        let result = prepare_voice_message(file.path().to_str().unwrap(), 48000).unwrap();
+        let encoded = encode_voice_message(file.path().to_str().unwrap(), 48000).unwrap();
+        let encrypted = crate::blob_crypto::encrypt_blob(&encoded.opus_data).unwrap();
 
         let decrypted = crate::blob_crypto::decrypt_blob(
-            &result.encrypted_blob,
-            &result.key,
-            &result.iv,
-            &result.sha256,
+            &encrypted.ciphertext,
+            &encrypted.key,
+            &encrypted.iv,
+            &encrypted.sha256,
         )
         .unwrap();
 
-        assert_eq!(decrypted, result.opus_data);
+        assert_eq!(decrypted, encoded.opus_data);
     }
 
     #[test]
@@ -1086,7 +1035,7 @@ mod tests {
         // stay well under the input cap (silence compresses tiny), so the
         // stream passes the input check and must be rejected mid-loop by the
         // decoded-output bound. The encode path itself imposes no duration cap
-        // (that lives in prepare_voice_message), so this is a valid OGG Opus
+        // (that lives in encode_voice_message), so this is a valid OGG Opus
         // stream whose decoded PCM exceeds the duration ceiling.
         let over_limit_secs = MAX_DURATION_SECS as f32 + 5.0;
         let pcm = generate_sine_pcm(440.0, over_limit_secs, 48000);
@@ -1113,12 +1062,12 @@ mod tests {
     }
 
     #[test]
-    fn f10_prepare_voice_message_rejects_invalid_sample_rate_oversized_and_non_regular_files() {
+    fn f10_encode_voice_message_rejects_invalid_sample_rate_oversized_and_non_regular_files() {
         let dir = tempfile::tempdir().unwrap();
         let missing_path = dir.path().join("does-not-exist.pcm");
 
         // 1. Sample rate must be validated BEFORE touching the filesystem.
-        let bad_rate = prepare_voice_message(missing_path.to_str().unwrap(), 44_099);
+        let bad_rate = encode_voice_message(missing_path.to_str().unwrap(), 44_099);
         assert!(matches!(
             bad_rate,
             Err(VoiceError::UnsupportedSampleRate(44_099))
@@ -1127,7 +1076,7 @@ mod tests {
         // 2. Opus standard 12_000 Hz sample rate must be accepted.
         let pcm_12k = generate_sine_pcm(440.0, 0.5, 12_000);
         let file_12k = write_pcm_file(&pcm_12k);
-        let res_12k = prepare_voice_message(file_12k.path().to_str().unwrap(), 12_000)
+        let res_12k = encode_voice_message(file_12k.path().to_str().unwrap(), 12_000)
             .expect("12 kHz valid PCM file should be accepted");
         assert!(!res_12k.opus_data.is_empty());
 
@@ -1136,7 +1085,7 @@ mod tests {
         {
             let link_path = dir.path().join("symlink.pcm");
             std::os::unix::fs::symlink(file_12k.path(), &link_path).unwrap();
-            let link_err = prepare_voice_message(link_path.to_str().unwrap(), 12_000);
+            let link_err = encode_voice_message(link_path.to_str().unwrap(), 12_000);
             assert!(
                 matches!(link_err, Err(VoiceError::IoError(_))),
                 "symlink must be rejected as non-regular file, got {link_err:?}"
@@ -1144,7 +1093,7 @@ mod tests {
         }
 
         // 4. Directory path must be rejected.
-        let dir_err = prepare_voice_message(dir.path().to_str().unwrap(), 48_000);
+        let dir_err = encode_voice_message(dir.path().to_str().unwrap(), 48_000);
         assert!(matches!(dir_err, Err(VoiceError::IoError(_))));
 
         // 5. Oversized sparse file (> MAX_DURATION_SECS * sample_rate * 2 bytes) must fail with TooLong.
@@ -1152,7 +1101,7 @@ mod tests {
         let huge_file = std::fs::File::create(&huge_path).unwrap();
         let max_bytes = MAX_DURATION_SECS * 48_000 * 2;
         huge_file.set_len(max_bytes + 2).unwrap();
-        let huge_err = prepare_voice_message(huge_path.to_str().unwrap(), 48_000);
+        let huge_err = encode_voice_message(huge_path.to_str().unwrap(), 48_000);
         assert!(
             matches!(huge_err, Err(VoiceError::TooLong)),
             "oversized PCM file must fail with TooLong, got {huge_err:?}"

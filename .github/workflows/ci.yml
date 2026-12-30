@@ -112,7 +112,7 @@ jobs:
       - working-directory: ${{ env.CI_REPO }}
         run: cargo clippy --locked --lib --features legacy-orchestrator -- -D warnings
       - working-directory: ${{ env.CI_REPO }}
-        run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features browser
+        run: cargo check --locked --lib --target wasm32-unknown-unknown --no-default-features --features labyrinth
 
   unit-and-core-tests:
     needs: [changes]

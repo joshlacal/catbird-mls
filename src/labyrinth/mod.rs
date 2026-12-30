@@ -25,9 +25,6 @@ pub mod status;
 pub mod transport;
 pub mod write_auth;
 
-pub use mac_gate as mac_guard;
-pub use mac_gate as mek_scope;
-
 #[cfg(test)]
 mod tests;
 

@@ -104,9 +104,7 @@ pub use error::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use ffi::ffi_decrypt_blob;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
-pub use ffi::{
-    ffi_decode_opus_to_pcm, ffi_decrypt_and_decode_voice_blob, ffi_prepare_voice_message,
-};
+pub use ffi::{ffi_decode_opus_to_pcm, ffi_decrypt_and_decode_voice_blob};
 #[cfg(not(target_arch = "wasm32"))]
 pub use keychain::*;
 #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
@@ -141,7 +139,7 @@ pub use push::{process_push_notification, process_push_notification_with_hooks};
 pub use storage::SqlDriver;
 pub use types::*;
 #[cfg(all(feature = "voice", not(target_arch = "wasm32")))]
-pub use voice::{decode_opus_to_pcm, prepare_voice_message, VoicePrepareResult};
+pub use voice::decode_opus_to_pcm;
 
 #[cfg(all(feature = "legacy-orchestrator", not(target_arch = "wasm32")))]
 #[doc(hidden)]

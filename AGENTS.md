@@ -80,7 +80,7 @@ python3 scripts/quint-chat.py replay tests/quint/reconciled-retry.itf.json
 npx --yes --package=@informalsystems/quint@0.33.1 quint verify tests/quint/chat_delivery.qnt --backend=tlc --invariant=allInvariants
 
 # Browser WASM check (excludes SQLCipher, tokio rt-multi-thread, audiopus_sys, UniFFI)
-cargo check --target wasm32-unknown-unknown --no-default-features --features browser
+cargo check --target wasm32-unknown-unknown --no-default-features --features labyrinth
 ```
 
 ### Tier-2 Deep Verification (`.github/workflows/verification-deep.yml`)

@@ -756,7 +756,7 @@ pub struct OutgoingImageAttachment {
 }
 
 /// Typed encrypted voice message attachment metadata for outgoing messages.
-/// Field names and types match [`crate::voice::VoicePrepareResult`] (`key`, `iv`, `sha256`,
+/// Carries the AES-256-GCM encryption material and audio metadata (`key`, `iv`, `sha256`,
 /// `duration_ms`, `waveform`, `size`) plus upload metadata (`blob_id`, `content_type`, `transcript`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
