@@ -1785,6 +1785,64 @@ fn list_requests_breaks_equal_updated_at_ties_by_request_id_whatever_the_inserti
     }
 }
 
+#[cfg(feature = "legacy-orchestrator")]
+#[tokio::test]
+async fn stored_conversations_list_breaks_equal_updated_at_ties_by_conversation_id() {
+    use catbird_mls::orchestrator::MLSStorageBackend;
+    use catbird_mls::storage::ConversationRow;
+    let rows = [
+        ("c3", 100),
+        ("c0", 100),
+        ("c4", 200),
+        ("c2", 100),
+        ("c1", 200),
+    ];
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    let mut seed = 0x0bad_5eed_u32;
+    for round in 0..8 {
+        if round == 1 {
+            order.reverse();
+        } else if round > 1 {
+            for i in (1..order.len()).rev() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                order.swap(i, (seed >> 8) as usize % (i + 1));
+            }
+        }
+        let driver = SqlDriver::open_in_memory_for_test().unwrap();
+        driver
+            .write_tx(|tx| {
+                for &i in &order {
+                    let (cid, at) = rows[i];
+                    tx.upsert_conversation(&ConversationRow {
+                        conversation_id: cid.into(),
+                        group_id: vec![i as u8; 16],
+                        generation: 0,
+                        epoch: 0,
+                        last_seq: 0,
+                        sequencer_did: String::new(),
+                        space_uri: None,
+                        title: None,
+                        unread_count: 0,
+                        updated_at_ms: at,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let ids: Vec<String> = MLSStorageBackend::list_conversations(&driver, "did:plc:alice")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.conversation_id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["c1", "c4", "c0", "c2", "c3"],
+            "insertion order {order:?}"
+        );
+    }
+}
+
 #[test]
 fn sql_driver_reports_active_transactions_via_sqlite_autocommit() {
     let driver = Arc::new(SqlDriver::open_in_memory_for_test().unwrap());

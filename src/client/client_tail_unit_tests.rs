@@ -38,7 +38,11 @@ use crate::messaging::receive::{
     handle_account_deleted_event, OriginalSenderArchiveAttestationEnvelope,
     PrivateMessagePlaintextEnvelope,
 };
+#[cfg(feature = "legacy-orchestrator")]
+use crate::mls_engine_context::MLSContext;
 use crate::orchestrator::canonical_transport::{derive_key_id, CanonicalOperation};
+#[cfg(feature = "legacy-orchestrator")]
+use crate::orchestrator::{MlsCryptoContext, OwnEchoProof, ReservedApplicationSend};
 use crate::push::processor::test_exports::{
     fetched_entry_kind_matches_for_test, stage_verified_push_commit_for_test,
     verify_push_application_receipt_for_test, verify_push_commit_control_for_test,
@@ -866,6 +870,163 @@ fn handle_account_deleted_event_purges_exact_sender_messages_and_queue_entries()
         Ok(())
     })
     .unwrap();
+}
+
+#[cfg(feature = "legacy-orchestrator")]
+#[test]
+fn mls_context_validates_schema_and_commits_discard_and_spend_application_sends() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("ctx.db");
+    let enc_key = "test-mls-context-passphrase".to_string();
+
+    let ctx = MLSContext::new(
+        db_path.display().to_string(),
+        enc_key.clone(),
+        Box::new(InMemoryKeychain::new()),
+    )
+    .unwrap();
+
+    let cid = "a1234567-89ab-4cde-8123-456789abcdef".to_string();
+    let other_cid = "b1234567-89ab-4cde-8123-456789abcdef";
+    let reserve_op = |conversation_id: &str, msg_id: &str, counter: u64, ct_tag: u8| {
+        let reserved = ReservedApplicationSend {
+            conversation_id: conversation_id.to_owned(),
+            message_id: msg_id.to_string(),
+            ciphertext_sha256: [ct_tag; 32],
+            body: json!({ "sendCounter": counter }),
+            payload_json: r#"{"text":"reserved"}"#.to_string(),
+        };
+        serde_json::to_string(&reserved).unwrap()
+    };
+
+    // Both conversations have outstanding sends with the same two message IDs.
+    let db_key_32: [u8; 32] = Sha256::digest(enc_key.as_bytes()).into();
+    {
+        let raw_db = MlsAccountDb::open_native(&db_path, &db_key_32, OpenMode::App).unwrap();
+        raw_db
+            .write_tx(|tx| {
+                tx.put_pending_op(
+                    "orchestrator_application_send",
+                    "msg-discard-1",
+                    &reserve_op(&cid, "msg-discard-1", 5, 0xA1),
+                    1_700_000_000_000,
+                )?;
+                tx.put_pending_op(
+                    "orchestrator_application_send",
+                    "msg-spend-2",
+                    &reserve_op(&cid, "msg-spend-2", 6, 0xA2),
+                    1_700_000_000_001,
+                )?;
+                for (id, tag) in [("msg-discard-1", 0xB1), ("msg-spend-2", 0xB2)] {
+                    tx.put_pending_op(
+                        "orchestrator_application_send",
+                        id,
+                        &reserve_op(other_cid, id, 2, tag),
+                        1_700_000_000_002,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let _ = raw_db.prepare_for_background();
+    }
+
+    // A retry returns only this conversation's exact stored send. Bare-ID
+    // rejection is ambiguous and must leave both reservations in place.
+    for (conversation_id, tag) in [(cid.as_str(), 0xA1), (other_cid, 0xB1)] {
+        let retried = ctx
+            .reserve_application_send(
+                vec![],
+                0,
+                conversation_id,
+                "msg-discard-1",
+                vec![],
+                vec![1],
+                &|_, _| panic!("an existing reservation must be reused"),
+            )
+            .unwrap();
+        assert_eq!(retried.ciphertext_sha256, [tag; 32]);
+    }
+    assert!(ctx.discard_application_send("msg-discard-1", true).is_err());
+    ctx.discard_application_send_in_conversation(other_cid, "msg-discard-1", false)
+        .unwrap();
+    assert!(ctx
+        .reserved_application_send(other_cid, &[0xB1; 32])
+        .unwrap()
+        .is_none());
+    // 1. `<MLSContext as MlsCryptoContext>::discard_application_send(..., true)` burns counter 5
+    //    and deletes `msg-discard-1`.
+    <MLSContext as MlsCryptoContext>::discard_application_send(&ctx, "msg-discard-1", true)
+        .unwrap();
+    assert!(ctx
+        .reserved_application_send(&cid, &[0xA1; 32])
+        .unwrap()
+        .is_none());
+    {
+        let raw_db = MlsAccountDb::open_native(&db_path, &db_key_32, OpenMode::App).unwrap();
+        let counter = raw_db
+            .read_tx(|tx| tx.get_account_meta(&chat_wire::send_counter_key(&cid)))
+            .unwrap();
+        assert_eq!(counter.as_deref(), Some("5"));
+        let _ = raw_db.prepare_for_background();
+    }
+
+    // 2. `spend_application_send` advances counter to 6, stores `own_echo_proof`, and deletes `msg-spend-2`.
+    let proof = OwnEchoProof::new(
+        [0x11; 32],
+        cid.clone(),
+        vec![0x22; 32],
+        "entry-spend-2".into(),
+        1,
+        [0x33; 32],
+        [0xA2; 32],
+    );
+    ctx.spend_application_send("msg-spend-2", &proof).unwrap();
+    assert!(ctx
+        .reserved_application_send(&cid, &[0xA2; 32])
+        .unwrap()
+        .is_none());
+    assert!(ctx
+        .reserved_application_send(other_cid, &[0xB2; 32])
+        .unwrap()
+        .is_some());
+    {
+        let raw_db = MlsAccountDb::open_native(&db_path, &db_key_32, OpenMode::App).unwrap();
+        raw_db
+            .read_tx(|tx| {
+                assert_eq!(
+                    tx.get_account_meta(&chat_wire::send_counter_key(&cid))?
+                        .as_deref(),
+                    Some("6")
+                );
+                let proof_key = hex::encode(proof.canonical_entry_sha256);
+                assert!(tx.get_pending_op("own_echo_proof", &proof_key)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        let _ = raw_db.prepare_for_background();
+    }
+    drop(ctx);
+
+    // 3. Inject an unexpected rogue table into the SQLCipher DB and confirm `MLSContext::new`
+    //    rejects the tampered schema via `validate_existing_sqlite_storage`.
+    {
+        let raw_db = MlsAccountDb::open_native(&db_path, &db_key_32, OpenMode::App).unwrap();
+        raw_db
+            .write_tx(|tx| {
+                tx.conn()
+                    .execute_batch("CREATE TABLE unexpected_rogue_table (id INTEGER PRIMARY KEY);")
+                    .map_err(|e| MLSError::Internal(e.to_string()))
+            })
+            .unwrap();
+        let _ = raw_db.prepare_for_background();
+    }
+    let reopened = MLSContext::new(
+        db_path.display().to_string(),
+        enc_key,
+        Box::new(InMemoryKeychain::new()),
+    );
+    assert!(reopened.is_err());
 }
 
 #[cfg(target_vendor = "apple")]

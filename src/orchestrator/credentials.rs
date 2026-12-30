@@ -1,9 +1,6 @@
-#[cfg(feature = "labyrinth")]
 use async_trait::async_trait;
 
-#[cfg(feature = "labyrinth")]
 use super::credential_binding::{check_identity_claim, CredentialVerification};
-#[cfg(feature = "labyrinth")]
 use super::error::{OrchestratorError, Result};
 
 /// Public signing result returned by a credential authority.
@@ -20,22 +17,21 @@ pub struct CleanChatSigningAuthority {
     pub auth_generation: Option<i64>,
 }
 
-#[cfg(all(feature = "labyrinth", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub trait CredentialStoreBounds: Send + Sync {}
 
-#[cfg(all(feature = "labyrinth", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 impl<T: Send + Sync + ?Sized> CredentialStoreBounds for T {}
 
-#[cfg(all(feature = "labyrinth", target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 pub trait CredentialStoreBounds {}
 
-#[cfg(all(feature = "labyrinth", target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> CredentialStoreBounds for T {}
 
 /// Platform-agnostic credential/keychain access for MLS identity management.
 ///
 /// On iOS this wraps Keychain; on desktop it can use OS keyring or encrypted file.
-#[cfg(feature = "labyrinth")]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait CredentialStore: CredentialStoreBounds {
