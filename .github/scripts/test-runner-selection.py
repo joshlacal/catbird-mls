@@ -120,6 +120,57 @@ def _extract_workflow_dispatch_inputs(workflow_text: str) -> dict[str, dict[str,
     return inputs
 
 
+def _extract_concurrency(workflow_text: str) -> tuple[str, str]:
+    """Extract top-level concurrency group and cancel-in-progress values."""
+    match = re.search(
+        r"(?m)^concurrency:\n((?:^  [^\n]*\n| *\n)+)",
+        workflow_text,
+    )
+    assert match is not None, "Missing top-level concurrency: block"
+    block = match.group(1)
+    group_match = re.search(r"(?m)^  group:\s*(.+?)\s*$", block)
+    cancel_match = re.search(r"(?m)^  cancel-in-progress:\s*(.+?)\s*$", block)
+    assert group_match is not None, "Missing concurrency.group"
+    assert cancel_match is not None, "Missing concurrency.cancel-in-progress"
+    return (
+        group_match.group(1).strip("'\""),
+        cancel_match.group(1).strip("'\""),
+    )
+
+
+def _extract_jobs_if(workflow_text: str) -> dict[str, str | None]:
+    """Extract job -> optional job-level if expression from a workflow file."""
+    jobs_match = re.search(r"(?m)^jobs:\n", workflow_text)
+    assert jobs_match is not None, "Missing top-level jobs: block"
+    body = workflow_text[jobs_match.end() :]
+
+    job_blocks = list(re.finditer(r"(?m)^  ([A-Za-z0-9_-]+):\n", body))
+    results: dict[str, str | None] = {}
+    for idx, match in enumerate(job_blocks):
+        job_name = match.group(1)
+        start = match.end()
+        end = job_blocks[idx + 1].start() if idx + 1 < len(job_blocks) else len(body)
+        block = body[start:end]
+
+        inline = re.search(r"(?m)^    if:\s*([^\n]+)$", block)
+        if inline is None:
+            results[job_name] = None
+            continue
+        first = inline.group(1).strip()
+        if first in (">-", ">", "|-", "|"):
+            lines: list[str] = []
+            for line in block[inline.end() :].splitlines():
+                if not line.strip():
+                    continue
+                if not line.startswith("      "):
+                    break
+                lines.append(line.strip())
+            results[job_name] = " ".join(lines)
+        else:
+            results[job_name] = first
+    return results
+
+
 def _gha_truthy(value: Any) -> bool:
     if value is None or value is False:
         return False
@@ -254,6 +305,27 @@ def evaluate_runs_on(runs_on_raw: str, contexts: dict[str, dict[str, Any]]) -> A
         return runs_on_raw
     tokens = _tokenize_gha_expr(match.group(1))
     return _GhaExprParser(tokens, contexts).parse()
+
+
+def evaluate_gha_template(template: str, contexts: dict[str, dict[str, Any]]) -> str:
+    """Evaluate a string containing zero or more ${{ ... }} expressions."""
+
+    def _replace(match: re.Match[str]) -> str:
+        tokens = _tokenize_gha_expr(match.group(1))
+        val = _GhaExprParser(tokens, contexts).parse()
+        return "" if val is None else str(val)
+
+    return re.sub(r"\$\{\{\s*(.+?)\s*\}\}", _replace, template)
+
+
+def evaluate_job_if(if_expr: str | None, contexts: dict[str, dict[str, Any]]) -> bool:
+    """Evaluate a job-level if expression (None means unconditionally true)."""
+    if if_expr is None:
+        return True
+    match = re.fullmatch(r"\$\{\{\s*(.+?)\s*\}\}", if_expr.strip())
+    raw = match.group(1) if match is not None else if_expr.strip()
+    tokens = _tokenize_gha_expr(raw)
+    return _gha_truthy(_GhaExprParser(tokens, contexts).parse())
 
 
 class RunnerSelectionTests(unittest.TestCase):
@@ -421,6 +493,70 @@ class RunnerSelectionTests(unittest.TestCase):
                             self._ctx(repository=fork_repo, inputs={input_name: True}),
                         )
                         self.assertEqual(resolved, hosted_default)
+
+    def test_verification_deep_concurrency_isolates_push_from_schedule_and_manual(self) -> None:
+        group_template, _cancel = _extract_concurrency(
+            self.workflow_texts["verification-deep.yml"]
+        )
+        groups = {
+            event_name: evaluate_gha_template(
+                group_template,
+                self._ctx(event_name=event_name, ref="refs/heads/main"),
+            )
+            for event_name in ("push", "schedule", "workflow_dispatch")
+        }
+        for event_name, resolved in groups.items():
+            with self.subTest(event=event_name):
+                self.assertTrue(resolved)
+                self.assertNotIn("${{", resolved)
+
+        # A main push must never share a concurrency group with scheduled or
+        # manual full verification runs.
+        self.assertNotEqual(groups["push"], groups["schedule"])
+        self.assertNotEqual(groups["push"], groups["workflow_dispatch"])
+        self.assertNotEqual(groups["schedule"], groups["workflow_dispatch"])
+
+        # Same event on different refs must remain isolated, while repeated
+        # pushes on the same ref still share a group.
+        other_ref_push = evaluate_gha_template(
+            group_template,
+            self._ctx(event_name="push", ref="refs/heads/other"),
+        )
+        self.assertNotEqual(groups["push"], other_ref_push)
+        self.assertEqual(
+            groups["push"],
+            evaluate_gha_template(
+                group_template,
+                self._ctx(event_name="push", ref="refs/heads/main"),
+            ),
+        )
+
+    def test_verification_deep_push_only_runs_tier2_push_subset(self) -> None:
+        push_tier_jobs = {
+            "fuzz",
+            "android-targets",
+            "apple-xcframework",
+            "python-bindings",
+        }
+        job_ifs = _extract_jobs_if(self.workflow_texts["verification-deep.yml"])
+        self.assertTrue(
+            push_tier_jobs.issubset(job_ifs.keys()),
+            f"Missing expected push-tier jobs: {push_tier_jobs - set(job_ifs.keys())}",
+        )
+        for job_name, if_expr in job_ifs.items():
+            expected_on_push = job_name in push_tier_jobs
+            with self.subTest(job=job_name, event="push"):
+                self.assertEqual(
+                    evaluate_job_if(if_expr, self._ctx(event_name="push")),
+                    expected_on_push,
+                    f"Job {job_name!r} has unexpected push trigger behavior (if={if_expr!r})",
+                )
+            for full_event in ("schedule", "workflow_dispatch"):
+                with self.subTest(job=job_name, event=full_event):
+                    self.assertTrue(
+                        evaluate_job_if(if_expr, self._ctx(event_name=full_event)),
+                        f"Job {job_name!r} must run on {full_event} (if={if_expr!r})",
+                    )
 
 
 if __name__ == "__main__":
