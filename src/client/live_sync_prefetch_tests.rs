@@ -71,6 +71,43 @@ fn bounded_parallel_map_overlaps_up_to_the_limit_and_keeps_order() {
     assert_eq!(serial.peak(), 1);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bounded_parallel_map_shares_single_two_worker_runtime() {
+    use std::collections::HashSet;
+
+    let items: Vec<usize> = (0..12).collect();
+    let results = bounded_parallel_map(&items, READ_AHEAD_CONCURRENCY, |_| {
+        crate::async_runtime::block_on(async {
+            let rt_id = tokio::runtime::Handle::current().id();
+            let (worker_tid, worker_name) = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let current = std::thread::current();
+                (current.id(), current.name().unwrap_or_default().to_string())
+            })
+            .await
+            .expect("spawned worker task");
+            (rt_id, worker_tid, worker_name)
+        })
+    });
+
+    let runtime_ids: HashSet<_> = results.iter().map(|(rt_id, _, _)| *rt_id).collect();
+    let worker_tids: HashSet<_> = results.iter().map(|(_, tid, _)| *tid).collect();
+    assert_eq!(
+        runtime_ids.len(),
+        1,
+        "all parallel bounded_parallel_map callers must share one Tokio runtime"
+    );
+    assert!(
+        worker_tids.len() <= 2,
+        "shared runtime must stay bounded to 2 worker threads, observed {}",
+        worker_tids.len()
+    );
+    for (_, _, name) in &results {
+        assert_eq!(name, "catbird-mls-io");
+    }
+}
+
 /// Counts concurrent `getEntries` reads, each taking [`ENTRY_DELAY`]; an empty page each.
 struct SlowEntriesTransport {
     entries: InFlight,

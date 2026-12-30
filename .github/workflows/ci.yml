@@ -97,7 +97,7 @@ jobs:
         with:
           shared-key: fmt-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
@@ -147,7 +147,7 @@ jobs:
         with:
           shared-key: unit-and-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
       - name: Run library unit tests
@@ -202,7 +202,7 @@ jobs:
         with:
           shared-key: integration-tests-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
       - name: Run ungated integration test shard ${{ matrix.shard }}/4
@@ -285,7 +285,7 @@ jobs:
         with:
           shared-key: sim-and-shuttle
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
       - name: Run simulation suites (--features sim)

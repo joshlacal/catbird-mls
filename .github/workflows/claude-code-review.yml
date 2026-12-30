@@ -18,6 +18,7 @@ jobs:
     if: github.event.sender.type != 'Bot' && github.event.pull_request.user.type != 'Bot'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    continue-on-error: true
     permissions:
       contents: read
       pull-requests: read

@@ -15,6 +15,13 @@ use std::{
 /// Default TCP + TLS connect timeout enforced on the shared hardened client.
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default idle timeout for pooled sockets on the shared hardened client so mobile
+/// networks release inactive connections cleanly before carrier NAT drops them.
+pub(crate) const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum number of idle pooled connections retained per host on the shared hardened client.
+pub(crate) const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 4;
+
 /// Default end-to-end request timeout (connect + headers + body) for decoupled HTTP calls.
 #[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,7 +55,8 @@ impl reqwest::dns::Resolve for PublicDns {
 }
 
 /// Build an SSRF-hardened [`reqwest::Client`] enforcing Rustls TLS, HTTPS-only, no proxies,
-/// disabled redirects, connect timeout, no automatic decompression, and [`PublicDns`].
+/// disabled redirects, connect timeout, bounded idle connection pooling, no automatic
+/// decompression, and [`PublicDns`].
 pub(crate) fn build_hardened_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .use_rustls_tls()
@@ -56,6 +64,8 @@ pub(crate) fn build_hardened_client() -> Result<reqwest::Client, reqwest::Error>
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(DEFAULT_POOL_MAX_IDLE_PER_HOST)
         .no_gzip()
         .no_brotli()
         .no_deflate()
