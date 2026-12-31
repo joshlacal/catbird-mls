@@ -18,7 +18,7 @@ mod native_archive_space_auth {
     use petrel_spaces::mac_header::{
         format_accept_signature, verify_commit_mac, verify_record_mac, MacProfile,
     };
-    use petrel_spaces::star::{read_star_repo_authenticated, StarRepo, DEFAULT_MAX_ARCHIVE_BYTES};
+    use petrel_spaces::star::{read_star_repo_authenticated, StarRepo};
     use petrel_spaces::{
         extract_kem_key, Did, LtHash, Nsid, RecordKey, SigningKeyPair, SpaceDidDocument,
         SpaceDidService, SpaceError, SpaceRef, SpaceVerificationMethod, LTHASH_BYTES,
@@ -2836,7 +2836,7 @@ mod native_archive_space_auth {
             Some(&expected_repo),
             Some(&meta.rev),
             Some(&meta.data),
-            DEFAULT_MAX_ARCHIVE_BYTES,
+            MAX_BODY,
         )
         .map_err(|e| match e {
             SpaceError::DataHashMismatch { .. } => "native_space_star_commitment_mismatch".into(),
@@ -3107,7 +3107,7 @@ mod native_archive_space_auth {
                 parse_accept_signature_for_profile, sign_commit_mac, sign_record_mac,
                 SpaceMacHeaders,
             },
-            star::write_star_repo,
+            star::{write_star_repo, DEFAULT_MAX_ARCHIVE_BYTES},
             tokens::mint_credential_token,
             AtUri, Tid,
         };
@@ -3308,6 +3308,42 @@ mod native_archive_space_auth {
             let raw = serde_json::to_vec(value).unwrap();
             let data: petrel_core::Value = petrel_core::from_json(&raw).unwrap();
             petrel_core::to_dag_cbor(&data).unwrap()
+        }
+
+        struct LargeStarFixtureRecord {
+            rkey: String,
+            path: String,
+            cid: cid::Cid,
+            json: Value,
+            cbor_value: petrel_core::Value,
+        }
+
+        /// Six valid ~900 KiB records (~5.27 MiB total STAR archive: just over
+        /// `DEFAULT_MAX_ARCHIVE_BYTES` and well under `MAX_BODY` and `MAX_RECORD_BYTES`).
+        fn large_star_records() -> &'static [LargeStarFixtureRecord] {
+            static RECORDS: std::sync::OnceLock<Vec<LargeStarFixtureRecord>> =
+                std::sync::OnceLock::new();
+            RECORDS.get_or_init(|| {
+                let padding = "x".repeat(900 * 1024);
+                (0..6)
+                    .map(|index| {
+                        let rkey = format!("batch-{index}");
+                        let path = format!("{COLLECTION}/{rkey}");
+                        let mut json = serde_json::to_value(served_record()).unwrap();
+                        json["padding"] = Value::String(padding.clone());
+                        let cbor_bytes = value_bytes(&json);
+                        let cid = compute_dagcbor_cid(&cbor_bytes);
+                        let cbor_value = petrel_core::from_dag_cbor(&cbor_bytes).unwrap();
+                        LargeStarFixtureRecord {
+                            rkey,
+                            path,
+                            cid,
+                            json,
+                            cbor_value,
+                        }
+                    })
+                    .collect()
+            })
         }
 
         impl PlatformTransport for Host {
@@ -3560,13 +3596,19 @@ mod native_archive_space_auth {
                         (None, secret)
                     };
                     let mut repo_hash = LtHash::new();
-                    if fault.starts_with("ops_compacted") {
-                        repo_hash.add_entry(
-                            &format!("{COLLECTION}/batch-0"),
-                            &batch0_cid.to_string(),
-                        );
+                    if fault == "large_star_over_5mib" {
+                        for record in large_star_records() {
+                            repo_hash.add_entry(&record.path, &record.cid.to_string());
+                        }
+                    } else {
+                        if fault.starts_with("ops_compacted") {
+                            repo_hash.add_entry(
+                                &format!("{COLLECTION}/batch-0"),
+                                &batch0_cid.to_string(),
+                            );
+                        }
+                        repo_hash.add_entry(&format!("{COLLECTION}/batch-1"), &cid.to_string());
                     }
-                    repo_hash.add_entry(&format!("{COLLECTION}/batch-1"), &cid.to_string());
                     let repo_data = repo_hash.digest();
                     let many = matches!(
                         fault,
@@ -3788,21 +3830,27 @@ mod native_archive_space_auth {
                     output
                 } else {
                     let mut hash = LtHash::new();
-                    if fault.starts_with("ops_compacted") {
-                        hash.add_entry(
-                            &format!("{COLLECTION}/batch-0"),
-                            &batch0_cid.to_string(),
-                        );
-                    }
-                    if !(read_nsid == "com.atproto.space.getRepo"
-                        && fault == "ops_empty_star_head_mismatch")
-                    {
-                        hash.add_entry(&format!("{COLLECTION}/batch-1"), &cid.to_string());
+                    if fault == "large_star_over_5mib" {
+                        for record in large_star_records() {
+                            hash.add_entry(&record.path, &record.cid.to_string());
+                        }
                     } else {
-                        hash.add_entry(
-                            &format!("{COLLECTION}/batch-0"),
-                            &batch0_cid.to_string(),
-                        );
+                        if fault.starts_with("ops_compacted") {
+                            hash.add_entry(
+                                &format!("{COLLECTION}/batch-0"),
+                                &batch0_cid.to_string(),
+                            );
+                        }
+                        if !(read_nsid == "com.atproto.space.getRepo"
+                            && fault == "ops_empty_star_head_mismatch")
+                        {
+                            hash.add_entry(&format!("{COLLECTION}/batch-1"), &cid.to_string());
+                        } else {
+                            hash.add_entry(
+                                &format!("{COLLECTION}/batch-0"),
+                                &batch0_cid.to_string(),
+                            );
+                        }
                     }
                     let data = hash.digest();
                     let writer_did = Did::parse(writer).unwrap();
@@ -3830,7 +3878,27 @@ mod native_archive_space_auth {
                     }
                     let commit = json!({"space": space.as_str(), "repo": writer, "rev": REV, "ver": 1, "data": {"$bytes": STANDARD.encode(data)}});
                     let mut output = if read_nsid == LIST_OPS {
-                        let ops = if fault.starts_with("ops_empty") {
+                        let ops = if fault == "large_star_over_5mib" {
+                            let exclude =
+                                params.get("excludeValues").map(String::as_str) == Some("true");
+                            Value::Array(
+                                large_star_records()
+                                    .iter()
+                                    .map(|record| {
+                                        let mut op = json!({
+                                            "collection": COLLECTION,
+                                            "rkey": record.rkey,
+                                            "cid": record.cid.to_string(),
+                                            "rev": REV
+                                        });
+                                        if !exclude {
+                                            op["value"] = record.json.clone();
+                                        }
+                                        op
+                                    })
+                                    .collect(),
+                            )
+                        } else if fault.starts_with("ops_empty") {
                             json!([])
                         } else {
                             let claimed_cid = if fault == "ops_compacted_final_cid_mismatch" {
@@ -3873,7 +3941,21 @@ mod native_archive_space_auth {
                             &json!({"ciphertext": "forged"}),
                         ))
                         .unwrap();
-                        let mut body = if fault == "ops_empty_star_head_mismatch" {
+                        let mut body = if fault == "large_star_over_5mib" {
+                            let entries: Vec<(&str, &petrel_core::Value)> = large_star_records()
+                                .iter()
+                                .map(|record| (record.path.as_str(), &record.cbor_value))
+                                .collect();
+                            let archive =
+                                write_star_repo(&space, &writer_did, &rev_tid, &entries).unwrap();
+                            assert!(
+                                archive.len() > DEFAULT_MAX_ARCHIVE_BYTES
+                                    && archive.len() <= MAX_BODY,
+                                "fixture archive must sit between 5 MiB and MAX_BODY (got {} bytes)",
+                                archive.len()
+                            );
+                            archive
+                        } else if fault == "ops_empty_star_head_mismatch" {
                             write_star_repo(&space, &writer_did, &rev_tid, &[(&p0, &v_batch0)])
                                 .unwrap()
                         } else if fault.starts_with("ops_compacted") {
@@ -4989,6 +5071,80 @@ mod native_archive_space_auth {
                 0,
                 "must not POST createSpace for personal mailbox when account lacks #atproto_kem"
             );
+        }
+
+        #[test]
+        fn verify_star_accepts_valid_snapshots_over_5mib_for_mailbox_and_inventory() {
+            let expected_rkeys: Vec<&str> = large_star_records()
+                .iter()
+                .map(|record| record.rkey.as_str())
+                .collect();
+
+            // Mailbox listing path (`release_mailbox_snapshot_records` -> `verify_star`).
+            {
+                let (_directory, gateway, host) = gateway();
+                *host.fault.lock().unwrap() = "large_star_over_5mib";
+                let listed = block_on_sync(
+                    gateway.execute_authenticated_space(request(LIST_RECORDS, true)),
+                )
+                .unwrap();
+                assert_eq!(listed.status, 200);
+                let body: Value = serde_json::from_slice(&listed.body).unwrap();
+                let rkeys: Vec<&str> = body["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|record| record["rkey"].as_str().unwrap())
+                    .collect();
+                assert_eq!(rkeys, expected_rkeys);
+                assert_eq!(
+                    read_nsids(&host),
+                    vec![GET_REPO.to_owned()],
+                    "mailbox listing must succeed directly from the >5 MiB STAR snapshot"
+                );
+            }
+
+            // Inventory path (`listWriters` -> `verify_inventory_writer` -> `verify_star`, then
+            // `listRecords` served from the verified inventory).
+            {
+                let (_directory, gateway, host) = gateway();
+                *host.fault.lock().unwrap() = "large_star_over_5mib";
+                let inv = block_on_sync(
+                    gateway.execute_authenticated_space(request(LIST_WRITERS, false)),
+                )
+                .unwrap();
+                assert_eq!(inv.status, 200);
+                let inventory: InventoryPage = serde_json::from_slice(&inv.body).unwrap();
+                assert!(inventory.complete);
+                assert_eq!(inventory.repos.len(), 1);
+                assert_eq!(
+                    read_nsids(&host),
+                    vec![
+                        LIST_WRITERS.to_owned(),
+                        GET_REPO.to_owned(),
+                        LIST_OPS.to_owned(),
+                    ]
+                );
+
+                let listed = block_on_sync(
+                    gateway.execute_authenticated_space(request(LIST_RECORDS, false)),
+                )
+                .unwrap();
+                assert_eq!(listed.status, 200);
+                let body: Value = serde_json::from_slice(&listed.body).unwrap();
+                let rkeys: Vec<&str> = body["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|record| record["rkey"].as_str().unwrap())
+                    .collect();
+                assert_eq!(rkeys, expected_rkeys);
+                assert_eq!(
+                    read_nsids(&host).len(),
+                    3,
+                    "conversation listRecords must be served from the verified >5 MiB inventory"
+                );
+            }
         }
     }
 }
