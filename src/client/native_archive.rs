@@ -4652,9 +4652,9 @@ impl CatbirdMlsClient {
         }
     }
 
-    /// Broadcast an authenticated live MLS unsend frame to peers, hide the sender's local
-    /// timeline row, and—when the target frame was eligible for backup and user Labyrinth backup
-    /// is enabled—publish a durable Labyrinth author redaction.
+    /// Hide the sender's local timeline row and, when the frame was eligible for backup,
+    /// publish a durable Labyrinth author redaction. A live peer's MLS timeline still needs
+    /// its own authenticated tombstone to hide its copy.
     pub fn unsend_message(&self, conversation_id: &str, message_id: &str) -> Result<u32, MLSError> {
         let _guard = self
             .outbox_flush_lock
