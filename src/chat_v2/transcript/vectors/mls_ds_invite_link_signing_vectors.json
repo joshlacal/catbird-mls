@@ -469,8 +469,8 @@
     "sourceCorpusRevision": "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df",
     "sourceLexicon": "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json",
     "sourceLexiconMirror": "lexicon/blue/catbird/chat/blue.catbird.chat.defs.json",
-    "sourceLexiconRevision": "51143a7354ce59a831a36bddab5e0fc56e2bcb23",
-    "sourceLexiconSha256": "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b"
+    "sourceLexiconRevision": "33807be74870be675a5a9ab106bb01199f512498",
+    "sourceLexiconSha256": "9a3511ca41697819b6000db23e674584375e180708f49f458f7269519f1a44b4"
   },
   "publicKeyHex": "ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd3",
   "purpose": "Known-answer signing vectors for the six invite-link and join-request signed-mutation kinds. Produced by the server's own transcript code; see tests/common/invite_link_signing_vectors.rs. Each case pins the signing preimage of a signed body, not a control-entry fingerprint.",

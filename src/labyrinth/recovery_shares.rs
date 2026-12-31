@@ -156,7 +156,7 @@ pub fn verify_and_pin_custodian_binding(
         .validate_structure()
         .map_err(|_| Error::Malformed("invalid recovery custodian binding"))?;
     binding
-        .verify(signer_verifying_key)
+        .verify_bytes(signer_verifying_key.as_bytes())
         .map_err(|_| Error::BadSignature)?;
     let witness_verified = if let Some(witnessed) = witnessed_binding {
         verify_witnessed_custodian_binding(binding, witnessed)?;
@@ -847,7 +847,9 @@ mod tests {
             signer_device_id: "device-a".to_owned(),
             signature: Vec::new(),
         };
-        b.sign(sk).unwrap();
+        b.validate_structure().unwrap();
+        let msg = b.canonical_signable_bytes();
+        b.signature = sk.sign(&msg).to_bytes().to_vec();
         b
     }
 

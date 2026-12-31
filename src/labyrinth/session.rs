@@ -3883,6 +3883,52 @@ impl LabyrinthSession {
         self.try_finish(raw)
     }
 
+    /// Merge Partridge v2 `channelKeyring` entries into sharded `OwnerMailbox` records
+    /// (`rkey = <conversationId>-<generation>-<chunk4>`, max 256 entries/shard) via CAS.
+    pub async fn upsert_channel_keyring_entries(
+        &mut self,
+        conversation_id: &str,
+        generation: u64,
+        incoming: Vec<labyrinth::channel_archive::ChannelKeyringEntry>,
+    ) -> Result<labyrinth::Result<Vec<labyrinth::records::ChannelKeyringRecord>>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab
+                .upsert_channel_keyring_entries(conversation_id, generation, incoming)
+                .await
+        }
+        .await;
+        self.try_finish(raw)
+    }
+
+    /// Fetch and decrypt all `OwnerMailbox` `channelKeyring` entries for `(conversation_id, generation)`.
+    pub async fn get_channel_keyring(
+        &mut self,
+        conversation_id: &str,
+        generation: u64,
+    ) -> Result<labyrinth::Result<Vec<labyrinth::channel_archive::ChannelKeyringEntry>>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab
+                .get_channel_keyring(conversation_id, generation)
+                .await
+        }
+        .await;
+        self.try_finish(raw)
+    }
+
+    /// List and decrypt every `OwnerMailbox` `channelKeyring` shard across all channels.
+    pub async fn list_channel_keyrings(
+        &mut self,
+    ) -> Result<labyrinth::Result<Vec<labyrinth::channel_archive::ChannelKeyringChunk>>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab.list_channel_keyrings().await
+        }
+        .await;
+        self.try_finish(raw)
+    }
+
     /// Delete for me: seal an owner tombstone for `message_id` (sent at `timestamp_ms` by
     /// `author`) into this account's personal mailbox. The conversation Space is untouched.
     #[cfg(not(target_arch = "wasm32"))]

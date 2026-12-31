@@ -1835,6 +1835,7 @@ impl MLSContext {
                         description: reseal.description.clone().unwrap_or_default(),
                         avatar_blob_locator: reseal.avatar_blob_locator.clone(),
                         avatar_content_type: reseal.avatar_content_type.clone(),
+                        workspace_binding: None,
                         extra: Default::default(),
                         space_avatar: None,
                     };
@@ -3909,16 +3910,28 @@ impl MLSContext {
             .map(|egs| egs.new_member().as_slice().to_vec())
             .collect();
 
-        crate::info_log!("[MLS-FFI] process_welcome: Calling StagedWelcome::new_from_welcome...");
-        let staged_result = {
-            let provider = &inner.provider;
-            StagedWelcome::new_from_welcome(provider, &join_config, welcome, None)
-                .and_then(|staged| staged.into_group(provider))
-        };
+        crate::info_log!(
+            "[MLS-FFI] process_welcome: Staging Welcome in copy-on-write overlay (C-Q1)..."
+        );
+        // Workstream C `C-Q1` (`openmls#2316`): run `StagedWelcome::new_from_welcome` and
+        // `into_group` strictly against a temporary `KvWriteOverlay` so a damaged Welcome can
+        // NEVER consume the one-time KeyPackageBundle from SQLite. Only commit the overlay
+        // atomically once group staging and adoption succeed.
+        let staging_provider = inner.provider.staging_provider()?;
+        let staged_result =
+            StagedWelcome::new_from_welcome(&staging_provider, &join_config, welcome, None)
+                .and_then(|staged| staged.into_group(&staging_provider));
 
         let mut group = match staged_result {
-            Ok(g) => g,
+            Ok(g) => {
+                let batch = staging_provider.into_batch();
+                inner.provider.apply_staging_batch(&batch)?;
+                g
+            }
             Err(e) => {
+                // Dropping `staging_provider` discards all staged deletes/writes so the one-time
+                // KeyPackage remains intact in SQLite (`openmls#2316`).
+                drop(staging_provider);
                 crate::error_log!("[MLS-FFI] ❌ ERROR: StagedWelcome processing failed!");
                 crate::error_log!("[MLS-FFI] ERROR: OpenMLS error details: {:?}", e);
                 crate::error_log!(

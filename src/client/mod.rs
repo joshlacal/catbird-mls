@@ -9,6 +9,8 @@ pub(crate) mod archive_policy;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod caches;
+pub mod channel_archive;
+pub mod channel_scaling;
 pub mod chat_wire;
 pub mod config;
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,6 +50,49 @@ use crate::error::MLSError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::groups::lifecycle::MemberRole;
+pub use channel_archive::{
+    build_get_channel_archive_page_query, channel_archive_writer_key_id,
+    channel_archive_writer_signing_bytes, detect_scrollback_seq_gaps,
+    should_clear_shard_records_on_voluntary_leave, CachedChannelArchiveToken,
+    ChannelArchiveFlushReport, ChannelArchiveIndexerConfig, ChannelEraShardFaultConfig,
+    ChannelEraStateDto, ChannelHistoryVisibilityDto, ChannelScrollbackPage,
+    ChannelScrollbackSource, IndexedEraLinkWire, ParsedIndexedEraLink,
+    PartridgeV2GoldenVectorReport, VerifiedChannelArchiveMessage,
+    CHANNEL_ARCHIVE_DEFAULT_PAGE_LIMIT, CHANNEL_ARCHIVE_ITEMS_HASH_DOMAIN_V1,
+    CHANNEL_ARCHIVE_MAX_PAGE_LIMIT, CHANNEL_ARCHIVE_TOKEN_MAX_TTL_SECS,
+    CHANNEL_ARCHIVE_WRITER_SIG_DOMAIN_V1,
+};
+#[cfg(feature = "labyrinth")]
+pub use channel_archive::{
+    build_put_channel_archive_batch_json, compute_channel_archive_batch_sha256,
+    extract_commit_era_factors, parse_get_channel_archive_page_response,
+    sealed_message_from_atproto_json, sealed_message_to_atproto_json,
+    verify_and_open_channel_archive_item, verify_partridge_v2_golden_vectors_json,
+    ParsedChannelArchivePageWire, ParsedIndexedArchiveEntry,
+};
+pub use channel_scaling::{
+    compute_canonical_roster_hash, compute_canonical_roster_hash_from_roster_value,
+    compute_committer_jitter_delay_ms, compute_join_self_update_delay_ms,
+    count_commit_update_path_ciphertexts, evaluate_tree_healing_lottery,
+    extract_ratchet_tree_occupancy, occupancy_leaf_has_blank_ancestor,
+    parse_welcome_wire_components, plan_membership_fulfillment_batches,
+    ratchet_tree_leaf_has_blank_ancestor, rebuild_single_recipient_welcome,
+    roster_value_from_paginated_participants, select_dormant_leaves_for_batch_cleanup,
+    should_run_channel_pcs_self_update, validate_batch_composition,
+    verify_rebuilt_batch_welcome_components, AdminRemovalCandidate, BatchRecoveryKind,
+    ChannelD1LeafRecord, ChannelD1LeafStatus, ChannelD1QuarantineRecord,
+    ChannelD1VerificationState, ChannelNotificationMode, ChannelRosterLeaf,
+    ChannelRosterParticipant, ChannelVerificationProgress, PaginatedRosterPage,
+    ParsedWelcomeComponents, ParsedWelcomeSecret, PendingLeaveCandidate, PendingRecoveryCandidate,
+    PlannedBatchKind, PlannedMembershipBatch, CHANNEL_CONTENT_FREE_WAKE_LEAF_THRESHOLD,
+    CHANNEL_D1_BACKLOG_CONCURRENCY, CHANNEL_DEFAULT_MENTIONS_MEMBER_THRESHOLD,
+    CHANNEL_DORMANT_LEAF_INACTIVE_DAYS, CHANNEL_INVITE_DENIAL_AUTO_ROTATE_THRESHOLD,
+    CHANNEL_PCS_MAX_ACTIVE_AGE_MS, CHANNEL_PCS_MAX_SENT_MESSAGES, COMMITTER_SPREAD_LEAF_THRESHOLD,
+    COMMITTER_SPREAD_MAX_DELAY_MS, JOIN_HEALING_SELF_UPDATE_MAX_DELAY_MS,
+    JOIN_HEALING_SELF_UPDATE_MIN_DELAY_MS, MAX_BATCH_MEMBERSHIP_ITEMS, MAX_ROSTER_PAGES,
+    MAX_ROSTER_SNAPSHOT_RESTARTS, OUT_OF_BAND_RATCHET_TREE_THRESHOLD_BYTES, ROSTER_HASH_DOMAIN,
+    TREE_HEALING_CIPHERTEXT_THRESHOLD, TREE_HEALING_DEFAULT_RATE_LIMIT_MS,
+};
 pub use chat_wire::{
     PendingDirectRequestState, PendingDirectRequestStatus, PendingGroupCreationState,
     PendingGroupCreationStatus,
@@ -1511,6 +1556,9 @@ pub(crate) mod native_client {
         pending_otc_initiator: Mutex<Option<PendingOtcInitiator>>,
         #[cfg(feature = "labyrinth")]
         pub(super) space_auth_cache: Arc<NativeSpaceAuthCache>,
+        #[cfg_attr(not(feature = "labyrinth"), allow(dead_code))]
+        pub(crate) channel_era_shard_fault:
+            Mutex<super::channel_archive::ChannelEraShardFaultConfig>,
         /// Verified PDS device directories reused for 60 seconds by archive and Circle checks
         /// and by `list_devices`. Every fresh `I4` directory read refreshes its entry.
         pub(super) verified_device_directories:
@@ -1525,6 +1573,10 @@ pub(crate) mod native_client {
         /// (`Workstream D §1a`). Enabled by default whenever a local `PartridgeEpochFloorExt`
         /// snapshot is present; can be disabled for pre-`0xFF02` server rollouts.
         emit_partridge_leaf_ext: AtomicBool,
+        /// Optional approving personal member DID (`Session.member` when `"Acting as @group via @member"`).
+        /// Whenever `Some(_)`, this client handle represents an Atmosphere Group OAuth session and
+        /// MUST NEVER enroll devices or perform MLS leaf operations (`Spec §3.2`, `§9.2`).
+        session_member_did: Mutex<Option<String>>,
         wipe_report: PreCutoverWipeReport,
         #[cfg(any(test, feature = "test-utils", feature = "sim"))]
         offline_archive_for_test: bool,
@@ -1549,6 +1601,81 @@ pub(crate) mod native_client {
             )
         }
 
+        /// Open a `CatbirdMlsClient` with explicit OAuth `Session.member` context (`Spec §9.2`).
+        /// When `approving_member_did` is `Some(_)`, the handle represents a group session and
+        /// refuses all MLS enrollment / leaf operations, directing hosts to route MLS ops to the
+        /// approving personal member account.
+        pub fn open_for_session(
+            config: CatbirdMlsClientConfig,
+            approving_member_did: Option<String>,
+            keystore: Arc<dyn PlatformKeyStore>,
+            transport: Arc<dyn PlatformTransport>,
+            observer: Option<Arc<dyn PlatformChangeObserver>>,
+        ) -> Result<Arc<Self>, MLSError> {
+            let client = Self::open(config, keystore, transport, observer)?;
+            client.set_session_member_did(approving_member_did)?;
+            Ok(client)
+        }
+
+        /// Update the active session's `Session.member` approving personal DID (`None` for a
+        /// personal session, `Some(member_did)` for an `"Acting as @group via @member"` session).
+        pub fn set_session_member_did(
+            &self,
+            approving_member_did: Option<String>,
+        ) -> Result<(), MLSError> {
+            let normalized = match approving_member_did.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => Some(normalize_account_did(raw)?),
+                _ => None,
+            };
+            let mut guard = self
+                .session_member_did
+                .lock()
+                .map_err(|_| MLSError::lock_poisoned("CatbirdMlsClient.session_member_did"))?;
+            *guard = normalized;
+            Ok(())
+        }
+
+        /// Return the approving personal member DID if this handle is a group session.
+        pub fn approving_member_did(&self) -> Option<String> {
+            self.session_member_did
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+        }
+
+        /// Whether this handle represents an Atmosphere Group OAuth session (`Session.member != nil`).
+        pub fn is_group_session(&self) -> bool {
+            self.approving_member_did().is_some()
+        }
+
+        /// Resolve how MLS operations should be routed for this client's session (`Spec §9.2`).
+        pub fn session_mls_routing(
+            &self,
+        ) -> Result<crate::workspaces::MlsSessionRouting, MLSError> {
+            crate::workspaces::resolve_mls_actor_identity(
+                &crate::workspaces::SessionIdentityContext {
+                    session_did: self.normalized_did.clone(),
+                    approving_member_did: self.approving_member_did(),
+                },
+            )
+        }
+
+        /// Hard guard refusing MLS enrollment / leaf operations on group sessions (`Spec §3.2`, `§9.2`).
+        pub(crate) fn require_personal_session_for_mls_ops(&self) -> Result<(), MLSError> {
+            let _ = crate::workspaces::require_personal_mls_identity(
+                &crate::workspaces::SessionIdentityContext {
+                    session_did: self.normalized_did.clone(),
+                    approving_member_did: self.approving_member_did(),
+                },
+            )?;
+            Ok(())
+        }
+
+        /// Construct an FFI-ready [`crate::workspaces::WorkspaceClient`] bound to this MLS client.
+        pub fn workspace_client(self: &Arc<Self>) -> crate::workspaces::WorkspaceClient {
+            crate::workspaces::WorkspaceClient::with_mls_client(Arc::clone(self))
+        }
+
         /// Deterministic simulation constructor injecting [`crate::sim_hooks::SimClientHooks`]
         /// (`SimClock` + `SimEntropy`) while preserving `CatbirdMlsClient::open` unchanged.
         pub fn open_with_hooks(
@@ -1558,7 +1685,30 @@ pub(crate) mod native_client {
             observer: Option<Arc<dyn PlatformChangeObserver>>,
             hooks: crate::sim_hooks::SimClientHooks,
         ) -> Result<Arc<Self>, MLSError> {
-            Self::open_internal(config, keystore, transport, observer, hooks, false)
+            Self::open_internal(
+                config,
+                keystore,
+                transport,
+                observer,
+                hooks,
+                false,
+                OpenMode::App,
+            )
+        }
+
+        /// Open with explicit [`OpenMode`] (`App` or `PushExtension`) and hooks, enabling
+        /// multi-process App-Group SQLCipher WAL coordination (e.g. iOS main app + Share Extension).
+        pub fn open_with_hooks_and_mode(
+            config: CatbirdMlsClientConfig,
+            keystore: Arc<dyn PlatformKeyStore>,
+            transport: Arc<dyn PlatformTransport>,
+            observer: Option<Arc<dyn PlatformChangeObserver>>,
+            hooks: crate::sim_hooks::SimClientHooks,
+            open_mode: OpenMode,
+        ) -> Result<Arc<Self>, MLSError> {
+            Self::open_internal(
+                config, keystore, transport, observer, hooks, false, open_mode,
+            )
         }
 
         /// Space-only test harness. Never available in production builds or selected by device ID.
@@ -1586,7 +1736,15 @@ pub(crate) mod native_client {
             observer: Option<Arc<dyn PlatformChangeObserver>>,
             hooks: crate::sim_hooks::SimClientHooks,
         ) -> Result<Arc<Self>, MLSError> {
-            Self::open_internal(config, keystore, transport, observer, hooks, true)
+            Self::open_internal(
+                config,
+                keystore,
+                transport,
+                observer,
+                hooks,
+                true,
+                OpenMode::App,
+            )
         }
 
         fn open_internal(
@@ -1596,6 +1754,7 @@ pub(crate) mod native_client {
             observer: Option<Arc<dyn PlatformChangeObserver>>,
             hooks: crate::sim_hooks::SimClientHooks,
             offline_archive_for_test: bool,
+            open_mode: OpenMode,
         ) -> Result<Arc<Self>, MLSError> {
             if !offline_archive_for_test {
                 let device = uuid::Uuid::parse_str(config.device_id.trim())
@@ -1621,11 +1780,7 @@ pub(crate) mod native_client {
                     )
                 })?);
 
-            let db = Arc::new(MlsAccountDb::open_native(
-                &db_path,
-                &db_key_32,
-                OpenMode::App,
-            )?);
+            let db = Arc::new(MlsAccountDb::open_native(&db_path, &db_key_32, open_mode)?);
             db.write_tx(|tx| {
                 super::live_sync::live_integrity::migrate_opening_deletions(tx, hooks.now_ms())
             })?;
@@ -1768,10 +1923,14 @@ pub(crate) mod native_client {
                 pending_otc_initiator: Mutex::new(None),
                 #[cfg(feature = "labyrinth")]
                 space_auth_cache,
+                channel_era_shard_fault: Mutex::new(
+                    super::channel_archive::ChannelEraShardFaultConfig::default(),
+                ),
                 verified_device_directories,
                 reported_unrecognized_own_devices: Mutex::new(std::collections::BTreeSet::new()),
                 handled_welcomes: Mutex::new(std::collections::BTreeSet::new()),
                 emit_partridge_leaf_ext: AtomicBool::new(true),
+                session_member_did: Mutex::new(None),
                 wipe_report,
                 #[cfg(any(test, feature = "test-utils", feature = "sim"))]
                 offline_archive_for_test,
@@ -2239,6 +2398,14 @@ pub(crate) mod native_client {
             let mut entries = Vec::new();
             for convo in convos {
                 let cid = &convo.conversation_id;
+                // Partridge v2 `channel` conversations never gate on `0xFF02` (`Spec §7.2`).
+                if tx
+                    .get_account_meta(&format!("conversation_kind:{cid}"))?
+                    .as_deref()
+                    == Some("channel")
+                {
+                    continue;
+                }
                 if tx
                     .get_account_meta(&format!("retired_conversation:{cid}"))?
                     .is_some()
@@ -2397,6 +2564,24 @@ pub(crate) mod native_client {
             &self,
             granted_oauth_scopes: &[String],
         ) -> Result<EnrollmentReceipt, MLSError> {
+            // Review Focus #3 (`Spec §3.2`, `§9.2`): Atmosphere Group DIDs and group sessions
+            // MUST NEVER enroll in MLS or publish `blue.catbird.chat.device` records.
+            let session_ctx = crate::workspaces::SessionIdentityContext {
+                session_did: self.normalized_did.clone(),
+                approving_member_did: self.approving_member_did(),
+            };
+            let _ = crate::workspaces::require_personal_mls_identity(&session_ctx)?;
+            let ws_transport = crate::workspaces::WorkspaceHostTransport::new(
+                Arc::clone(&self.transport),
+                self.normalized_did.clone(),
+                self.pds_base(),
+            );
+            let _ = crate::workspaces::guard_against_group_did_mls_enrollment(
+                &ws_transport,
+                &session_ctx,
+                None,
+            )?;
+
             let eligibility = self.check_spaces_eligibility(granted_oauth_scopes)?;
             if !eligibility.eligible {
                 return Err(MLSError::insufficient_permissions(eligibility.user_message));
@@ -3012,6 +3197,7 @@ pub(crate) mod native_client {
                         description: description.clone().unwrap_or_default(),
                         avatar_blob_locator: None,
                         avatar_content_type: None,
+                        workspace_binding: None,
                         extra: Default::default(),
                         space_avatar: None,
                     };
@@ -3383,10 +3569,18 @@ pub(crate) mod native_client {
             if target_did.trim().is_empty() {
                 return Err(MLSError::invalid_input("target_did must not be empty"));
             }
-            crate::groups::lifecycle::enforce_admin_removal_policy(
+            let (kind_meta, target_role) = self.db.read_tx(|tx| {
+                let kind = tx.get_account_meta(&format!("conversation_kind:{conversation_id}"))?;
+                let roster = super::live_sync::stored_roster(tx, conversation_id)?;
+                let target_role = super::chat_wire::active_roster_role(roster.as_ref(), target_did);
+                Ok((kind, target_role))
+            })?;
+            crate::groups::lifecycle::enforce_channel_removal_policy(
+                kind_meta.as_deref(),
                 &self.normalized_did,
                 actor_role,
-                &[target_did.to_string()],
+                target_did,
+                target_role,
             )?;
             let now_ms = self.hooks.now_ms();
             self.db.write_tx(|tx| {
@@ -3427,6 +3621,629 @@ pub(crate) mod native_client {
             intro_text: &str,
         ) -> Result<ConversationRow, MLSError> {
             self.create_direct_request_live(conversation_id, peer_did, intro_text)
+        }
+
+        /// Create a workspace channel (`conversationKind = "channel"`) carrying an admin-only
+        /// `workspaceBinding` sealed in genesis `GroupMetadataV1` (`Spec §5.2`, `§6.1`).
+        pub fn create_channel_conversation(
+            &self,
+            conversation_id: &str,
+            sequencer_did: &str,
+            member_dids: Vec<String>,
+            title: Option<String>,
+            description: Option<String>,
+            workspace_binding: crate::metadata::WorkspaceBinding,
+        ) -> Result<ConversationRow, MLSError> {
+            self.require_personal_session_for_mls_ops()?;
+            crate::metadata::validate_workspace_binding(&workspace_binding)?;
+            self.create_channel_conversation_live(
+                conversation_id,
+                sequencer_did,
+                member_dids,
+                title,
+                description,
+                workspace_binding,
+            )
+        }
+
+        /// Update a channel's admin-only `workspaceBinding` (`Spec §5.2`, Review Focus #1).
+        /// Enforces immutable `group_did` and `roleAtOrigin == "admin"` locally before any HTTP call.
+        pub fn update_channel_workspace_binding(
+            &self,
+            conversation_id: &str,
+            binding: crate::metadata::WorkspaceBinding,
+        ) -> Result<GroupMetadataRow, MLSError> {
+            self.require_personal_session_for_mls_ops()?;
+            self.update_channel_workspace_binding_live_or_offline(conversation_id, binding)
+        }
+
+        /// Enable or disable global Wave 4 OD-1C delegation-token enforcement on this account.
+        pub fn set_od1c_enforcement_enabled(&self, enabled: bool) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY,
+                    if enabled { "true" } else { "false" },
+                    now_ms,
+                )
+            })
+        }
+
+        /// Whether global Wave 4 OD-1C delegation-token enforcement is enabled on this account.
+        pub fn is_od1c_enforcement_enabled(&self) -> Result<bool, MLSError> {
+            self.db.read_tx(|tx| {
+                Ok(tx
+                    .get_account_meta(crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY)?
+                    .is_some_and(|v| v == "true"))
+            })
+        }
+
+        /// Enable or disable Wave 4 OD-1C delegation-token enforcement for a specific channel.
+        pub fn set_channel_od1c_enabled(
+            &self,
+            conversation_id: &str,
+            enabled: bool,
+        ) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &crate::workspaces::channel_od1c_enabled_meta_key(conversation_id),
+                    if enabled { "true" } else { "false" },
+                    now_ms,
+                )
+            })
+        }
+
+        /// Whether Wave 4 OD-1C delegation-token enforcement is enabled for `conversation_id`
+        /// (either globally or per-channel).
+        pub fn is_channel_od1c_enabled(&self, conversation_id: &str) -> Result<bool, MLSError> {
+            self.db.read_tx(|tx| {
+                if tx
+                    .get_account_meta(crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY)?
+                    .is_some_and(|v| v == "true")
+                {
+                    return Ok(true);
+                }
+                Ok(tx
+                    .get_account_meta(&crate::workspaces::channel_od1c_enabled_meta_key(
+                        conversation_id,
+                    ))?
+                    .is_some_and(|v| v == "true"))
+            })
+        }
+
+        /// Submit admin-signed `setWorkspaceBinding` (`blue.catbird.chat.submitTransition`) to
+        /// register or update `mls-ds`'s server-side `workspaceBinding` for an OD-1C channel.
+        pub fn set_workspace_binding(
+            &self,
+            conversation_id: &str,
+            binding: crate::metadata::WorkspaceBinding,
+        ) -> Result<crate::workspaces::SetWorkspaceBindingResult, MLSError> {
+            self.set_workspace_binding_live(conversation_id, binding)
+        }
+
+        /// Mint a fresh dedicated single-use `atproto-space-delegation+jwt` for `channel_space_uri`
+        /// (`aud = "{groupDid}#atproto_pds"`). Never deduplicates or caches tokens across calls.
+        pub fn mint_channel_delegation_token(
+            &self,
+            channel_space_uri: &str,
+            group_did: &str,
+        ) -> Result<String, MLSError> {
+            self.require_personal_session_for_mls_ops()?;
+            let parsed_group = crate::workspaces::channel_space_group_did(channel_space_uri)?;
+            let bare_group = super::did_url::bare_did(group_did.trim());
+            if parsed_group != bare_group {
+                return Err(MLSError::invalid_input(format!(
+                    "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
+                )));
+            }
+            self.enforce_channel_auth_retry_after_window(channel_space_uri)?;
+            let host_transport = crate::workspaces::WorkspaceHostTransport::new(
+                Arc::clone(&self.transport),
+                self.normalized_did.clone(),
+                self.pds_base(),
+            );
+            let expected_aud = crate::workspaces::delegation_token_audience(bare_group)?;
+            match host_transport.mint_delegation_token(channel_space_uri, &expected_aud) {
+                Ok(tok) => Ok(tok),
+                Err(MLSError::ChannelAuthRateLimited {
+                    channel_space_uri: err_space,
+                    retry_after_seconds,
+                    reason,
+                }) => {
+                    let now_ms = self.hooks.now_ms();
+                    let _ = self.db.write_tx(|tx| {
+                        tx.record_channel_auth_rate_limited(
+                            &self.normalized_did,
+                            channel_space_uri,
+                            bare_group,
+                            now_ms,
+                            retry_after_seconds,
+                        )
+                    });
+                    Err(MLSError::ChannelAuthRateLimited {
+                        channel_space_uri: err_space,
+                        retry_after_seconds,
+                        reason,
+                    })
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        /// Atomically coordinate cold-cache OAuth / delegation refresh across processes (e.g. iOS
+        /// main app and Share Extension over shared App Group SQLCipher `BEGIN IMMEDIATE`).
+        pub fn try_acquire_delegation_refresh_slot(
+            &self,
+            channel_space_uri: &str,
+            group_did: &str,
+            holder_id: &str,
+            slot_ttl_ms: Option<i64>,
+        ) -> Result<crate::workspaces::DelegationRefreshSlotAcquisition, MLSError> {
+            let parsed_group = crate::workspaces::channel_space_group_did(channel_space_uri)?;
+            let bare_group = super::did_url::bare_did(group_did.trim());
+            if parsed_group != bare_group {
+                return Err(MLSError::invalid_input(format!(
+                    "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
+                )));
+            }
+            if holder_id.trim().is_empty() {
+                return Err(MLSError::invalid_input("holder_id must not be empty"));
+            }
+            let now_ms = self.hooks.now_ms();
+            let ttl = slot_ttl_ms.unwrap_or(crate::workspaces::OD1C_REFRESH_SLOT_LEASE_MS);
+            self.db.write_tx(|tx| {
+                tx.try_acquire_delegation_refresh_slot(
+                    &self.normalized_did,
+                    channel_space_uri,
+                    bare_group,
+                    holder_id.trim(),
+                    now_ms,
+                    ttl,
+                )
+            })
+        }
+
+        /// Release an active multi-process delegation refresh slot held by `holder_id`.
+        pub fn release_delegation_refresh_slot(
+            &self,
+            channel_space_uri: &str,
+            holder_id: &str,
+        ) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.release_delegation_refresh_slot(
+                    &self.normalized_did,
+                    channel_space_uri,
+                    holder_id.trim(),
+                    now_ms,
+                )
+            })
+        }
+
+        /// Record a verified proactive ~4.5-minute positive delegation lease in shared SQLCipher
+        /// (clearing any stale-allow outage or expired retry-after and releasing any refresh slot).
+        pub fn record_delegation_lease(
+            &self,
+            channel_space_uri: &str,
+            group_did: &str,
+            lease_ttl_ms: Option<i64>,
+        ) -> Result<crate::workspaces::ChannelDelegationLeaseRecord, MLSError> {
+            let parsed_group = crate::workspaces::channel_space_group_did(channel_space_uri)?;
+            let bare_group = super::did_url::bare_did(group_did.trim());
+            if parsed_group != bare_group {
+                return Err(MLSError::invalid_input(format!(
+                    "channelSpaceUri authority `{parsed_group}` does not match groupDid `{bare_group}`"
+                )));
+            }
+            let now_ms = self.hooks.now_ms();
+            let ttl = lease_ttl_ms.unwrap_or(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS);
+            self.db.write_tx(|tx| {
+                tx.record_delegation_lease(
+                    &self.normalized_did,
+                    channel_space_uri,
+                    bare_group,
+                    now_ms,
+                    Some(ttl),
+                )
+            })
+        }
+
+        /// Read the persisted shared SQLCipher lease record for `(self.normalized_did, channel_space_uri)`.
+        pub fn get_channel_delegation_lease(
+            &self,
+            channel_space_uri: &str,
+        ) -> Result<Option<crate::workspaces::ChannelDelegationLeaseRecord>, MLSError> {
+            self.db.read_tx(|tx| {
+                tx.get_channel_delegation_lease(&self.normalized_did, channel_space_uri)
+            })
+        }
+
+        /// Read the UI-facing non-blocking workspace-host outage banner state for a channel Space URI.
+        pub fn get_space_auth_outage_state(
+            &self,
+            channel_space_uri: &str,
+        ) -> Result<crate::workspaces::ChannelAuthOutageState, MLSError> {
+            let now_ms = self.hooks.now_ms();
+            let lease = self.db.read_tx(|tx| {
+                tx.get_channel_delegation_lease(&self.normalized_did, channel_space_uri)
+            })?;
+            Ok(crate::workspaces::compute_channel_auth_outage_state(
+                lease.as_ref(),
+                now_ms,
+            ))
+        }
+
+        /// Read the UI-facing non-blocking workspace-host outage banner state for a channel
+        /// conversation ID (resolving its `channelSpaceUri` from its local binding).
+        pub fn get_channel_auth_outage_state(
+            &self,
+            conversation_id: &str,
+        ) -> Result<crate::workspaces::ChannelAuthOutageState, MLSError> {
+            let Some((binding, _)) = self.load_channel_od1c_binding_context(conversation_id)?
+            else {
+                return Ok(crate::workspaces::ChannelAuthOutageState::default());
+            };
+            self.get_space_auth_outage_state(&binding.channel_space_uri)
+        }
+
+        /// List all currently active non-blocking workspace-host stale-allow outage banners for
+        /// this account across all channel Spaces.
+        pub fn list_active_channel_auth_outages(
+            &self,
+        ) -> Result<Vec<crate::workspaces::ChannelAuthOutageState>, MLSError> {
+            let now_ms = self.hooks.now_ms();
+            let leases = self
+                .db
+                .read_tx(|tx| tx.list_channel_delegation_leases(&self.normalized_did))?;
+            Ok(leases
+                .iter()
+                .map(|row| crate::workspaces::compute_channel_auth_outage_state(Some(row), now_ms))
+                .filter(|state| state.active)
+                .collect())
+        }
+
+        /// Replace the signed-in user's locally cached Bluesky block list used for channel message
+        /// collapsing (`Spec §6.1` — zero server-side pairwise `getRelationships` calls).
+        pub fn set_local_blocked_dids(&self, blocked_dids: Vec<String>) -> Result<(), MLSError> {
+            let mut normalized = std::collections::BTreeSet::new();
+            for raw in blocked_dids {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                normalized.insert(normalize_account_did(trimmed)?);
+            }
+            let payload = serde_json::to_string(&normalized.into_iter().collect::<Vec<_>>())?;
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    crate::workspaces::LOCAL_BLOCKED_DIDS_META_KEY,
+                    &payload,
+                    now_ms,
+                )
+            })
+        }
+
+        /// Read the locally cached Bluesky block list for channel message collapsing.
+        pub fn list_local_blocked_dids(&self) -> Result<Vec<String>, MLSError> {
+            self.db.read_tx(|tx| {
+                let Some(raw) =
+                    tx.get_account_meta(crate::workspaces::LOCAL_BLOCKED_DIDS_META_KEY)?
+                else {
+                    return Ok(Vec::new());
+                };
+                serde_json::from_str::<Vec<String>>(&raw)
+                    .map_err(|e| MLSError::Internal(format!("decode local blocked DIDs: {e}")))
+            })
+        }
+
+        /// Return `true` iff `conversation_id` is a `channel` and `sender_did` is in the local
+        /// Bluesky block cache (`Spec §6.1`).
+        pub fn is_sender_locally_blocked_in_channel(
+            &self,
+            conversation_id: &str,
+            sender_did: &str,
+        ) -> Result<bool, MLSError> {
+            let norm_sender = normalize_account_did(sender_did)?;
+            self.db.read_tx(|tx| {
+                let is_channel = tx
+                    .get_account_meta(&format!("conversation_kind:{conversation_id}"))?
+                    .is_some_and(|k| k == "channel");
+                if !is_channel {
+                    return Ok(false);
+                }
+                let Some(raw) =
+                    tx.get_account_meta(crate::workspaces::LOCAL_BLOCKED_DIDS_META_KEY)?
+                else {
+                    return Ok(false);
+                };
+                let blocked: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                Ok(blocked.iter().any(|d| d == &norm_sender))
+            })
+        }
+
+        /// List messages for `conversation_id` annotated with `collapsed_by_local_block` for
+        /// channels (`Spec §6.1`). Non-channel conversations always report `false`.
+        pub fn list_channel_messages_with_block_flags(
+            &self,
+            conversation_id: &str,
+            before_seq: Option<i64>,
+            limit: u32,
+        ) -> Result<Vec<crate::workspaces::ChannelMessageRow>, MLSError> {
+            self.db.read_tx(|tx| {
+                let is_channel = tx
+                    .get_account_meta(&format!("conversation_kind:{conversation_id}"))?
+                    .is_some_and(|k| k == "channel");
+                let blocked_set: std::collections::BTreeSet<String> = if is_channel {
+                    tx.get_account_meta(crate::workspaces::LOCAL_BLOCKED_DIDS_META_KEY)?
+                        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect()
+                } else {
+                    std::collections::BTreeSet::new()
+                };
+                let messages = tx.list_messages(conversation_id, before_seq, limit as usize)?;
+                Ok(messages
+                    .into_iter()
+                    .map(|message| {
+                        let collapsed = is_channel && blocked_set.contains(&message.sender_did);
+                        crate::workspaces::ChannelMessageRow {
+                            message,
+                            collapsed_by_local_block: collapsed,
+                        }
+                    })
+                    .collect())
+            })
+        }
+
+        /// List deterministic `postPolicy` rejections recorded for `conversation_id` (`Spec §5.4`).
+        pub fn list_post_policy_rejections(
+            &self,
+            conversation_id: &str,
+        ) -> Result<Vec<crate::workspaces::PostPolicyRejectionRecord>, MLSError> {
+            self.db.read_tx(|tx| {
+                let key = crate::workspaces::channel_post_policy_rejections_key(conversation_id);
+                let Some(raw) = tx.get_account_meta(&key)? else {
+                    return Ok(Vec::new());
+                };
+                serde_json::from_str(&raw).map_err(|e| {
+                    MLSError::Internal(format!("decode channel postPolicy rejections: {e}"))
+                })
+            })
+        }
+
+        /// Cache the resolved `(host_origin, host_did)` for `group_did` so background `joinAdd`
+        /// fulfillment can perform §5.5 Check (a) without extra DID document fetches.
+        /// Cached hints expire after 15 minutes (`WORKSPACE_HOST_HINT_TTL_MS`).
+        pub fn cache_workspace_host_hint(
+            &self,
+            group_did: &str,
+            host_origin: &str,
+            host_did: &str,
+        ) -> Result<(), MLSError> {
+            let normalized_origin = crate::workspaces::validate_group_host_origin(host_origin)?;
+            let now_ms = self.hooks.now_ms();
+            let payload = serde_json::to_string(&serde_json::json!({
+                "hostOrigin": normalized_origin,
+                "hostDid": host_did.trim(),
+                "cachedAtMs": now_ms,
+            }))?;
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &format!("workspace_host_hint:{group_did}"),
+                    &payload,
+                    now_ms,
+                )
+            })
+        }
+
+        pub(crate) fn load_workspace_host_hint(
+            &self,
+            group_did: &str,
+        ) -> Result<Option<(String, String)>, MLSError> {
+            const WORKSPACE_HOST_HINT_TTL_MS: i64 = 15 * 60 * 1_000;
+            const MAX_FUTURE_SKEW_MS: i64 = 60 * 1_000;
+            let now_ms = self.hooks.now_ms();
+            self.db.read_tx(|tx| {
+                let Some(raw) = tx.get_account_meta(&format!("workspace_host_hint:{group_did}"))?
+                else {
+                    return Ok(None);
+                };
+                let val: serde_json::Value = serde_json::from_str(&raw)?;
+                let Some(cached_at) = val.get("cachedAtMs").and_then(serde_json::Value::as_i64)
+                else {
+                    return Ok(None);
+                };
+                if now_ms.saturating_sub(cached_at) >= WORKSPACE_HOST_HINT_TTL_MS
+                    || cached_at.saturating_sub(now_ms) > MAX_FUTURE_SKEW_MS
+                {
+                    return Ok(None);
+                }
+                match (
+                    val.get("hostOrigin").and_then(serde_json::Value::as_str),
+                    val.get("hostDid").and_then(serde_json::Value::as_str),
+                ) {
+                    (Some(origin), Some(did)) if !origin.is_empty() && !did.is_empty() => {
+                        match crate::workspaces::validate_group_host_origin(origin) {
+                            Ok(normalized) => Ok(Some((normalized, did.to_owned()))),
+                            Err(_) => Ok(None),
+                        }
+                    }
+                    _ => Ok(None),
+                }
+            })
+        }
+
+        pub(crate) fn mark_invite_link_rotation_pending(
+            &self,
+            conversation_id: &str,
+        ) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &format!("pending_invite_link_rotation:{conversation_id}"),
+                    "1",
+                    now_ms,
+                )
+            })
+        }
+
+        pub(crate) fn is_invite_link_rotation_pending(
+            &self,
+            conversation_id: &str,
+        ) -> Result<bool, MLSError> {
+            self.db.read_tx(|tx| {
+                Ok(tx
+                    .get_account_meta(&format!("pending_invite_link_rotation:{conversation_id}"))?
+                    .is_some())
+            })
+        }
+
+        pub(crate) fn clear_invite_link_rotation_pending(
+            &self,
+            conversation_id: &str,
+        ) -> Result<(), MLSError> {
+            self.db.write_tx(|tx| {
+                tx.delete_account_meta(&format!("pending_invite_link_rotation:{conversation_id}"))
+            })
+        }
+
+        pub(crate) fn record_expected_channel_binding(
+            &self,
+            conversation_id: &str,
+            group_did: &str,
+            channel_space_uri: &str,
+            channel_rkey: &str,
+            sequencer_did: &str,
+        ) -> Result<(), MLSError> {
+            let now_ms = self.hooks.now_ms();
+            let payload = serde_json::to_string(&serde_json::json!({
+                "groupDid": group_did,
+                "channelSpaceUri": channel_space_uri,
+                "channelRkey": channel_rkey,
+                "sequencerDid": super::chat_wire::bare_sequencer_did(sequencer_did),
+            }))?;
+            self.db.write_tx(|tx| {
+                tx.put_account_meta(
+                    &format!("expected_channel_binding:{conversation_id}"),
+                    &payload,
+                    now_ms,
+                )
+            })
+        }
+
+        pub(crate) fn collect_local_channel_bindings(
+            &self,
+        ) -> std::collections::BTreeMap<String, crate::workspaces::LocalChannelBindingInfo>
+        {
+            let Ok(convos) = self.db.read_tx(|tx| tx.list_conversations(None, 2_000)) else {
+                return std::collections::BTreeMap::new();
+            };
+            let mut out = std::collections::BTreeMap::new();
+            for convo in convos {
+                if let Ok((binding, role_at_origin, sequencer_did)) =
+                    self.load_channel_binding_and_sequencer(&convo.conversation_id)
+                {
+                    out.insert(
+                        convo.conversation_id,
+                        crate::workspaces::LocalChannelBindingInfo {
+                            workspace_binding: binding,
+                            role_at_origin,
+                            sequencer_did,
+                        },
+                    );
+                }
+            }
+            out
+        }
+
+        /// Workspace binding to verify before adding anyone to `conversation_id`'s MLS group:
+        /// `None` only for a conversation that is not a workspace channel. A channel with no
+        /// binding, or one whose binding cannot be read, is an error, so callers refuse the add.
+        #[allow(clippy::type_complexity)]
+        pub(crate) fn channel_admission_binding(
+            &self,
+            conversation_id: &str,
+        ) -> Result<Option<(crate::metadata::WorkspaceBinding, Option<String>, String)>, MLSError>
+        {
+            let is_channel = self
+                .db
+                .read_tx(|tx| tx.get_account_meta(&format!("conversation_kind:{conversation_id}")))?
+                .is_some_and(|kind| kind == "channel");
+            match self.load_channel_binding_and_sequencer(conversation_id)? {
+                (Some(binding), role_at_origin, sequencer_did) => {
+                    Ok(Some((binding, role_at_origin, sequencer_did)))
+                }
+                (None, _, _) if is_channel => Err(MLSError::NotAuthorized {
+                    reason: format!("channel `{conversation_id}` has no workspaceBinding"),
+                }),
+                (None, _, _) => Ok(None),
+            }
+        }
+
+        pub(crate) fn load_channel_binding_and_sequencer(
+            &self,
+            conversation_id: &str,
+        ) -> Result<
+            (
+                Option<crate::metadata::WorkspaceBinding>,
+                Option<String>,
+                String,
+            ),
+            MLSError,
+        > {
+            self.db.read_tx(|tx| {
+                let convo = tx
+                    .get_conversation(conversation_id)?
+                    .ok_or_else(|| MLSError::group_not_found(conversation_id))?;
+                let (binding, role_at_origin) = if let Some(verified_binding) = tx
+                    .get_account_meta(&crate::workspaces::channel_workspace_binding_meta_key(
+                        conversation_id,
+                    ))?
+                    .and_then(|raw| {
+                        serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok()
+                    }) {
+                    // `channel_workspace_binding:{cid}` is written ONLY after admin-verified
+                    // `createConversation` or `setWorkspaceBinding` control-log acceptance.
+                    (Some(verified_binding), Some("admin".to_owned()))
+                } else {
+                    let binding = tx
+                        .get_group_metadata(conversation_id)?
+                        .as_ref()
+                        .map(super::chat_wire::group_metadata_v1_from_row)
+                        .and_then(|meta| meta.workspace_binding);
+                    let role_at_origin = tx
+                        .get_account_meta(&format!("metadata_snapshot_json:{conversation_id}"))?
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|snap| {
+                            super::chat_wire::metadata_snapshot_role_at_origin(&snap)
+                                .map(str::to_owned)
+                        });
+                    (binding, role_at_origin)
+                };
+                let sequencer_did = if convo.sequencer_did.is_empty() {
+                    self.config.home_ds_did.clone()
+                } else {
+                    convo.sequencer_did
+                };
+                Ok((binding, role_at_origin, sequencer_did))
+            })
+        }
+
+        pub(crate) fn active_mls_role_map(
+            &self,
+            conversation_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, MemberRole>, MLSError> {
+            let members = self.list_members_with_roles(conversation_id)?;
+            let mut map = std::collections::BTreeMap::new();
+            for m in members {
+                if m.status == "active" {
+                    map.insert(m.did, m.role);
+                }
+            }
+            Ok(map)
         }
 
         pub fn accept_direct_request(&self, request_id: &str) -> Result<(), MLSError> {

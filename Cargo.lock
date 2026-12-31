@@ -518,6 +518,7 @@ dependencies = [
  "petrel-catbird",
  "petrel-core",
  "petrel-crypto",
+ "petrel-groups",
  "petrel-spaces",
  "proptest",
  "rand 0.10.5",
@@ -2106,6 +2107,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.0",
+ "signature 3.0.0",
  "wnaf",
 ]
 
@@ -2175,7 +2177,9 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.13.0",
+ "k256",
  "ml-kem",
+ "multibase",
  "p256 0.13.2",
  "p256 0.14.0",
  "serde",
@@ -3045,6 +3049,27 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
+ "web-time",
+ "zeroize",
+]
+
+[[package]]
+name = "petrel-groups"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.2.17",
+ "http",
+ "petrel-api",
+ "petrel-atproto",
+ "petrel-core",
+ "petrel-crypto",
+ "petrel-oauth-scopes",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
  "web-time",
  "zeroize",
 ]

@@ -553,6 +553,59 @@ fn foreground_sync_required() -> MLSError {
     MLSError::InvalidState(FOREGROUND_SYNC_REQUIRED.into())
 }
 
+/// Channel `postPolicy` check for a pushed post. State that is stored but unreadable defers the
+/// post to foreground sync instead of falling back to "everyone may post".
+fn require_push_channel_post_allowed(
+    tx: &SqlTx<'_>,
+    conversation_id: &str,
+    sender_did: &str,
+    seq: i64,
+) -> Result<(), MLSError> {
+    fn stored<T: serde::de::DeserializeOwned>(
+        tx: &SqlTx<'_>,
+        key: &str,
+    ) -> Result<Option<T>, MLSError> {
+        tx.get_account_meta(key)?
+            .map(|raw| serde_json::from_str(&raw).map_err(|_| foreground_sync_required()))
+            .transpose()
+    }
+
+    let is_channel = tx
+        .get_account_meta(&format!("conversation_kind:{conversation_id}"))?
+        .is_some_and(|kind| kind == "channel");
+    let binding: Option<crate::metadata::WorkspaceBinding> = match stored(
+        tx,
+        &crate::workspaces::channel_workspace_binding_meta_key(conversation_id),
+    )? {
+        Some(binding) => Some(binding),
+        None => tx
+            .get_group_metadata(conversation_id)?
+            .as_ref()
+            .map(chat_wire::group_metadata_v1_from_row)
+            .and_then(|meta| meta.workspace_binding),
+    };
+    if !is_channel && binding.is_none() {
+        return Ok(());
+    }
+    let timeline: crate::workspaces::ChannelRoleTimeline = stored(
+        tx,
+        &crate::workspaces::channel_role_timeline_key(conversation_id),
+    )?
+    .unwrap_or_default();
+    let fallback_policy = binding
+        .map(|b| b.post_policy)
+        .unwrap_or(crate::metadata::ChannelPostPolicy::AllMembers);
+    let roster: Option<Value> = stored(tx, &chat_wire::conversation_roster_key(conversation_id))?;
+    let fallback_role = chat_wire::active_roster_role(roster.as_ref(), sender_did);
+    if matches!(
+        timeline.evaluate_post_at_seq(sender_did, seq, fallback_policy, fallback_role),
+        crate::workspaces::PostPolicyCheckOutcome::Rejected { .. }
+    ) {
+        return Err(foreground_sync_required());
+    }
+    Ok(())
+}
+
 struct VerifiedPushApplicationReceipt {
     receipt: Value,
     key: Vec<u8>,
@@ -1301,6 +1354,9 @@ pub fn process_push_notification_with_hooks(
         cached_title: Option<String>,
         owner_did: Option<String>,
         own_device_id: Option<String>,
+        is_channel: bool,
+        channel_leaf_count: u32,
+        channel_notification_mode: crate::client::channel_scaling::ChannelNotificationMode,
     }
 
     let is_direct_non_message_wake = matches!(
@@ -1321,6 +1377,42 @@ pub fn process_push_notification_with_hooks(
             .and_then(|m| m.title.clone())
             .or_else(|| convo.as_ref().and_then(|c| c.title.clone()));
 
+        let is_channel = tx
+            .get_account_meta(&format!("conversation_kind:{}", wake.conversation_id))?
+            .as_deref()
+            == Some("channel");
+        let channel_leaf_count = tx
+            .get_account_meta(&crate::client::channel_scaling::channel_leaf_count_key(
+                &wake.conversation_id,
+            ))?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let channel_member_count = tx
+            .get_account_meta(&crate::client::channel_scaling::channel_member_count_key(
+                &wake.conversation_id,
+            ))?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                tx.get_account_meta(&chat_wire::conversation_roster_key(&wake.conversation_id))
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| v.as_object().map(|m| m.len() as u32))
+                    .unwrap_or(0)
+            });
+        let channel_notification_mode = tx
+            .get_account_meta(&crate::client::channel_scaling::channel_notification_mode_key(
+                &wake.conversation_id,
+            ))?
+            .and_then(|raw| {
+                crate::client::channel_scaling::ChannelNotificationMode::from_wire_str(&raw).ok()
+            })
+            .unwrap_or_else(|| {
+                crate::client::channel_scaling::ChannelNotificationMode::default_for_channel_member_count(
+                    channel_member_count,
+                )
+            });
+
         let cached_preview = if is_direct_non_message_wake {
             None
         } else {
@@ -1340,6 +1432,9 @@ pub fn process_push_notification_with_hooks(
             cached_title,
             owner_did,
             own_device_id,
+            is_channel,
+            channel_leaf_count,
+            channel_notification_mode,
         })
     })?;
 
@@ -1354,6 +1449,37 @@ pub fn process_push_notification_with_hooks(
     let Some(convo) = preflight.convo else {
         return Ok(build_generic_fallback_preview(wake, None));
     };
+
+    // Phase 2 Scalable MLS Channels push policy (`Spec §6.2 #7`, `§6.5`, `7A`):
+    // 1. Per-channel notification mode (`mentions` default >50 members; `muted` suppresses):
+    //    under `7A` (zero mention hints), `Mentions` and `Muted` suppress background application
+    //    wakes without loading `MlsGroup` or fetching from `mls-ds`.
+    // 2. Content-free wakes for large channels (`> 100` active leaves): NEVER load the large
+    //    `MlsGroup` ratchet tree or call `fetch_missing_entries` inside the 24 MB iOS NSE /
+    //    Android push processor; return a content-free displayable fallback so the main app
+    //    decrypts on foreground/sync.
+    if preflight.is_channel {
+        if matches!(wake_kind, PushWakeKind::Application)
+            && !preflight
+                .channel_notification_mode
+                .allows_background_application_wake()
+        {
+            let mut suppressed = build_generic_fallback_preview(wake, preflight.cached_title);
+            suppressed.is_displayable = false;
+            suppressed.epoch = convo.epoch;
+            return Ok(suppressed);
+        }
+        if preflight.channel_leaf_count
+            > crate::client::channel_scaling::CHANNEL_CONTENT_FREE_WAKE_LEAF_THRESHOLD
+        {
+            let mut preview = build_generic_fallback_preview(wake, preflight.cached_title);
+            preview.epoch = convo.epoch;
+            if matches!(wake_kind, PushWakeKind::Application) {
+                preview.body = "New channel message".to_string();
+            }
+            return Ok(preview);
+        }
+    }
 
     // A wake carries no signed I13 receipt. Fetch the sequenced entry even when ciphertext was
     // inlined so the NSE cannot advance a cursor from wake/server metadata alone. When offline,
@@ -1814,6 +1940,13 @@ pub fn process_push_notification_with_hooks(
                         // Foreground verifies the canonical receipt and advances the cursor.
                         return Err(foreground_sync_required());
                     }
+                    // Enforce channel `postPolicy` on the push path matching live sync (`Spec §5.4`).
+                    require_push_channel_post_allowed(
+                        tx,
+                        &wake.conversation_id,
+                        &verified_sender_did,
+                        entry.seq,
+                    )?;
                     // The full archive payload with the authenticated receive-time roster; the
                     // app enqueues it once the entry's I13 receipt verifies.
                     let evidence = crate::client::QueuedLabyrinthArchivePayload {
@@ -2649,5 +2782,68 @@ mod tests {
             process_push_notification(tmp.path(), &account_hash, bad_key_keystore, None, &wake),
             Err(MLSError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn test_push_processor_rejects_non_admin_post_in_admins_only_channel() {
+        let mut timeline = crate::workspaces::ChannelRoleTimeline::default();
+        timeline
+            .record_role(
+                1,
+                "did:plc:member000000000000000000",
+                crate::groups::lifecycle::MemberRole::Member,
+                true,
+            )
+            .unwrap();
+        timeline
+            .record_post_policy(1, crate::metadata::ChannelPostPolicy::AdminsOnly)
+            .unwrap();
+        let outcome = timeline.evaluate_post_at_seq(
+            "did:plc:member000000000000000000",
+            2,
+            crate::metadata::ChannelPostPolicy::AdminsOnly,
+            Some(crate::groups::lifecycle::MemberRole::Member),
+        );
+        assert!(matches!(
+            outcome,
+            crate::workspaces::PostPolicyCheckOutcome::Rejected { .. }
+        ));
+
+        // The stored state behind that check: anything present but unreadable defers the post.
+        const MEMBER: &str = "did:plc:member000000000000000000";
+        let convo_id = "22222222-2222-4222-8222-222222222233";
+        let tmp = tempfile::tempdir().unwrap();
+        let db =
+            MlsAccountDb::open_native(tmp.path().join("policy.db"), &[0x5Au8; 32], OpenMode::App)
+                .unwrap();
+        let allowed = || {
+            db.write_tx(|tx| Ok(require_push_channel_post_allowed(tx, convo_id, MEMBER, 2).is_ok()))
+                .unwrap()
+        };
+        let put = |key: String, value: &str| {
+            db.write_tx(|tx| tx.put_account_meta(&key, value, 1))
+                .unwrap()
+        };
+        assert!(allowed(), "not a channel");
+        put(format!("conversation_kind:{convo_id}"), "channel");
+        assert!(allowed(), "no policy recorded");
+        let timeline_key = crate::workspaces::channel_role_timeline_key(convo_id);
+        put(
+            timeline_key.clone(),
+            &serde_json::to_string(&timeline).unwrap(),
+        );
+        assert!(!allowed(), "admins-only policy");
+        put(timeline_key.clone(), "{not json");
+        assert!(!allowed(), "unreadable timeline");
+        put(
+            timeline_key,
+            &serde_json::to_string(&crate::workspaces::ChannelRoleTimeline::default()).unwrap(),
+        );
+        assert!(allowed());
+        put(
+            crate::workspaces::channel_workspace_binding_meta_key(convo_id),
+            "{not json",
+        );
+        assert!(!allowed(), "unreadable workspace binding");
     }
 }

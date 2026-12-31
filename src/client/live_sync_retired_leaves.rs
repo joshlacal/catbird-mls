@@ -40,6 +40,7 @@ impl CatbirdMlsClient {
             let op = GenericCommitOp::RemoveSpecificDevice {
                 target_did: &did,
                 target_device_id: &device,
+                is_revoked_device_leaf: true,
             };
             match self.commit_generic_transition(cid, &own_device, &convo_uuid, op) {
                 Ok(true) => removed += 1,

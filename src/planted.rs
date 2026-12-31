@@ -48,6 +48,13 @@ pub enum PlantedBug {
     MutationJournalRollForward,
     /// Allow ciphertext larger than the 2,200-byte inline-push limit.
     OversizedInlinePush,
+    /// Skip §5.5 OD-1A fulfiller membership/policy check and cross-channel link rotation on
+    /// workspace ejection, letting a banned workspace member redeem a harvested channel secret
+    /// for a channel they never joined.
+    AdmitEjectedWorkspaceMemberViaHarvestedChannelSecret,
+    /// Reuse a pre-kick archive era's `eraReadSecret` / Space read capability keypair on a
+    /// post-kick per-era owner shard (`Spec §7.2`, Phase 3 planted fault).
+    ReusePreKickSpaceReadCapOnPostKickEraShard,
 }
 
 #[cfg(feature = "sim")]
@@ -117,6 +124,12 @@ pub fn is_planted_bug_active(bug: PlantedBug) -> bool {
                 cfg!(feature = "plant_mutation_journal_roll_forward")
             }
             PlantedBug::OversizedInlinePush => cfg!(feature = "plant_oversized_inline_push"),
+            PlantedBug::AdmitEjectedWorkspaceMemberViaHarvestedChannelSecret => {
+                cfg!(feature = "plant_admit_ejected_workspace_member")
+            }
+            PlantedBug::ReusePreKickSpaceReadCapOnPostKickEraShard => {
+                cfg!(feature = "plant_reuse_pre_kick_space_read_cap")
+            }
         }
     }
     #[cfg(not(feature = "sim"))]
@@ -216,6 +229,8 @@ mod tests {
             PlantedBug::P17OmitSpaceMacHeaderForwarding,
             PlantedBug::MutationJournalRollForward,
             PlantedBug::OversizedInlinePush,
+            PlantedBug::AdmitEjectedWorkspaceMemberViaHarvestedChannelSecret,
+            PlantedBug::ReusePreKickSpaceReadCapOnPostKickEraShard,
         ] {
             assert!(!is_planted_bug_active(phase2));
             with_planted_bug(Some(phase2), || assert!(is_planted_bug_active(phase2)));

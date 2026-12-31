@@ -19,9 +19,13 @@ use sha2::{Digest as _, Sha256};
 use crate::chat_v2::transcript::direct_request::{self as dr_transcript, DirectRequestKind};
 use crate::chat_v2::transcript::SignedMutationKind;
 use crate::chat_v2::wire::{
-    COMMIT_ENTRY_KIND, CONVERSATION_CLOSE_ENTRY_KIND, CREATION_ENTRY_KIND,
-    LEAVE_COMMIT_FULFILLMENT_ENTRY_KIND, METADATA_ENTRY_KIND, POLICY_ENTRY_KIND,
-    RESET_ACTIVATION_ENTRY_KIND, ZERO_LEAF_LEAVE_ENTRY_KIND,
+    BATCH_MEMBERSHIP_FULFILLMENT_ENTRY_KIND, COMMIT_ENTRY_KIND, CONVERSATION_CLOSE_ENTRY_KIND,
+    CREATION_ENTRY_KIND, LEAVE_COMMIT_FULFILLMENT_ENTRY_KIND, METADATA_ENTRY_KIND,
+    POLICY_ENTRY_KIND, RESET_ACTIVATION_ENTRY_KIND, SET_WORKSPACE_BINDING_ENTRY_KIND,
+    ZERO_LEAF_LEAVE_ENTRY_KIND,
+};
+use crate::client::channel_scaling::{
+    self, ChannelNotificationMode, ChannelRosterLeaf, ChannelRosterParticipant, PaginatedRosterPage,
 };
 use crate::client::chat_wire;
 use crate::client::traits::{
@@ -29,10 +33,11 @@ use crate::client::traits::{
     PlatformTransport,
 };
 use crate::client::{
-    ConversationMemberInfo, LeaveConversationOutcome, QueuedLabyrinthArchivePayload,
+    ConversationMemberInfo, CreateInviteLinkInput, InviteLinkInfo, LeaveConversationOutcome,
+    QueuedLabyrinthArchivePayload,
 };
 use crate::error::MLSError;
-use crate::groups::lifecycle::{enforce_admin_removal_policy, MemberRole};
+use crate::groups::lifecycle::MemberRole;
 use crate::groups::metadata_v1::{validate_metadata_snapshot_size, SpaceAvatarPointer};
 use crate::messaging::receive::{
     OriginalSenderArchiveAttestationEnvelope, PrivateMessagePlaintextEnvelope,
@@ -250,6 +255,9 @@ pub(crate) enum GenericCommitOp<'a> {
     RemoveSpecificDevice {
         target_did: &'a str,
         target_device_id: &'a str,
+        /// `true` when removing a revoked/retired device leaf (triggers channel era roll per
+        /// `Spec §7.1`); `false` for dormant still-registered leaf pruning.
+        is_revoked_device_leaf: bool,
     },
     #[cfg_attr(not(feature = "sim"), allow(dead_code))]
     SelfUpdate,
@@ -521,12 +529,16 @@ fn signed_request_body(wrapper: &[u8]) -> Vec<u8> {
 }
 
 /// Whether the DS will refuse these exact bytes again: a semantic 4xx. A transient failure
-/// ([`is_transient_wire_failure`], e.g. `503 CapacityUnavailable`, `429`) and every 5xx keep
-/// the journaled bytes for the identical retry.
+/// ([`is_transient_wire_failure`], e.g. `503 CapacityUnavailable`, `429`), OD-1C reactive
+/// `ChannelAuthorizationRequired` challenge, and every 5xx keep the journaled bytes for the
+/// identical retry.
 fn is_terminal_rejection(resp: &PlatformHttpResponse) -> bool {
     let failure = serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body).ok();
-    (400..500).contains(&resp.status)
-        && !is_transient_wire_failure(resp.status, failure.as_ref().map(|f| &*f.error))
+    let code = failure.as_ref().map(|f| &*f.error);
+    if matches!(code, Some("ChannelAuthorizationRequired")) {
+        return false;
+    }
+    (400..500).contains(&resp.status) && !is_transient_wire_failure(resp.status, code)
 }
 
 #[derive(Deserialize)]
@@ -758,6 +770,32 @@ pub(super) fn chat_response_error(
     context: impl std::fmt::Display,
     resp: &PlatformHttpResponse,
 ) -> MLSError {
+    chat_response_error_for_space(context, resp, None)
+}
+
+pub(super) fn chat_response_error_for_space(
+    context: impl std::fmt::Display,
+    resp: &PlatformHttpResponse,
+    channel_space_uri: Option<&str>,
+) -> MLSError {
+    if let Some(od1c_kind) = crate::workspaces::classify_od1c_wire_error(resp) {
+        if channel_space_uri.is_some()
+            || !matches!(
+                od1c_kind,
+                crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded { .. }
+            )
+        {
+            let detail = serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned));
+            return crate::workspaces::od1c_error_to_mls_error(
+                od1c_kind,
+                channel_space_uri.unwrap_or_default(),
+                None,
+                detail.as_deref(),
+            );
+        }
+    }
     decode_chat_response_error(resp).to_mls_error(context)
 }
 
@@ -1116,18 +1154,229 @@ impl CatbirdMlsClient {
         }
     }
 
-    pub(super) fn execute_json_post_with_pending_commit(
+    /// Load `(workspaceBinding, od1c_active)` for `conversation_id` when it is a workspace
+    /// channel carrying a binding in `channel_workspace_binding:{cid}` (server-registered OD-1C
+    /// binding), `GroupMetadataV1.workspace_binding`, or `expected_channel_binding:{cid}` (for
+    /// unwelcomed devices recovering a channel leaf before receiving their Welcome).
+    pub(crate) fn load_channel_od1c_binding_context(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<(crate::metadata::WorkspaceBinding, bool)>, MLSError> {
+        self.db.read_tx(|tx| {
+            let binding_from_meta = tx
+                .get_account_meta(&crate::workspaces::channel_workspace_binding_meta_key(
+                    conversation_id,
+                ))?
+                .and_then(|raw| {
+                    serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok()
+                });
+            let binding = match binding_from_meta {
+                Some(b) => Some(b),
+                None => tx
+                    .get_group_metadata(conversation_id)?
+                    .as_ref()
+                    .map(chat_wire::group_metadata_v1_from_row)
+                    .and_then(|m| m.workspace_binding)
+                    .or_else(|| {
+                        tx.get_account_meta(&format!("expected_channel_binding:{conversation_id}"))
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                            .and_then(|v| {
+                                Some(crate::metadata::WorkspaceBinding {
+                                    group_did: v.get("groupDid")?.as_str()?.to_owned(),
+                                    channel_space_uri: v
+                                        .get("channelSpaceUri")?
+                                        .as_str()?
+                                        .to_owned(),
+                                    channel_rkey: v.get("channelRkey")?.as_str()?.to_owned(),
+                                    channel_mode: "mls".to_owned(),
+                                    history_policy: crate::metadata::ChannelHistoryPolicy::Shared,
+                                    post_policy: crate::metadata::ChannelPostPolicy::AllMembers,
+                                    predecessor_conversation_id: None,
+                                    history_rolling_days: None,
+                                })
+                            })
+                    }),
+            };
+            let Some(binding) = binding else {
+                return Ok(None);
+            };
+            let global_od1c = tx
+                .get_account_meta(crate::workspaces::OD1C_GLOBAL_ENABLED_META_KEY)?
+                .is_some_and(|v| v == "true");
+            let channel_od1c = tx
+                .get_account_meta(&crate::workspaces::channel_od1c_enabled_meta_key(
+                    conversation_id,
+                ))?
+                .is_some_and(|v| v == "true");
+            Ok(Some((binding, global_od1c || channel_od1c)))
+        })
+    }
+
+    /// Enforce any active SQLCipher `429 Retry-After` backoff window for `(self.normalized_did,
+    /// channel_space_uri)` before hitting the PDS or `mls-ds` (prevents spinning and never grants
+    /// stale-allow).
+    pub(crate) fn enforce_channel_auth_retry_after_window(
+        &self,
+        channel_space_uri: &str,
+    ) -> Result<(), MLSError> {
+        let now_ms = self.hooks.now_ms();
+        let lease = self.db.read_tx(|tx| {
+            tx.get_channel_delegation_lease(&self.normalized_did, channel_space_uri)
+        })?;
+        if let Some(row) = lease {
+            if let Some(until) = row.retry_after_until_ms.filter(|u| *u > now_ms) {
+                let remaining_secs = ((until.saturating_sub(now_ms) + 999) / 1_000).max(1) as u64;
+                return Err(MLSError::ChannelAuthRateLimited {
+                    channel_space_uri: channel_space_uri.to_owned(),
+                    retry_after_seconds: remaining_secs,
+                    reason: format!(
+                        "RateLimitExceeded: honoring Retry-After ({remaining_secs}s remaining)"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare an optional single-use OD-1C delegation token for an outbound channel call:
+    /// - Always enforces any active `429 Retry-After` window first (zero network traffic).
+    /// - When `!force_mint`: returns `Ok(None)` if `!od1c_enabled` OR if the shared SQLCipher
+    ///   proactive ~4.5-minute lease (`lease_expires_at_ms > now_ms`) is warm.
+    /// - Otherwise mints one fresh, non-deduplicated single-use delegation token from the PDS.
+    pub(crate) fn prepare_channel_delegation_token_for_send(
+        &self,
+        binding: &crate::metadata::WorkspaceBinding,
+        od1c_enabled: bool,
+        force_mint: bool,
+    ) -> Result<Option<String>, MLSError> {
+        self.enforce_channel_auth_retry_after_window(&binding.channel_space_uri)?;
+        let now_ms = self.hooks.now_ms();
+        if !force_mint {
+            if !od1c_enabled {
+                return Ok(None);
+            }
+            let warm = self.db.read_tx(|tx| {
+                Ok(tx
+                    .get_channel_delegation_lease(&self.normalized_did, &binding.channel_space_uri)?
+                    .is_some_and(|row| row.lease_expires_at_ms > now_ms))
+            })?;
+            if warm {
+                return Ok(None);
+            }
+        }
+        let token =
+            self.mint_channel_delegation_token(&binding.channel_space_uri, &binding.group_did)?;
+        Ok(Some(token))
+    }
+
+    fn execute_json_post_with_pending_commit_and_od1c(
         &self,
         url: String,
         body: Vec<u8>,
         pending_transition_id: Option<&str>,
+        od1c_ctx: Option<(&crate::metadata::WorkspaceBinding, bool)>,
+        force_mint_when_enabled: bool,
     ) -> Result<PlatformHttpResponse, MLSError> {
-        let resp = self.post_json_raw(&url, body)?;
+        let mut attached_token = false;
+        let wire_body = if let Some((binding, od1c_enabled)) = od1c_ctx {
+            let force_mint = force_mint_when_enabled && od1c_enabled;
+            if let Some(tok) =
+                self.prepare_channel_delegation_token_for_send(binding, od1c_enabled, force_mint)?
+            {
+                attached_token = true;
+                crate::workspaces::inject_delegation_token_into_request_json(&body, &tok)?
+            } else {
+                body.clone()
+            }
+        } else {
+            body.clone()
+        };
+
+        let mut resp = self.post_json_raw(&url, wire_body)?;
+        // Reactive single-retry on `ChannelAuthorizationRequired` for OD-1C channels.
+        if !(200..300).contains(&resp.status) {
+            if let Some((binding, _)) = od1c_ctx {
+                if matches!(
+                    crate::workspaces::classify_od1c_wire_error(&resp),
+                    Some(
+                        crate::workspaces::ChannelDelegationErrorKind::ChannelAuthorizationRequired
+                    )
+                ) {
+                    let now_ms = self.hooks.now_ms();
+                    let _ = self.db.write_tx(|tx| {
+                        tx.invalidate_channel_delegation_lease(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            &binding.group_did,
+                            now_ms,
+                        )
+                    });
+                    if let Some(fresh_tok) =
+                        self.prepare_channel_delegation_token_for_send(binding, true, true)?
+                    {
+                        attached_token = true;
+                        let retry_body =
+                            crate::workspaces::inject_delegation_token_into_request_json(
+                                &body, &fresh_tok,
+                            )?;
+                        resp = self.post_json_raw(&url, retry_body)?;
+                    }
+                }
+            }
+        }
+
         if !(200..300).contains(&resp.status) {
             if serde_json::from_slice::<ChatProtocolFailure<'_>>(&resp.body)
                 .is_ok_and(|failure| failure.error == "StaleCoordinates")
             {
                 return Err(MLSError::InvalidState("StaleCoordinates".into()));
+            }
+            if let Some((binding, _)) = od1c_ctx {
+                let now_ms = self.hooks.now_ms();
+                if let Some(kind) = crate::workspaces::classify_od1c_wire_error(&resp) {
+                    match kind {
+                        crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded {
+                            retry_after_seconds,
+                        } => {
+                            let _ = self.db.write_tx(|tx| {
+                                tx.record_channel_auth_rate_limited(
+                                    &self.normalized_did,
+                                    &binding.channel_space_uri,
+                                    &binding.group_did,
+                                    now_ms,
+                                    retry_after_seconds,
+                                )
+                            });
+                        }
+                        crate::workspaces::ChannelDelegationErrorKind::ChannelAccessDenied
+                        | crate::workspaces::ChannelDelegationErrorKind::DelegationTokenRejected => {
+                            let _ = self.db.write_tx(|tx| {
+                                tx.invalidate_channel_delegation_lease(
+                                    &self.normalized_did,
+                                    &binding.channel_space_uri,
+                                    &binding.group_did,
+                                    now_ms,
+                                )
+                            });
+                        }
+                        _ => {}
+                    }
+                    if is_terminal_rejection(&resp) {
+                        if let Some(transition_id) = pending_transition_id {
+                            self.db.write_tx(|tx| {
+                                tx.delete_pending_op("commit_transition", transition_id)?;
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    return Err(chat_response_error_for_space(
+                        format_args!("POST {url}"),
+                        &resp,
+                        Some(&binding.channel_space_uri),
+                    ));
+                }
             }
             // A terminal refusal deterministically rejects this attempt and must not retain
             // epoch keys; a transient one (e.g. `503 CapacityUnavailable`) keeps them.
@@ -1139,9 +1388,62 @@ impl CatbirdMlsClient {
                     })?;
                 }
             }
-            return Err(chat_response_error(format_args!("POST {url}"), &resp));
+            return Err(chat_response_error_for_space(
+                format_args!("POST {url}"),
+                &resp,
+                od1c_ctx.map(|(b, _)| b.channel_space_uri.as_str()),
+            ));
+        }
+
+        if let Some((binding, _)) = od1c_ctx {
+            let now_ms = self.hooks.now_ms();
+            let parsed_body = serde_json::from_slice::<Value>(&resp.body).ok();
+            if crate::workspaces::parse_stale_allow_signal(&resp.headers, parsed_body.as_ref()) {
+                let _ = self.db.write_tx(|tx| {
+                    tx.record_channel_auth_stale_allow(
+                        &self.normalized_did,
+                        &binding.channel_space_uri,
+                        &binding.group_did,
+                        now_ms,
+                        None,
+                    )
+                });
+            } else if attached_token {
+                let _ = self.db.write_tx(|tx| {
+                    tx.record_delegation_lease(
+                        &self.normalized_did,
+                        &binding.channel_space_uri,
+                        &binding.group_did,
+                        now_ms,
+                        Some(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS),
+                    )
+                });
+            } else {
+                let _ = self.db.write_tx(|tx| {
+                    tx.clear_channel_auth_outage_if_active(
+                        &self.normalized_did,
+                        &binding.channel_space_uri,
+                        now_ms,
+                    )
+                });
+            }
         }
         Ok(resp)
+    }
+
+    pub(super) fn execute_json_post_with_pending_commit(
+        &self,
+        url: String,
+        body: Vec<u8>,
+        pending_transition_id: Option<&str>,
+    ) -> Result<PlatformHttpResponse, MLSError> {
+        self.execute_json_post_with_pending_commit_and_od1c(
+            url,
+            body,
+            pending_transition_id,
+            None,
+            false,
+        )
     }
 
     pub(crate) fn submit_signed_chat_op(
@@ -1274,10 +1576,36 @@ impl CatbirdMlsClient {
         } else {
             None
         };
-        let resp = self.execute_json_post_with_pending_commit(
+        let od1c_ctx = if matches!(
+            operation,
+            CanonicalOperation::SubmitTransition
+                | CanonicalOperation::RequestLeafRecovery
+                | CanonicalOperation::PublishTyping
+        ) {
+            let cid = body_value
+                .get("prior")
+                .or_else(|| body_value.get("boundCoordinate"))
+                .or_else(|| body_value.get("next"))
+                .and_then(|c| c.get("conversationId"))
+                .and_then(Value::as_str)
+                .or_else(|| body_value.get("conversationId").and_then(Value::as_str));
+            match cid {
+                Some(cid) => self.load_channel_od1c_binding_context(cid)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        // `mls-ds` enforces `authorize_join` on `requestLeafRecovery` (always requires a fresh
+        // single-use `delegationToken`, never accepts warm cache), so proactively force-mint when
+        // OD-1C is active for the channel to avoid wasting a challenge RTT.
+        let force_mint_when_enabled = matches!(operation, CanonicalOperation::RequestLeafRecovery);
+        let resp = self.execute_json_post_with_pending_commit_and_od1c(
             url,
             prepared.body.unwrap_or_default(),
             pending_transition_id,
+            od1c_ctx.as_ref().map(|(b, e)| (b, *e)),
+            force_mint_when_enabled,
         )?;
         if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(MLSError::Internal(format!(
@@ -1298,6 +1626,62 @@ impl CatbirdMlsClient {
     ) -> Result<Value, MLSError> {
         self.try_signed_chat_query(nsid, params, device_id, signer)?
             .ok_or_else(|| MLSError::InvalidState("InvalidRequest".into()))
+    }
+
+    /// Execute a signed `CATBIRD-CHAT-READ\0` GET returning raw binary bytes (used for
+    /// `blue.catbird.chat.getRatchetTree` `application/octet-stream` responses, `Spec §6.2 #1`).
+    pub(crate) fn query_signed_chat_ds_bytes(
+        &self,
+        nsid: &str,
+        params: &[(&str, &str)],
+        device_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<Vec<u8>, MLSError> {
+        let (url, resp) = self.signed_chat_query_response(nsid, params, device_id, signer)?;
+        if resp.status >= 400 {
+            return Err(chat_response_error(format_args!("GET {url}"), &resp));
+        }
+        if resp.body.is_empty() {
+            return Err(MLSError::Cryptography(format!(
+                "GET {url} returned empty HTTP {} binary body",
+                resp.status
+            )));
+        }
+        Ok(resp.body)
+    }
+
+    /// Fetch and TLS-deserialize an out-of-band `RatchetTree` from `blue.catbird.chat.getRatchetTree`
+    /// (`Spec §6.2 #1`). OpenMLS verifies `tree_hash(fetched) == GroupContext.tree_hash` fail-closed
+    /// before installing the Welcome (`O8`).
+    pub(crate) fn fetch_out_of_band_ratchet_tree(
+        &self,
+        conversation_id: &str,
+        generation: i64,
+        epoch: u64,
+        tree_hash: &[u8],
+        device_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<RatchetTreeIn, MLSError> {
+        let gen_str = generation.to_string();
+        let epoch_str = epoch.to_string();
+        let tree_hash_hex = hex::encode(tree_hash);
+        let raw = self.query_signed_chat_ds_bytes(
+            "blue.catbird.chat.getRatchetTree",
+            &[
+                ("actorDeviceId", device_id),
+                ("conversationId", conversation_id),
+                ("epoch", &epoch_str),
+                ("generation", &gen_str),
+                ("treeHash", &tree_hash_hex),
+            ],
+            device_id,
+            signer,
+        )?;
+        RatchetTreeIn::tls_deserialize_exact(&raw).map_err(|e| {
+            MLSError::Cryptography(format!(
+                "O8: invalid out-of-band RatchetTree TLS bytes from getRatchetTree: {e:?}"
+            ))
+        })
     }
 
     /// Only an HTTP 400 with the XRPC code InvalidRequest can negotiate an older
@@ -1836,6 +2220,16 @@ impl CatbirdMlsClient {
                 )?,
             };
             if proof_resp.status >= 400 {
+                if matches!(proof_resp.status, 408 | 429) || proof_resp.status >= 500 {
+                    return Err(MLSError::Transport {
+                        status: Some(proof_resp.status),
+                        retryable: true,
+                        message: format!(
+                            "I4 sync.getRecord({expected_uri}) transient HTTP {}",
+                            proof_resp.status
+                        ),
+                    });
+                }
                 return Err(MLSError::Cryptography(format!(
                     "I4 sync.getRecord({expected_uri}) failed with HTTP {}",
                     proof_resp.status
@@ -1999,6 +2393,16 @@ impl CatbirdMlsClient {
                         crate::repo_proof::MAX_CAR_ARCHIVE_BYTES,
                     )?;
                     if repo.status != 200 {
+                        if matches!(repo.status, 408 | 429) || repo.status >= 500 {
+                            return Err(MLSError::Transport {
+                                status: Some(repo.status),
+                                retryable: true,
+                                message: format!(
+                                    "I4 repository snapshot transient HTTP {}",
+                                    repo.status
+                                ),
+                            });
+                        }
                         return Err(MLSError::Cryptography(
                             "I4 repository snapshot unavailable".into(),
                         ));
@@ -2007,6 +2411,16 @@ impl CatbirdMlsClient {
                         .map_err(MLSError::Cryptography);
                 }
                 if reply.status != 200 {
+                    if matches!(reply.status, 408 | 429) || reply.status >= 500 {
+                        return Err(MLSError::Transport {
+                            status: Some(reply.status),
+                            retryable: true,
+                            message: format!(
+                                "I4 revocation inventory transient HTTP {}",
+                                reply.status
+                            ),
+                        });
+                    }
                     return Err(MLSError::Cryptography(
                         "I4 revocation inventory incomplete".into(),
                     ));
@@ -2390,6 +2804,7 @@ impl CatbirdMlsClient {
         canonical_device_id: &str,
         pub_key: &[u8],
     ) -> Result<(), MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         let key_id = derive_key_id(pub_key);
         let completion = self.db.read_tx(|tx| {
             Ok((
@@ -3721,6 +4136,7 @@ impl CatbirdMlsClient {
         title: Option<String>,
         description: Option<String>,
     ) -> Result<ConversationRow, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         let mut peer_set = BTreeSet::new();
         for raw_did in member_dids {
             let trimmed = raw_did.trim();
@@ -3936,9 +4352,71 @@ impl CatbirdMlsClient {
         Ok(verified_peer)
     }
 
-    /// Explicit 1:1 direct-request creation (`C33`). The peer-keyed journal is created and
-    /// advanced with CAS, so concurrent callers can only publish the one immutable bootstrap that
-    /// won ownership. When `new_request` is `None`, only an existing pending journal is resumed.
+    /// Create a workspace-bound MLS channel conversation on the live data plane.
+    pub(crate) fn create_channel_conversation_live(
+        &self,
+        conversation_id: &str,
+        sequencer_did: &str,
+        member_dids: Vec<String>,
+        title: Option<String>,
+        description: Option<String>,
+        workspace_binding: crate::metadata::WorkspaceBinding,
+    ) -> Result<ConversationRow, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        crate::metadata::validate_workspace_binding(&workspace_binding)?;
+
+        let mut peer_set = BTreeSet::new();
+        for raw_did in member_dids {
+            let trimmed = raw_did.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = super::normalize_account_did(trimmed)?;
+            if norm != self.normalized_did {
+                peer_set.insert(norm);
+            }
+        }
+        let peers: Vec<String> = peer_set.into_iter().collect();
+
+        let canonical_dev_id = self.live_device_id()?;
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        for peer in &peers {
+            if let Err(e) = crate::chat_v2::ids::BareDid::parse(peer) {
+                return Err(MLSError::invalid_input(format!(
+                    "peer DID '{peer}' is not a valid bare DID: {e}"
+                )));
+            }
+        }
+        let canonical_convo_id = convo_uuid.hyphenated().to_string();
+        if let Some(conversation) = self
+            .db
+            .read_tx(|tx| tx.get_conversation(&canonical_convo_id))?
+        {
+            return Ok(conversation);
+        }
+        if let Some(conversation) = self.resume_pending_group_creation(&canonical_convo_id)? {
+            return Ok(conversation);
+        }
+
+        let mut accounts = vec![self.normalized_did.as_str()];
+        accounts.extend(peers.iter().map(String::as_str));
+        self.verify_admission_directories(&accounts)?;
+
+        self.create_group_or_channel_conversation_live(
+            &canonical_convo_id,
+            &convo_uuid,
+            sequencer_did,
+            &canonical_dev_id,
+            &peers,
+            title,
+            description,
+            "channel",
+            Some(workspace_binding),
+        )
+    }
+
+    /// Untitled 1:1 creation (`C33`). The peer-keyed journal is created and advanced with CAS,
+    /// so concurrent callers can only publish the one immutable bootstrap that won ownership.
     fn create_c33_direct_request_live(
         &self,
         canonical_dev_id: &str,
@@ -4317,6 +4795,7 @@ impl CatbirdMlsClient {
                             description: String::new(),
                             avatar_blob_locator: None,
                             avatar_content_type: None,
+                            workspace_binding: None,
                             extra: Default::default(),
                             space_avatar: None,
                         },
@@ -5053,6 +5532,7 @@ impl CatbirdMlsClient {
     /// GroupInfo, GroupContext hash and confirmation tag, and its metadata snapshot (`title` and
     /// `description` at `metadata_version`, authored under `transition_id` at `origin_seq`) keyed
     /// by its epoch-0 exporter. Returns those and the staged writes.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn stage_genesis_group(
         &self,
@@ -5068,6 +5548,40 @@ impl CatbirdMlsClient {
         origin_seq: u64,
         title: &str,
         description: &str,
+    ) -> Result<(Vec<u8>, [u8; 32], Vec<u8>, Value, KvWriteBatch), MLSError> {
+        self.stage_genesis_group_with_binding(
+            tx,
+            signer,
+            auth_generation,
+            canonical_dev_id,
+            convo_uuid,
+            group_id,
+            generation,
+            transition_id,
+            metadata_version,
+            origin_seq,
+            title,
+            description,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn stage_genesis_group_with_binding(
+        &self,
+        tx: &crate::storage::SqlReadTx<'_>,
+        signer: &SignatureKeyPair,
+        auth_generation: i64,
+        canonical_dev_id: &str,
+        convo_uuid: &uuid::Uuid,
+        group_id: &[u8],
+        generation: i64,
+        transition_id: &str,
+        metadata_version: u64,
+        origin_seq: u64,
+        title: &str,
+        description: &str,
+        workspace_binding: Option<crate::metadata::WorkspaceBinding>,
     ) -> Result<(Vec<u8>, [u8; 32], Vec<u8>, Value, KvWriteBatch), MLSError> {
         let now_secs = self.hooks.now_secs();
         let overlay = KvWriteOverlay::new(RusqliteKvBackend(tx.conn()));
@@ -5125,7 +5639,17 @@ impl CatbirdMlsClient {
                 0,
             )
             .map_err(|e| MLSError::Cryptography(format!("derive metadata key: {e}")))?;
-            let snap = chat_wire::build_encrypted_metadata_snapshot_json_with_nonce(
+            let payload = GroupMetadataV1 {
+                version: 1,
+                title: title.to_string(),
+                description: description.to_string(),
+                avatar_blob_locator: None,
+                avatar_content_type: None,
+                workspace_binding,
+                extra: Default::default(),
+                space_avatar: None,
+            };
+            let snap = chat_wire::build_encrypted_metadata_snapshot_json_for_metadata(
                 &meta_key,
                 group_id,
                 convo_uuid,
@@ -5140,9 +5664,7 @@ impl CatbirdMlsClient {
                 canonical_dev_id,
                 auth_generation,
                 signer.public(),
-                title,
-                description,
-                None,
+                &payload,
                 self.hooks.random_array::<12>(),
             )?;
             (ggi, gch, ctag, snap)
@@ -5160,6 +5682,32 @@ impl CatbirdMlsClient {
         peers: &[String],
         title: Option<String>,
         description: Option<String>,
+    ) -> Result<ConversationRow, MLSError> {
+        self.create_group_or_channel_conversation_live(
+            canonical_convo_id,
+            convo_uuid,
+            sequencer_did,
+            canonical_dev_id,
+            peers,
+            title,
+            description,
+            "group",
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_group_or_channel_conversation_live(
+        &self,
+        canonical_convo_id: &str,
+        convo_uuid: &uuid::Uuid,
+        sequencer_did: &str,
+        canonical_dev_id: &str,
+        peers: &[String],
+        title: Option<String>,
+        description: Option<String>,
+        conversation_kind: &str,
+        workspace_binding: Option<crate::metadata::WorkspaceBinding>,
     ) -> Result<ConversationRow, MLSError> {
         if sequencer_did.split('#').next() != self.config.home_ds_did.split('#').next() {
             return Err(MLSError::invalid_input(
@@ -5199,7 +5747,7 @@ impl CatbirdMlsClient {
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(1)
                 .max(1);
-            let genesis = self.stage_genesis_group(
+            let genesis = self.stage_genesis_group_with_binding(
                 tx,
                 &signer,
                 auth_gen,
@@ -5212,6 +5760,7 @@ impl CatbirdMlsClient {
                 1,
                 &title_str,
                 &desc_str,
+                workspace_binding.clone(),
             )?;
             Ok((signer, new_signer_str, auth_gen, genesis))
         })?;
@@ -5251,11 +5800,11 @@ impl CatbirdMlsClient {
             "lifecycle": "active",
         });
 
-        let create_body = json!({
+        let mut create_body = json!({
             "$type": "blue.catbird.chat.defs#creationBody",
             "signatureDomain": "CATBIRD-CHAT-CREATE\0",
             "conversationId": canonical_convo_id,
-            "conversationKind": "group",
+            "conversationKind": conversation_kind,
             "transitionId": transition_id,
             "idempotencyKey": transition_id,
             "actorDid": self.normalized_did,
@@ -5281,6 +5830,14 @@ impl CatbirdMlsClient {
             "metadataSnapshot": meta_snap_json,
             "signedAt": self.hooks.now_rfc3339_millis(),
         });
+        if conversation_kind == "channel" {
+            if let Some(ref wb) = workspace_binding {
+                if self.is_od1c_enforcement_enabled()? {
+                    create_body["workspaceBinding"] =
+                        crate::workspaces::workspace_binding_to_wire_json(wb)?;
+                }
+            }
+        }
         if crate::planted::is_planted_bug_active(
             crate::planted::PlantedBug::P2PrematureMergeBeforeServerAccept,
         ) {
@@ -5327,6 +5884,8 @@ impl CatbirdMlsClient {
             retry_code: None,
             rate_limited_until_ms: None,
             last_server_refusal: None,
+            conversation_kind: (conversation_kind != "group").then(|| conversation_kind.to_owned()),
+            workspace_binding,
         };
         let payload = serde_json::to_string(&pending)?;
         self.db.write_tx(|tx| {
@@ -5710,7 +6269,17 @@ impl CatbirdMlsClient {
         })?;
 
         let fresh_operation_id = self.hooks.uuid_v4().to_string();
-        let fresh_metadata = chat_wire::build_encrypted_metadata_snapshot_json_with_nonce(
+        let fresh_payload = GroupMetadataV1 {
+            version: 1,
+            title: pending.title.clone().unwrap_or_default(),
+            description: pending.description.clone().unwrap_or_default(),
+            avatar_blob_locator: None,
+            avatar_content_type: None,
+            workspace_binding: pending.workspace_binding.clone(),
+            extra: Default::default(),
+            space_avatar: None,
+        };
+        let fresh_metadata = chat_wire::build_encrypted_metadata_snapshot_json_for_metadata(
             &metadata_key,
             &pending.group_id,
             &convo_uuid,
@@ -5725,9 +6294,7 @@ impl CatbirdMlsClient {
             actor_device_id,
             auth_generation,
             signer.public(),
-            pending.title.as_deref().unwrap_or_default(),
-            pending.description.as_deref().unwrap_or_default(),
-            None,
+            &fresh_payload,
             self.hooks.random_array::<12>(),
         )?;
         let signed_at = self.hooks.now_rfc3339_millis();
@@ -5938,13 +6505,17 @@ impl CatbirdMlsClient {
             if let Some(raw_signer) = &pending.new_signer_json {
                 tx.put_account_meta("enrolled_signer_json", raw_signer, now_ms)?;
             }
-            if pending.title.is_some() || pending.description.is_some() {
+            if pending.title.is_some()
+                || pending.description.is_some()
+                || pending.workspace_binding.is_some()
+            {
                 let metadata = GroupMetadataV1 {
                     version: 1,
                     title: title_str.clone(),
                     description: description_str.clone(),
                     avatar_blob_locator: None,
                     avatar_content_type: None,
+                    workspace_binding: pending.workspace_binding.clone(),
                     extra: Default::default(),
                     space_avatar: None,
                 };
@@ -5955,6 +6526,63 @@ impl CatbirdMlsClient {
                     &metadata,
                     now_ms,
                 )?)?;
+            }
+            let effective_kind = pending
+                .conversation_kind
+                .as_deref()
+                .or_else(|| attempt.body["conversationKind"].as_str())
+                .unwrap_or("group");
+            tx.put_account_meta(
+                &format!("conversation_kind:{conversation_id}"),
+                effective_kind,
+                now_ms,
+            )?;
+            if effective_kind == "channel" || pending.workspace_binding.is_some() {
+                #[cfg(feature = "labyrinth")]
+                super::channel_archive::init_channel_genesis_era_tx(
+                    tx,
+                    &group,
+                    &provider,
+                    conversation_id,
+                    generation.max(0) as u64,
+                    pending.workspace_binding.as_ref().map(
+                        crate::client::channel_archive::ChannelHistoryVisibilityDto::from_binding,
+                    ),
+                    &self.normalized_did,
+                    now_ms,
+                )?;
+                super::live_sync::record_roster_roles_in_timeline(
+                    tx,
+                    conversation_id,
+                    server_seq,
+                    &roster,
+                    now_ms,
+                )?;
+                if let Some(ref binding) = pending.workspace_binding {
+                    super::live_sync::record_post_policy_in_timeline(
+                        tx,
+                        conversation_id,
+                        server_seq,
+                        binding.post_policy,
+                        now_ms,
+                    )?;
+                    if attempt.body.get("workspaceBinding").is_some() {
+                        if let Ok(binding_json) = serde_json::to_string(binding) {
+                            tx.put_account_meta(
+                                &crate::workspaces::channel_workspace_binding_meta_key(
+                                    conversation_id,
+                                ),
+                                &binding_json,
+                                now_ms,
+                            )?;
+                        }
+                        tx.put_account_meta(
+                            &crate::workspaces::channel_od1c_enabled_meta_key(conversation_id),
+                            "true",
+                            now_ms,
+                        )?;
+                    }
+                }
             }
             let row = ConversationRow {
                 conversation_id: conversation_id.to_string(),
@@ -6111,6 +6739,24 @@ impl CatbirdMlsClient {
                 );
                 latest_code = code.unwrap_or_else(|| "GroupCreationRefused".into());
                 latest_retry_after = response.header("retry-after").map(str::to_owned);
+                if latest_code == "PublicReadSpaceForbidden"
+                    && pending.retry_count == 0
+                    && attempts.len() == 1
+                    && !saw_transport_error
+                {
+                    let channel_space_uri = pending
+                        .workspace_binding
+                        .as_ref()
+                        .map(|b| b.channel_space_uri.clone())
+                        .unwrap_or_default();
+                    self.delete_pending_group_creation(&journal_id, &payload)?;
+                    return Err(MLSError::PublicReadSpaceForbidden {
+                        channel_space_uri,
+                        reason:
+                            "Channel Space has publicRead: true and cannot be bound under OD-1C"
+                                .into(),
+                    });
+                }
                 if chat_wire::group_creation_refusal_is_rate_limited(
                     response.status,
                     Some(latest_code.as_str()),
@@ -7122,6 +7768,7 @@ impl CatbirdMlsClient {
         message_id: &str,
         canonical_frame_json: &str,
     ) -> Result<MessageRow, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         let display_json = canonical_frame_json;
         let frame_json = canonical_frame_json;
         // Validate before any MLS, DB or archive effect: a non-UUIDv4 send has no live path.
@@ -7193,6 +7840,7 @@ impl CatbirdMlsClient {
         };
         // Strictly outside `write_tx` (`I6`); retries reuse the journal's exact signed body.
         // The boolean on an error says whether a semantic 4xx definitively refused these bytes.
+        let od1c_ctx = self.load_channel_od1c_binding_context(&canonical_convo_id)?;
         let submit = |signer: &SignatureKeyPair,
                       auth_generation,
                       pending: &PendingApplicationSend|
@@ -7209,7 +7857,7 @@ impl CatbirdMlsClient {
             let operation = prepared.operation;
             let url = format!("{}{}", self.ds_base(), prepared.path);
             let base_body = prepared.body.unwrap_or_default();
-            let (wire_body, attached_ack) =
+            let (mut req_body, attached_ack) =
                 if let Some((ack_seq, ack_gen)) = pending.piggybacked_ack {
                     let ack_val = chat_wire::build_piggybacked_entry_ack_value(
                         &canonical_convo_id,
@@ -7234,10 +7882,30 @@ impl CatbirdMlsClient {
                 } else {
                     (base_body.clone(), false)
                 };
+            let mut attached_token = false;
+            let mut active_token: Option<String> = None;
+            if let Some((ref binding, od1c_active)) = od1c_ctx {
+                if let Some(tok) = self
+                    .prepare_channel_delegation_token_for_send(binding, od1c_active, false)
+                    .map_err(|error| (error, false))?
+                {
+                    req_body = crate::workspaces::inject_delegation_token_into_request_json(
+                        &req_body, &tok,
+                    )
+                    .map_err(|error| (error, false))?;
+                    attached_token = true;
+                    active_token = Some(tok);
+                }
+            }
             let mut response = self
-                .post_json_raw(&url, wire_body)
+                .post_json_raw(&url, req_body.clone())
                 .map_err(|error| (error, false))?;
             // Graceful fallback if talking to an older strict server that rejects unknown field `acknowledge`.
+            let mut active_base_without_token = if attached_ack {
+                base_body.clone()
+            } else {
+                req_body.clone()
+            };
             if attached_ack
                 && response.status == 400
                 && serde_json::from_slice::<Value>(&response.body).is_ok_and(|body| {
@@ -7254,14 +7922,125 @@ impl CatbirdMlsClient {
                         })
                 })
             {
+                let fallback_body = if let Some(ref tok) = active_token {
+                    crate::workspaces::inject_delegation_token_into_request_json(&base_body, tok)
+                        .map_err(|error| (error, false))?
+                } else {
+                    base_body.clone()
+                };
+                active_base_without_token = base_body.clone();
                 response = self
-                    .post_json_raw(&url, base_body)
+                    .post_json_raw(&url, fallback_body)
                     .map_err(|error| (error, false))?;
+            } else if attached_ack {
+                // Keep acknowledge if it wasn't rejected; rebuild clean envelope without old token on retry.
+                active_base_without_token = if active_token.is_some() {
+                    if let Ok(mut v) = serde_json::from_slice::<Value>(&req_body) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.remove("delegationToken");
+                        }
+                        serde_json::to_vec(&v).unwrap_or_else(|_| base_body.clone())
+                    } else {
+                        base_body.clone()
+                    }
+                } else {
+                    req_body.clone()
+                };
+            } else if active_token.is_some() {
+                active_base_without_token = base_body.clone();
             }
+
+            // Wave 4 OD-1C reactive single-retry on `ChannelAuthorizationRequired`.
             if response.status >= 400 {
+                if let Some((ref binding, _)) = od1c_ctx {
+                    if matches!(
+                        crate::workspaces::classify_od1c_wire_error(&response),
+                        Some(crate::workspaces::ChannelDelegationErrorKind::ChannelAuthorizationRequired)
+                    ) {
+                        let now_ms = self.hooks.now_ms();
+                        let _ = self.db.write_tx(|tx| {
+                            tx.invalidate_channel_delegation_lease(
+                                &self.normalized_did,
+                                &binding.channel_space_uri,
+                                &binding.group_did,
+                                now_ms,
+                            )
+                        });
+                        let fresh_tok = self
+                            .prepare_channel_delegation_token_for_send(binding, true, true)
+                            .map_err(|error| (error, false))?;
+                        if let Some(tok) = fresh_tok {
+                            attached_token = true;
+                            let retry_body =
+                                crate::workspaces::inject_delegation_token_into_request_json(
+                                    &active_base_without_token,
+                                    &tok,
+                                )
+                                .map_err(|error| (error, false))?;
+                            response = self
+                                .post_json_raw(&url, retry_body)
+                                .map_err(|error| (error, false))?;
+                        }
+                    }
+                }
+            }
+
+            if response.status >= 400 {
+                if let Some((ref binding, _)) = od1c_ctx {
+                    let now_ms = self.hooks.now_ms();
+                    if let Some(kind) = crate::workspaces::classify_od1c_wire_error(&response) {
+                        match kind {
+                            crate::workspaces::ChannelDelegationErrorKind::RateLimitExceeded {
+                                retry_after_seconds,
+                            } => {
+                                let _ = self.db.write_tx(|tx| {
+                                    tx.record_channel_auth_rate_limited(
+                                        &self.normalized_did,
+                                        &binding.channel_space_uri,
+                                        &binding.group_did,
+                                        now_ms,
+                                        retry_after_seconds,
+                                    )
+                                });
+                                return Err((
+                                    chat_response_error_for_space(
+                                        format_args!("POST {url}"),
+                                        &response,
+                                        Some(&binding.channel_space_uri),
+                                    ),
+                                    false,
+                                ));
+                            }
+                            crate::workspaces::ChannelDelegationErrorKind::ChannelAccessDenied
+                            | crate::workspaces::ChannelDelegationErrorKind::DelegationTokenRejected => {
+                                let _ = self.db.write_tx(|tx| {
+                                    tx.invalidate_channel_delegation_lease(
+                                        &self.normalized_did,
+                                        &binding.channel_space_uri,
+                                        &binding.group_did,
+                                        now_ms,
+                                    )
+                                });
+                                return Err((
+                                    chat_response_error_for_space(
+                                        format_args!("POST {url}"),
+                                        &response,
+                                        Some(&binding.channel_space_uri),
+                                    ),
+                                    true,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let terminal = is_terminal_rejection(&response);
                 return Err((
-                    chat_response_error(format_args!("POST {url}"), &response),
+                    chat_response_error_for_space(
+                        format_args!("POST {url}"),
+                        &response,
+                        od1c_ctx.as_ref().map(|(b, _)| b.channel_space_uri.as_str()),
+                    ),
                     terminal,
                 ));
             }
@@ -7274,12 +8053,45 @@ impl CatbirdMlsClient {
                     false,
                 ));
             }
-            serde_json::from_slice(&response.body).map_err(|error| {
+            let resp_val: Value = serde_json::from_slice(&response.body).map_err(|error| {
                 (
                     MLSError::Internal(format!("parse {operation:?} JSON response: {error}")),
                     false,
                 )
-            })
+            })?;
+            if let Some((ref binding, _)) = od1c_ctx {
+                let now_ms = self.hooks.now_ms();
+                if crate::workspaces::parse_stale_allow_signal(&response.headers, Some(&resp_val)) {
+                    let _ = self.db.write_tx(|tx| {
+                        tx.record_channel_auth_stale_allow(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            &binding.group_did,
+                            now_ms,
+                            None,
+                        )
+                    });
+                } else if attached_token {
+                    let _ = self.db.write_tx(|tx| {
+                        tx.record_delegation_lease(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            &binding.group_did,
+                            now_ms,
+                            Some(crate::workspaces::OD1C_PROACTIVE_LEASE_TTL_MS),
+                        )
+                    });
+                } else {
+                    let _ = self.db.write_tx(|tx| {
+                        tx.clear_channel_auth_outage_if_active(
+                            &self.normalized_did,
+                            &binding.channel_space_uri,
+                            now_ms,
+                        )
+                    });
+                }
+            }
+            Ok(resp_val)
         };
         let mut active_msg_uuid = msg_uuid;
         let mut active_msg_id = active_msg_uuid.hyphenated().to_string();
@@ -7933,6 +8745,40 @@ impl CatbirdMlsClient {
                 )?;
             if !suppressed {
                 tx.insert_message(&row)?;
+                if tx
+                    .get_account_meta(&format!("conversation_kind:{}", queued.conversation_id))?
+                    .as_deref()
+                    == Some("channel")
+                {
+                    let sent_key =
+                        channel_scaling::channel_own_sent_since_update_key(&queued.conversation_id);
+                    let prev_sent = tx
+                        .get_account_meta(&sent_key)?
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let next_sent = prev_sent.saturating_add(1);
+                    let now = self.hooks.now_ms();
+                    tx.put_account_meta(&sent_key, &next_sent.to_string(), now)?;
+                    let path_key =
+                        channel_scaling::channel_last_path_update_ms_key(&queued.conversation_id);
+                    if tx.get_account_meta(&path_key)?.is_none() {
+                        tx.put_account_meta(&path_key, &now.to_string(), now)?;
+                    }
+                    #[cfg(feature = "labyrinth")]
+                    if let Some(convo_for_lookback) =
+                        tx.get_conversation(&queued.conversation_id)?
+                    {
+                        let _ = super::channel_archive::evaluate_and_record_channel_witness_tx(
+                            tx,
+                            &self.normalized_did,
+                            &queued.conversation_id,
+                            convo_for_lookback.generation.max(0) as u64,
+                            seq.max(0) as u64,
+                            &self.normalized_did,
+                            now,
+                        )?;
+                    }
+                }
                 tx.put_labyrinth_state(
                     &format!(
                         "native.message:{}:{}",
@@ -8000,22 +8846,49 @@ impl CatbirdMlsClient {
         conversation_id: &str,
         target_did: &str,
     ) -> Result<(), MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         if target_did.trim().is_empty() {
             return Err(MLSError::invalid_input("target_did must not be empty"));
         }
-        enforce_admin_removal_policy(&self.normalized_did, actor_role, &[target_did.to_string()])?;
         let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
         let canonical_dev_id = self.live_device_id()?;
         let now_ms = self.hooks.now_ms();
-        let stored_roster = self.db.read_tx(|tx| {
+        let (kind_meta, stored_roster) = self.db.read_tx(|tx| {
             tx.get_conversation(conversation_id)?
                 .ok_or_else(|| MLSError::GroupNotFound {
                     message: format!("conversation {conversation_id} not found"),
                 })?;
-            super::live_sync::stored_roster(tx, conversation_id)
+            let kind = tx.get_account_meta(&format!("conversation_kind:{conversation_id}"))?;
+            let roster = super::live_sync::stored_roster(tx, conversation_id)?;
+            Ok((kind, roster))
         })?;
+        let target_role = chat_wire::active_roster_role(stored_roster.as_ref(), target_did);
+        crate::groups::lifecycle::enforce_channel_removal_policy(
+            kind_meta.as_deref(),
+            &self.normalized_did,
+            actor_role,
+            target_did,
+            target_role,
+        )?;
         if let Some(ref roster) = stored_roster {
-            chat_wire::require_active_admin(Some(roster), &self.normalized_did, conversation_id)?;
+            chat_wire::require_active_admin_or_channel_moderator(
+                Some(roster),
+                kind_meta.as_deref(),
+                &self.normalized_did,
+                conversation_id,
+            )?;
+            if chat_wire::active_roster_role(Some(roster), &self.normalized_did)
+                == Some(MemberRole::Moderator)
+                && chat_wire::active_roster_role(Some(roster), target_did)
+                    == Some(MemberRole::Admin)
+            {
+                return Err(MLSError::NotAuthorized {
+                    reason: format!(
+                        "ChannelModeratorCannotRemoveAdmin: moderator {} cannot remove admin {}",
+                        self.normalized_did, target_did
+                    ),
+                });
+            }
         }
 
         // Step 1 removes every target leaf; its journal carries the durable removal intent.
@@ -8051,6 +8924,7 @@ impl CatbirdMlsClient {
     /// Proposal-free sender self-update Commit: fresh leaf and path secrets advance the epoch
     /// without any membership change (generic `#commitTransitionBody`, empty manifest).
     pub fn self_update(&self, conversation_id: &str) -> Result<(), MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         let (canonical_dev_id, convo_uuid) = self
             .canonical_uuid_v4_device_id()
             .and_then(|dev_id| {
@@ -8076,6 +8950,24 @@ impl CatbirdMlsClient {
         Ok(())
     }
 
+    /// Author an explicit signed `eraRoll: true` self-update Commit on a `channel` (`Spec §7.1`).
+    #[cfg(feature = "labyrinth")]
+    pub(crate) fn commit_channel_explicit_era_roll(
+        &self,
+        conversation_id: &str,
+    ) -> Result<bool, MLSError> {
+        let canonical_dev_id = self.live_device_id()?;
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        let canonical_cid = convo_uuid.hyphenated().to_string();
+        self.commit_generic_transition_with_era_roll(
+            &canonical_cid,
+            &canonical_dev_id,
+            &convo_uuid,
+            GenericCommitOp::SelfUpdate,
+            true,
+        )
+    }
+
     /// Stage, journal, submit, and apply one generic `#commitTransitionBody` Commit.
     /// Returns `false` without any network call when there is nothing to commit (no target
     /// leaves, or no enrolled signer).
@@ -8086,6 +8978,24 @@ impl CatbirdMlsClient {
         canonical_dev_id: &str,
         convo_uuid: &uuid::Uuid,
         op: GenericCommitOp<'_>,
+    ) -> Result<bool, MLSError> {
+        self.commit_generic_transition_with_era_roll(
+            conversation_id,
+            canonical_dev_id,
+            convo_uuid,
+            op,
+            false,
+        )
+    }
+
+    #[cfg_attr(not(feature = "sim"), allow(clippy::never_loop))]
+    fn commit_generic_transition_with_era_roll(
+        &self,
+        conversation_id: &str,
+        canonical_dev_id: &str,
+        convo_uuid: &uuid::Uuid,
+        op: GenericCommitOp<'_>,
+        explicit_era_roll: bool,
     ) -> Result<bool, MLSError> {
         let now_ms = self.hooks.now_ms();
         let convo = self
@@ -8167,6 +9077,7 @@ impl CatbirdMlsClient {
                         GenericCommitOp::RemoveSpecificDevice {
                             target_did,
                             target_device_id,
+                            ..
                         } => {
                             let expected_scoped = format!("{target_did}#{target_device_id}");
                             for member in group.members() {
@@ -8315,7 +9226,40 @@ impl CatbirdMlsClient {
                 "lifecycle": "active",
             });
             let commit_sha256: [u8; 32] = Sha256::digest(&commit_bytes).into();
-            let body = json!({
+            let is_channel_commit = self
+                .db
+                .read_tx(|tx| tx.get_account_meta(&format!("conversation_kind:{conversation_id}")))?
+                .as_deref()
+                == Some("channel");
+            let is_revoked_leaf_removal = matches!(
+                op,
+                GenericCommitOp::RemoveSpecificDevice {
+                    is_revoked_device_leaf: true,
+                    ..
+                }
+            );
+            #[cfg(feature = "labyrinth")]
+            let set_era_roll_flag = if is_channel_commit {
+                explicit_era_roll
+                    || matches!(op, GenericCommitOp::RemoveLeaves { .. })
+                    || is_revoked_leaf_removal
+                    || (matches!(op, GenericCommitOp::SelfUpdate)
+                        && self.db.read_tx(|tx| {
+                            super::channel_archive::committer_advisory_era_roll_read(
+                                tx,
+                                conversation_id,
+                                prior_gen.max(0) as u64,
+                                prior_epoch,
+                                now_ms,
+                            )
+                        })?)
+            } else {
+                false
+            };
+            #[cfg(not(feature = "labyrinth"))]
+            let set_era_roll_flag =
+                is_channel_commit && (explicit_era_roll || is_revoked_leaf_removal);
+            let mut body = json!({
                 "$type": "blue.catbird.chat.defs#commitTransitionBody",
                 "signatureDomain": "CATBIRD-CHAT-COMMIT\0",
                 "transitionId": transition_id,
@@ -8340,6 +9284,9 @@ impl CatbirdMlsClient {
                 },
                 "metadataSnapshot": carried_snap,
             });
+            if set_era_roll_flag {
+                body["eraRoll"] = json!(true);
+            }
             let removed_participant_did = match op {
                 GenericCommitOp::RemoveLeaves { target_did } => Some(target_did.to_string()),
                 GenericCommitOp::RemoveSpecificDevice { .. } | GenericCommitOp::SelfUpdate => None,
@@ -8474,6 +9421,56 @@ impl CatbirdMlsClient {
                     {
                         if emitted_partridge_floor.is_some_and(|emitted| emitted >= target_floor) {
                             tx.delete_account_meta(&refresh_key)?;
+                        }
+                    }
+                }
+                if tx
+                    .get_account_meta(&format!("conversation_kind:{conversation_id}"))?
+                    .as_deref()
+                    == Some("channel")
+                {
+                    tx.put_account_meta(
+                        &channel_scaling::channel_own_sent_since_update_key(conversation_id),
+                        "0",
+                        now_ms,
+                    )?;
+                    tx.put_account_meta(
+                        &channel_scaling::channel_last_path_update_ms_key(conversation_id),
+                        &now_ms.to_string(),
+                        now_ms,
+                    )?;
+                    tx.delete_account_meta(&channel_scaling::channel_join_self_update_due_key(
+                        conversation_id,
+                        prior_gen,
+                    ))?;
+                    #[cfg(feature = "labyrinth")]
+                    {
+                        let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                        let provider = self.hooks.openmls_provider(storage);
+                        if let Some(group) = MlsGroup::load(
+                            provider.storage(),
+                            &GroupId::from_slice(&convo.group_id),
+                        )
+                        .map_err(|e| MLSError::Internal(format!("load channel group: {e:?}")))?
+                        {
+                            let mut factors = super::channel_archive::extract_commit_era_factors(
+                                SignedMutationKind::CommitTransition,
+                                &body,
+                                is_revoked_leaf_removal,
+                            );
+                            if matches!(op, GenericCommitOp::RemoveLeaves { .. }) {
+                                factors.has_remove_participant = true;
+                            }
+                            let _ = super::channel_archive::apply_channel_commit_era_tx(
+                                tx,
+                                &group,
+                                &provider,
+                                conversation_id,
+                                prior_gen.max(0) as u64,
+                                &factors,
+                                &self.normalized_did,
+                                now_ms,
+                            )?;
                         }
                     }
                 }
@@ -9261,8 +10258,217 @@ impl CatbirdMlsClient {
         description: String,
         space_avatar: Option<SpaceAvatarPointer>,
     ) -> Result<GroupMetadataRow, MLSError> {
+        self.update_group_metadata_inner(
+            conversation_id,
+            Some(title),
+            Some(description),
+            space_avatar,
+            None,
+        )
+    }
+
+    pub(crate) fn update_channel_workspace_binding_live_or_offline(
+        &self,
+        conversation_id: &str,
+        binding: crate::metadata::WorkspaceBinding,
+    ) -> Result<GroupMetadataRow, MLSError> {
+        self.update_group_metadata_inner(conversation_id, None, None, None, Some(binding))
+    }
+
+    /// Submit an admin-signed `#setWorkspaceBindingBody` (`blue.catbird.chat.submitTransition`)
+    /// registering or updating the server-side OD-1C `workspaceBinding` on `mls-ds`.
+    ///
+    /// Enforces admin authority and immutable `groupDid` locally before any network call, and
+    /// surfaces [`MLSError::PublicReadSpaceForbidden`] without mutating local state if `mls-ds`
+    /// rejects a `publicRead: true` Space.
+    pub(crate) fn set_workspace_binding_live(
+        &self,
+        conversation_id: &str,
+        binding: crate::metadata::WorkspaceBinding,
+    ) -> Result<crate::workspaces::SetWorkspaceBindingResult, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        crate::metadata::validate_workspace_binding(&binding)?;
+        let convo_uuid = uuid_v4(conversation_id, "conversation_id")?;
+        let cid = convo_uuid.hyphenated().to_string();
+        let canonical_dev_id = self.live_device_id()?;
+
+        let (signer, auth_generation, sequencer_did, prior, prior_sv, binding) =
+            self.db.read_tx(|tx| {
+                let convo = tx
+                    .get_conversation(&cid)?
+                    .ok_or_else(|| MLSError::group_not_found(&cid))?;
+                let stored_roster = super::live_sync::stored_roster(tx, &cid)?;
+                chat_wire::require_active_admin(
+                    stored_roster.as_ref(),
+                    &self.normalized_did,
+                    &cid,
+                )?;
+
+                // Enforce immutable `groupDid` and history visibility against any existing binding
+                // (server-registered or encrypted `GroupMetadataV1`) BEFORE sending any HTTP request.
+                let prior_binding = chat_wire::merge_stored_workspace_binding(
+                    tx.get_account_meta(&crate::workspaces::channel_workspace_binding_meta_key(
+                        &cid,
+                    ))?,
+                    tx.get_group_metadata(&cid)?.as_ref(),
+                );
+                let binding = binding
+                    .clone()
+                    .with_rolling_days_from(prior_binding.as_ref());
+                crate::metadata::validate_workspace_binding_transition(
+                    prior_binding.as_ref(),
+                    Some(&binding),
+                    "admin",
+                )?;
+
+                let signer = Self::enrolled_signer_in(tx)?;
+                let auth_gen = tx
+                    .get_account_meta("auth_generation")?
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let prior = super::live_sync::stored_coordinate(tx, &cid)?.ok_or_else(|| {
+                    MLSError::InvalidState(format!("conversation {cid} missing local coordinates"))
+                })?;
+                let prior_sv = prior["stateVersion"].as_i64().ok_or_else(|| {
+                    MLSError::Cryptography("prior coordinate missing stateVersion".into())
+                })?;
+                let seq_did = tx.effective_conversation_sequencer(
+                    &cid,
+                    convo.generation,
+                    &convo.sequencer_did,
+                )?;
+                Ok((signer, auth_gen, seq_did, prior, prior_sv, binding))
+            })?;
+
+        let mut next = prior.clone();
+        let next_sv = prior_sv + 1;
+        next["stateVersion"] = json!(next_sv);
+        let transition_id = self.hooks.uuid_v4().to_string();
+        let signed_at = self.hooks.now_rfc3339_millis();
+        let body = crate::workspaces::build_set_workspace_binding_body(
+            &transition_id,
+            &self.normalized_did,
+            &canonical_dev_id,
+            &derive_key_id(signer.public()),
+            auth_generation,
+            &prior,
+            &next,
+            &binding,
+            &signed_at,
+        )?;
+
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            &self.normalized_did,
+            &canonical_dev_id,
+            Some(auth_generation),
+            CanonicalOperation::SubmitTransition,
+            &body,
+            &signer,
+        )?;
+        let sent_json: Value =
+            serde_json::from_slice(prepared.body.as_deref().unwrap_or_default())?;
+        let signed_request = &sent_json["signedRequest"];
+        let (verified_body, request_digest) = chat_wire::verify_signed_mutation_body_and_digest(
+            signed_request,
+            SignedMutationKind::SetWorkspaceBinding,
+            signer.public(),
+        )?;
+
+        let url = format!("{}{}", self.ds_base(), prepared.path);
+        // Attach OD-1C context using the target binding so `PublicReadSpaceForbidden` carries the
+        // exact offending `channel_space_uri`.
+        let od1c_active =
+            self.is_od1c_enforcement_enabled()? || self.is_channel_od1c_enabled(&cid)?;
+        let resp = self.execute_json_post_with_pending_commit_and_od1c(
+            url,
+            prepared.body.unwrap_or_default(),
+            Some(&transition_id),
+            Some((&binding, od1c_active)),
+            false,
+        )?;
+        let answer: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| MLSError::Internal(format!("parse setWorkspaceBinding response: {e}")))?;
+
+        let seq = verify_own_answer(
+            &answer,
+            signed_request,
+            &cid,
+            SET_WORKSPACE_BINDING_ENTRY_KIND,
+        )?;
+        let response_root = answer.get("result").unwrap_or(&answer);
+        let entry = response_root.get("entry").ok_or_else(|| {
+            MLSError::Cryptography("setWorkspaceBinding answer missing entry".into())
+        })?;
+        let verified_ctrl = self.verify_control_entry_receipt(
+            &sequencer_did,
+            &cid,
+            entry,
+            seq,
+            &verified_body,
+            &request_digest,
+        )?;
+
+        let next_str = serde_json::to_string(&next)?;
+        let binding_str = serde_json::to_string(&binding)?;
         let now_ms = self.hooks.now_ms();
-        let (staged_row, maybe_live) = self.db.read_tx(|tx| {
+        let needs_gap_sync = self.db.write_tx(|tx| {
+            let Some(mut c) = tx.get_conversation(&cid)? else {
+                return Err(MLSError::group_not_found(&cid));
+            };
+            // Behind unseen entries, let `sync` apply them and this binding echo in order.
+            if seq != c.last_seq.saturating_add(1) {
+                return Ok(seq > c.last_seq);
+            }
+            tx.put_account_meta(&format!("conversation_coords:{cid}"), &next_str, now_ms)?;
+            tx.put_account_meta(
+                &crate::workspaces::channel_workspace_binding_meta_key(&cid),
+                &binding_str,
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                &crate::workspaces::channel_od1c_enabled_meta_key(&cid),
+                "true",
+                now_ms,
+            )?;
+            super::live_sync::record_post_policy_in_timeline(
+                tx,
+                &cid,
+                seq,
+                binding.post_policy,
+                now_ms,
+            )?;
+            c.last_seq = seq;
+            c.updated_at_ms = now_ms;
+            tx.upsert_conversation(&c)?;
+            self.enqueue_control_marker_in_tx(tx, &cid, verified_ctrl.as_ref(), now_ms);
+            Ok(false)
+        })?;
+        if needs_gap_sync {
+            if let Some(convo_now) = self.db.read_tx(|tx| tx.get_conversation(&cid))? {
+                self.sync_conversation_entries(&canonical_dev_id, &signer, &convo_now)?;
+            }
+        }
+        self.notify_change(PlatformChangeEvent::ConversationsUpdated);
+        Ok(crate::workspaces::SetWorkspaceBindingResult {
+            conversation_id: cid,
+            seq,
+            state_version: next_sv,
+            binding,
+        })
+    }
+
+    fn update_group_metadata_inner(
+        &self,
+        conversation_id: &str,
+        title_override: Option<String>,
+        description_override: Option<String>,
+        space_avatar: Option<SpaceAvatarPointer>,
+        workspace_binding_override: Option<crate::metadata::WorkspaceBinding>,
+    ) -> Result<GroupMetadataRow, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let now_ms = self.hooks.now_ms();
+        let (staged_row, next_post_policy, maybe_live) = self.db.read_tx(|tx| {
             let convo =
                 tx.get_conversation(conversation_id)?
                     .ok_or_else(|| MLSError::GroupNotFound {
@@ -9275,23 +10481,46 @@ impl CatbirdMlsClient {
                 conversation_id,
             )?;
             let existing_meta = tx.get_group_metadata(conversation_id)?;
+            let existing_v1 = existing_meta
+                .as_ref()
+                .map(chat_wire::group_metadata_v1_from_row);
             let next_ver = existing_meta
                 .as_ref()
                 .map(|m| m.metadata_version.saturating_add(1))
                 .unwrap_or(1);
+            let title = title_override
+                .clone()
+                .or_else(|| existing_v1.as_ref().map(|m| m.title.clone()))
+                .unwrap_or_default();
+            let description = description_override
+                .clone()
+                .or_else(|| existing_v1.as_ref().map(|m| m.description.clone()))
+                .unwrap_or_default();
             let effective_avatar = space_avatar.clone().or_else(|| {
                 existing_meta
                     .as_ref()
                     .and_then(chat_wire::space_avatar_from_metadata_row)
             });
 
-            let meta_v1 = Self::rebuilt_group_metadata(
+            let mut meta_v1 = Self::rebuilt_group_metadata(
                 tx,
                 conversation_id,
                 &title,
                 &description,
                 effective_avatar,
             )?;
+            if let Some(ref next_binding) = workspace_binding_override {
+                let prior_binding = existing_v1
+                    .as_ref()
+                    .and_then(|m| m.workspace_binding.as_ref());
+                crate::metadata::validate_workspace_binding_transition(
+                    prior_binding,
+                    Some(next_binding),
+                    "admin",
+                )?;
+                meta_v1.workspace_binding = Some(next_binding.clone());
+            }
+            let next_post_policy = meta_v1.workspace_binding.as_ref().map(|b| b.post_policy);
             let serialized = serde_json::to_vec(&meta_v1)
                 .map_err(|e| MLSError::Internal(format!("serialize GroupMetadataV1: {e}")))?;
             validate_metadata_snapshot_size(&serialized)?;
@@ -9395,7 +10624,7 @@ impl CatbirdMlsClient {
             } else {
                 None
             };
-            Ok((row, live_bundle))
+            Ok((row, next_post_policy, live_bundle))
         })?;
 
         if let Some((group_id, dev_id, signer, auth_gen, tid, snap, kv_batch)) = maybe_live {
@@ -9477,6 +10706,15 @@ impl CatbirdMlsClient {
                     &snap_str,
                     now_ms,
                 )?;
+                if let Some(policy) = next_post_policy {
+                    super::live_sync::record_post_policy_in_timeline(
+                        tx,
+                        conversation_id,
+                        auth_seq,
+                        policy,
+                        now_ms,
+                    )?;
+                }
                 Ok(gap)
             })?;
             if needs_gap_sync {
@@ -9491,6 +10729,15 @@ impl CatbirdMlsClient {
                     convo.title = staged_row.title.clone();
                     convo.updated_at_ms = now_ms;
                     tx.upsert_conversation(&convo)?;
+                    if let Some(policy) = next_post_policy {
+                        super::live_sync::record_post_policy_in_timeline(
+                            tx,
+                            conversation_id,
+                            convo.last_seq,
+                            policy,
+                            now_ms,
+                        )?;
+                    }
                 }
                 Ok(())
             })?;
@@ -10018,6 +11265,7 @@ impl CatbirdMlsClient {
     /// journaled before HTTP and every later attempt replays exactly those bytes
     /// ([`Self::replay_journaled_close`]); it is never re-signed while journaled.
     pub fn close_conversation(&self, conversation_id: &str) -> Result<(), MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
@@ -10069,7 +11317,23 @@ impl CatbirdMlsClient {
                 retired_coords["stateVersion"] = json!(prior_sv + 1);
                 retired_coords["lifecycle"] = json!("superseded");
 
-                let kind = if is_direct { "direct" } else { "group" };
+                let (stored_kind, stored_roster) = self.db.read_tx(|tx| {
+                    Ok((
+                        tx.get_account_meta(&format!("conversation_kind:{canonical_cid}"))?,
+                        super::live_sync::stored_roster(tx, &canonical_cid)?,
+                    ))
+                })?;
+                let kind =
+                    stored_kind
+                        .as_deref()
+                        .unwrap_or(if is_direct { "direct" } else { "group" });
+                if matches!(kind, "group" | "channel") && stored_roster.is_some() {
+                    chat_wire::require_active_admin(
+                        stored_roster.as_ref(),
+                        &self.normalized_did,
+                        &canonical_cid,
+                    )?;
+                }
                 let transition = self.hooks.uuid_v4().to_string();
                 let close_body = json!({
                     "$type": "blue.catbird.chat.defs#conversationCloseBody",
@@ -10365,11 +11629,14 @@ impl CatbirdMlsClient {
                 &canonical_dev_id,
                 &signer,
             )?;
-            let state = view["state"].clone();
+            let mut state = view["state"].clone();
             if chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))? != prior
             {
                 return Err(stale());
             }
+            let full_participants =
+                self.state_participants_json_full(&cid, &canonical_dev_id, &signer, &state)?;
+            state["participants"] = Value::Array(full_participants);
             if chat_wire::roster_from_participants(&state["participants"]).ok() != roster {
                 return Err(MLSError::Cryptography(
                     "reset: mls-ds roster is not this device's verified roster".into(),
@@ -10486,11 +11753,14 @@ impl CatbirdMlsClient {
                 &canonical_dev_id,
                 &signer,
             )?;
-            let state = view["state"].clone();
+            let mut state = view["state"].clone();
             if state["coordinates"]["lifecycle"].as_str() != Some("active") {
                 return Err(MLSError::InvalidState("conversation is closed".into()));
             }
             let prior = chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(&cid))?;
+            let full_participants =
+                self.state_participants_json_full(&cid, &canonical_dev_id, &signer, &state)?;
+            state["participants"] = Value::Array(full_participants);
             let server_roster = chat_wire::roster_from_participants(&state["participants"])?;
             chat_wire::require_active_admin(Some(&server_roster), &self.normalized_did, &cid)?;
             let prior_gen = prior["generation"]
@@ -10693,7 +11963,12 @@ impl CatbirdMlsClient {
         let transition_id = self.hooks.uuid_v4().to_string();
         let group_id = self.hooks.random_array::<32>().to_vec();
         let (group_info, gch, ctag, snapshot, kv_batch) = self.db.read_tx(|tx| {
-            self.stage_genesis_group(
+            let preserved_binding = tx
+                .get_group_metadata(&cid)?
+                .as_ref()
+                .map(chat_wire::group_metadata_v1_from_row)
+                .and_then(|m| m.workspace_binding);
+            self.stage_genesis_group_with_binding(
                 tx,
                 &signer,
                 auth_gen,
@@ -10706,6 +11981,7 @@ impl CatbirdMlsClient {
                 origin_seq as u64,
                 "",
                 "",
+                preserved_binding,
             )
         })?;
         let successor = chat_wire::canonicalize_wire_coordinate(
@@ -10920,6 +12196,7 @@ impl CatbirdMlsClient {
                 for (did, row) in roster_obj {
                     let role = match row.get("role").and_then(Value::as_str) {
                         Some("admin") => MemberRole::Admin,
+                        Some("moderator") => MemberRole::Moderator,
                         _ => MemberRole::Member,
                     };
                     let status = row
@@ -11003,6 +12280,7 @@ impl CatbirdMlsClient {
         target_did: &str,
         role: MemberRole,
     ) -> Result<(), MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
@@ -11030,6 +12308,12 @@ impl CatbirdMlsClient {
                 "DirectParticipantMutationForbidden".into(),
             ));
         }
+        if role == MemberRole::Moderator && kind_meta.as_deref() != Some("channel") {
+            return Err(MLSError::InvalidState(
+                "ModeratorRoleChannelOnly: moderator role is valid only on channel conversations"
+                    .into(),
+            ));
+        }
         chat_wire::require_active_admin(stored_roster.as_ref(), &self.normalized_did, &cid)?;
         let roster_obj = stored_roster
             .as_ref()
@@ -11045,7 +12329,7 @@ impl CatbirdMlsClient {
                 "LastAdminRequired: target participant {target_did} is not active in {cid}"
             )));
         }
-        if role == MemberRole::Member && target_row["role"].as_str() == Some("admin") {
+        if role != MemberRole::Admin && target_row["role"].as_str() == Some("admin") {
             let active_admin_count = roster_obj
                 .values()
                 .filter(|row| {
@@ -11065,10 +12349,7 @@ impl CatbirdMlsClient {
         next["stateVersion"] = json!(prior["stateVersion"].as_i64().unwrap_or(0) + 1);
         let (signer, auth_generation) = self.load_enrolled_signer_and_auth_gen()?;
         let transition_id = self.hooks.uuid_v4().to_string();
-        let role_str = match role {
-            MemberRole::Admin => "admin",
-            MemberRole::Member => "member",
-        };
+        let role_str = role.as_wire_str();
         let body = json!({
             "$type": "blue.catbird.chat.defs#policyTransitionBody",
             "signatureDomain": "CATBIRD-CHAT-POLICY\0",
@@ -11155,6 +12436,14 @@ impl CatbirdMlsClient {
                 &sent["signedRequest"]["body"],
                 now_ms,
             )?;
+            super::live_sync::record_role_change_in_timeline(
+                tx,
+                &cid,
+                new_seq,
+                &target_did,
+                role,
+                now_ms,
+            )?;
             self.enqueue_control_marker_in_tx(tx, &cid, verified_ctrl.as_ref(), now_ms);
             Ok(false)
         })?;
@@ -11202,6 +12491,7 @@ impl CatbirdMlsClient {
                 GenericCommitOp::RemoveSpecificDevice {
                     target_did: &self.normalized_did,
                     target_device_id,
+                    is_revoked_device_leaf: true,
                 },
             ) {
                 Ok(true) => removed = removed.saturating_add(1),
@@ -11227,6 +12517,7 @@ impl CatbirdMlsClient {
         &self,
         conversation_id: &str,
     ) -> Result<LeaveConversationOutcome, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
         if self.is_handle_closed() {
             return Err(MLSError::ContextClosed);
         }
@@ -11270,17 +12561,13 @@ impl CatbirdMlsClient {
             .ok_or_else(|| {
                 MLSError::Cryptography("getConversationState missing conversationKind".into())
             })?;
-        if !matches!(kind, "direct" | "group") {
+        if !matches!(kind, "direct" | "group" | "channel") {
             return Err(MLSError::Cryptography(format!(
                 "unsupported conversationKind `{kind}`"
             )));
         }
-        let participants = state
-            .get("participants")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                MLSError::Cryptography("getConversationState missing participants".into())
-            })?;
+        let participants =
+            self.state_participants_json_full(&canonical_cid, &canonical_dev_id, &signer, state)?;
         let Some(own) = participants
             .iter()
             .find(|p| p["userDid"].as_str() == Some(self.normalized_did.as_str()))
@@ -11299,8 +12586,13 @@ impl CatbirdMlsClient {
             .iter()
             .filter(|p| matches!(p["status"].as_str(), Some("active" | "pending")))
             .count();
-        let close = kind == "direct" || (active_participant_count <= 1 && active_admin);
-        if kind == "group" && !close && active_admin {
+        let reported_member_count = state
+            .get("memberCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let effective_participant_count = active_participant_count.max(reported_member_count);
+        let close = kind == "direct" || (effective_participant_count <= 1 && active_admin);
+        if matches!(kind, "group" | "channel") && !close && active_admin {
             let another_active_admin = participants.iter().any(|p| {
                 p["userDid"].as_str() != Some(self.normalized_did.as_str())
                     && p["status"].as_str() == Some("active")
@@ -11560,14 +12852,14 @@ impl CatbirdMlsClient {
             return Ok(false);
         };
         let state = resp.get("state").unwrap_or(resp);
-        if state
+        let conv_kind = state
             .get("conversationKind")
             .or_else(|| state.get("kind"))
-            .and_then(Value::as_str)
-            != Some("group")
-        {
+            .and_then(Value::as_str);
+        if !matches!(conv_kind, Some("group" | "channel")) {
             return Ok(false);
         }
+        let is_channel = conv_kind == Some("channel");
         let prior =
             chat_wire::canonicalize_wire_coordinate(&state["coordinates"], Some(conversation_id))?;
         if prior["lifecycle"].as_str() != Some("active") {
@@ -11579,11 +12871,8 @@ impl CatbirdMlsClient {
         if local_coords != prior {
             return Ok(false);
         }
-        let participants = state
-            .get("participants")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let participants =
+            self.state_participants_json_full(conversation_id, canonical_dev_id, signer, state)?;
         let now_ms = self.hooks.now_ms();
 
         let mut sorted_reqs: Vec<&Value> = requests.iter().collect();
@@ -11607,7 +12896,22 @@ impl CatbirdMlsClient {
             let req_prior =
                 chat_wire::canonicalize_wire_coordinate(&req["prior"], Some(conversation_id))
                     .ok()?;
-            if req_prior != prior {
+            let coord_ok = if is_channel {
+                req_prior["generation"] == prior["generation"]
+                    && req_prior["groupId"] == prior["groupId"]
+                    && req_prior["lifecycle"] == "active"
+                    && req_prior["stateVersion"]
+                        .as_i64()
+                        .zip(prior["stateVersion"].as_i64())
+                        .is_some_and(|(a, b)| a <= b)
+                    && req_prior["epoch"]
+                        .as_i64()
+                        .zip(prior["epoch"].as_i64())
+                        .is_some_and(|(a, b)| a <= b)
+            } else {
+                req_prior == prior
+            };
+            if !coord_ok {
                 return None;
             }
             let req_p = participants
@@ -11895,6 +13199,31 @@ impl CatbirdMlsClient {
                 next_epoch as i64,
                 false,
             )?;
+            #[cfg(feature = "labyrinth")]
+            if is_channel {
+                let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                let provider = self.hooks.openmls_provider(storage);
+                if let Some(group) =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load channel group: {e:?}")))?
+                {
+                    let factors = super::channel_archive::extract_commit_era_factors(
+                        SignedMutationKind::LeaveCommitFulfillment,
+                        &body,
+                        false,
+                    );
+                    let _ = super::channel_archive::apply_channel_commit_era_tx(
+                        tx,
+                        &group,
+                        &provider,
+                        conversation_id,
+                        prior_gen.max(0) as u64,
+                        &factors,
+                        &self.normalized_did,
+                        now_ms,
+                    )?;
+                }
+            }
             Ok(false)
         })?;
         if needs_gap_sync {
@@ -11980,6 +13309,974 @@ impl CatbirdMlsClient {
                 has_pending_commit: group.pending_commit().is_some(),
             }))
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2 Scalable MLS Channels: Paginated Roster, Push Modes, Dormant
+    // Leaf Cleanup & Invite-Link Denial Auto-Rotation (`Task W2-3`)
+    // -----------------------------------------------------------------------
+
+    /// Fetch one snapshot-committed page from `blue.catbird.chat.getConversationRoster`
+    /// (`Spec §6.4 #1`).
+    pub fn get_conversation_roster_page(
+        &self,
+        conversation_id: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        roster_version: Option<i64>,
+    ) -> Result<PaginatedRosterPage, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let cid = uuid_v4(conversation_id, "conversation_id")?
+            .hyphenated()
+            .to_string();
+        let canonical_dev_id = self.live_device_id()?;
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        self.get_conversation_roster_page_with_signer(
+            &cid,
+            cursor,
+            limit,
+            roster_version,
+            &canonical_dev_id,
+            &signer,
+        )
+    }
+
+    pub(crate) fn get_conversation_roster_page_with_signer(
+        &self,
+        cid: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        roster_version: Option<i64>,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<PaginatedRosterPage, MLSError> {
+        let mut owned_params: Vec<(&str, String)> = vec![
+            ("actorDeviceId", canonical_dev_id.to_owned()),
+            ("conversationId", cid.to_owned()),
+        ];
+        if let Some(c) = cursor.filter(|s| !s.trim().is_empty()) {
+            owned_params.push(("cursor", c.to_owned()));
+        }
+        if let Some(lim) = limit {
+            owned_params.push(("limit", lim.clamp(1, 100).to_string()));
+        }
+        if let Some(ver) = roster_version {
+            owned_params.push(("rosterVersion", ver.to_string()));
+        }
+        let param_refs: Vec<(&str, &str)> =
+            owned_params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = self.query_signed_chat_ds(
+            "blue.catbird.chat.getConversationRoster",
+            &param_refs,
+            canonical_dev_id,
+            signer,
+        )?;
+
+        let resp_cid = resp["conversationId"].as_str().unwrap_or(cid).to_owned();
+        if resp_cid != cid {
+            return Err(MLSError::Cryptography(format!(
+                "getConversationRoster conversationId mismatch: expected {cid}, got {resp_cid}"
+            )));
+        }
+        let rv = resp["rosterVersion"].as_i64().ok_or_else(|| {
+            MLSError::Cryptography("getConversationRoster missing rosterVersion".into())
+        })?;
+        let roster_hash = chat_wire::json_bytes(resp.get("rosterHash").ok_or_else(|| {
+            MLSError::Cryptography("getConversationRoster missing rosterHash".into())
+        })?)?;
+        if roster_hash.len() != 32 {
+            return Err(MLSError::Cryptography(format!(
+                "getConversationRoster rosterHash must be 32 bytes (got {})",
+                roster_hash.len()
+            )));
+        }
+        let member_count = resp["memberCount"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let leaf_count = resp["leafCount"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+
+        let mut participants = Vec::new();
+        for p in resp["participants"].as_array().into_iter().flatten() {
+            let user_did = p["userDid"].as_str().ok_or_else(|| {
+                MLSError::Cryptography("getConversationRoster participant missing userDid".into())
+            })?;
+            let role = p["role"].as_str().unwrap_or("member");
+            let status = p["status"].as_str().unwrap_or("active");
+            let p_leaf_count = p["leafCount"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let prov = p.get("invitationProvenance").filter(|v| v.is_object());
+            participants.push(ChannelRosterParticipant {
+                user_did: user_did.to_owned(),
+                role: role.to_owned(),
+                status: status.to_owned(),
+                leaf_count: p_leaf_count,
+                invitation_transition_id: prov
+                    .and_then(|pr| pr["invitationTransitionId"].as_str())
+                    .map(str::to_owned),
+                invited_by_did: prov
+                    .and_then(|pr| pr["invitedByDid"].as_str())
+                    .map(str::to_owned),
+                invited_by_device_id: prov
+                    .and_then(|pr| pr["invitedByDeviceId"].as_str())
+                    .map(str::to_owned),
+            });
+        }
+
+        let mut leaves = Vec::new();
+        for leaf in resp["leaves"].as_array().into_iter().flatten() {
+            let Some(user_did) = leaf["userDid"].as_str() else {
+                continue;
+            };
+            let Some(device_id) = leaf["deviceId"].as_str() else {
+                continue;
+            };
+            let device_status = leaf
+                .get("deviceStatus")
+                .or_else(|| leaf.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            let is_dormant = device_status.eq_ignore_ascii_case("dormant")
+                || leaf
+                    .get("dormant")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            leaves.push(ChannelRosterLeaf {
+                user_did: user_did.to_owned(),
+                device_id: device_id.to_owned(),
+                leaf_origin: leaf["leafOrigin"].as_str().unwrap_or("member").to_owned(),
+                key_id: leaf["keyId"].as_str().unwrap_or_default().to_owned(),
+                device_status: device_status.to_owned(),
+                is_dormant,
+            });
+        }
+
+        let next_cursor = resp
+            .get("cursor")
+            .or_else(|| resp.get("nextCursor"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let now_ms = self.hooks.now_ms();
+        let _ = self.db.write_tx(|tx| {
+            if member_count > 0 {
+                tx.put_account_meta(
+                    &channel_scaling::channel_member_count_key(cid),
+                    &member_count.to_string(),
+                    now_ms,
+                )?;
+            }
+            if leaf_count > 0 {
+                tx.put_account_meta(
+                    &channel_scaling::channel_leaf_count_key(cid),
+                    &leaf_count.to_string(),
+                    now_ms,
+                )?;
+            }
+            Ok(())
+        });
+
+        Ok(PaginatedRosterPage {
+            conversation_id: cid.to_owned(),
+            roster_version: rv,
+            roster_hash,
+            member_count,
+            leaf_count,
+            participants,
+            leaves,
+            next_cursor,
+        })
+    }
+
+    /// Return `true` when `getConversationState`'s `state` payload carries a truncated roster
+    /// (`rosterTruncated: true` or `memberCount > participants.len()`), as `mls-ds` emits on
+    /// channels with >100 members or >100 active leaves (`Spec §6.4 #1`).
+    pub(crate) fn state_roster_is_truncated(state: &Value) -> bool {
+        if state.get("rosterTruncated").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        let shown = state
+            .get("participants")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        state
+            .get("memberCount")
+            .and_then(Value::as_u64)
+            .is_some_and(|mc| (mc as usize) > shown)
+    }
+
+    /// Resolve the full participant list for a `getConversationState` `state` object.
+    ///
+    /// When `state` is not truncated, returns `state["participants"]` directly. When
+    /// `rosterTruncated: true` (channels with >100 members or >100 leaves), paginates
+    /// `blue.catbird.chat.getConversationRoster` to completion with `rosterHash` verification so
+    /// callers (`leave_conversation`, `fulfill_pending_group_leave_from_state`,
+    /// `reset_conversation`) never act on a 1-element `[own]` slice.
+    pub(crate) fn state_participants_json_full(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        state: &Value,
+    ) -> Result<Vec<Value>, MLSError> {
+        if !Self::state_roster_is_truncated(state) {
+            return state
+                .get("participants")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| {
+                    MLSError::Cryptography("getConversationState missing participants".into())
+                });
+        }
+        let full =
+            self.fetch_complete_conversation_roster_with_signer(cid, canonical_dev_id, signer)?;
+        let mut participants = full.participants;
+        participants.sort_by(|a, b| a.user_did.as_bytes().cmp(b.user_did.as_bytes()));
+        participants.dedup_by(|a, b| a.user_did == b.user_did);
+        Ok(participants
+            .into_iter()
+            .map(|p| {
+                let mut row = json!({
+                    "userDid": p.user_did,
+                    "role": p.role,
+                    "status": p.status,
+                    "leafCount": p.leaf_count,
+                });
+                if p.status == "pending" {
+                    if let (Some(tid), Some(by_did), Some(by_dev)) = (
+                        p.invitation_transition_id.as_deref(),
+                        p.invited_by_did.as_deref(),
+                        p.invited_by_device_id.as_deref(),
+                    ) {
+                        row["invitationProvenance"] = json!({
+                            "invitationTransitionId": tid,
+                            "invitedByDid": by_did,
+                            "invitedByDeviceId": by_dev,
+                        });
+                    }
+                }
+                row
+            })
+            .collect())
+    }
+
+    /// Paginate `blue.catbird.chat.getConversationRoster` to completion with automatic
+    /// `409 SnapshotChanged` restart and canonical 32-byte `rosterHash` verification (`Spec §6.4 #1`).
+    pub fn fetch_complete_conversation_roster(
+        &self,
+        conversation_id: &str,
+    ) -> Result<PaginatedRosterPage, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let cid = uuid_v4(conversation_id, "conversation_id")?
+            .hyphenated()
+            .to_string();
+        let canonical_dev_id = self.live_device_id()?;
+        let (signer, _) = self.load_enrolled_signer_and_auth_gen()?;
+        self.fetch_complete_conversation_roster_with_signer(&cid, &canonical_dev_id, &signer)
+    }
+
+    pub(crate) fn fetch_complete_conversation_roster_with_signer(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+    ) -> Result<PaginatedRosterPage, MLSError> {
+        use subtle::ConstantTimeEq as _;
+
+        for _restart in 0..channel_scaling::MAX_ROSTER_SNAPSHOT_RESTARTS {
+            let mut cursor: Option<String> = None;
+            let mut pinned_version: Option<i64> = None;
+            let mut expected_hash: Option<Vec<u8>> = None;
+            let mut member_count: u32 = 0;
+            let mut leaf_count: u32 = 0;
+            let mut all_participants = Vec::new();
+            let mut all_leaves = Vec::new();
+            let mut restarted = false;
+
+            for _page_idx in 0..channel_scaling::MAX_ROSTER_PAGES {
+                let page = match self.get_conversation_roster_page_with_signer(
+                    cid,
+                    cursor.as_deref(),
+                    Some(100),
+                    pinned_version,
+                    canonical_dev_id,
+                    signer,
+                ) {
+                    Ok(p) => p,
+                    Err(MLSError::InvalidState(code)) if code == "SnapshotChanged" => {
+                        restarted = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                if let Some(prev_ver) = pinned_version {
+                    if page.roster_version != prev_ver {
+                        return Err(MLSError::Cryptography(format!(
+                            "getConversationRoster changed rosterVersion mid-pagination ({prev_ver} -> {}) without 409 SnapshotChanged",
+                            page.roster_version
+                        )));
+                    }
+                } else {
+                    pinned_version = Some(page.roster_version);
+                }
+                if let Some(ref prev_hash) = expected_hash {
+                    if prev_hash.as_slice().ct_eq(&page.roster_hash).unwrap_u8() != 1 {
+                        return Err(MLSError::Cryptography(
+                            "getConversationRoster rosterHash changed mid-pagination".into(),
+                        ));
+                    }
+                } else {
+                    expected_hash = Some(page.roster_hash.clone());
+                }
+
+                member_count = member_count.max(page.member_count);
+                leaf_count = leaf_count.max(page.leaf_count);
+                all_participants.extend(page.participants);
+                all_leaves.extend(page.leaves);
+
+                match page.next_cursor {
+                    Some(next) => {
+                        if cursor.as_deref() == Some(next.as_str()) {
+                            return Err(MLSError::Cryptography(
+                                "getConversationRoster pagination cursor did not advance".into(),
+                            ));
+                        }
+                        cursor = Some(next);
+                    }
+                    None => {
+                        let expected_hash_bytes = expected_hash.ok_or_else(|| {
+                            MLSError::Cryptography("getConversationRoster missing hash".into())
+                        })?;
+                        let computed =
+                            channel_scaling::compute_canonical_roster_hash(&all_participants)?;
+                        if expected_hash_bytes.as_slice().ct_eq(&computed).unwrap_u8() != 1 {
+                            return Err(MLSError::Cryptography(
+                                "O8: getConversationRoster pages do not match declared rosterHash"
+                                    .into(),
+                            ));
+                        }
+                        return Ok(PaginatedRosterPage {
+                            conversation_id: cid.to_owned(),
+                            roster_version: pinned_version.unwrap_or(0),
+                            roster_hash: expected_hash_bytes,
+                            member_count: member_count.max(all_participants.len() as u32),
+                            leaf_count: leaf_count.max(all_leaves.len() as u32),
+                            participants: all_participants,
+                            leaves: all_leaves,
+                            next_cursor: None,
+                        });
+                    }
+                }
+            }
+
+            if !restarted {
+                return Err(MLSError::Cryptography(
+                    "getConversationRoster exceeded maximum page cap".into(),
+                ));
+            }
+        }
+
+        Err(MLSError::InvalidState(
+            "SnapshotChanged: roster kept changing across maximum restarts".into(),
+        ))
+    }
+
+    /// Mint a service-auth JWT from this account's PDS targeting `home_ds_did` for `lxm`.
+    pub(crate) fn mint_ds_service_auth_jwt(&self, lxm: &str) -> Result<String, MLSError> {
+        let aud = chat_wire::bare_sequencer_did(&self.config.home_ds_did);
+        let url = format!(
+            "{}/xrpc/com.atproto.server.getServiceAuth?aud={}&lxm={}",
+            self.pds_base(),
+            chat_wire::urlencode_form_component(aud),
+            chat_wire::urlencode_form_component(lxm),
+        );
+        let resp = self.transport.execute_http(PlatformHttpRequest {
+            method: "GET".to_owned(),
+            url: url.clone(),
+            headers: vec![PlatformHttpHeader {
+                name: "accept".to_owned(),
+                value: "application/json".to_owned(),
+            }],
+            body: None,
+        })?;
+        if resp.status >= 400 {
+            return Err(chat_response_error(format_args!("GET {url}"), &resp));
+        }
+        let parsed: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| MLSError::Internal(format!("parse getServiceAuth JSON: {e}")))?;
+        parsed["token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| MLSError::Internal("getServiceAuth response missing token".into()))
+    }
+
+    /// Return the effective per-channel push notification mode (`all | mentions | muted`),
+    /// defaulting to `mentions` when the channel has `> 50` members (`Spec §6.5`, `OQ-7`).
+    pub fn get_channel_notification_mode(
+        &self,
+        conversation_id: &str,
+    ) -> Result<ChannelNotificationMode, MLSError> {
+        let cid = uuid_v4(conversation_id, "conversation_id")?
+            .hyphenated()
+            .to_string();
+        self.db.read_tx(|tx| {
+            if let Some(raw) =
+                tx.get_account_meta(&channel_scaling::channel_notification_mode_key(&cid))?
+            {
+                return ChannelNotificationMode::from_wire_str(&raw);
+            }
+            let member_count = tx
+                .get_account_meta(&channel_scaling::channel_member_count_key(&cid))?
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or_else(|| {
+                    tx.get_account_meta(&chat_wire::conversation_roster_key(&cid))
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .and_then(|v| v.as_object().map(|m| m.len() as u32))
+                        .unwrap_or(0)
+                });
+            Ok(ChannelNotificationMode::default_for_channel_member_count(
+                member_count,
+            ))
+        })
+    }
+
+    /// Update this device's push notification mode for a channel (`all | mentions | muted`),
+    /// persisting locally and calling `POST /xrpc/blue.catbird.chat.setConversationPushLevel`
+    /// when this device is enrolled (`Spec §6.5`, `7A`).
+    pub fn set_channel_notification_mode(
+        &self,
+        conversation_id: &str,
+        mode: ChannelNotificationMode,
+    ) -> Result<ChannelNotificationMode, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let cid = uuid_v4(conversation_id, "conversation_id")?
+            .hyphenated()
+            .to_string();
+        let is_enrolled = self
+            .db
+            .read_tx(|tx| Ok(tx.get_account_meta("enrolled_signer_json")?.is_some()))?;
+        if is_enrolled {
+            const NSID: &str = "blue.catbird.chat.setConversationPushLevel";
+            let device_id = self.live_device_id()?;
+            let jwt = self.mint_ds_service_auth_jwt(NSID)?;
+            let url = format!("{}/xrpc/{NSID}", self.ds_base());
+            let body = serde_json::to_vec(&json!({
+                "conversationId": cid,
+                "deviceId": device_id,
+                "level": mode.as_wire_str(),
+            }))
+            .map_err(|e| MLSError::Internal(format!("encode setConversationPushLevel: {e}")))?;
+            let resp = self.transport.execute_http(PlatformHttpRequest {
+                method: "POST".to_owned(),
+                url: url.clone(),
+                headers: vec![
+                    PlatformHttpHeader {
+                        name: "authorization".to_owned(),
+                        value: format!("Bearer {jwt}"),
+                    },
+                    PlatformHttpHeader {
+                        name: "content-type".to_owned(),
+                        value: "application/json".to_owned(),
+                    },
+                ],
+                body: Some(body),
+            })?;
+            if resp.status >= 400 {
+                return Err(chat_response_error(format_args!("POST {url}"), &resp));
+            }
+        }
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            tx.put_account_meta(
+                &channel_scaling::channel_notification_mode_key(&cid),
+                mode.as_wire_str(),
+                now_ms,
+            )
+        })?;
+        Ok(mode)
+    }
+
+    /// Fetch this device's push notification mode from `GET /xrpc/blue.catbird.chat.getConversationPushLevel`
+    /// and cache it locally (`Spec §6.5`).
+    pub fn fetch_channel_notification_mode(
+        &self,
+        conversation_id: &str,
+    ) -> Result<ChannelNotificationMode, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        const NSID: &str = "blue.catbird.chat.getConversationPushLevel";
+        let cid = uuid_v4(conversation_id, "conversation_id")?
+            .hyphenated()
+            .to_string();
+        let device_id = self.live_device_id()?;
+        let jwt = self.mint_ds_service_auth_jwt(NSID)?;
+        let url = format!(
+            "{}/xrpc/{NSID}?conversationId={}&deviceId={}",
+            self.ds_base(),
+            chat_wire::urlencode_form_component(&cid),
+            chat_wire::urlencode_form_component(&device_id),
+        );
+        let resp = self.transport.execute_http(PlatformHttpRequest {
+            method: "GET".to_owned(),
+            url: url.clone(),
+            headers: vec![
+                PlatformHttpHeader {
+                    name: "authorization".to_owned(),
+                    value: format!("Bearer {jwt}"),
+                },
+                PlatformHttpHeader {
+                    name: "accept".to_owned(),
+                    value: "application/json".to_owned(),
+                },
+            ],
+            body: None,
+        })?;
+        if resp.status >= 400 {
+            return Err(chat_response_error(format_args!("GET {url}"), &resp));
+        }
+        let parsed: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| MLSError::Internal(format!("parse getConversationPushLevel: {e}")))?;
+        let mode = parsed["level"]
+            .as_str()
+            .ok_or_else(|| MLSError::Internal("getConversationPushLevel missing level".into()))
+            .and_then(ChannelNotificationMode::from_wire_str)?;
+        let now_ms = self.hooks.now_ms();
+        self.db.write_tx(|tx| {
+            tx.put_account_meta(
+                &channel_scaling::channel_notification_mode_key(&cid),
+                mode.as_wire_str(),
+                now_ms,
+            )
+        })?;
+        Ok(mode)
+    }
+
+    /// Return all server-marked 60-day dormant leaves (`deviceStatus == "dormant"`) in a channel
+    /// from paginated `getConversationRoster` (`Spec §6.4 #2`, `OQ-6`).
+    pub fn list_dormant_channel_leaves(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<ChannelRosterLeaf>, MLSError> {
+        let roster = self.fetch_complete_conversation_roster(conversation_id)?;
+        Ok(roster
+            .leaves
+            .into_iter()
+            .filter(|l| l.is_dormant || l.device_status.eq_ignore_ascii_case("dormant"))
+            .collect())
+    }
+
+    /// Remove up to `max_removals` (clamped `1..=64`) 60-day dormant leaves from a channel in one
+    /// `signedBatchMembershipFulfillment` Commit without removing any logical participant (`Spec §6.4 #2`).
+    pub fn cleanup_dormant_channel_leaves(
+        &self,
+        conversation_id: &str,
+        max_removals: u32,
+    ) -> Result<u32, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let cid = uuid_v4(conversation_id, "conversation_id")?
+            .hyphenated()
+            .to_string();
+        let canonical_dev_id = self.live_device_id()?;
+        let (signer, auth_gen) = self.load_enrolled_signer_and_auth_gen()?;
+        let roster =
+            self.fetch_complete_conversation_roster_with_signer(&cid, &canonical_dev_id, &signer)?;
+        let targets = channel_scaling::select_dormant_leaves_for_batch_cleanup(
+            &roster.leaves,
+            &self.normalized_did,
+            &canonical_dev_id,
+            max_removals as usize,
+        );
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        self.submit_batch_leaf_removals_only(&cid, &canonical_dev_id, &signer, auth_gen, &targets)
+    }
+
+    /// Submit a `signedBatchMembershipFulfillment` Commit removing specific device leaves only
+    /// (`participantChanges: []`, zero Adds, no `welcomeBundle`), used by 60-day dormant-leaf cleanup.
+    pub(crate) fn submit_batch_leaf_removals_only(
+        &self,
+        cid: &str,
+        canonical_dev_id: &str,
+        signer: &SignatureKeyPair,
+        auth_gen: i64,
+        targets: &[(String, String)],
+    ) -> Result<u32, MLSError> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let convo_uuid = uuid_v4(cid, "conversation_id")?;
+        let convo = self
+            .db
+            .read_tx(|tx| tx.get_conversation(cid))?
+            .ok_or_else(|| MLSError::group_not_found(cid))?;
+        let prior_coords = self.load_or_build_conversation_coords(cid)?;
+        let prior_sv = prior_coords["stateVersion"].as_i64().unwrap_or(0);
+        let prior_epoch = prior_coords["epoch"].as_u64().unwrap_or(0);
+        let prior_gen = prior_coords["generation"].as_i64().unwrap_or(0);
+        let prior_gch = chat_wire::json_bytes(&prior_coords["groupContextHash"])?;
+        let prior_ctag = chat_wire::json_bytes(&prior_coords["confirmationTag"])?;
+
+        let target_set: BTreeSet<(String, String)> = targets.iter().cloned().collect();
+        let transition_uuid = self.hooks.uuid_v4();
+        let transition_id = transition_uuid.to_string();
+        let now_ms = self.hooks.now_ms();
+
+        let built = self.db.read_tx(|tx| {
+            let overlay = KvWriteOverlay::new(RusqliteKvBackend(tx.conn()));
+            let out = {
+                let storage = OpenMlsKvStorage::new(&overlay);
+                let provider = self.hooks.openmls_provider(storage);
+                let mut group =
+                    MlsGroup::load(provider.storage(), &GroupId::from_slice(&convo.group_id))
+                        .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                        .ok_or_else(|| MLSError::group_not_found(cid))?;
+                let mut matched: Vec<(String, String, LeafNodeIndex)> = Vec::new();
+                for member in group.members() {
+                    if let Ok((did, dev)) = chat_wire::parse_scoped_credential_did_device(
+                        member.credential.serialized_content(),
+                    ) {
+                        if (did != self.normalized_did || dev != canonical_dev_id)
+                            && target_set.contains(&(did.clone(), dev.clone()))
+                        {
+                            matched.push((did, dev, member.index));
+                        }
+                    }
+                }
+                if matched.is_empty() {
+                    return Ok(None);
+                }
+                matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let target_indices: Vec<LeafNodeIndex> = matched.iter().map(|m| m.2).collect();
+                let removed_leaf_entries: Vec<Value> = matched
+                    .iter()
+                    .map(|(did, dev, _)| {
+                        json!({
+                            "$type": "blue.catbird.chat.defs#removeLeaf",
+                            "userDid": did,
+                            "deviceId": dev,
+                        })
+                    })
+                    .collect();
+                let metadata_carry = self.metadata_snapshot_plaintext_for_carry_forward(
+                    tx,
+                    cid,
+                    &convo.group_id,
+                    &mut group,
+                    &provider,
+                )?;
+                let aad_prior = chat_wire::build_aad_prior_coordinate(
+                    &convo_uuid,
+                    &convo.group_id,
+                    prior_gen,
+                    prior_sv,
+                    prior_epoch as i64,
+                    &prior_gch,
+                    &prior_ctag,
+                );
+                let commit_aad_val = json!({
+                    "protocolVersion": "1",
+                    "conversationId": STANDARD.encode(convo_uuid.as_bytes()),
+                    "generation": prior_gen,
+                    "transitionId": STANDARD.encode(transition_uuid.as_bytes()),
+                    "prior": aad_prior,
+                });
+                let commit_aad_bytes =
+                    canonical_commit_aad_bytes(&commit_aad_val).map_err(|e| {
+                        MLSError::Cryptography(format!("canonical_commit_aad_bytes: {e}"))
+                    })?;
+                group.set_aad(commit_aad_bytes);
+                let commit_bytes = group
+                    .remove_members(&provider, signer, &target_indices)
+                    .map_err(|e| MLSError::Cryptography(format!("batch remove_members: {e:?}")))?
+                    .0
+                    .tls_serialize_detached()
+                    .map_err(|e| MLSError::Internal(format!("serialize commit: {e:?}")))?;
+                group
+                    .merge_pending_commit(&provider)
+                    .map_err(|e| MLSError::Cryptography(format!("merge_pending_commit: {e:?}")))?;
+                group.set_aad(Vec::new());
+                let next_epoch = group.epoch().as_u64();
+                let (next_gch, next_ctag) =
+                    chat_wire::compute_group_context_hash_and_tag(&group, &provider)?;
+                let carried_snap = self.reencrypt_metadata_snapshot_for_epoch(
+                    metadata_carry,
+                    &mut group,
+                    &provider,
+                    &convo.group_id,
+                    &convo_uuid,
+                    prior_gen,
+                    next_epoch,
+                    &next_gch,
+                    &next_ctag,
+                )?;
+                (
+                    commit_aad_val,
+                    commit_bytes,
+                    removed_leaf_entries,
+                    matched.len() as u32,
+                    next_epoch,
+                    next_gch,
+                    next_ctag,
+                    carried_snap,
+                )
+            };
+            Ok(Some((out, overlay.into_batch())))
+        })?;
+
+        let Some((
+            (
+                commit_aad_val,
+                commit_bytes,
+                removed_leaves,
+                removed_count,
+                next_epoch,
+                next_gch,
+                next_ctag,
+                carried_snap,
+            ),
+            kv_batch,
+        )) = built
+        else {
+            return Ok(0);
+        };
+
+        let next_coords = json!({
+            "conversationId": cid,
+            "generation": prior_gen,
+            "stateVersion": prior_sv + 1,
+            "groupId": { "$bytes": STANDARD.encode(&convo.group_id) },
+            "epoch": next_epoch,
+            "groupContextHash": { "$bytes": STANDARD.encode(next_gch) },
+            "confirmationTag": { "$bytes": STANDARD.encode(&next_ctag) },
+            "lifecycle": "active",
+        });
+        let commit_sha256: [u8; 32] = Sha256::digest(&commit_bytes).into();
+        let removed_any_revoked = {
+            let removed_dids: BTreeSet<&str> = removed_leaves
+                .iter()
+                .filter_map(|l| l["userDid"].as_str())
+                .collect();
+            // An unreadable device log must not read as "nobody was revoked": that would leave a
+            // revoked device's era key in use. Nothing is persisted yet, so the add is retried.
+            let retired = self.retired_device_keys(removed_dids)?;
+            removed_leaves.iter().any(|l| {
+                l["userDid"]
+                    .as_str()
+                    .zip(l["deviceId"].as_str())
+                    .is_some_and(|(u, d)| retired.holds(u, d))
+            })
+        };
+        let mut body = json!({
+            "$type": "blue.catbird.chat.defs#batchMembershipFulfillmentBody",
+            "signatureDomain": "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0",
+            "transitionId": transition_id,
+            "idempotencyKey": transition_id,
+            "actorDid": self.normalized_did,
+            "actorDeviceId": canonical_dev_id,
+            "keyId": derive_key_id(signer.public()),
+            "authGeneration": auth_gen,
+            "signedAt": self.hooks.now_rfc3339_millis(),
+            "prior": prior_coords,
+            "next": next_coords,
+            "aad": commit_aad_val,
+            "manifest": {
+                "participantChanges": [],
+                "leafChanges": removed_leaves,
+            },
+            "commit": {
+                "framing": "mlsMessage",
+                "contentType": "publicMessageCommit",
+                "bytes": { "$bytes": STANDARD.encode(&commit_bytes) },
+                "sha256": STANDARD.encode(commit_sha256),
+            },
+            "metadataSnapshot": carried_snap,
+        });
+        if removed_any_revoked {
+            body["eraRoll"] = json!(true);
+        }
+        let kv_batch = self.persist_pending_commit_transition(PendingCommitTransition {
+            conversation_id: cid.to_owned(),
+            transition_id: transition_id.clone(),
+            commit_sha256,
+            prior: prior_coords.clone(),
+            next: next_coords.clone(),
+            kv_batch,
+            removed_participant_did: None,
+        })?;
+        let (resp_val, sent) = match self.submit_own_control(
+            canonical_dev_id,
+            auth_gen,
+            CanonicalOperation::SubmitTransition,
+            &body,
+            signer,
+        ) {
+            Ok(answered) => answered,
+            Err(e) if e.is_stale_coordinates() => {
+                self.db
+                    .write_tx(|tx| tx.delete_pending_op("commit_transition", &transition_id))?;
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
+        let auth_seq = verify_own_answer(
+            &resp_val,
+            &sent,
+            cid,
+            BATCH_MEMBERSHIP_FULFILLMENT_ENTRY_KIND,
+        )?;
+        let coords_str = serde_json::to_string(&next_coords)?;
+        let snap_str = serde_json::to_string(&carried_snap)?;
+        self.db.write_tx(|tx| {
+            let current = tx.get_conversation(cid)?;
+            if let Some(c) = &current {
+                if auth_seq > c.last_seq.saturating_add(1) {
+                    return Ok(());
+                }
+            }
+            kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
+            self.evict_cached_group(&convo.group_id);
+            if let Some(mut c) = current {
+                if (next_epoch as i64) > c.epoch {
+                    let storage = OpenMlsKvStorage::new(RusqliteKvBackend(tx.conn()));
+                    let provider = self.hooks.openmls_provider(storage);
+                    if let Some(group) =
+                        MlsGroup::load(provider.storage(), &GroupId::from_slice(&c.group_id))
+                            .map_err(|e| MLSError::Internal(format!("load group: {e:?}")))?
+                    {
+                        super::send_counter::advance_send_counter_epoch_chain(
+                            tx,
+                            cid,
+                            c.generation,
+                            c.epoch,
+                            next_epoch as i64,
+                            &super::send_counter::group_leaf_devices(&group),
+                            now_ms,
+                        )?;
+                        let live_leaves: Vec<(String, String, Vec<u8>)> = group
+                            .members()
+                            .filter_map(|m| {
+                                crate::push::root_did_from_credential_bytes(
+                                    m.credential.serialized_content(),
+                                )
+                                .ok()
+                                .map(|(d, dev)| (d, dev, m.signature_key))
+                            })
+                            .collect();
+                        let d1_key = channel_scaling::channel_d1_state_key(cid);
+                        let mut d1_state: channel_scaling::ChannelD1VerificationState = tx
+                            .get_account_meta(&d1_key)?
+                            .and_then(|raw| serde_json::from_str(&raw).ok())
+                            .unwrap_or_default();
+                        d1_state.sync_with_live_leaves(&live_leaves, now_ms);
+                        tx.put_account_meta(&d1_key, &serde_json::to_string(&d1_state)?, now_ms)?;
+                        #[cfg(feature = "labyrinth")]
+                        if tx
+                            .get_account_meta(&format!("conversation_kind:{cid}"))?
+                            .as_deref()
+                            == Some("channel")
+                        {
+                            let factors = super::channel_archive::extract_commit_era_factors(
+                                SignedMutationKind::BatchMembershipFulfillment,
+                                &body,
+                                false,
+                            );
+                            let _ = super::channel_archive::apply_channel_commit_era_tx(
+                                tx,
+                                &group,
+                                &provider,
+                                cid,
+                                c.generation.max(0) as u64,
+                                &factors,
+                                &self.normalized_did,
+                                now_ms,
+                            )?;
+                        }
+                        tx.put_account_meta(
+                            &channel_scaling::channel_leaf_count_key(cid),
+                            &live_leaves.len().to_string(),
+                            now_ms,
+                        )?;
+                    }
+                }
+                c.epoch = next_epoch as i64;
+                if auth_seq == c.last_seq.saturating_add(1) {
+                    c.last_seq = auth_seq;
+                }
+                c.updated_at_ms = now_ms;
+                tx.upsert_conversation(&c)?;
+            }
+            tx.put_account_meta(&format!("conversation_coords:{cid}"), &coords_str, now_ms)?;
+            tx.put_account_meta(&format!("metadata_snapshot_json:{cid}"), &snap_str, now_ms)?;
+            Self::prune_pending_commit_transitions(tx, cid, prior_gen, next_epoch as i64, false)?;
+            tx.put_account_meta(
+                &channel_scaling::channel_own_sent_since_update_key(cid),
+                "0",
+                now_ms,
+            )?;
+            tx.put_account_meta(
+                &channel_scaling::channel_last_path_update_ms_key(cid),
+                &now_ms.to_string(),
+                now_ms,
+            )?;
+            tx.delete_account_meta(&channel_scaling::channel_join_self_update_due_key(
+                cid, prior_gen,
+            ))?;
+            tx.delete_account_meta(&channel_scaling::channel_committer_spread_ready_key(
+                cid,
+                prior_epoch,
+            ))?;
+            Ok(())
+        })?;
+        Ok(removed_count)
+    }
+
+    /// Auto-rotate any active channel invite link whose `denied_did_hashes_after_created_seq`
+    /// list has reached `>= 100` entries (`Spec §6.2 #2`).
+    pub fn auto_rotate_channel_invite_links_if_needed(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<InviteLinkInfo>, MLSError> {
+        self.require_personal_session_for_mls_ops()?;
+        let cid = uuid_v4(conversation_id, "conversation_id")?
+            .hyphenated()
+            .to_string();
+        let links_to_rotate = self.db.read_tx(|tx| {
+            if tx
+                .get_account_meta(&format!("conversation_kind:{cid}"))?
+                .as_deref()
+                != Some("channel")
+            {
+                return Ok(Vec::new());
+            }
+            let table = super::live_sync::stored_invite_links(tx, &cid)?;
+            Ok(table.links_needing_denial_auto_rotation())
+        })?;
+        let mut rotated = Vec::with_capacity(links_to_rotate.len());
+        for link in links_to_rotate {
+            let replacement = self.create_invite_link(CreateInviteLinkInput {
+                conversation_id: cid.clone(),
+                mode: link.mode.into(),
+                allowed_dids: link.allowed_dids,
+                max_uses: link.max_uses.and_then(|v| u32::try_from(v).ok()),
+                expires_at: link.expires_at,
+                replace_invite_link_id: Some(link.invite_link_id),
+                preview_title: None,
+                preview_description: None,
+                inviter_handle: None,
+            })?;
+            rotated.push(replacement);
+        }
+        Ok(rotated)
     }
 }
 

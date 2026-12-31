@@ -522,6 +522,12 @@ pub struct PendingGroupCreation {
     /// [`PendingGroupCreationStatus::last_server_refusal`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_server_refusal: Option<String>,
+    /// Conversation kind (`"group"` when absent, `"channel"` for workspace channels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_kind: Option<String>,
+    /// Optional admin-only `workspaceBinding` sealed in genesis metadata (`Spec §5.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_binding: Option<crate::metadata::WorkspaceBinding>,
 }
 
 impl PendingGroupCreation {
@@ -691,6 +697,8 @@ fn signed_wrapper_name(kind: SignedMutationKind) -> Option<&'static str> {
         K::ResetRequest => "signedResetRequest",
         K::ResetActivation => "signedResetActivation",
         K::LeafRecoveryFulfillment => "signedLeafRecoveryFulfillment",
+        K::BatchMembershipFulfillment => "signedBatchMembershipFulfillment",
+        K::SetWorkspaceBinding => "signedSetWorkspaceBinding",
         K::LeafRecoveryRequest => "signedLeafRecoveryRequest",
         K::LeaveRequest => "signedLeaveRequest",
         K::ZeroLeafLeave => "signedZeroLeafLeave",
@@ -723,6 +731,8 @@ pub fn entry_kind_of(kind: SignedMutationKind) -> Option<&'static str> {
         K::ResetRequest => w::RESET_REQUEST_ENTRY_KIND,
         K::ResetActivation => w::RESET_ACTIVATION_ENTRY_KIND,
         K::LeafRecoveryFulfillment => w::LEAF_RECOVERY_FULFILLMENT_ENTRY_KIND,
+        K::BatchMembershipFulfillment => w::BATCH_MEMBERSHIP_FULFILLMENT_ENTRY_KIND,
+        K::SetWorkspaceBinding => w::SET_WORKSPACE_BINDING_ENTRY_KIND,
         K::LeaveRequest => w::LEAVE_REQUEST_ENTRY_KIND,
         K::ZeroLeafLeave => w::ZERO_LEAF_LEAVE_ENTRY_KIND,
         K::LeaveCancellation => w::LEAVE_CANCELLATION_ENTRY_KIND,
@@ -866,9 +876,9 @@ pub fn invitation_closed_key(cid: &str, did: &str) -> String {
 pub fn removed_participants(kind: SignedMutationKind, body: &Value) -> Vec<String> {
     let changes = match kind {
         SignedMutationKind::PolicyTransition => &body["participantChanges"],
-        SignedMutationKind::CommitTransition | SignedMutationKind::LeaveCommitFulfillment => {
-            &body["manifest"]["participantChanges"]
-        }
+        SignedMutationKind::CommitTransition
+        | SignedMutationKind::LeaveCommitFulfillment
+        | SignedMutationKind::BatchMembershipFulfillment => &body["manifest"]["participantChanges"],
         SignedMutationKind::ZeroLeafLeave => {
             return body["actorDid"]
                 .as_str()
@@ -1836,6 +1846,19 @@ fn wire_recovery_coordinate_admissible(
 /// - For `joinAdd`: bound to `(cid, generation, groupId, lifecycle)` with monotone forward
 ///   `stateVersion`/`epoch` progress (`Spec §5.5`, `ctl #53`), mirroring `mls-ds`.
 pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms: i64) -> bool {
+    own_leaf_recovery_open_for_kind(record, current, cid, now_ms, false)
+}
+
+/// Conversation-kind-aware [`own_leaf_recovery_open`]: on `channel` (`is_channel == true`),
+/// `add` and `replace` requests are generation-scoped (monotone `stateVersion`/`epoch` within
+/// the same generation), matching `mls-ds` (`Spec §6.3 #2`). `direct`/`group` remain exact-coord.
+pub fn own_leaf_recovery_open_for_kind(
+    record: &Value,
+    current: &Value,
+    cid: &str,
+    now_ms: i64,
+    is_channel: bool,
+) -> bool {
     let unexpired = record["expiresAtMs"]
         .as_i64()
         .is_some_and(|expires| now_ms < expires);
@@ -1849,7 +1872,8 @@ pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms
         .as_str()
         .and_then(RecoveryKind::parse)
         .unwrap_or(RecoveryKind::Add);
-    if kind == RecoveryKind::JoinAdd {
+    let generation_scoped = kind == RecoveryKind::JoinAdd || is_channel;
+    if generation_scoped {
         let has_bound_coord = record.get("boundCoordinate").is_some_and(|v| !v.is_null());
         let bound_gen = record
             .get("boundGeneration")
@@ -1871,6 +1895,26 @@ pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms
     wire_recovery_coordinate_admissible(kind, &record["boundCoordinate"], &current, Some(cid))
 }
 
+/// Whether an open local recovery `record` has already been superseded on the server by this
+/// device's own leaf appearing in `state["leaves"]` (`holds_leaf == true`).
+///
+/// An `add` or `joinAdd` request asks to insert a leaf that does not yet exist; once the server
+/// lists this device's leaf in `state["leaves"]` while this device still has no local MLS group
+/// and no pending Welcome (for example, a burst of concurrent `joinAdd` fulfillments superseded
+/// the original Welcome before this device synced), the generation-scoped `joinAdd` record must
+/// NOT suppress submitting a `replace` recovery request at the current coordinate.
+/// A `replace` request explicitly expects `holds_leaf == true` and is never superseded by it.
+pub fn own_leaf_recovery_superseded_by_own_leaf(record: &Value, holds_leaf: bool) -> bool {
+    if !holds_leaf {
+        return false;
+    }
+    let kind = record["recoveryKind"]
+        .as_str()
+        .and_then(RecoveryKind::parse)
+        .unwrap_or(RecoveryKind::Add);
+    matches!(kind, RecoveryKind::JoinAdd | RecoveryKind::Add)
+}
+
 /// Whether a recovery Welcome whose signed fulfillment `body` names `prior` contradicts this
 /// device's own recorded request `own` (see [`own_leaf_recovery_open`] for the binding):
 /// - `add` / `replace`: the request binds the exact `prior` coordinate (failing closed on
@@ -1882,11 +1926,33 @@ pub fn own_leaf_recovery_open(record: &Value, current: &Value, cid: &str, now_ms
 ///
 /// For every kind, a Welcome that answers the same binding or the same request must answer this
 /// request (`recoveryRequestId`) to the reserved KeyPackage (`keyPackageRef`), when recorded.
+fn body_answers_recovery_request_id(body: &Value, id: &str) -> bool {
+    if body["recoveryRequestId"].as_str() == Some(id) {
+        return true;
+    }
+    body.pointer("/manifest/recoveryRequestIds")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(id)))
+}
+
 pub fn own_recovery_welcome_conflicts(
     own: &Value,
     body: &Value,
     prior: &Value,
     recipient_ref: &[u8],
+) -> bool {
+    own_recovery_welcome_conflicts_for_kind(own, body, prior, recipient_ref, false)
+}
+
+/// Conversation-kind-aware [`own_recovery_welcome_conflicts`] supporting both single
+/// `leafRecoveryFulfillmentBody` and batched `batchMembershipFulfillmentBody`, plus
+/// generation-scoped `add`/`replace` on `channel` (`Spec §6.3 #1–#2`).
+pub fn own_recovery_welcome_conflicts_for_kind(
+    own: &Value,
+    body: &Value,
+    prior: &Value,
+    recipient_ref: &[u8],
+    is_channel: bool,
 ) -> bool {
     let Some(id) = own["recoveryRequestId"].as_str() else {
         return false;
@@ -1895,8 +1961,9 @@ pub fn own_recovery_welcome_conflicts(
         .as_str()
         .and_then(RecoveryKind::parse)
         .unwrap_or(RecoveryKind::Add);
-    let same_request = body["recoveryRequestId"] == id;
-    let (claims_scope, admissible) = if kind == RecoveryKind::JoinAdd {
+    let same_request = body_answers_recovery_request_id(body, id);
+    let generation_scoped = kind == RecoveryKind::JoinAdd || is_channel;
+    let (claims_scope, admissible) = if generation_scoped {
         let bound_gen = own
             .get("boundGeneration")
             .and_then(Value::as_i64)
@@ -1930,14 +1997,27 @@ pub fn own_recovery_welcome_conflicts(
 /// device recorded as `own`: the request of that id, or, when mls-ds only said that one was open
 /// already ([`own_leaf_recovery_key`] then holds no id), one bound to the recorded coordinate.
 pub fn own_recovery_request_answered_by(own: &Value, body: &Value, prior: &Value) -> bool {
+    own_recovery_request_answered_by_for_kind(own, body, prior, false)
+}
+
+/// Conversation-kind-aware [`own_recovery_request_answered_by`] supporting batched fulfillments
+/// and generation-scoped channel `replace` requests.
+pub fn own_recovery_request_answered_by_for_kind(
+    own: &Value,
+    body: &Value,
+    prior: &Value,
+    is_channel: bool,
+) -> bool {
     match own["recoveryRequestId"].as_str() {
-        Some(id) => body["recoveryRequestId"] == id,
-        None => wire_recovery_coordinate_admissible(
-            RecoveryKind::Replace,
-            &own["boundCoordinate"],
-            prior,
-            None,
-        ),
+        Some(id) => body_answers_recovery_request_id(body, id),
+        None => {
+            let scope = if is_channel {
+                RecoveryKind::JoinAdd
+            } else {
+                RecoveryKind::Replace
+            };
+            wire_recovery_coordinate_admissible(scope, &own["boundCoordinate"], prior, None)
+        }
     }
 }
 
@@ -1961,6 +2041,20 @@ pub fn authorized_recovery_reservation(
     coordinate: &Value,
     cid: &str,
 ) -> Result<(Vec<u8>, Vec<u8>), MLSError> {
+    authorized_recovery_reservation_for_kind(authorization, request, state, coordinate, cid, false)
+}
+
+/// Conversation-kind-aware [`authorized_recovery_reservation`]: on `channel` (`is_channel == true`),
+/// `add` and `replace` requests are generation-scoped with monotone forward `(stateVersion, epoch)`
+/// progress, matching `mls-ds` (`Spec §6.3 #2`).
+pub fn authorized_recovery_reservation_for_kind(
+    authorization: &Value,
+    request: &Value,
+    state: &Value,
+    coordinate: &Value,
+    cid: &str,
+    is_channel: bool,
+) -> Result<(Vec<u8>, Vec<u8>), MLSError> {
     let refused = |what: &str| MLSError::Cryptography(format!("leaf recovery: {what}"));
     let reservation = &request["reservation"];
     let current = canonicalize_wire_coordinate(coordinate, Some(cid))?;
@@ -1973,7 +2067,7 @@ pub fn authorized_recovery_reservation(
     }
     let kind = authorization["recoveryKind"].as_str();
     match kind {
-        Some("add" | "replace") => {
+        Some("add" | "replace") if !is_channel => {
             if ![
                 &authorization["boundCoordinate"],
                 &request["boundCoordinate"],
@@ -1983,6 +2077,38 @@ pub fn authorized_recovery_reservation(
             .all(bound_to_current)
             {
                 return Err(refused("not bound to the current coordinate"));
+            }
+        }
+        Some("add" | "replace") => {
+            let current_gen = current["generation"]
+                .as_i64()
+                .ok_or_else(|| refused("current coordinate missing generation"))?;
+            for bound in [
+                &authorization["boundCoordinate"],
+                &request["boundCoordinate"],
+                &reservation["boundCoordinate"],
+            ] {
+                if bound.is_null() {
+                    continue;
+                }
+                let canon = canonicalize_wire_coordinate(bound, Some(cid))?;
+                if canon["generation"].as_i64() != Some(current_gen)
+                    || !wire_recovery_coordinate_admissible(
+                        RecoveryKind::JoinAdd,
+                        &canon,
+                        &current,
+                        Some(cid),
+                    )
+                {
+                    return Err(refused(
+                        "channel recovery boundCoordinate not admissible at current coordinate",
+                    ));
+                }
+            }
+            if let Some(auth_gen) = authorization.get("boundGeneration").and_then(Value::as_i64) {
+                if auth_gen != current_gen {
+                    return Err(refused("channel recovery boundGeneration mismatch"));
+                }
             }
         }
         Some("joinAdd") => {
@@ -2125,11 +2251,16 @@ pub fn roster_from_participants(participants: &Value) -> Result<Value, MLSError>
         .ok_or_else(|| refused("participants"))?;
     let mut roster = serde_json::Map::new();
     for row in rows {
-        let (Some(did), Some(role @ ("admin" | "member")), Some(status @ ("active" | "pending"))) = (
+        let (
+            Some(did),
+            Some(role @ ("admin" | "moderator" | "member")),
+            Some(status @ ("active" | "pending")),
+        ) = (
             row["userDid"].as_str(),
             row["role"].as_str(),
             row["status"].as_str(),
-        ) else {
+        )
+        else {
             return Err(refused("participant row"));
         };
         let mut verified = json!({ "role": role, "status": status });
@@ -2173,9 +2304,10 @@ pub fn apply_roster_effects(roster: &mut Value, kind: SignedMutationKind, body: 
     };
     let changes = match kind {
         K::PolicyTransition => &body["participantChanges"],
-        K::CommitTransition | K::LeaveCommitFulfillment | K::LeafRecoveryFulfillment => {
-            &body["manifest"]["participantChanges"]
-        }
+        K::CommitTransition
+        | K::LeaveCommitFulfillment
+        | K::LeafRecoveryFulfillment
+        | K::BatchMembershipFulfillment => &body["manifest"]["participantChanges"],
         K::ParticipantAcceptance => {
             if let Some(did) = body["actorDid"].as_str() {
                 if let Some(row) = roster.get_mut(did).filter(|row| row["status"] == "pending") {
@@ -2264,9 +2396,27 @@ fn canonical_invitation_provenance_value(provenance: &Value) -> Option<Value> {
     })
 }
 
+/// Return `did`'s active [`crate::groups::lifecycle::MemberRole`] in `roster`, if active.
+pub fn active_roster_role(
+    roster: Option<&Value>,
+    did: &str,
+) -> Option<crate::groups::lifecycle::MemberRole> {
+    let row = roster?.get(did)?;
+    if row["status"].as_str() != Some("active") {
+        return None;
+    }
+    match row["role"].as_str()? {
+        "admin" => Some(crate::groups::lifecycle::MemberRole::Admin),
+        "moderator" => Some(crate::groups::lifecycle::MemberRole::Moderator),
+        "member" => Some(crate::groups::lifecycle::MemberRole::Member),
+        _ => None,
+    }
+}
+
 /// `did` is an active admin of `cid` by this device's verified `roster`, the only authority an
-/// admin action (a reset activation) is accepted under. Without a verified roster nothing
-/// establishes it ([`MLSError::RosterUnverified`]): a participant's signature alone never does.
+/// admin action (a reset activation, metadata/workspaceBinding update, role change, or close) is
+/// accepted under. Without a verified roster nothing establishes it ([`MLSError::RosterUnverified`]):
+/// a participant's signature alone never does.
 pub fn require_active_admin(roster: Option<&Value>, did: &str, cid: &str) -> Result<(), MLSError> {
     let roster = roster.ok_or_else(|| MLSError::RosterUnverified {
         conversation_id: cid.to_owned(),
@@ -2279,9 +2429,56 @@ pub fn require_active_admin(roster: Option<&Value>, did: &str, cid: &str) -> Res
     )))
 }
 
+/// On `conversationKind == "channel"`, permit an active `admin` OR active `moderator` (`OQ-4B`:
+/// member removal of non-admins and channel invite-link create/revoke/rotate). On `direct` /
+/// `group` (or unknown kind), strictly require active `admin`.
+pub fn require_active_admin_or_channel_moderator(
+    roster: Option<&Value>,
+    conversation_kind: Option<&str>,
+    did: &str,
+    cid: &str,
+) -> Result<crate::groups::lifecycle::MemberRole, MLSError> {
+    let roster = roster.ok_or_else(|| MLSError::RosterUnverified {
+        conversation_id: cid.to_owned(),
+    })?;
+    if roster[did]["status"] != "active" {
+        return Err(MLSError::insufficient_permissions(format!(
+            "{did} is not an active participant of {cid}"
+        )));
+    }
+    match roster[did]["role"].as_str() {
+        Some("admin") => Ok(crate::groups::lifecycle::MemberRole::Admin),
+        Some("moderator") if conversation_kind == Some("channel") => {
+            Ok(crate::groups::lifecycle::MemberRole::Moderator)
+        }
+        _ => Err(MLSError::insufficient_permissions(format!(
+            "{did} lacks admin/moderator permission on {cid}"
+        ))),
+    }
+}
+
+/// Extract `authorProof.roleAtOrigin` from a clean-chat `#metadataSnapshot` JSON object.
+pub fn metadata_snapshot_role_at_origin(snapshot_json: &Value) -> Option<&str> {
+    snapshot_json
+        .pointer("/authorProof/roleAtOrigin")
+        .and_then(Value::as_str)
+}
+
 /// Private-use (`RFC 9420` §17.3) GroupInfo extension type of a recovery Welcome's
 /// MLS-authenticated state attestation ([`recovery_attestation_extension`]).
 pub const ROSTER_ATTESTATION_EXTENSION_TYPE: u16 = 0xff01;
+
+/// Private-use (`RFC 9420` §17.3) GroupInfo extension type carrying a bounded canonical DAG-CBOR
+/// Partridge v2 `history_keyring_transfer` (`Spec §7.1`, `joinAdd` channel Welcomes only).
+pub const HISTORY_KEYRING_TRANSFER_EXTENSION_TYPE: u16 = 0xff03;
+
+/// Wrap canonical DAG-CBOR `0xFF03` `history_keyring_transfer` bytes as an OpenMLS `Extension`.
+pub fn history_keyring_transfer_extension(cbor_bytes: Vec<u8>) -> Extension {
+    Extension::Unknown(
+        HISTORY_KEYRING_TRANSFER_EXTENSION_TYPE,
+        UnknownExtension(cbor_bytes),
+    )
+}
 
 /// The state a fulfiller puts in the GroupInfo of its recovery Welcome: `cid`, joined
 /// `generation`, its effective history-backup policy, its verified roster when available, and
@@ -2331,6 +2528,98 @@ pub fn recovery_attestation_extension_with_invite_links(
         ROSTER_ATTESTATION_EXTENSION_TYPE,
         UnknownExtension(serde_json::to_vec(&attestation)?),
     ))
+}
+
+/// Compact `0xff01` GroupInfo attestation for `channel` Welcomes (`Spec §6.2 #2`, `§7.1`):
+/// replaces the full inline `roster` map with the 32-byte canonical `rosterHash` (standard base64)
+/// and optionally embeds the Partridge v2 `channelEra` attestation.
+pub fn recovery_attestation_extension_compact(
+    cid: &str,
+    generation: i64,
+    roster_hash: &[u8; 32],
+    history_backup: bool,
+    active_invite_links: Option<&[crate::client::invite_link::VerifiedActiveInviteLink]>,
+) -> Result<Extension, MLSError> {
+    recovery_attestation_extension_compact_with_channel_era(
+        cid,
+        generation,
+        roster_hash,
+        history_backup,
+        active_invite_links,
+        None,
+    )
+}
+
+/// Compact `0xff01` GroupInfo attestation for `channel` Welcomes with optional Partridge v2
+/// `channelEra` JSON object (`Spec §7.1`).
+pub fn recovery_attestation_extension_compact_with_channel_era(
+    cid: &str,
+    generation: i64,
+    roster_hash: &[u8; 32],
+    history_backup: bool,
+    active_invite_links: Option<&[crate::client::invite_link::VerifiedActiveInviteLink]>,
+    channel_era_json: Option<Value>,
+) -> Result<Extension, MLSError> {
+    let mut attestation = json!({
+        "conversationId": cid,
+        "generation": generation,
+        "historyBackup": history_backup,
+        "rosterHash": STANDARD.encode(roster_hash),
+    });
+    if let Some(links) = active_invite_links {
+        crate::client::invite_link::validate_active_invite_links(links)?;
+        let mut sorted = links.to_vec();
+        sorted.sort_by(|a, b| a.invite_link_id.cmp(&b.invite_link_id));
+        let encoded: Vec<Value> = sorted
+            .iter()
+            .map(crate::client::invite_link::VerifiedActiveInviteLink::to_attestation_json)
+            .collect::<Result<Vec<_>, _>>()?;
+        attestation["activeInviteLinks"] = Value::Array(encoded);
+    }
+    if let Some(era_val) = channel_era_json {
+        attestation["channelEra"] = era_val;
+    }
+    Ok(Extension::Unknown(
+        ROSTER_ATTESTATION_EXTENSION_TYPE,
+        UnknownExtension(serde_json::to_vec(&attestation)?),
+    ))
+}
+
+/// Extract the attested Partridge v2 `channelEra` ([`labyrinth::channel_archive::ChannelEraAttestation`])
+/// from a verified `0xff01` GroupInfo attestation when present (`Spec §7.1`).
+#[cfg(feature = "labyrinth")]
+pub fn attested_channel_era(
+    attestation: &[u8],
+    cid: &str,
+    generation: i64,
+) -> Result<Option<labyrinth::channel_archive::ChannelEraAttestation>, MLSError> {
+    let attestation = recovery_attestation_value(attestation, cid, generation)?;
+    let Some(raw_era) = attestation.get("channelEra") else {
+        return Ok(None);
+    };
+    let parsed: labyrinth::channel_archive::ChannelEraAttestation =
+        serde_json::from_value(raw_era.clone()).map_err(|e| {
+            MLSError::Cryptography(format!("recovery attestation: invalid channelEra: {e}"))
+        })?;
+    Ok(Some(parsed))
+}
+
+/// Extract the attested 32-byte `rosterHash` from a compact `0xff01` GroupInfo extension when
+/// present (returning `Ok(None)` for full inline-roster `0xff01` extensions).
+pub fn attested_roster_hash(
+    attestation: &[u8],
+    cid: &str,
+    generation: i64,
+) -> Result<Option<[u8; 32]>, MLSError> {
+    let attestation = recovery_attestation_value(attestation, cid, generation)?;
+    let Some(raw_hash) = attestation.get("rosterHash") else {
+        return Ok(None);
+    };
+    let bytes = json_bytes(raw_hash)?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        MLSError::Cryptography("recovery attestation: rosterHash must be 32 bytes".into())
+    })?;
+    Ok(Some(arr))
 }
 
 /// Verified `activeInviteLinks` snapshot carried in a recovery Welcome's `0xff01` attestation
@@ -4059,6 +4348,21 @@ pub fn space_avatar_from_metadata_row(
 
 /// The complete stored [`GroupMetadataV1`] of a conversation, every field the decrypted snapshot
 /// carried included. A row whose JSON does not decode falls back to its columns.
+/// The workspace binding this device has verified for a channel: the server-registered copy when
+/// there is one, with the rolling history window that only the encrypted group metadata carries.
+pub(crate) fn merge_stored_workspace_binding(
+    registered_json: Option<String>,
+    metadata: Option<&crate::storage::GroupMetadataRow>,
+) -> Option<crate::metadata::WorkspaceBinding> {
+    let encrypted = metadata
+        .map(group_metadata_v1_from_row)
+        .and_then(|meta| meta.workspace_binding);
+    registered_json
+        .and_then(|raw| serde_json::from_str::<crate::metadata::WorkspaceBinding>(&raw).ok())
+        .map(|registered| registered.with_rolling_days_from(encrypted.as_ref()))
+        .or(encrypted)
+}
+
 pub fn group_metadata_v1_from_row(row: &crate::storage::GroupMetadataRow) -> GroupMetadataV1 {
     if let Ok(meta) = serde_json::from_str::<GroupMetadataV1>(&row.metadata_json) {
         return meta;
@@ -4070,6 +4374,16 @@ pub fn group_metadata_v1_from_row(row: &crate::storage::GroupMetadataRow) -> Gro
     meta.space_avatar = space_avatar_from_metadata_row(row);
     meta.avatar_content_type = meta.space_avatar.as_ref().and_then(|a| a.mime_type.clone());
     if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&row.metadata_json) {
+        if let Some(binding_val) = fields
+            .get("workspace_binding")
+            .or_else(|| fields.get("workspaceBinding"))
+        {
+            if let Ok(binding) =
+                serde_json::from_value::<crate::metadata::WorkspaceBinding>(binding_val.clone())
+            {
+                meta.workspace_binding = Some(binding);
+            }
+        }
         for (key, value) in fields {
             if !matches!(
                 key.as_str(),
@@ -4079,6 +4393,8 @@ pub fn group_metadata_v1_from_row(row: &crate::storage::GroupMetadataRow) -> Gro
                     | "avatar_blob_locator"
                     | "avatar_content_type"
                     | "space_avatar"
+                    | "workspace_binding"
+                    | "workspaceBinding"
             ) {
                 meta.extra.insert(key, value);
             }
@@ -5514,6 +5830,30 @@ mod tests {
             CONVERSATION,
             expires - 1
         ));
+    }
+
+    #[test]
+    fn own_leaf_recovery_superseded_by_own_leaf_handles_join_add_add_and_replace() {
+        let join_add = json!({ "recoveryKind": "joinAdd" });
+        let add = json!({ "recoveryKind": "add" });
+        let missing_kind = json!({});
+        let replace = json!({ "recoveryKind": "replace" });
+
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&join_add, false));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&add, false));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(
+            &missing_kind,
+            false
+        ));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&replace, false));
+
+        assert!(own_leaf_recovery_superseded_by_own_leaf(&join_add, true));
+        assert!(own_leaf_recovery_superseded_by_own_leaf(&add, true));
+        assert!(own_leaf_recovery_superseded_by_own_leaf(
+            &missing_kind,
+            true
+        ));
+        assert!(!own_leaf_recovery_superseded_by_own_leaf(&replace, true));
     }
 
     #[test]

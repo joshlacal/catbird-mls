@@ -483,12 +483,15 @@ plant_p16 = ["sim"]
 plant_p17 = ["sim"]
 plant_mutation_journal_roll_forward = ["sim"]
 plant_oversized_inline_push = ["sim"]
+plant_admit_ejected_workspace_member = ["sim"]
+plant_reuse_pre_kick_space_read_cap = ["sim"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util", "process", "rt-multi-thread", "macros"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 petrel = { path = "../Petrel/rust/petrel", default-features = false }
+petrel-groups = { path = "../Petrel/rust/petrel-groups", default-features = false, features = ["internal"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
 shuttle = { version = "0.8.1", optional = true }
 
@@ -511,6 +514,7 @@ audiopus_sys = { version = "0.2", features = ["static"], optional = true }
 ogg = { version = "0.9", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+petrel-groups = { path = "../Petrel/rust/petrel-groups", default-features = false, features = ["wasm", "internal"] }
 tokio = { version = "1", features = ["sync", "rt"] }
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["Window", "Performance", "console"] }

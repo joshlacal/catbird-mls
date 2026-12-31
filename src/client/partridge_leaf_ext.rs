@@ -707,6 +707,14 @@ pub(crate) fn mark_active_conversations_for_leaf_refresh_tx(
     let mut marked = 0usize;
     for convo in convos {
         let cid = &convo.conversation_id;
+        // Partridge v2 `channel` conversations never use `0xFF02` leaf refresh waves (`Spec §7.2`).
+        if tx
+            .get_account_meta(&format!("conversation_kind:{cid}"))?
+            .as_deref()
+            == Some("channel")
+        {
+            continue;
+        }
         let retired = tx
             .get_account_meta(&format!("retired_conversation:{cid}"))?
             .is_some();

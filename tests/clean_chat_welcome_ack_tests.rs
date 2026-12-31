@@ -128,6 +128,7 @@ async fn welcome_fixture() -> WelcomeFixture {
         description: "Keep encrypted metadata and history".into(),
         avatar_blob_locator: None,
         avatar_content_type: None,
+        workspace_binding: None,
         extra: Default::default(),
         space_avatar: None,
     };
