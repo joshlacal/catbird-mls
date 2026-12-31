@@ -2270,6 +2270,48 @@ impl labyrinth::client::StateSink for VaultStateSink {
 /// `(conversationId, member DIDs, [(messageId, timestampMs, frame)])`.
 pub type ArchiveBatch = (String, Vec<String>, Vec<(String, u64, Vec<u8>)>);
 
+/// Result of attempting an exclusive durable-queue archive operation on one conversation.
+pub(crate) enum ExclusiveArchiveResult<T> {
+    /// Another caller already holds staged sender or owner work for this conversation.
+    Busy,
+    /// Exclusive staging was acquired and attempted; temporary staging has been cleaned up.
+    Attempted(labyrinth::Result<T>),
+}
+
+/// RAII guard for durable-queue temporary staging on one conversation.
+///
+/// Acquires exclusive ownership of `conversation_id`'s in-memory staging slot only
+/// when it is empty (`self.lab.pending(conversation_id) == 0`), so unrelated sender
+/// or owner entries staged by another caller are never clobbered. On every exit path
+/// — success, retryable/terminal/verification error, persistence error, or async
+/// cancellation (future drop) — [`Drop`] cleans up only this owned staging slot.
+struct OwnedConversationStaging<'a> {
+    session: &'a mut LabyrinthSession,
+    conversation_id: String,
+}
+
+impl<'a> OwnedConversationStaging<'a> {
+    fn try_acquire(session: &'a mut LabyrinthSession, conversation_id: &str) -> Option<Self> {
+        if session.lab.pending(conversation_id) > 0 {
+            return None;
+        }
+        Some(Self {
+            session,
+            conversation_id: conversation_id.to_owned(),
+        })
+    }
+
+    fn session(&mut self) -> &mut LabyrinthSession {
+        self.session
+    }
+}
+
+impl Drop for OwnedConversationStaging<'_> {
+    fn drop(&mut self) {
+        self.session.lab.discard_pending(&self.conversation_id);
+    }
+}
+
 /// Outcome of a peer-epoch trust check ([`LabyrinthSession::verify_peer_epoch_chain`],
 /// [`LabyrinthSession::check_peer_epoch_attested`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3600,17 +3642,32 @@ impl LabyrinthSession {
         let did = self.did.clone();
         let raw = self.lab.load_message(conversation_id, message_id).await;
         let h = self.try_finish(raw)?;
-        // Another member's witness copy of my message is not my own archive write.
+        // Another member's witness copy or a personal mailbox copy is not a normal sender write.
         Ok(h.map(|h| {
             h.messages.iter().any(|m| {
-                m.message_id == message_id
-                    && m.source != labyrinth::client::MessageSource::Witness
+                m.thread_id == conversation_id
+                    && m.message_id == message_id
+                    && m.source == labyrinth::client::MessageSource::Sender
                     && m.sender.as_deref() == Some(did.as_str())
             }) || h
                 .redacted
                 .iter()
                 .any(|r| r.message_id == message_id && r.sender == did)
         }))
+    }
+
+    /// Loads this account's personal owner archive for `conversation_id` without
+    /// consulting the conversation Space or resetting session state on read failure.
+    pub(crate) async fn load_owner_thread_for_reconcile(
+        &mut self,
+        conversation_id: &str,
+    ) -> Result<labyrinth::Result<labyrinth::client::ThreadHistory>> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab.load_owner_thread(conversation_id).await
+        }
+        .await;
+        self.try_finish(raw)
     }
 
     pub async fn archive_conversation(
@@ -3673,8 +3730,141 @@ impl LabyrinthSession {
         out
     }
 
+    /// Returns `true` when `conversation_id` already has staged sender or owner
+    /// entries in the in-memory outbox.
+    pub(crate) fn has_pending(&self, conversation_id: &str) -> bool {
+        self.lab.pending(conversation_id) > 0
+    }
+
+    /// Durable-queue sender archive with exclusive temporary staging.
+    ///
+    /// Returns [`ExclusiveArchiveResult::Busy`] without mutating the outbox if
+    /// another caller already has staged sender or owner work for
+    /// `conversation_id`. Otherwise borrows the empty staging slot exclusively
+    /// and cleans up only that owned staging on every exit, including async
+    /// cancellation (future drop).
+    pub(crate) async fn archive_conversation_exclusive(
+        &mut self,
+        conversation_id: &str,
+        members: &[String],
+        items: &[(String, u64, Vec<u8>)],
+    ) -> Result<ExclusiveArchiveResult<Vec<RosterExclusion>>> {
+        let Some(mut staging) = OwnedConversationStaging::try_acquire(self, conversation_id) else {
+            return Ok(ExclusiveArchiveResult::Busy);
+        };
+        let raw = async {
+            let session = staging.session();
+            session.sync_epochs_healing_squats().await?;
+            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let r = session.lab.resolve_roster_report(&members).await?;
+            for (message_id, ts, frame) in items {
+                session
+                    .lab
+                    .archive_outgoing(conversation_id, &r.roster, message_id, *ts, frame)
+                    .await?;
+            }
+            session.lab.flush_thread(conversation_id).await?;
+            Ok(r.excluded)
+        }
+        .await;
+        let out = staging.session().try_finish(raw);
+        drop(staging);
+        out.map(ExclusiveArchiveResult::Attempted)
+    }
+
+    /// Durable-queue owner-fallback archive with exclusive temporary staging.
+    ///
+    /// Returns [`ExclusiveArchiveResult::Busy`] without mutating the outbox if
+    /// another caller already has staged sender or owner work for
+    /// `conversation_id`. Otherwise borrows the empty staging slot exclusively
+    /// and cleans up only that owned staging on every exit, including async
+    /// cancellation (future drop).
+    pub(crate) async fn archive_owner_fallback_exclusive(
+        &mut self,
+        conversation_id: &str,
+        items: &[(String, u64, String, Vec<u8>)],
+    ) -> Result<ExclusiveArchiveResult<usize>> {
+        if items.is_empty() {
+            return Ok(ExclusiveArchiveResult::Attempted(Ok(0)));
+        }
+        let Some(mut staging) = OwnedConversationStaging::try_acquire(self, conversation_id) else {
+            return Ok(ExclusiveArchiveResult::Busy);
+        };
+        let raw = async {
+            let session = staging.session();
+            session.sync_epochs_healing_squats().await?;
+            let mut count = 0usize;
+            for (message_id, ts, sender_did, frame) in items {
+                session
+                    .lab
+                    .archive_owner_attributed(conversation_id, message_id, *ts, sender_did, frame)
+                    .await?;
+                count += 1;
+            }
+            session.lab.flush_owner(conversation_id).await?;
+            Ok(count)
+        }
+        .await;
+        let out = staging.session().try_finish(raw);
+        drop(staging);
+        out.map(ExclusiveArchiveResult::Attempted)
+    }
+
     pub fn discard_pending(&mut self, conversation_id: &str) {
         self.lab.discard_pending(conversation_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self, conversation_id: &str) -> usize {
+        self.lab.pending(conversation_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn stage_sender_for_test(
+        &mut self,
+        conversation_id: &str,
+        members: &[String],
+        message_id: &str,
+        ts: u64,
+        frame: &[u8],
+    ) -> Result<()> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let roster = self.lab.resolve_roster(&members).await?;
+            self.lab
+                .archive_outgoing(conversation_id, &roster, message_id, ts, frame)
+                .await
+                .map(|_| ())
+        }
+        .await;
+        self.finish(raw)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn stage_owner_for_test(
+        &mut self,
+        conversation_id: &str,
+        message_id: &str,
+        ts: u64,
+        sender_did: &str,
+        frame: &[u8],
+    ) -> Result<()> {
+        let raw = async {
+            self.sync_epochs_healing_squats().await?;
+            self.lab
+                .archive_owner_attributed(conversation_id, message_id, ts, sender_did, frame)
+                .await
+                .map(|_| ())
+        }
+        .await;
+        self.finish(raw)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush_staged_for_test(&mut self, conversation_id: &str) -> Result<()> {
+        let raw = self.lab.flush_thread(conversation_id).await.map(|_| ());
+        self.finish(raw)
     }
 
     /// Publish the author's immutable message-scoped redaction through the

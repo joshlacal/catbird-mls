@@ -9364,6 +9364,11 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
         Err(MLSError::DirectRequestPending {
             last_error_code, ..
         }) => last_error_code,
+        Err(MLSError::Transport { message, .. }) => message
+            .rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .map(str::to_owned)
+            .unwrap_or(message),
         other => panic!("expected a refusal, got {other:?}"),
     };
 
@@ -9489,7 +9494,11 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
     refuse(ACCEPT, "CapacityUnavailable", None);
     assert!(matches!(
         bob.accept_direct_request(&request_id),
-        Err(MLSError::InvalidState(code)) if code == "CapacityUnavailable"
+        Err(MLSError::Transport {
+            status: Some(503),
+            retryable: true,
+            ref message,
+        }) if message.contains("CapacityUnavailable")
     ));
     assert!(acceptance().is_some());
     bob.accept_direct_request(&request_id)
@@ -11146,8 +11155,23 @@ fn rate_limited_discovery_keeps_authorized_room_delivery_and_resumes_at_retry_af
             ("<conversation-inventory>", "RateLimited"),
             (denied.as_str(), "NotEntitled"),
         ] {
-            assert!(failures.iter().any(|f| f.conversation_id == cid
-                && matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)), "{error}");
+            assert!(
+                failures.iter().any(|f| f.conversation_id == cid
+                    && matches!(
+                        f.error.as_ref(),
+                        MLSError::InvalidState(reason) if reason == code
+                    )
+                    || (f.conversation_id == cid
+                        && matches!(
+                            f.error.as_ref(),
+                            MLSError::Transport {
+                                status: Some(429),
+                                retryable: true,
+                                message,
+                            } if message.contains(code)
+                        ))),
+                "{error}"
+            );
         }
         assert_eq!(last_seq(&alice, &denied), denied_seq);
         assert_eq!(watermark(&denied), denied_ack);
@@ -11230,7 +11254,8 @@ fn rate_limited_discovery_requires_both_http_status_and_protocol_code() {
         assert!(
             matches!(error, MLSError::SyncIncomplete { applied: 0, ref failures }
             if matches!(failures.as_slice(), [f] if f.conversation_id == "<conversation-inventory>"
-                && matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code))),
+                && (matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)
+                    || matches!(f.error.as_ref(), MLSError::Transport { retryable: true, message, .. } if message.contains(code))))),
             "{error}"
         );
         assert_eq!(last_seq(&bob, &cid), baseline);
@@ -16786,7 +16811,14 @@ fn enroll_device_only_adopts_own_device_on_device_already_exists_refusal() {
         .enroll_device(&scopes)
         .expect_err("non-DeviceAlreadyExists error must not adopt DS enrollment");
     assert!(
-        matches!(&err, MLSError::InvalidState(code) if code == "RateLimited"),
+        matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(429),
+                retryable: true,
+                message,
+            } if message.contains("RateLimited")
+        ),
         "expected RateLimited refusal, got {err:?}"
     );
     let pds_writes = ds
@@ -17586,7 +17618,17 @@ fn c33_explicit_direct_request_and_server_verified_cancellation() {
     let err = alice
         .create_direct_request(&dm_cid, BOB_DID, "Hey Bob!")
         .expect_err("transient prepare failure");
-    assert!(matches!(err, MLSError::InvalidState(ref c) if c == "CapacityUnavailable"));
+    assert!(
+        matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                message,
+            } if message.contains("CapacityUnavailable")
+        ),
+        "expected retryable CapacityUnavailable transport error, got {err:?}"
+    );
 
     let status = alice
         .pending_direct_request_status(BOB_DID)

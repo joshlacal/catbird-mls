@@ -3733,6 +3733,21 @@ pub(crate) mod native_client {
                 else {
                     return Ok((0, false));
                 };
+                let local_key = format!(
+                    "{}{conv_id_db}",
+                    super::message_erase::LOCAL_READ_WATERMARK_PREFIX
+                );
+                let prev = tx
+                    .get_account_meta(&local_key)?
+                    .and_then(|raw| raw.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                if read_through_seq > prev {
+                    tx.put_account_meta(
+                        &local_key,
+                        &read_through_seq.to_string(),
+                        self.hooks.now_ms(),
+                    )?;
+                }
                 #[cfg(feature = "labyrinth")]
                 self.maybe_enqueue_pending_read_state_tx(tx, &conv_id_db, read_through_seq as u64)?;
                 Ok((remaining, changed))

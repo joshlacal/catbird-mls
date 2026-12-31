@@ -500,15 +500,94 @@ mod tests {
 
     #[test]
     fn open_rejects_wrong_suite_byte() {
+        #[derive(Deserialize)]
+        struct LegacyPostFixture {
+            circle_id: String,
+            key_version: u64,
+            post_uri: String,
+            author_did: String,
+            created_at: String,
+            circle_key_hex: String,
+            author_epoch_root_hex: String,
+            author_sig_public_hex: String,
+            author_epoch_head_hex: String,
+            ciphertext_hex: String,
+            sig_hex: String,
+            expected_suite_byte: u8,
+            expected_error: String,
+        }
+
+        // Genuine Labyrinth v1.0 (Suite::GcmExtended, 0x01) sealed post fixture:
+        // real key, real AAD, valid v1.0 AEAD ciphertext, and valid author signature.
+        let fixture: LegacyPostFixture = serde_json::from_str(include_str!(
+            "../../tests/fixtures/legacy_v1_gcm_extended_circle_post.json"
+        ))
+        .expect("legacy fixture json");
+
+        let circle_key: [u8; 32] = hex::decode(&fixture.circle_key_hex)
+            .expect("circle_key_hex")
+            .try_into()
+            .expect("circle_key len");
+        let author_epoch_root: [u8; 32] = hex::decode(&fixture.author_epoch_root_hex)
+            .expect("author_epoch_root_hex")
+            .try_into()
+            .expect("author_epoch_root len");
+        let author_sig_public: [u8; 32] = hex::decode(&fixture.author_sig_public_hex)
+            .expect("author_sig_public_hex")
+            .try_into()
+            .expect("author_sig_public len");
+        let author_epoch_head: [u8; 32] = hex::decode(&fixture.author_epoch_head_hex)
+            .expect("author_epoch_head_hex")
+            .try_into()
+            .expect("author_epoch_head len");
+        let ciphertext = hex::decode(&fixture.ciphertext_hex).expect("ciphertext_hex");
+        let sig: [u8; 64] = hex::decode(&fixture.sig_hex)
+            .expect("sig_hex")
+            .try_into()
+            .expect("sig len");
+
+        let author = MailboxKeys::derive(&author_epoch_root, 0);
+        assert_eq!(author.sig_public.0, author_sig_public);
+        assert_eq!(ciphertext[0], fixture.expected_suite_byte);
+        assert_eq!(ciphertext[0], 0x01);
+
+        let h = CirclePostHeader {
+            circle_id: fixture.circle_id,
+            key_version: fixture.key_version,
+            post_uri: fixture.post_uri,
+            author_did: fixture.author_did,
+            created_at: fixture.created_at,
+        };
+        let sealed = SealedPost {
+            ciphertext,
+            sig,
+            author_epoch_head,
+        };
+
+        // Signature over the legacy ciphertext is valid, so rejection happens at the suite check.
+        author
+            .sig_public
+            .verify(&sig_message(&sealed.ciphertext), &sealed.sig)
+            .expect("legacy fixture signature verifies");
+
+        assert_eq!(
+            open_post(&sealed, &h, &circle_key, &author.sig_public),
+            Err(CircleError::Malformed(fixture.expected_error))
+        );
+    }
+
+    #[test]
+    fn open_rejects_altered_suite_byte_on_dndk_ciphertext() {
         let author = author_keys();
         let key = random32();
         let h = header();
-        // Real key, real AAD, valid signature: only the suite differs.
+        // Regression: a current DNDK-GCM ciphertext whose leading suite byte is
+        // rewritten to retired v1.0 (0x01) and re-signed is rejected as malformed.
         let post_key = derive_post_key(&key, &h.circle_id, &h.post_uri);
         let padded = pad(&serde_json::to_vec(&payload()).expect("json"));
-        let ciphertext =
-            encrypt(Suite::GcmExtended, &post_key, &post_aad(&h), &padded).expect("encrypt");
-        assert_eq!(ciphertext[0], Suite::GcmExtended as u8);
+        let mut ciphertext =
+            encrypt(Suite::DndkGcm, &post_key, &post_aad(&h), &padded).expect("encrypt");
+        ciphertext[0] = 0x01; // retired v1.0 suite byte
         let mut msg = POST_SIG_PREFIX.to_vec();
         msg.extend_from_slice(&ciphertext);
         let sealed = SealedPost {
@@ -516,10 +595,12 @@ mod tests {
             sig: author.sig_secret.sign(&msg).expect("sign"),
             author_epoch_head: random32(),
         };
-        assert!(matches!(
+        assert_eq!(
             open_post(&sealed, &h, &key, &author.sig_public),
-            Err(CircleError::Malformed(_))
-        ));
+            Err(CircleError::Malformed(
+                "ciphertext suite is not DNDK-GCM".into()
+            ))
+        );
     }
 
     #[test]

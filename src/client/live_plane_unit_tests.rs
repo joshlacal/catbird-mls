@@ -5037,7 +5037,14 @@ fn create_only_publication_reads_back_the_record_however_the_duplicate_is_refuse
         .publish_pds_record_create_only(COLLECTION, "self", b"{}".to_vec(), |_| true)
         .unwrap_err();
     assert!(
-        matches!(&failure, MLSError::InvalidState(code) if code == "InternalServerError"),
+        matches!(
+            &failure,
+            MLSError::Transport {
+                status: Some(500),
+                retryable: true,
+                message,
+            } if message.contains("InternalServerError")
+        ),
         "{failure:?}"
     );
 
@@ -5483,6 +5490,399 @@ fn chat_response_error_and_auth_classifiers_use_typed_variants() {
         }
     ));
     assert!(!is_chat_ds_auth_error(&raw_503));
+}
+
+#[test]
+fn chat_response_error_decodes_and_classifies_while_keeping_ffi_payload_stable() {
+    use crate::error::{MlsFfiError, SyncFailureCode};
+    use crate::orchestrator::canonical_transport::MAX_RETRY_AFTER_SECS;
+
+    let json_resp = |status: u16, error: &str, retry_after: Option<&str>| PlatformHttpResponse {
+        status,
+        headers: retry_after
+            .map(|v| {
+                vec![crate::client::PlatformHttpHeader {
+                    name: "Retry-After".to_string(),
+                    value: v.to_string(),
+                }]
+            })
+            .unwrap_or_default(),
+        body: serde_json::to_vec(&json!({ "error": error, "message": error })).unwrap(),
+    };
+
+    // 401 AccountSessionExpired -> AuthRequired; auth error = true, device key rejection = false.
+    let session_resp = json_resp(401, "AccountSessionExpired", None);
+    let session_decoded = decode_chat_response_error(&session_resp);
+    assert_eq!(session_decoded.kind, DecodedChatErrorKind::AuthRequired);
+    assert!(!session_decoded.retryable);
+    assert_eq!(session_decoded.retry_after_secs, None);
+    assert_eq!(
+        session_decoded.protocol_code.as_deref(),
+        Some("AccountSessionExpired")
+    );
+    let session_expired = chat_response_error("POST /x", &session_resp);
+    assert!(matches!(
+        &session_expired,
+        MLSError::AuthRequired { reason } if reason == "AccountSessionExpired"
+    ));
+    assert!(is_chat_ds_auth_error(&session_expired));
+    assert!(!is_device_key_rejection(&session_expired));
+    assert_eq!(
+        MlsFfiError::from(session_expired),
+        MlsFfiError::AuthRequired {
+            reason: "AccountSessionExpired".into(),
+        }
+    );
+
+    // 429 RateLimited with Retry-After -> internal DecodedChatResponseError carries exact
+    // retry_after_secs & protocol_code, converting to stable 3-field MLSError::Transport and
+    // MlsFfiError::Transport { status, retryable, message }.
+    let rate_limited_resp = json_resp(429, "RateLimited", Some("42"));
+    let rate_limited_decoded = decode_chat_response_error(&rate_limited_resp);
+    assert_eq!(rate_limited_decoded.kind, DecodedChatErrorKind::Transient);
+    assert!(rate_limited_decoded.retryable);
+    assert_eq!(rate_limited_decoded.retry_after_secs, Some(42));
+    assert_eq!(
+        rate_limited_decoded.protocol_code.as_deref(),
+        Some("RateLimited")
+    );
+    let rate_limited = rate_limited_decoded.to_mls_error("POST /x");
+    assert!(matches!(
+        &rate_limited,
+        MLSError::Transport {
+            status: Some(429),
+            retryable: true,
+            message,
+        } if message.contains("RateLimited")
+    ));
+    assert_eq!(
+        SyncFailureCode::from(&rate_limited),
+        SyncFailureCode::Transport
+    );
+    assert!(matches!(
+        MlsFfiError::from(rate_limited),
+        MlsFfiError::Transport {
+            status: Some(429),
+            retryable: true,
+            ..
+        }
+    ));
+
+    // Oversized Retry-After is capped at MAX_RETRY_AFTER_SECS in DecodedChatResponseError.
+    let capped_resp = json_resp(429, "RateLimited", Some("999999"));
+    let capped_decoded = decode_chat_response_error(&capped_resp);
+    assert_eq!(capped_decoded.kind, DecodedChatErrorKind::Transient);
+    assert!(capped_decoded.retryable);
+    assert_eq!(capped_decoded.retry_after_secs, Some(MAX_RETRY_AFTER_SECS));
+    assert_eq!(capped_decoded.protocol_code.as_deref(), Some("RateLimited"));
+    let capped = capped_decoded.to_mls_error("POST /x");
+    assert!(matches!(
+        &capped,
+        MLSError::Transport {
+            status: Some(429),
+            retryable: true,
+            message,
+        } if message.contains("RateLimited")
+    ));
+
+    // 503 transient protocol codes -> retryable Transport with absent/supplied Retry-After preserved
+    // in DecodedChatResponseError before converting to stable 3-field MLSError::Transport.
+    for (code, retry_after, expected_secs) in [
+        ("CapacityUnavailable", Some("5"), Some(5)),
+        ("RelationshipPolicyUnavailable", None, None),
+        ("FederationRelayUnavailable", Some("12"), Some(12)),
+    ] {
+        let resp = json_resp(503, code, retry_after);
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::Transient);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, expected_secs);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                message,
+            } if message.contains(code)
+        ));
+        assert_eq!(SyncFailureCode::from(&err), SyncFailureCode::Transport);
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(503),
+                retryable: true,
+                ..
+            }
+        ));
+    }
+
+    // 403 AccountTakedown -> internally classified as AccountTakedown (non-retryable, non-auth),
+    // keeping existing public InvalidState / MlsFfiError::Internal payload stable.
+    let takedown_resp = json_resp(403, "AccountTakedown", None);
+    let takedown_decoded = decode_chat_response_error(&takedown_resp);
+    assert_eq!(takedown_decoded.kind, DecodedChatErrorKind::AccountTakedown);
+    assert!(!takedown_decoded.retryable);
+    assert_eq!(takedown_decoded.retry_after_secs, None);
+    let takedown = chat_response_error("POST /x", &takedown_resp);
+    assert!(matches!(&takedown, MLSError::InvalidState(code) if code == "AccountTakedown"));
+    assert!(!is_chat_ds_auth_error(&takedown));
+    assert!(!is_device_key_rejection(&takedown));
+    assert_eq!(SyncFailureCode::from(&takedown), SyncFailureCode::Internal);
+    assert_eq!(
+        MlsFfiError::from(takedown),
+        MlsFfiError::Internal {
+            message: "Invalid state: AccountTakedown".into(),
+        }
+    );
+
+    // Relationship policy denials -> internally classified as RelationshipPolicyDenied (non-retryable),
+    // ignoring Retry-After and keeping existing public InvalidState / MlsFfiError::Internal stable.
+    for code in [
+        "BlockedRelationship",
+        "MessagesDisabled",
+        "GroupInvitesDisabled",
+        "NotFollowedByRecipient",
+    ] {
+        let resp = json_resp(400, code, Some("30"));
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::RelationshipPolicyDenied);
+        assert!(!decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, None);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+
+        let denied = chat_response_error("POST /x", &resp);
+        assert!(matches!(&denied, MLSError::InvalidState(actual) if actual == code));
+        assert_eq!(SyncFailureCode::from(&denied), SyncFailureCode::Internal);
+        assert_eq!(
+            MlsFfiError::from(denied),
+            MlsFfiError::Internal {
+                message: format!("Invalid state: {code}"),
+            }
+        );
+    }
+
+    // Device lifecycle refusals -> internally classified by exact kind and recognized as
+    // auth errors without triggering device-key rejection, while keeping public FFI stable.
+    for (status, code, expected_kind) in [
+        (
+            401,
+            "DeviceBindingMismatch",
+            DecodedChatErrorKind::DeviceBindingMismatch,
+        ),
+        (
+            401,
+            "DeviceTombstoned",
+            DecodedChatErrorKind::DeviceTombstoned,
+        ),
+        (
+            403,
+            "DeviceUnattested",
+            DecodedChatErrorKind::DeviceUnattested,
+        ),
+    ] {
+        let resp = json_resp(status, code, None);
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, expected_kind);
+        assert!(!decoded.retryable);
+        let err = chat_response_error("POST /x", &resp);
+        assert!(matches!(&err, MLSError::InvalidState(actual) if actual == code));
+        assert!(is_chat_ds_auth_error(&err));
+        assert!(!is_device_key_rejection(&err));
+        assert_eq!(
+            MlsFfiError::from(err),
+            MlsFfiError::Internal {
+                message: format!("Invalid state: {code}"),
+            }
+        );
+    }
+
+    // Explicit transport-only 5xx server error codes -> retryable Transport (not InvalidState).
+    for (status, code, retry_after, expected_secs) in [
+        (500u16, "InternalServerError", None, None),
+        (503u16, "ServiceUnavailable", Some("9"), Some(9)),
+    ] {
+        let resp = json_resp(status, code, retry_after);
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::ServerError);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, expected_secs);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                message,
+            } if *actual_status == status && message.contains(code)
+        ));
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                ..
+            } if actual_status == status
+        ));
+    }
+
+    // Known transient positive case on both 500 and 503 with Retry-After -> retryable Transport.
+    for status in [500u16, 503] {
+        let resp = json_resp(status, "CapacityUnavailable", Some("11"));
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::Transient);
+        assert!(decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, Some(11));
+        assert_eq!(
+            decoded.protocol_code.as_deref(),
+            Some("CapacityUnavailable")
+        );
+        let err = decoded.to_mls_error("POST /x");
+        assert!(matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                message,
+            } if *actual_status == status && message.contains("CapacityUnavailable")
+        ));
+        assert_eq!(SyncFailureCode::from(&err), SyncFailureCode::Transport);
+        assert!(matches!(
+            MlsFfiError::from(err),
+            MlsFfiError::Transport {
+                status: Some(actual_status),
+                retryable: true,
+                ..
+            } if actual_status == status
+        ));
+    }
+
+    // Typed protocol codes remain authoritative on 500 and 503 even with Retry-After:
+    // unknown codes fail closed (terminal), and StaleCoordinates stays non-retryable so
+    // `is_stale_coordinates()` triggers state refresh instead of an unchanged retry.
+    for status in [500u16, 503] {
+        let unknown_resp = json_resp(status, "SomeFutureUnknownCode", Some("15"));
+        let unknown_decoded = decode_chat_response_error(&unknown_resp);
+        assert_eq!(unknown_decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!unknown_decoded.retryable);
+        assert_eq!(unknown_decoded.retry_after_secs, None);
+        assert_eq!(
+            unknown_decoded.protocol_code.as_deref(),
+            Some("SomeFutureUnknownCode")
+        );
+        let unknown_err = unknown_decoded.to_mls_error("POST /x");
+        assert!(
+            matches!(&unknown_err, MLSError::InvalidState(actual) if actual == "SomeFutureUnknownCode")
+        );
+        assert!(!unknown_err.is_stale_coordinates());
+        assert_eq!(
+            SyncFailureCode::from(&unknown_err),
+            SyncFailureCode::Internal
+        );
+        assert_eq!(
+            MlsFfiError::from(unknown_err),
+            MlsFfiError::Internal {
+                message: "Invalid state: SomeFutureUnknownCode".into(),
+            }
+        );
+
+        let stale_resp = json_resp(status, "StaleCoordinates", Some("15"));
+        let stale_decoded = decode_chat_response_error(&stale_resp);
+        assert_eq!(stale_decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!stale_decoded.retryable);
+        assert_eq!(stale_decoded.retry_after_secs, None);
+        assert_eq!(
+            stale_decoded.protocol_code.as_deref(),
+            Some("StaleCoordinates")
+        );
+        let stale_err = stale_decoded.to_mls_error("POST /x");
+        assert!(
+            matches!(&stale_err, MLSError::InvalidState(actual) if actual == "StaleCoordinates")
+        );
+        assert!(stale_err.is_stale_coordinates());
+        assert_eq!(SyncFailureCode::from(&stale_err), SyncFailureCode::Internal);
+        assert_eq!(
+            MlsFfiError::from(stale_err),
+            MlsFfiError::Internal {
+                message: "Invalid state: StaleCoordinates".into(),
+            }
+        );
+    }
+
+    // Other structured 4xx and unknown protocol codes -> internally classified as non-retryable
+    // Protocol while keeping existing InvalidState / MlsFfiError::Internal payload stable.
+    for code in [
+        "StaleCoordinates",
+        "IdempotencyConflict",
+        "ConversationNotFound",
+        "ResetAlreadyPending",
+        "InvalidRequest",
+        "SomeFutureUnknownCode",
+    ] {
+        let resp = json_resp(400, code, Some("10"));
+        let decoded = decode_chat_response_error(&resp);
+        assert_eq!(decoded.kind, DecodedChatErrorKind::Protocol);
+        assert!(!decoded.retryable);
+        assert_eq!(decoded.retry_after_secs, None);
+        assert_eq!(decoded.protocol_code.as_deref(), Some(code));
+
+        let proto = chat_response_error("POST /x", &resp);
+        assert!(matches!(&proto, MLSError::InvalidState(actual) if actual == code));
+        assert_eq!(
+            MlsFfiError::from(proto),
+            MlsFfiError::Internal {
+                message: format!("Invalid state: {code}"),
+            }
+        );
+    }
+
+    // Non-JSON transport fallback preserves retryability and Retry-After filtering.
+    let non_json_502 = PlatformHttpResponse {
+        status: 502,
+        headers: vec![crate::client::PlatformHttpHeader {
+            name: "Retry-After".to_string(),
+            value: "17".to_string(),
+        }],
+        body: b"bad gateway".to_vec(),
+    };
+    let decoded_502 = decode_chat_response_error(&non_json_502);
+    assert_eq!(decoded_502.kind, DecodedChatErrorKind::NonJsonTransport);
+    assert!(decoded_502.retryable);
+    assert_eq!(decoded_502.retry_after_secs, Some(17));
+    assert_eq!(decoded_502.protocol_code, None);
+    let err_502 = decoded_502.to_mls_error("POST /x");
+    assert!(matches!(
+        &err_502,
+        MLSError::Transport {
+            status: Some(502),
+            retryable: true,
+            message,
+        } if message.contains("bad gateway")
+    ));
+    assert!(matches!(
+        MlsFfiError::from(err_502),
+        MlsFfiError::Transport {
+            status: Some(502),
+            retryable: true,
+            ..
+        }
+    ));
+
+    let non_json_400 = PlatformHttpResponse {
+        status: 400,
+        headers: vec![crate::client::PlatformHttpHeader {
+            name: "Retry-After".to_string(),
+            value: "17".to_string(),
+        }],
+        body: b"plain bad request".to_vec(),
+    };
+    let decoded_400 = decode_chat_response_error(&non_json_400);
+    assert_eq!(decoded_400.kind, DecodedChatErrorKind::NonJsonTransport);
+    assert!(!decoded_400.retryable);
+    assert_eq!(decoded_400.retry_after_secs, None);
 }
 
 #[test]
@@ -8435,6 +8835,429 @@ fn p2_5a_competing_migrations_at_equal_gen_term_converge_on_lex_min_and_persist_
 }
 
 #[test]
+fn p2_5a_competing_migrations_persist_single_alert_per_order_and_forged_entry_emits_no_events() {
+    use crate::client::traits::{PlatformChangeEvent, PlatformChangeObserver};
+
+    const BETA_DS: &str = "did:web:beta.example.com";
+    const GAMMA_DS: &str = "did:web:gamma.example.com";
+
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+    impl PlatformChangeObserver for RecordingObserver {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    for gamma_first in [true, false] {
+        let (transport, state) = PlaneMockTransport::new();
+        let observer = Arc::new(RecordingObserver::default());
+        let dir_a = tempfile::tempdir().unwrap();
+        let alice = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                account_did: ALICE_DID.to_string(),
+                device_id: DEV_A1.to_string(),
+                storage_root: dir_a.path().to_string_lossy().into_owned(),
+                home_ds_did: SEQUENCER_DID.to_string(),
+                home_ds_endpoint: DS_URL.to_string(),
+                pds_endpoint: PDS_URL.to_string(),
+            },
+            Arc::new(PlaneMemKeyStore::new()),
+            transport.clone(),
+            Some(observer.clone()),
+        )
+        .unwrap();
+        let alice_signer = alice
+            .hooks
+            .signature_keypair(CIPHERSUITE.signature_algorithm())
+            .unwrap();
+        {
+            let signer_json = serde_json::to_string(&alice_signer).unwrap();
+            let key_id = derive_key_id(alice_signer.public());
+            let now_ms = alice.hooks.now_ms();
+            alice
+                .db
+                .write_tx(|tx| {
+                    tx.put_account_meta("enrolled_signer_json", &signer_json, now_ms)?;
+                    tx.put_account_meta("enrolled_device_id", DEV_A1, now_ms)?;
+                    tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)?;
+                    tx.put_account_meta("auth_generation", "1", now_ms)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+        let (_dir_c, _carol, carol_signer) = new_plane_client(CAROL_DID, DEV_C1, transport.clone());
+        let (beta_key, gamma_key) = {
+            let mut st = state.lock().unwrap();
+            register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+            register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+            register_pds_device(&mut st, CAROL_DID, DEV_C1, carol_signer.public());
+            let beta_k = register_authority_ds(&mut st, BETA_DS, 91);
+            let gamma_k = register_authority_ds(&mut st, GAMMA_DS, 92);
+            (beta_k, gamma_k)
+        };
+        let (_gid, prior_coords) =
+            seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+        let now_ms = alice.hooks.now_ms();
+        alice
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+                tx.pin_pair_coordinator_immutable(&crate::storage::PairCoordinatorPin {
+                    conversation_id: CONVO_ID.to_string(),
+                    generation: 0,
+                    coordinator_did: SEQUENCER_DID.to_string(),
+                    peer_home_ds_did: SEQUENCER_DID.to_string(),
+                    peer_did: Some(BOB_DID.to_string()),
+                    pinned_at_ms: now_ms,
+                })?;
+                crate::client::live_sync::store_roster(
+                    tx,
+                    CONVO_ID,
+                    &json!({
+                        ALICE_DID: { "role": "admin", "status": "active" },
+                        BOB_DID: { "role": "admin", "status": "active" },
+                        CAROL_DID: { "role": "admin", "status": "active" },
+                    }),
+                    now_ms,
+                )
+            })
+            .unwrap();
+
+        let participants = json!([
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "admin", "status": "active" },
+            { "userDid": CAROL_DID, "role": "admin", "status": "active" },
+        ]);
+
+        let (gamma_entry, _) = build_signed_reset_activation_entry(
+            BOB_DID,
+            DEV_B1,
+            &bob_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x81,
+            if gamma_first { 2 } else { 3 },
+            "10000000-0000-4000-8000-000000000031",
+            "20000000-0000-4000-8000-000000000031",
+            "30000000-0000-4000-8000-000000000031",
+            Some(GAMMA_DS),
+            Some(1),
+            GAMMA_DS,
+            &gamma_key,
+        );
+        let (beta_entry, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x82,
+            if gamma_first { 3 } else { 2 },
+            "10000000-0000-4000-8000-000000000032",
+            "20000000-0000-4000-8000-000000000032",
+            "30000000-0000-4000-8000-000000000032",
+            Some(BETA_DS),
+            Some(1),
+            BETA_DS,
+            &beta_key,
+        );
+        let entries = if gamma_first {
+            vec![gamma_entry.clone(), beta_entry.clone()]
+        } else {
+            vec![beta_entry.clone(), gamma_entry.clone()]
+        };
+        {
+            let mut st = state.lock().unwrap();
+            st.route_handlers.push((
+                "/xrpc/blue.catbird.chat.getEntries".to_string(),
+                Box::new(move |_| http_json(200, &json!({ "entries": entries }))),
+            ));
+        }
+
+        let convo = alice
+            .db
+            .read_tx(|tx| tx.get_conversation(CONVO_ID))
+            .unwrap()
+            .unwrap();
+        alice
+            .sync_conversation_entries(DEV_A1, &alice_signer, &convo)
+            .expect("competing equal-(gen, term) migrations must converge");
+
+        let alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].conversation_id, CONVO_ID);
+        assert_eq!(alerts[0].generation, 1);
+        assert_eq!(alerts[0].sequencer_term, 1);
+        assert_eq!(alerts[0].winning_sequencer_did, BETA_DS);
+        assert_eq!(alerts[0].competing_sequencer_did, GAMMA_DS);
+        let original_observed_at_ms = alerts[0].observed_at_ms;
+
+        // Replaying the losing competing entry must stay idempotent and preserve the original alert.
+        observer.0.lock().unwrap().clear();
+        alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, &gamma_entry)
+            .expect("duplicate replay must succeed idempotently");
+        let replay_alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(
+            replay_alerts.len(),
+            1,
+            "gamma_first={gamma_first}: duplicate competing replay must not duplicate persisted alert"
+        );
+        assert_eq!(
+            replay_alerts[0].observed_at_ms, original_observed_at_ms,
+            "gamma_first={gamma_first}: duplicate competing replay must preserve original observed_at_ms"
+        );
+        let replay_events = observer.0.lock().unwrap().clone();
+        assert_eq!(
+            replay_events,
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: verify_and_apply_sequencer_migration_entry emits ConversationsUpdated"
+        );
+
+        // A forged competing migration must fail closed and emit zero events.
+        observer.0.lock().unwrap().clear();
+        let (forged_delta, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x89,
+            4,
+            "10000000-0000-4000-8000-000000000039",
+            "20000000-0000-4000-8000-000000000039",
+            "30000000-0000-4000-8000-000000000039",
+            Some("did:web:aaa-forged.example.com"),
+            Some(1),
+            GAMMA_DS, // wrong receipt authority
+            &gamma_key,
+        );
+        assert!(matches!(
+            alice.verify_and_apply_sequencer_migration_entry(CONVO_ID, &forged_delta),
+            Err(MLSError::Cryptography(_))
+        ));
+        assert!(
+            observer.0.lock().unwrap().is_empty(),
+            "gamma_first={gamma_first}: forged competing migration must emit zero observer events"
+        );
+    }
+}
+
+#[test]
+fn p2_5a_out_of_band_migration_entry_resolves_equivocation_and_deduplicates_replays() {
+    use crate::client::traits::{PlatformChangeEvent, PlatformChangeObserver};
+
+    const BETA_DS: &str = "did:web:beta.example.com";
+    const GAMMA_DS: &str = "did:web:gamma.example.com";
+
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<PlatformChangeEvent>>);
+    impl PlatformChangeObserver for RecordingObserver {
+        fn on_change(&self, event: PlatformChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    for gamma_first in [true, false] {
+        let (transport, state) = PlaneMockTransport::new();
+        let observer = Arc::new(RecordingObserver::default());
+        let dir_a = tempfile::tempdir().unwrap();
+        let alice = CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                account_did: ALICE_DID.to_string(),
+                device_id: DEV_A1.to_string(),
+                storage_root: dir_a.path().to_string_lossy().into_owned(),
+                home_ds_did: SEQUENCER_DID.to_string(),
+                home_ds_endpoint: DS_URL.to_string(),
+                pds_endpoint: PDS_URL.to_string(),
+            },
+            Arc::new(PlaneMemKeyStore::new()),
+            transport.clone(),
+            Some(observer.clone()),
+        )
+        .unwrap();
+        let alice_signer = alice
+            .hooks
+            .signature_keypair(CIPHERSUITE.signature_algorithm())
+            .unwrap();
+        {
+            let signer_json = serde_json::to_string(&alice_signer).unwrap();
+            let key_id = derive_key_id(alice_signer.public());
+            let now_ms = alice.hooks.now_ms();
+            alice
+                .db
+                .write_tx(|tx| {
+                    tx.put_account_meta("enrolled_signer_json", &signer_json, now_ms)?;
+                    tx.put_account_meta("enrolled_device_id", DEV_A1, now_ms)?;
+                    tx.put_account_meta("enrolled_signer_key_id", &key_id, now_ms)?;
+                    tx.put_account_meta("auth_generation", "1", now_ms)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let (_dir_b, bob, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+        let (_dir_c, _carol, carol_signer) = new_plane_client(CAROL_DID, DEV_C1, transport.clone());
+        let (beta_key, gamma_key) = {
+            let mut st = state.lock().unwrap();
+            register_pds_device(&mut st, ALICE_DID, DEV_A1, alice_signer.public());
+            register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+            register_pds_device(&mut st, CAROL_DID, DEV_C1, carol_signer.public());
+            let beta_k = register_authority_ds(&mut st, BETA_DS, 93);
+            let gamma_k = register_authority_ds(&mut st, GAMMA_DS, 94);
+            (beta_k, gamma_k)
+        };
+        let (_gid, prior_coords) =
+            seed_active_two_member_group(&alice, &alice_signer, &bob, &bob_signer, CONVO_ID, 1);
+        let now_ms = alice.hooks.now_ms();
+        alice
+            .db
+            .write_tx(|tx| {
+                tx.put_account_meta(&format!("conversation_kind:{CONVO_ID}"), "direct", now_ms)?;
+                crate::client::live_sync::store_roster(
+                    tx,
+                    CONVO_ID,
+                    &json!({
+                        ALICE_DID: { "role": "admin", "status": "active" },
+                        BOB_DID: { "role": "admin", "status": "active" },
+                        CAROL_DID: { "role": "admin", "status": "active" },
+                    }),
+                    now_ms,
+                )
+            })
+            .unwrap();
+
+        let participants = json!([
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "admin", "status": "active" },
+            { "userDid": CAROL_DID, "role": "admin", "status": "active" },
+        ]);
+        let (gamma_entry, _) = build_signed_reset_activation_entry(
+            BOB_DID,
+            DEV_B1,
+            &bob_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x85,
+            2,
+            "10000000-0000-4000-8000-000000000041",
+            "20000000-0000-4000-8000-000000000041",
+            "30000000-0000-4000-8000-000000000041",
+            Some(GAMMA_DS),
+            Some(1),
+            GAMMA_DS,
+            &gamma_key,
+        );
+        let (beta_entry, _) = build_signed_reset_activation_entry(
+            CAROL_DID,
+            DEV_C1,
+            &carol_signer,
+            CONVO_ID,
+            "direct",
+            &prior_coords,
+            &participants,
+            0x86,
+            2,
+            "10000000-0000-4000-8000-000000000042",
+            "20000000-0000-4000-8000-000000000042",
+            "30000000-0000-4000-8000-000000000042",
+            Some(BETA_DS),
+            Some(1),
+            BETA_DS,
+            &beta_key,
+        );
+
+        let (first, second) = if gamma_first {
+            (&gamma_entry, &beta_entry)
+        } else {
+            (&beta_entry, &gamma_entry)
+        };
+
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 0);
+        assert!(alice
+            .sequencer_equivocation_alerts(CONVO_ID)
+            .unwrap()
+            .is_empty());
+
+        // First migration advances generation 0 -> 1 with no equivocation.
+        let d1 = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, first)
+            .expect("first out-of-band migration must succeed");
+        assert!(matches!(
+            d1,
+            crate::client::sequencer_migration::SequencerPrecedenceDecision::AdoptIncoming { .. }
+        ));
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+        assert!(alice
+            .sequencer_equivocation_alerts(CONVO_ID)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            observer.0.lock().unwrap().clone(),
+            vec![PlatformChangeEvent::ConversationsUpdated]
+        );
+
+        // Second competing migration at equal (gen=1, term=1) triggers equivocation.
+        observer.0.lock().unwrap().clear();
+        let d2 = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, second)
+            .expect("competing out-of-band migration must resolve deterministically");
+        if gamma_first {
+            assert!(matches!(
+                d2,
+                crate::client::sequencer_migration::SequencerPrecedenceDecision::AdoptEquivocationWinner { .. }
+            ));
+        } else {
+            assert!(matches!(
+                d2,
+                crate::client::sequencer_migration::SequencerPrecedenceDecision::KeepCurrentWithEquivocation { .. }
+            ));
+        }
+        let alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].conversation_id, CONVO_ID);
+        assert_eq!(alerts[0].generation, 1);
+        assert_eq!(alerts[0].sequencer_term, 1);
+        assert_eq!(alerts[0].winning_sequencer_did, BETA_DS);
+        assert_eq!(alerts[0].competing_sequencer_did, GAMMA_DS);
+        let original_observed_at_ms = alerts[0].observed_at_ms;
+        assert_eq!(alice.sequencer_term(CONVO_ID).unwrap(), 1);
+        assert_eq!(
+            observer.0.lock().unwrap().clone(),
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: out-of-band equivocation emits ConversationsUpdated"
+        );
+
+        // Replaying the losing entry again must remain idempotent without duplicating the alert.
+        observer.0.lock().unwrap().clear();
+        let d3 = alice
+            .verify_and_apply_sequencer_migration_entry(CONVO_ID, &gamma_entry)
+            .expect("replay must remain idempotent");
+        assert!(matches!(
+            d3,
+            crate::client::sequencer_migration::SequencerPrecedenceDecision::KeepCurrentWithEquivocation { .. }
+        ));
+        let replay_alerts = alice.sequencer_equivocation_alerts(CONVO_ID).unwrap();
+        assert_eq!(replay_alerts.len(), 1);
+        assert_eq!(replay_alerts[0].observed_at_ms, original_observed_at_ms);
+        assert_eq!(
+            observer.0.lock().unwrap().clone(),
+            vec![PlatformChangeEvent::ConversationsUpdated],
+            "gamma_first={gamma_first}: duplicate replay emits ConversationsUpdated"
+        );
+    }
+}
+
+#[test]
 fn p2_5a_direct_conversation_without_stored_roster_authorizes_accepted_peer_and_rejects_pending() {
     const BETA_DS: &str = "did:web:beta.example.com";
     let (transport, state) = PlaneMockTransport::new();
@@ -9317,6 +10140,261 @@ fn change_participant_role_enforces_active_admin_and_last_admin_guard() {
     assert!(unrostered
         .iter()
         .all(|m| m.role == MemberRole::Member && m.status == "active"));
+}
+
+#[test]
+fn role_last_admin_errors_and_promote_then_leave() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport.clone());
+    let (_dir_b, bob_client, bob_signer) = new_plane_client(BOB_DID, DEV_B1, transport.clone());
+    {
+        let mut st = state.lock().unwrap();
+        register_pds_device(&mut st, ALICE_DID, DEV_A1, signer.public());
+        register_pds_device(&mut st, BOB_DID, DEV_B1, bob_signer.public());
+    }
+    let (_group_id, coords) =
+        seed_active_two_member_group(&client, &signer, &bob_client, &bob_signer, CONVO_ID, 1);
+
+    // Seed Alice as sole active admin and Bob as active member.
+    client
+        .db
+        .write_tx(|tx| {
+            let roster = json!({
+                ALICE_DID: { "role": "admin", "status": "active" },
+                BOB_DID: { "role": "member", "status": "active" },
+            });
+            tx.put_account_meta(
+                &chat_wire::conversation_roster_key(CONVO_ID),
+                &roster.to_string(),
+                100,
+            )
+        })
+        .unwrap();
+
+    // 1. list_members_with_roles returns accurate did, role, and status.
+    let initial = client
+        .list_members_with_roles(CONVO_ID)
+        .expect("list_members_with_roles");
+    assert_eq!(initial.len(), 2);
+    assert_eq!(
+        initial
+            .iter()
+            .find(|m| m.did == ALICE_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Admin, "active"))
+    );
+    assert_eq!(
+        initial
+            .iter()
+            .find(|m| m.did == BOB_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Member, "active"))
+    );
+
+    // 2. change_participant_role rejecting sole-admin demotion fails locally with 0 HTTP calls
+    //    and preserves LastAdminRequired text across the current FFI mapping.
+    state.lock().unwrap().seen_urls.clear();
+    let demote_err = client
+        .change_participant_role(CONVO_ID, ALICE_DID, MemberRole::Member)
+        .expect_err("sole admin demotion must fail");
+    assert!(
+        matches!(&demote_err, MLSError::InvalidState(msg) if msg.contains("LastAdminRequired")),
+        "expected MLSError::InvalidState containing LastAdminRequired, got: {demote_err:?}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ffi_demote_err = crate::error::MlsFfiError::from(demote_err);
+        assert!(
+            matches!(
+                &ffi_demote_err,
+                crate::error::MlsFfiError::Internal { message }
+                    if message.contains("LastAdminRequired")
+            ),
+            "expected current exported MlsFfiError::Internal preserving LastAdminRequired text, got: {ffi_demote_err:?}"
+        );
+    }
+    assert!(
+        state.lock().unwrap().seen_urls.is_empty(),
+        "sole admin demotion must fail locally before HTTP"
+    );
+
+    // 2b. Server-side LastAdminCannotLeave / LastAdminRequired protocol codes preserve their
+    //     error code text through chat_response_error.
+    let server_leave_err = crate::client::live_plane::chat_response_error(
+        "requestLeave",
+        &http_json(409, &json!({ "error": "LastAdminCannotLeave" })).unwrap(),
+    );
+    assert!(
+        matches!(&server_leave_err, MLSError::InvalidState(code) if code == "LastAdminCannotLeave"),
+        "expected LastAdminCannotLeave InvalidState, got: {server_leave_err:?}"
+    );
+    let server_role_err = crate::client::live_plane::chat_response_error(
+        "submitTransition",
+        &http_json(409, &json!({ "error": "LastAdminRequired" })).unwrap(),
+    );
+    assert!(
+        matches!(&server_role_err, MLSError::InvalidState(code) if code == "LastAdminRequired"),
+        "expected LastAdminRequired InvalidState, got: {server_role_err:?}"
+    );
+
+    // Track dynamic server-side Bob role & coordinates so leave_conversation sees the promotion.
+    let bob_is_admin = Arc::new(Mutex::new(false));
+    let current_coords = Arc::new(Mutex::new(coords));
+    let next_seq = Arc::new(Mutex::new(2u64));
+    {
+        let mls_k = state.lock().unwrap().authority_mls_keys[SEQUENCER_DID].clone();
+        let pub_k = signer.public().to_vec();
+        let bob_admin_flag = bob_is_admin.clone();
+        let coords_state = current_coords.clone();
+        let seq_ctr = next_seq.clone();
+        let mut st = state.lock().unwrap();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.getConversationState".to_string(),
+            Box::new(move |_req| {
+                let bob_role = if *bob_admin_flag.lock().unwrap() {
+                    "admin"
+                } else {
+                    "member"
+                };
+                let c = coords_state.lock().unwrap().clone();
+                http_json(
+                    200,
+                    &json!({
+                        "state": {
+                            "conversationId": CONVO_ID,
+                            "conversationKind": "group",
+                            "coordinates": c,
+                            "participants": [
+                                {
+                                    "userDid": ALICE_DID,
+                                    "role": "admin",
+                                    "status": "active",
+                                    "leafCount": 1
+                                },
+                                {
+                                    "userDid": BOB_DID,
+                                    "role": bob_role,
+                                    "status": "active",
+                                    "leafCount": 1
+                                }
+                            ]
+                        }
+                    }),
+                )
+            }),
+        ));
+        let bob_admin_flag_promote = bob_is_admin.clone();
+        let coords_state_promote = current_coords.clone();
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.submitTransition".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let (vbody, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                    &wire["signedRequest"],
+                    SignedMutationKind::PolicyTransition,
+                    &pub_k,
+                )
+                .expect("policyTransitionBody must verify");
+                *bob_admin_flag_promote.lock().unwrap() = true;
+                *coords_state_promote.lock().unwrap() = vbody["next"].clone();
+                let tid = vbody["transitionId"].as_str().unwrap();
+                let seq = {
+                    let mut g = seq_ctr.lock().unwrap();
+                    let s = *g;
+                    *g += 1;
+                    s
+                };
+                let rcpt = sign_control_receipt(
+                    &mls_k,
+                    SEQUENCER_DID,
+                    CONVO_ID,
+                    &vbody["next"],
+                    seq,
+                    tid,
+                    ALICE_DID,
+                    DEV_A1,
+                    &digest,
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "coordinates": vbody["next"],
+                        "entry": {
+                            "$type": POLICY_ENTRY_KIND,
+                            "conversationId": CONVO_ID,
+                            "seq": seq,
+                            "entryId": tid,
+                            "signedRequest": wire["signedRequest"],
+                            "sequencerReceipt": rcpt,
+                        }
+                    }),
+                )
+            }),
+        ));
+        st.route_handlers.push((
+            "/xrpc/blue.catbird.chat.requestLeave".to_string(),
+            Box::new(move |req| {
+                let wire: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let body = &wire["signedRequest"]["body"];
+                assert_eq!(
+                    body["signatureDomain"], "CATBIRD-CHAT-LEAVE-REQUEST\0",
+                    "leave after promotion must submit durable leave request, not close"
+                );
+                http_json(
+                    200,
+                    &json!({
+                        "leaveRequestId": body["leaveRequestId"],
+                        "status": "pending",
+                    }),
+                )
+            }),
+        ));
+    }
+
+    // 3. leave_conversation as sole active admin in a multi-member group returns
+    //    MLSError::InvalidState("LastAdminCannotLeave") and preserves message text across FFI.
+    let leave_err = client
+        .leave_conversation(CONVO_ID)
+        .expect_err("sole admin leave must fail");
+    assert!(
+        matches!(&leave_err, MLSError::InvalidState(code) if code == "LastAdminCannotLeave"),
+        "expected LastAdminCannotLeave InvalidState, got: {leave_err:?}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ffi_leave_err = crate::error::MlsFfiError::from(leave_err);
+        assert!(
+            matches!(
+                &ffi_leave_err,
+                crate::error::MlsFfiError::Internal { message }
+                    if message.contains("LastAdminCannotLeave")
+            ),
+            "expected current exported MlsFfiError::Internal preserving LastAdminCannotLeave text, got: {ffi_leave_err:?}"
+        );
+    }
+
+    // 4. Promote Bob via change_participant_role, confirm list_members_with_roles reflects
+    //    Bob as Admin, and verify Alice can now leave cleanly via leave_conversation without
+    //    closing the group.
+    client
+        .change_participant_role(CONVO_ID, BOB_DID, MemberRole::Admin)
+        .expect("promote Bob");
+    let after_promote = client
+        .list_members_with_roles(CONVO_ID)
+        .expect("list_members_with_roles after promote");
+    assert_eq!(
+        after_promote
+            .iter()
+            .find(|m| m.did == BOB_DID)
+            .map(|m| (m.role, m.status.as_str())),
+        Some((MemberRole::Admin, "active"))
+    );
+
+    let outcome = client
+        .leave_conversation(CONVO_ID)
+        .expect("Alice can leave once Bob is active admin");
+    assert!(!outcome.left_immediately);
+    assert!(outcome.leave_request_id.is_some());
 }
 
 #[test]

@@ -47,6 +47,11 @@ OPT_IN_JOBS: dict[str, dict[str, tuple[str, list[str], str]]] = {
             ["self-hosted", "macOS", "ARM64"],
             "macos-15",
         ),
+        "dudect-macos": (
+            "use_self_hosted_macos",
+            ["self-hosted", "macOS", "ARM64"],
+            "macos-15",
+        ),
     },
     "apple-ffi-verify.yml": {
         "build-and-verify-apple": (
@@ -413,14 +418,18 @@ class RunnerSelectionTests(unittest.TestCase):
 
     def test_cross_platform_inputs_are_isolated_in_verification_deep(self) -> None:
         runs_on = self.runs_on_by_workflow["verification-deep.yml"]
-        # Enabling Linux self-hosted must not move macOS job off macos-15.
-        self.assertEqual(
-            evaluate_runs_on(
-                runs_on["sanitizers-and-dudect-macos"],
-                self._ctx(inputs={"use_self_hosted_linux": True, "use_self_hosted_macos": False}),
-            ),
-            "macos-15",
-        )
+        # Enabling Linux self-hosted must not move macOS jobs off macos-15.
+        for macos_job in ("sanitizers-and-dudect-macos", "dudect-macos"):
+            with self.subTest(job=macos_job):
+                self.assertEqual(
+                    evaluate_runs_on(
+                        runs_on[macos_job],
+                        self._ctx(
+                            inputs={"use_self_hosted_linux": True, "use_self_hosted_macos": False}
+                        ),
+                    ),
+                    "macos-15",
+                )
         # Enabling macOS self-hosted must not move Linux jobs off ubuntu-24.04.
         for linux_job in ("kani", "miri", "mutants", "fuzz", "proptest-deep"):
             with self.subTest(job=linux_job):

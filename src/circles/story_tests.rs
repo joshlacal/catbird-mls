@@ -646,7 +646,7 @@ fn junk_is_refused_before_any_hashing() {
         |s| s.recipients[7].push(0),
         |s| s.recipients[0].truncate(WRAP_LEN - 1),
         |s| s.ciphertext.clear(),
-        |s| s.ciphertext[0] = Suite::GcmExtended as u8,
+        |s| s.ciphertext[0] = 0x01, // retired v1.0 suite byte
         |s| s.ciphertext.resize(MAX_CIPHERTEXT + 1, 0),
     ];
     for (index, change) in changes.iter().enumerate() {
@@ -720,7 +720,7 @@ fn signed_but_broken_content_is_refused() {
     ));
 
     let mut scene = Scene::new();
-    scene.sealed.ciphertext[0] = Suite::GcmExtended as u8;
+    scene.sealed.ciphertext[0] = 0x01; // retired v1.0 suite byte
     scene.sign_again();
     assert!(matches!(
         scene.open_as(&scene.alice, now),

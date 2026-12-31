@@ -403,3 +403,81 @@ fn delete_for_me_erases_the_messages_edits_and_later_edits_are_not_stored() {
     assert_eq!(rows_containing(bob, "EDITED-SECRET"), 0);
     assert_eq!(rows_containing(bob, "LATER-SECRET"), 0);
 }
+
+fn convo_unread(client: &CatbirdMlsClient, cid: &str) -> i64 {
+    client
+        .db()
+        .read_tx(|tx| tx.get_conversation(cid))
+        .unwrap()
+        .unwrap()
+        .unread_count
+}
+
+/// Erasing unread peer messages through `delete_message_for_me` and `apply_history_erasures`
+/// (history restore) both lower `conversations.unread_count` accurately, and repeated
+/// deliveries / retries leave `unread_count` unchanged.
+#[test]
+fn delete_for_me_and_history_restore_reconcile_unread_count() {
+    let f = send_order_fixture(false);
+    let (cid, alice, bob) = (f.cid.as_str(), &f.alice, &f.bob);
+    bob.setup_recovery_code().expect("bob enrolls archive");
+    let m_read = new_id();
+    let m1 = new_id();
+    let m2 = new_id();
+    alice.send_message(cid, &m_read, "already read").unwrap();
+    bob.sync().unwrap();
+    assert_eq!(convo_unread(bob, cid), 1);
+    let m_read_seq = bob
+        .db()
+        .read_tx(|tx| tx.get_conversation_message(cid, &m_read))
+        .unwrap()
+        .unwrap()
+        .seq;
+    bob.mark_conversation_read(cid, m_read_seq).unwrap();
+    assert_eq!(convo_unread(bob, cid), 0);
+
+    alice.send_message(cid, &m1, "unread one").unwrap();
+    alice.send_message(cid, &m2, "unread two").unwrap();
+    alice.flush_labyrinth_queue().unwrap();
+    bob.sync().unwrap();
+    assert_eq!(convo_unread(bob, cid), 2);
+
+    // Deleting an already-read message leaves unread_count unchanged at 2.
+    bob.delete_message_for_me(cid, &m_read).unwrap();
+    assert_eq!(
+        convo_unread(bob, cid),
+        2,
+        "erasing an already-read message must not alter unread_count"
+    );
+
+    // Deleting an unread peer message lowers unread_count to 1; retrying leaves it at 1.
+    bob.delete_message_for_me(cid, &m1).unwrap();
+    assert_eq!(
+        convo_unread(bob, cid),
+        1,
+        "delete_message_for_me lowers unread_count"
+    );
+    bob.delete_message_for_me(cid, &m1).unwrap();
+    assert_eq!(
+        convo_unread(bob, cid),
+        1,
+        "retrying delete_message_for_me leaves unread_count unchanged"
+    );
+
+    // Author archive redaction applied via history restore lowers unread_count to 0;
+    // repeated restore leaves unread_count unchanged at 0.
+    alice.unsend_message(cid, &m2).unwrap();
+    bob.restore_conversation_from_owner_mailbox(cid).unwrap();
+    assert!(!has_row(bob, &m2));
+    assert_eq!(
+        convo_unread(bob, cid),
+        0,
+        "apply_history_erasures lowers unread_count"
+    );
+    bob.restore_conversation_from_owner_mailbox(cid).unwrap();
+    assert_eq!(
+        convo_unread(bob, cid),
+        0,
+        "repeated history restore leaves unread_count unchanged"
+    );
+}
