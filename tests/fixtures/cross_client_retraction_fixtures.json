@@ -1,0 +1,302 @@
+{
+  "schema_version": 1,
+  "description": "Cross-client message retraction fixtures and bidirectional compatibility contract between blue.catbird.chat.defs#tombstoneFrameVariant (tombstone.target.{targetSeq, targetMessageId: 16 bytes}) and native retraction targets (canonical UUIDv4 messageId + earlier original-message seq).",
+  "contract": {
+    "canonical_lexicon_type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+    "target_lexicon_type": "blue.catbird.chat.defs#messageTarget",
+    "rules": [
+      "target.targetMessageId is exact 16-byte raw UUID bytes matching the canonical lowercase hyphenated UUIDv4 messageId.",
+      "target.targetSeq is a positive integer (>= 1) identifying the exact earlier original message-body entry in the same conversation.",
+      "A reaction, edit, tombstone, readState, or other mutation is never a valid target.",
+      "Only the verified DID that authored the original message may tombstone/retract it; a non-author retraction is a terminal no-op that leaves the target row and unread_count unchanged.",
+      "Repeated delivery or retries of the same valid retraction are idempotent: only the first erasure of an unread displayable peer message may lower conversations.unread_count; repeated deliveries leave unread_count unchanged."
+    ]
+  },
+  "actors": {
+    "alice_did": "did:plc:alicefixture000000000000",
+    "bob_did": "did:plc:bobfixture00000000000000",
+    "eve_did": "did:plc:evefixture00000000000000"
+  },
+  "conversation": {
+    "conversation_id_uuid": "11111111-2222-4333-8444-555555555555",
+    "conversation_id_bytes_b64": "ERERESIiQzOERFVVVVVVVQ==",
+    "context": {
+      "conversationId": { "$bytes": "ERERESIiQzOERFVVVVVVVQ==" },
+      "generation": 1,
+      "stateVersion": 2,
+      "groupId": { "$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+      "epoch": 3,
+      "groupContextHash": { "$bytes": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" },
+      "confirmationTag": { "$bytes": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" },
+      "lifecycle": "active"
+    }
+  },
+  "original_messages": [
+    {
+      "label": "read_message",
+      "seq": 9,
+      "message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee9",
+      "message_id_bytes_b64": "qqqqqru7TMyN3e7u7u7u6Q==",
+      "sender_did": "did:plc:alicefixture000000000000",
+      "kind": "message",
+      "text": "already read before retraction"
+    },
+    {
+      "label": "target_native_to_browser",
+      "seq": 10,
+      "message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee0",
+      "message_id_bytes_b64": "qqqqqru7TMyN3e7u7u7u4A==",
+      "sender_did": "did:plc:alicefixture000000000000",
+      "kind": "message",
+      "text": "retracted from native to browser"
+    },
+    {
+      "label": "target_browser_to_native",
+      "seq": 11,
+      "message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1",
+      "message_id_bytes_b64": "qqqqqru7TMyN3e7u7u7u4Q==",
+      "sender_did": "did:plc:alicefixture000000000000",
+      "kind": "message",
+      "text": "retracted from browser to native"
+    },
+    {
+      "label": "edit_of_seq_10",
+      "seq": 12,
+      "message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee2",
+      "message_id_bytes_b64": "qqqqqru7TMyN3e7u7u7u4g==",
+      "sender_did": "did:plc:alicefixture000000000000",
+      "kind": "edit",
+      "target_message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee0",
+      "text": "edited text of seq 10"
+    }
+  ],
+  "cases": {
+    "native_to_browser_delivery": {
+      "direction": "native_to_browser",
+      "sender_did": "did:plc:alicefixture000000000000",
+      "frame_seq": 13,
+      "frame_message_id_uuid": "cccccccc-dddd-4eee-8fff-000000000013",
+      "native_legacy_payload": {
+        "version": 1,
+        "messageType": "unsend",
+        "unsend": {
+          "messageId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee0"
+        },
+        "noBackup": true
+      },
+      "resolved_target": {
+        "target_seq": 10,
+        "target_message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee0"
+      },
+      "canonical_application_frame": {
+        "protocol": "blue.catbird.chat.application",
+        "version": 1,
+        "messageId": { "$bytes": "zMzMzN3dTu6P/wAAAAAAEw==" },
+        "context": {
+          "conversationId": { "$bytes": "ERERESIiQzOERFVVVVVVVQ==" },
+          "generation": 1,
+          "stateVersion": 2,
+          "groupId": { "$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+          "epoch": 3,
+          "groupContextHash": { "$bytes": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" },
+          "confirmationTag": { "$bytes": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" },
+          "lifecycle": "active"
+        },
+        "body": {
+          "$type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+          "tombstone": {
+            "target": {
+              "targetSeq": 10,
+              "targetMessageId": { "$bytes": "qqqqqru7TMyN3e7u7u7u4A==" }
+            }
+          }
+        }
+      },
+      "expected": {
+        "erased": true,
+        "unread_before": 2,
+        "unread_after": 1,
+        "unread_changed": true
+      }
+    },
+    "browser_to_native_delivery": {
+      "direction": "browser_to_native",
+      "sender_did": "did:plc:alicefixture000000000000",
+      "frame_seq": 14,
+      "frame_message_id_uuid": "cccccccc-dddd-4eee-8fff-000000000014",
+      "canonical_application_frame": {
+        "protocol": "blue.catbird.chat.application",
+        "version": 1,
+        "messageId": { "$bytes": "zMzMzN3dTu6P/wAAAAAAFA==" },
+        "context": {
+          "conversationId": { "$bytes": "ERERESIiQzOERFVVVVVVVQ==" },
+          "generation": 1,
+          "stateVersion": 2,
+          "groupId": { "$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+          "epoch": 3,
+          "groupContextHash": { "$bytes": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" },
+          "confirmationTag": { "$bytes": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" },
+          "lifecycle": "active"
+        },
+        "body": {
+          "$type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+          "tombstone": {
+            "target": {
+              "targetSeq": 11,
+              "targetMessageId": { "$bytes": "qqqqqru7TMyN3e7u7u7u4Q==" }
+            }
+          }
+        }
+      },
+      "expected_native_target": {
+        "target_seq": 11,
+        "target_message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1"
+      },
+      "expected": {
+        "erased": true,
+        "unread_before": 1,
+        "unread_after": 0,
+        "unread_changed": true
+      }
+    },
+    "non_author_noop": {
+      "direction": "browser_to_native",
+      "sender_did": "did:plc:evefixture00000000000000",
+      "frame_seq": 15,
+      "frame_message_id_uuid": "cccccccc-dddd-4eee-8fff-000000000015",
+      "canonical_application_frame": {
+        "protocol": "blue.catbird.chat.application",
+        "version": 1,
+        "messageId": { "$bytes": "zMzMzN3dTu6P/wAAAAAAFQ==" },
+        "context": {
+          "conversationId": { "$bytes": "ERERESIiQzOERFVVVVVVVQ==" },
+          "generation": 1,
+          "stateVersion": 2,
+          "groupId": { "$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+          "epoch": 3,
+          "groupContextHash": { "$bytes": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" },
+          "confirmationTag": { "$bytes": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" },
+          "lifecycle": "active"
+        },
+        "body": {
+          "$type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+          "tombstone": {
+            "target": {
+              "targetSeq": 10,
+              "targetMessageId": { "$bytes": "qqqqqru7TMyN3e7u7u7u4A==" }
+            }
+          }
+        }
+      },
+      "expected": {
+        "erased": false,
+        "row_still_present": true,
+        "unread_before": 2,
+        "unread_after": 2,
+        "unread_changed": false
+      }
+    },
+    "retry_and_repeated_delivery": {
+      "deliveries": 3,
+      "sender_did": "did:plc:alicefixture000000000000",
+      "target_seq": 10,
+      "target_message_id_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee0",
+      "first_delivery": {
+        "erased": true,
+        "unread_after": 1,
+        "unread_changed": true
+      },
+      "repeated_delivery": {
+        "erased": false,
+        "unread_after": 1,
+        "unread_changed": false
+      }
+    }
+  },
+  "invalid_frames": [
+    {
+      "label": "target_message_id_too_short_15_bytes",
+      "reason": "identifierBytes requires exact 16 bytes",
+      "frame": {
+        "protocol": "blue.catbird.chat.application",
+        "version": 1,
+        "messageId": { "$bytes": "zMzMzN3dTu6P/wAAAAAAFg==" },
+        "context": {
+          "conversationId": { "$bytes": "ERERESIiQzOERFVVVVVVVQ==" },
+          "generation": 1,
+          "stateVersion": 2,
+          "groupId": { "$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+          "epoch": 3,
+          "groupContextHash": { "$bytes": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" },
+          "confirmationTag": { "$bytes": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" },
+          "lifecycle": "active"
+        },
+        "body": {
+          "$type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+          "tombstone": {
+            "target": {
+              "targetSeq": 10,
+              "targetMessageId": { "$bytes": "qqqqqru7TMyN3e7u7u7u" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "label": "target_message_id_too_long_17_bytes",
+      "reason": "identifierBytes requires exact 16 bytes",
+      "frame": {
+        "protocol": "blue.catbird.chat.application",
+        "version": 1,
+        "messageId": { "$bytes": "zMzMzN3dTu6P/wAAAAAAFw==" },
+        "context": {
+          "conversationId": { "$bytes": "ERERESIiQzOERFVVVVVVVQ==" },
+          "generation": 1,
+          "stateVersion": 2,
+          "groupId": { "$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+          "epoch": 3,
+          "groupContextHash": { "$bytes": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" },
+          "confirmationTag": { "$bytes": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" },
+          "lifecycle": "active"
+        },
+        "body": {
+          "$type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+          "tombstone": {
+            "target": {
+              "targetSeq": 10,
+              "targetMessageId": { "$bytes": "qqqqqru7TMyN3e7u7u7u4AA=" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "label": "target_seq_zero",
+      "reason": "messageTarget.targetSeq minimum is 1",
+      "frame": {
+        "protocol": "blue.catbird.chat.application",
+        "version": 1,
+        "messageId": { "$bytes": "zMzMzN3dTu6P/wAAAAAAFg==" },
+        "context": {
+          "conversationId": { "$bytes": "ERERESIiQzOERFVVVVVVVQ==" },
+          "generation": 1,
+          "stateVersion": 2,
+          "groupId": { "$bytes": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+          "epoch": 3,
+          "groupContextHash": { "$bytes": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" },
+          "confirmationTag": { "$bytes": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" },
+          "lifecycle": "active"
+        },
+        "body": {
+          "$type": "blue.catbird.chat.defs#tombstoneFrameVariant",
+          "tombstone": {
+            "target": {
+              "targetSeq": 0,
+              "targetMessageId": { "$bytes": "qqqqqru7TMyN3e7u7u7u4A==" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

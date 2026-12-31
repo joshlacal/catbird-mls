@@ -4705,7 +4705,7 @@ impl CatbirdMlsClient {
         })?;
         if local_only {
             // Marker and erase commit together: the row, its evidence and queued copies go.
-            self.db.write_tx(|tx| {
+            let erased = self.db.write_tx(|tx| {
                 erase_message_content(
                     tx,
                     conversation_id,
@@ -4718,6 +4718,9 @@ impl CatbirdMlsClient {
             self.notify(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conversation_id.to_owned(),
             });
+            if erased.unread_changed {
+                self.notify(PlatformChangeEvent::ConversationsUpdated);
+            }
             return Ok(0);
         }
         if !self.labyrinth_status()?.backup_enabled {
@@ -4726,7 +4729,7 @@ impl CatbirdMlsClient {
             ));
         }
         self.pin_native_conversation(conversation_id)?;
-        let count = self.native_archive_run(async {
+        let (count, erased) = self.native_archive_run(async {
             let mut session = self
                 .native_archive_deps()?
                 .enable()
@@ -4740,7 +4743,7 @@ impl CatbirdMlsClient {
             // The redaction is durable. Erase the local content and write the marker in one
             // transaction: no later flush, kick rescue, restore or reindex brings it back. The
             // marker replaces the evidence for own-echo recognition in sync.
-            self.db.write_tx(|tx| {
+            let erased = self.db.write_tx(|tx| {
                 erase_message_content(
                     tx,
                     conversation_id,
@@ -4750,11 +4753,16 @@ impl CatbirdMlsClient {
                     self.hooks.now_ms(),
                 )
             })?;
-            u32::try_from(count).map_err(|_| MLSError::Internal("unsend count overflow".into()))
+            let count = u32::try_from(count)
+                .map_err(|_| MLSError::Internal("unsend count overflow".into()))?;
+            Ok::<_, MLSError>((count, erased))
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
             conversation_id: conversation_id.to_owned(),
         });
+        if erased.unread_changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         Ok(count)
     }
 
@@ -4823,8 +4831,8 @@ impl CatbirdMlsClient {
             timestamp_ms: u64::try_from(message.created_at_ms.max(0)).unwrap_or(0),
             sender_did: message.sender_did.clone(),
         };
-        self.db.write_tx(|tx| {
-            erase_message_content(
+        let erased = self.db.write_tx(|tx| {
+            let erased = erase_message_content(
                 tx,
                 conversation_id,
                 message_id,
@@ -4840,11 +4848,14 @@ impl CatbirdMlsClient {
                     now_ms,
                 )?;
             }
-            Ok(())
+            Ok(erased)
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
             conversation_id: conversation_id.to_owned(),
         });
+        if erased.unread_changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         if publish {
             let published = self.native_archive_run(async {
                 let mut session = self
@@ -5195,8 +5206,9 @@ impl CatbirdMlsClient {
             return Ok(0);
         }
         let now_ms = self.hooks.now_ms();
-        let erased = self.db.write_tx(|tx| {
+        let (erased, unread_changed) = self.db.write_tx(|tx| {
             let mut erased = 0u32;
+            let mut unread_changed = false;
             for item in redacted {
                 // Labyrinth verifies the redaction's signer, not that its signer wrote the id.
                 // The marker and the erase are bound to the verified author: another sender's
@@ -5204,18 +5216,18 @@ impl CatbirdMlsClient {
                 if is_erased_for(tx, conversation_id, &item.message_id, &item.sender)? {
                     continue;
                 }
-                if erase_message_content(
+                let result = erase_message_content(
                     tx,
                     conversation_id,
                     &item.message_id,
                     Some(&item.sender),
                     EraseKind::Unsent("unsent-peer"),
                     now_ms,
-                )?
-                .existed
-                {
+                )?;
+                if result.existed {
                     erased += 1;
                 }
+                unread_changed |= result.unread_changed;
             }
             for message_id in deleted_for_me {
                 let key = deleted_for_me_key(conversation_id, message_id);
@@ -5224,25 +5236,28 @@ impl CatbirdMlsClient {
                 }
                 // This account's own tombstone: bound to the local row's sender when there is
                 // one, otherwise to every sender.
-                if erase_message_content(
+                let result = erase_message_content(
                     tx,
                     conversation_id,
                     message_id,
                     None,
                     EraseKind::DeletedForMe { published: true },
                     now_ms,
-                )?
-                .existed
-                {
+                )?;
+                if result.existed {
                     erased += 1;
                 }
+                unread_changed |= result.unread_changed;
             }
-            Ok(erased)
+            Ok((erased, unread_changed))
         })?;
         if erased > 0 {
             self.notify(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conversation_id.to_owned(),
             });
+        }
+        if unread_changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
         }
         Ok(erased)
     }
