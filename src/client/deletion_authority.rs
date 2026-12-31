@@ -281,7 +281,7 @@ fn extract_device_key_and_enrolled_at_from_car(
     key_proof: &[u8],
     did: &str,
     device_id: &str,
-    atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+    atproto_key: &petrel_crypto::PublicKey,
 ) -> Option<([u8; 32], i64)> {
     if key_proof.is_empty() || key_proof.len() > MAX_KEY_PROOF_BYTES {
         return None;
@@ -332,9 +332,8 @@ pub fn device_key_from_key_proof(
     signed_at_ms: i64,
     did_document: &[u8],
 ) -> Option<Vec<u8>> {
-    let atproto_key = atproto_spaces::did_resolver::DidDocument::parse_json(did, did_document)
-        .ok()?
-        .atproto_key?;
+    let atproto_key =
+        crate::client::chat_wire::extract_atproto_key_from_did_doc(did, did_document)?;
     let (key, enrolled_at_ms) =
         extract_device_key_and_enrolled_at_from_car(key_proof, did, device_id, &atproto_key)?;
     if enrolled_at_ms > signed_at_ms {
@@ -418,7 +417,7 @@ fn verify_self_deletion_revocation_ipld(
     expected_operation_id: Option<&str>,
     expected_signed_at: Option<chrono::DateTime<chrono::Utc>>,
     expected_device_key: &[u8; 32],
-    atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+    atproto_key: &petrel_crypto::PublicKey,
 ) -> Result<(String, i64), UnverifiedDeletionReason> {
     if revocation_proof.is_empty() || revocation_proof.len() > MAX_REVOCATION_PROOF_BYTES {
         return Err(UnverifiedDeletionReason::MalformedActorWrite);
@@ -497,9 +496,7 @@ pub fn verify_self_deletion_revocation_car_at(
     did_document: &[u8],
 ) -> Result<(), UnverifiedDeletionReason> {
     let Some(atproto_key) =
-        atproto_spaces::did_resolver::DidDocument::parse_json(did, did_document)
-            .ok()
-            .and_then(|d| d.atproto_key)
+        crate::client::chat_wire::extract_atproto_key_from_did_doc(did, did_document)
     else {
         return Err(UnverifiedDeletionReason::RevocationStatusUnproven);
     };
@@ -597,9 +594,8 @@ pub fn verify_foreign_self_deletion_from_cars(
     device_id: &str,
     did_document: &[u8],
 ) -> Option<AppliedAccountDeletion> {
-    let atproto_key = atproto_spaces::did_resolver::DidDocument::parse_json(did, did_document)
-        .ok()?
-        .atproto_key?;
+    let atproto_key =
+        crate::client::chat_wire::extract_atproto_key_from_did_doc(did, did_document)?;
     let (device_key, enrolled_at_ms) =
         extract_device_key_and_enrolled_at_from_car(device_car, did, device_id, &atproto_key)?;
     let (operation_id, signed_at_ms) = verify_self_deletion_revocation_ipld(
@@ -1069,7 +1065,7 @@ mod tests {
     #[cfg(feature = "labyrinth")]
     #[test]
     fn revocation_proof_verifies_valid_self_deletion_and_rejects_sibling_or_tampered() {
-        use atproto_spaces::tokens::SpaceSigningKey;
+        use petrel_spaces::SigningKeyPair;
 
         let deleted_did = "did:plc:caroldeleteproof111111111111";
         let device_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
@@ -1078,9 +1074,8 @@ mod tests {
         let (device_key, mut entry) = signed(DELETE_ACCOUNT_DATA_NSID, signed_at);
         let device_vk: [u8; 32] = device_key.verifying_key().to_bytes();
 
-        let repo_sk = p256_spaces::SecretKey::from_slice(&[9u8; 32]).unwrap();
-        let repo_key = SpaceSigningKey::from_p256_secret(&repo_sk, "#atproto");
-        let repo_did_key = atproto_spaces::kem::encode_p256_did_key(&repo_sk.public_key());
+        let repo_key = SigningKeyPair::from_p256_bytes(&[9u8; 32]).unwrap();
+        let repo_did_key = repo_key.did_key().unwrap();
         let did_doc = serde_json::to_vec(&json!({
             "id": deleted_did,
             "verificationMethod": [{

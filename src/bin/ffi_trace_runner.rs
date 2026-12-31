@@ -349,7 +349,7 @@ fn generate_push_fixture(trace_id: u64, rng: &mut StdRng) -> PushFixtureTrace {
     let mut seq_key_bytes = [0x34u8; 32];
     seq_key_bytes[1..9].copy_from_slice(&trace_id.to_be_bytes());
     let sequencer_signer = P256SigningKey::from_bytes((&seq_key_bytes).into()).unwrap();
-    let seq_point = sequencer_signer.verifying_key().to_encoded_point(true);
+    let seq_point = sequencer_signer.verifying_key().to_sec1_point(true);
     let mut codec_prefixed = vec![0x80u8, 0x24];
     codec_prefixed.extend_from_slice(seq_point.as_bytes());
     let sequencer_pub_multibase = multibase::encode(multibase::Base::Base58Btc, &codec_prefixed);

@@ -6,21 +6,100 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use atproto_spaces::{
-    http_signature::{verify_credential_request, SpaceRequestHeaders},
-    kem::{decapsulate_p256, decode_p256_did_key, encode_p256_did_key, P256SecretKey},
-    lthash::{compute_dagcbor_cid, LtHash},
-    mac::{
-        parse_accept_signature, sign_commit_mac, sign_record_mac, MacProfile,
-        SpaceMacResponseHeaders, ACCEPT_SIGNATURE_HEADER, SIGNATURE_HEADER, SIGNATURE_INPUT_HEADER,
-    },
-    star::{validate_canonical_dagcbor_record, write_star_repo, StarRecordEntry},
-    tokens::{
-        mint_space_token, verify_space_token, SpaceKeyResolver, SpaceSigningKey, SpaceTokenClaims,
-        SpaceTokenKind, SpaceVerifyingKey,
-    },
-    SpaceUri,
+use http::{HeaderMap, HeaderName, HeaderValue};
+use petrel_core::{
+    AtUri, Cid as PetrelCid, Did, Nsid, RecordKey as PetrelRecordKey, SpaceRef, Tid,
 };
+use petrel_spaces::http_signature::verify_credential_request;
+use petrel_spaces::kem::{decapsulate_p256, decode_p256_did_key, encode_p256_did_key};
+use petrel_spaces::mac_header::{
+    parse_accept_signature_for_profile, MacProfile, NamedMacRequest, SpaceMacHeaders,
+};
+use petrel_spaces::star::write_star_repo;
+use petrel_spaces::{
+    mint_credential_token, mint_delegation_token, verify_delegation_token, LtHash, SigningKeyPair,
+    SigningKeyResolver, LTHASH_BYTES,
+};
+
+struct SpaceRequestHeaders {
+    authorization: String,
+    atproto_space_audience: String,
+    signature_input: String,
+    signature: String,
+}
+
+const ACCEPT_SIGNATURE_HEADER: &str = "accept-signature";
+const SIGNATURE_HEADER: &str = "signature";
+const SIGNATURE_INPUT_HEADER: &str = "signature-input";
+const WRITER_INVENTORY_DOMAIN: &str = "atproto-space-writer-inventory-v1";
+
+fn signing_key_for(did: &str) -> SigningKeyPair {
+    SigningKeyPair::from_p256_bytes(&key(did, b"sign").to_bytes()).expect("valid p256 key")
+}
+
+fn space_record_uri(
+    space: &SpaceRef,
+    writer: &str,
+    collection: &str,
+    rkey: &str,
+) -> Result<String, MLSError> {
+    let author = Did::parse(writer).map_err(failure)?;
+    let collection = Nsid::parse(collection).map_err(failure)?;
+    let key = PetrelRecordKey::parse(rkey).map_err(failure)?;
+    space
+        .record_uri(&author, &collection, &key)
+        .map(|uri| uri.as_str().to_owned())
+        .map_err(failure)
+}
+
+fn lthash_add_inventory_entry(
+    hash: &mut LtHash,
+    did: &str,
+    repo_rev: &str,
+    space_rev: &str,
+    data: &[u8; 32],
+) {
+    let mut hasher = petrel_crypto::blake3::Hasher::new_derive_key(WRITER_INVENTORY_DOMAIN);
+    for part in [
+        did.as_bytes(),
+        repo_rev.as_bytes(),
+        space_rev.as_bytes(),
+        data.as_slice(),
+    ] {
+        hasher.update(&(part.len() as u32).to_be_bytes());
+        hasher.update(part);
+    }
+    let mut mask = [0u8; LTHASH_BYTES];
+    hasher.finalize_xof().fill(&mut mask);
+    let mut state = *hash.state();
+    for offset in (0..LTHASH_BYTES).step_by(2) {
+        let cur = u16::from_le_bytes([state[offset], state[offset + 1]]);
+        let delta = u16::from_le_bytes([mask[offset], mask[offset + 1]]);
+        let next = cur.wrapping_add(delta).to_le_bytes();
+        state[offset] = next[0];
+        state[offset + 1] = next[1];
+    }
+    *hash = LtHash::from_state(state);
+}
+
+fn headers_to_map(headers: &SpaceRequestHeaders) -> Result<HeaderMap, MLSError> {
+    let mut map = HeaderMap::new();
+    for (k, v) in [
+        ("authorization", headers.authorization.as_str()),
+        (
+            "atproto-space-audience",
+            headers.atproto_space_audience.as_str(),
+        ),
+        ("signature-input", headers.signature_input.as_str()),
+        ("signature", headers.signature.as_str()),
+    ] {
+        map.insert(
+            HeaderName::from_static(k),
+            HeaderValue::from_str(v).map_err(failure)?,
+        );
+    }
+    Ok(map)
+}
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use catbird_mls::{MLSError, PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse};
 use serde_json::{json, Value};
@@ -95,18 +174,20 @@ pub struct NativeArchiveAuthFixture {
 
 struct Keys;
 
-#[async_trait::async_trait(?Send)]
-impl SpaceKeyResolver for Keys {
-    async fn resolve_atproto_key(
-        &self,
-        issuer: &str,
-        _: bool,
-    ) -> atproto_spaces::Result<SpaceVerifyingKey> {
-        let did = issuer.split('#').next().unwrap();
-        if !atproto_spaces::is_valid_did(did) {
-            return Err(atproto_spaces::SpacesError::InvalidDid(did.into()));
-        }
-        Ok(SpaceSigningKey::from_p256_secret(&key(did, b"sign"), "#atproto").verifying_key())
+impl SigningKeyResolver for Keys {
+    fn resolve_signing_key<'a>(
+        &'a self,
+        did: &'a Did,
+        _kid: &'a str,
+        _force_refresh: bool,
+    ) -> petrel_spaces::BoxFuture<'a, petrel_spaces::Result<petrel_crypto::ATProtoJWTVerificationKey>>
+    {
+        Box::pin(async move {
+            let sk = signing_key_for(did.as_str());
+            Ok(petrel_crypto::ATProtoJWTVerificationKey::from_public_key(
+                &sk.public_key(),
+            ))
+        })
     }
 }
 
@@ -350,7 +431,7 @@ impl NativeArchiveAuthFixture {
         } else {
             did
         };
-        let signing_key = SpaceSigningKey::from_p256_secret(&key(signing_did, b"sign"), "#atproto");
+        let signing_key = signing_key_for(signing_did);
         let mut entries = BTreeMap::new();
         if matches!(
             collection,
@@ -419,7 +500,7 @@ impl NativeArchiveAuthFixture {
 
     /// A signed repository proof that holds no record (a proven absence).
     fn build_signed_exclusion_response(&self, did: &str) -> Result<PlatformHttpResponse, MLSError> {
-        let signing_key = SpaceSigningKey::from_p256_secret(&key(did, b"sign"), "#atproto");
+        let signing_key = signing_key_for(did);
         let (_, car_bytes) = catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1(
             did,
             "3lb2zzzzzzzzz",
@@ -594,7 +675,7 @@ impl NativeArchiveAuthFixture {
                     ));
                 }
             }
-            let signing_key = SpaceSigningKey::from_p256_secret(&key(did, b"sign"), "#atproto");
+            let signing_key = signing_key_for(did);
             let rev = "3lb2zzzzzzzzz";
             let (root, car) = catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1(
                 did,
@@ -812,21 +893,18 @@ impl NativeArchiveAuthFixture {
         let now = ((self.now_ms)().max(0) as u64) / 1000;
         match nsid {
             "com.atproto.space.getDelegationToken" => {
-                let space = SpaceUri::parse_hedged(required(&params, "space")?).map_err(failure)?;
+                let space = SpaceRef::parse(required(&params, "space")?).map_err(failure)?;
                 let sequence = self.world.lock().unwrap().next();
-                let claims = SpaceTokenClaims {
-                    iss: account.into(),
-                    sub: space.raw,
-                    aud: Some(format!("{}#atproto_pds", space.authority)),
-                    iat: now,
-                    exp: now + 60,
-                    jti: format!("delegation-{sequence}"),
-                    cnf_kid: None,
-                };
-                let token = mint_space_token(
-                    SpaceTokenKind::Delegation,
-                    &SpaceSigningKey::from_p256_secret(&key(account, b"sign"), "#atproto"),
-                    &claims,
+                let jti = format!("delegation-{sequence}");
+                let token = mint_delegation_token(
+                    &signing_key_for(account),
+                    &Did::parse(account).map_err(failure)?,
+                    space.space_did(),
+                    &space,
+                    now as i64,
+                    (now + 60) as i64,
+                    Some(&jti),
+                    Some("#atproto"),
                 )
                 .map_err(failure)?;
                 Ok(reply(200, json!({"token": token})))
@@ -838,33 +916,31 @@ impl NativeArchiveAuthFixture {
                         .as_deref()
                         .ok_or_else(|| failure("credential body missing"))?,
                 )?;
-                let space = SpaceUri::parse_hedged(text(&body, "space")?).map_err(failure)?;
+                let space = SpaceRef::parse(text(&body, "space")?).map_err(failure)?;
                 let relayed = nsid.starts_with("blue.");
-                if relayed && text(&body, "authorityDid")? != space.authority {
+                if relayed && text(&body, "authorityDid")? != space.space_did().as_str() {
                     return Err(failure("relay authority mismatch"));
                 }
                 let kid = text(&body, if relayed { "cnfKey" } else { "credentialKey" })?;
                 decode_p256_did_key(kid).map_err(failure)?;
-                let delegation = complete(verify_space_token(
-                    SpaceTokenKind::Delegation,
+                let delegation = complete(verify_delegation_token(
                     text(&body, "delegationToken")?,
+                    space.space_did().as_str(),
+                    now as i64,
                     &Keys,
-                    now,
                 ))
                 .map_err(failure)?;
-                let delegation_space = SpaceUri::parse_hedged(&delegation.sub)
-                    .map_err(failure)?
-                    .raw;
+                let delegation_space = SpaceRef::parse(&delegation.sub).map_err(failure)?;
                 if delegation.iss != account
-                    || delegation_space != space.raw
-                    || delegation.exp <= now
+                    || delegation_space.as_str() != space.as_str()
+                    || delegation.exp <= now as i64
                 {
                     return Err(failure("delegation account/Space/expiry mismatch"));
                 }
                 let mut world = self.world.lock().unwrap();
                 if let Some(group) = world
                     .denied_spaces
-                    .get(&(account.to_owned(), space.raw.clone()))
+                    .get(&(account.to_owned(), space.as_str().to_owned()))
                 {
                     let denial = signed_denial(&space, account, kid, group, now);
                     return Ok(reply(
@@ -872,28 +948,27 @@ impl NativeArchiveAuthFixture {
                         json!({"error": "NotAuthorized", "message": "not a Space member", "denial": denial}),
                     ));
                 }
+                let del_jti = delegation.jti.as_str();
                 if !world
                     .spent_delegations
-                    .insert(format!("{}:{}", delegation.iss, delegation.jti))
+                    .insert(format!("{}:{}", delegation.iss, del_jti))
                 {
                     return Err(failure("delegation replay"));
                 }
-                let claims = SpaceTokenClaims {
-                    iss: space.authority.clone(),
-                    sub: space.raw,
-                    aud: None,
-                    iat: now,
-                    exp: now + 600,
-                    jti: format!("credential-{}", world.next()),
-                    cnf_kid: Some(kid.into()),
-                };
-                let credential = mint_space_token(
-                    SpaceTokenKind::Credential,
-                    &SpaceSigningKey::from_p256_secret(&key(&space.authority, b"sign"), "#atproto"),
-                    &claims,
+                let cred_exp = now + 600;
+                let cred_jti = format!("credential-{}", world.next());
+                let credential = mint_credential_token(
+                    &signing_key_for(space.space_did().as_str()),
+                    space.space_did(),
+                    &space,
+                    kid,
+                    now as i64,
+                    cred_exp as i64,
+                    Some(&cred_jti),
+                    Some("#atproto"),
                 )
                 .map_err(failure)?;
-                let expires = chrono::DateTime::from_timestamp(claims.exp as i64, 0)
+                let expires = chrono::DateTime::from_timestamp(cred_exp as i64, 0)
                     .unwrap()
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 Ok(reply(
@@ -977,16 +1052,16 @@ impl NativeArchiveAuthFixture {
                 let Some(raw_space) = body["space"].as_str() else {
                     return Ok(reply(400, json!({"error": "InvalidRequest"})));
                 };
-                let space = SpaceUri::parse_hedged(raw_space).map_err(failure)?;
+                let space = SpaceRef::parse(raw_space).map_err(failure)?;
                 let mut world = self.world.lock().unwrap();
-                let had_created = world.created_spaces.remove(&space.raw);
-                let had_records = world.records.keys().any(|(s, _, _, _)| s == &space.raw);
+                let had_created = world.created_spaces.remove(space.as_str());
+                let had_records = world.records.keys().any(|(s, _, _, _)| s == space.as_str());
                 if !had_created && !had_records {
                     return Ok(reply(404, json!({"error": "SpaceNotFound"})));
                 }
-                world.records.retain(|(s, _, _, _), _| s != &space.raw);
-                world.ops.retain(|(s, _), _| s != &space.raw);
-                world.repo_revisions.retain(|(s, _), _| s != &space.raw);
+                world.records.retain(|(s, _, _, _), _| s != space.as_str());
+                world.ops.retain(|(s, _), _| s != space.as_str());
+                world.repo_revisions.retain(|(s, _), _| s != space.as_str());
                 Ok(reply(200, json!({})))
             }
             "com.atproto.space.deleteRecord" => {
@@ -1083,7 +1158,14 @@ impl NativeArchiveAuthFixture {
             ("atproto_kem", b"kem".as_slice()),
         ] {
             let id = format!("{did}#{fragment}");
-            let public = encode_p256_did_key(&key(did, purpose).public_key());
+            use p256::elliptic_curve::sec1::ToSec1Point as _;
+            let public = encode_p256_did_key(
+                key(did, purpose)
+                    .public_key()
+                    .to_sec1_point(true)
+                    .as_bytes(),
+            )
+            .map_err(failure)?;
             // Other fragments, including immutable receipt-key documents, stay intact.
             methods.retain(|method| {
                 method["id"].as_str() != Some(&id)
@@ -1253,9 +1335,9 @@ impl NativeArchiveAuthFixture {
         if self.world.lock().unwrap().write_outage {
             return Ok(reply(503, json!({"error": "ServiceUnavailable"})));
         }
-        let space = SpaceUri::parse_hedged(text(body, "space")?).map_err(failure)?;
+        let space = SpaceRef::parse(text(body, "space")?).map_err(failure)?;
         let unsigned_space_not_found = self.world.lock().unwrap().unsigned_space_not_found;
-        if space.space_type == "blue.catbird.partridge.conversation" {
+        if space.space_type().as_str() == "blue.catbird.partridge.conversation" {
             if let Some((_, status)) = unsigned_space_not_found
                 .filter(|(operation, _)| *operation == "com.atproto.space.applyWrites")
             {
@@ -1280,9 +1362,9 @@ impl NativeArchiveAuthFixture {
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| tid(world.sequence + index as u64 + 1));
-            let uri = space.record_uri(repo, collection, &rkey).map_err(failure)?;
+            let uri = space_record_uri(&space, repo, collection, &rkey)?;
             let key = (
-                space.raw.clone(),
+                space.as_str().to_owned(),
                 repo.into(),
                 collection.into(),
                 rkey.clone(),
@@ -1332,10 +1414,10 @@ impl NativeArchiveAuthFixture {
         world.committed_space_writes += writes.len();
         world
             .repo_revisions
-            .insert((space.raw.clone(), repo.into()), rev);
+            .insert((space.as_str().to_owned(), repo.into()), rev);
         world
             .ops
-            .entry((space.raw, repo.into()))
+            .entry((space.as_str().to_owned(), repo.into()))
             .or_default()
             .extend(ops);
         Ok(reply(200, json!({"results": results})))
@@ -1350,53 +1432,44 @@ impl NativeArchiveAuthFixture {
         accept_signature: Option<&str>,
         now: u64,
     ) -> Result<PlatformHttpResponse, MLSError> {
-        let space = SpaceUri::parse_hedged(required(params, "space")?).map_err(failure)?;
+        let space = SpaceRef::parse(required(params, "space")?).map_err(failure)?;
         let authority_read = matches!(
             nsid,
             "com.atproto.space.getSpace" | "com.atproto.space.listWriters"
         );
         let writer = if authority_read {
-            space.authority.as_str()
+            space.space_did().as_str()
         } else {
             required(params, "repo")?
         };
         if headers.atproto_space_audience != writer {
             return Err(failure("Space audience mismatch"));
         }
-        let jwt = headers
-            .authorization
-            .strip_prefix("Atproto-Space-Credential ")
-            .ok_or_else(|| failure("Space credential missing"))?;
-        let claims = complete(verify_space_token(
-            SpaceTokenKind::Credential,
-            jwt,
+        let header_map = headers_to_map(headers)?;
+        let verified = complete(verify_credential_request(
+            &header_map,
+            writer,
+            now as i64,
             &Keys,
-            now,
         ))
         .map_err(failure)?;
-        let claims_space = SpaceUri::parse_hedged(&claims.sub).map_err(failure)?.raw;
-        if claims.iss != space.authority || claims_space != space.raw || claims.exp <= now {
+        let claims = verified.claims;
+        let claims_space = SpaceRef::parse(&claims.sub).map_err(failure)?;
+        if claims.iss != space.space_did().as_str()
+            || claims_space.as_str() != space.as_str()
+            || claims.exp <= now as i64
+        {
             return Err(failure("Space credential binding mismatch"));
         }
-        let proof = verify_credential_request(
-            &headers.to_header_map().map_err(failure)?,
-            claims
-                .cnf_kid
-                .as_deref()
-                .ok_or_else(|| failure("credential cnf missing"))?,
-            now,
-        )
-        .map_err(failure)?;
-        if proof.credential_jwt != jwt || proof.audience_did != writer {
-            return Err(failure("Space proof binding mismatch"));
-        }
-        if space.space_type == "blue.catbird.partridge.mailbox"
-            && (space.authority != account || writer != account || space.rkey != "self")
+        if space.space_type().as_str() == "blue.catbird.partridge.mailbox"
+            && (space.space_did().as_str() != account
+                || writer != account
+                || space.skey().as_str() != "self")
         {
             return Ok(reply(403, json!({"error": "NotAuthorized"})));
         }
         let unsigned_space_not_found = self.world.lock().unwrap().unsigned_space_not_found;
-        if space.space_type == "blue.catbird.partridge.conversation" {
+        if space.space_type().as_str() == "blue.catbird.partridge.conversation" {
             if let Some((_, status)) =
                 unsigned_space_not_found.filter(|(operation, _)| *operation == nsid)
             {
@@ -1407,15 +1480,15 @@ impl NativeArchiveAuthFixture {
         let entries: Vec<_> = world
             .records
             .iter()
-            .filter(|((s, repo, _, _), _)| s == &space.raw && repo == writer)
+            .filter(|((s, repo, _, _), _)| s == space.as_str() && repo == writer)
             .collect();
         let rev = world
             .repo_revisions
-            .get(&(space.raw.clone(), writer.into()))
+            .get(&(space.as_str().to_owned(), writer.into()))
             .cloned()
             .unwrap_or_else(|| tid(0));
         let commit = commitment(&entries)?;
-        let commit_json = json!({"space": space.raw, "repo": writer, "ver": 1, "rev": rev, "data": {"$bytes": STANDARD.encode(commit)}});
+        let commit_json = json!({"space": space.as_str(), "repo": writer, "ver": 1, "rev": rev, "data": {"$bytes": STANDARD.encode(commit)}});
         match nsid {
             "com.atproto.space.getRecord" => {
                 let collection = required(params, "collection")?;
@@ -1425,7 +1498,7 @@ impl NativeArchiveAuthFixture {
                     .entry(collection.to_owned())
                     .or_insert(0) += 1;
                 let key = (
-                    space.raw.clone(),
+                    space.as_str().to_owned(),
                     writer.into(),
                     collection.into(),
                     rkey.into(),
@@ -1442,19 +1515,22 @@ impl NativeArchiveAuthFixture {
                         world.records.insert(swap_key, replacement);
                     }
                 }
-                let uri = space
-                    .record_uri(writer, collection, rkey)
-                    .map_err(failure)?;
-                let (label, key_share, secret) =
+                let uri = space_record_uri(&space, writer, collection, rkey)?;
+                let (mac_req, secret) =
                     shared_secret(writer, accept_signature, MacProfile::Record)?;
-                let (mac_headers, _) =
-                    sign_record_mac(&secret, &key_share, &label, &uri, &record.cid)
-                        .map_err(failure)?;
+                let mac_headers = mac_req
+                    .sign_record(
+                        &secret,
+                        &AtUri::parse(&uri).map_err(failure)?,
+                        &PetrelCid::parse(&record.cid).map_err(failure)?,
+                    )
+                    .map_err(failure)?;
                 Ok(with_mac(
                     reply(
                         200,
                         json!({"uri": uri, "cid": record.cid, "value": record.value}),
                     ),
+                    "atproto-space-record",
                     mac_headers,
                 ))
             }
@@ -1502,31 +1578,29 @@ impl NativeArchiveAuthFixture {
                 let dids: BTreeSet<_> = world
                     .records
                     .keys()
-                    .filter(|(stored_space, _, _, _)| stored_space == &space.raw)
+                    .filter(|(stored_space, _, _, _)| stored_space == space.as_str())
                     .map(|(_, did, _, _)| did)
                     .collect();
-                let mut inventory = LtHash::empty();
+                let mut inventory = LtHash::new();
                 let mut repos = Vec::new();
                 for did in dids {
                     let records: Vec<_> = world
                         .records
                         .iter()
                         .filter(|((stored_space, repo, _, _), _)| {
-                            stored_space == &space.raw && repo == did
+                            stored_space == space.as_str() && repo == did
                         })
                         .collect();
                     let repo_rev = world
                         .repo_revisions
-                        .get(&(space.raw.clone(), did.clone()))
+                        .get(&(space.as_str().to_owned(), did.clone()))
                         .cloned()
                         .unwrap_or_else(|| tid(0));
                     let data = commitment(&records)?;
-                    inventory
-                        .add_inventory_entry(did, &repo_rev, &repo_rev, &data)
-                        .map_err(failure)?;
+                    lthash_add_inventory_entry(&mut inventory, did, &repo_rev, &repo_rev, &data);
                     repos.push((did.clone(), repo_rev, data));
                 }
-                let inventory_data = inventory.commitment();
+                let inventory_data = inventory.digest();
                 let snapshot_rev = tid(world.sequence);
                 let offset = params
                     .get("cursor")
@@ -1555,8 +1629,8 @@ impl NativeArchiveAuthFixture {
                     page.pop();
                 }
                 let commit = json!({
-                    "space": space.raw,
-                    "repo": space.authority,
+                    "space": space.as_str(),
+                    "repo": space.space_did().as_str(),
                     "rev": snapshot_rev,
                     "ver": 1,
                     "data": {"$bytes": STANDARD.encode(inventory_data)}
@@ -1565,42 +1639,51 @@ impl NativeArchiveAuthFixture {
                 if !complete {
                     body["cursor"] = end.to_string().into();
                 }
-                let (label, key_share, secret) =
-                    shared_secret(&space.authority, accept_signature, MacProfile::Commit)?;
-                let (mac_headers, _) = sign_commit_mac(
-                    &secret,
-                    &key_share,
-                    &label,
-                    &space.raw,
-                    &space.authority,
-                    &snapshot_rev,
-                    &inventory_data,
-                )
-                .map_err(failure)?;
-                Ok(with_mac(reply(200, body), mac_headers))
+                let (mac_req, secret) = shared_secret(
+                    space.space_did().as_str(),
+                    accept_signature,
+                    MacProfile::Commit,
+                )?;
+                let mac_headers = mac_req
+                    .sign_commit(
+                        &secret,
+                        &space,
+                        space.space_did(),
+                        &Tid::parse(&snapshot_rev).map_err(failure)?,
+                        &inventory_data,
+                    )
+                    .map_err(failure)?;
+                Ok(with_mac(
+                    reply(200, body),
+                    "atproto-space-commit",
+                    mac_headers,
+                ))
             }
             "com.atproto.space.getSpace" => Ok(reply(
                 200,
-                json!({"uri": space.raw, "policy": {"$type": "blue.catbird.partridge.conversationPolicy", "authority": space.authority}}),
+                json!({"uri": space.as_str(), "policy": {"$type": "blue.catbird.partridge.conversationPolicy", "authority": space.space_did().as_str()}}),
             )),
             "com.atproto.space.getLatestCommit"
             | "com.atproto.space.getRepo"
             | "com.atproto.space.listRepoOps" => {
-                let (label, key_share, secret) =
+                let (mac_req, secret) =
                     shared_secret(writer, accept_signature, MacProfile::Commit)?;
-                let (mac_headers, _) = sign_commit_mac(
-                    &secret, &key_share, &label, &space.raw, writer, &rev, &commit,
-                )
-                .map_err(failure)?;
+                let writer_did = Did::parse(writer).map_err(failure)?;
+                let rev_tid = Tid::parse(&rev).map_err(failure)?;
+                let mac_headers = mac_req
+                    .sign_commit(&secret, &space, &writer_did, &rev_tid, &commit)
+                    .map_err(failure)?;
                 if nsid == "com.atproto.space.getRepo" {
-                    let mut records: Vec<_> = entries
-                        .into_iter()
-                        .map(|((_, _, collection, rkey), record)| StarRecordEntry {
-                            path: format!("{collection}/{rkey}"),
-                            record_dagcbor: record.dagcbor.clone(),
-                        })
-                        .collect();
-                    records.sort_by(|a, b| a.path.cmp(&b.path));
+                    let mut owned: Vec<(String, petrel_core::Value)> =
+                        Vec::with_capacity(entries.len());
+                    for ((_, _, collection, rkey), record) in entries {
+                        let val: petrel_core::Value =
+                            petrel_core::from_dag_cbor(&record.dagcbor).map_err(failure)?;
+                        owned.push((format!("{collection}/{rkey}"), val));
+                    }
+                    owned.sort_by(|a, b| a.0.cmp(&b.0));
+                    let refs: Vec<(&str, &petrel_core::Value)> =
+                        owned.iter().map(|(p, v)| (p.as_str(), v)).collect();
                     return Ok(with_mac(
                         PlatformHttpResponse {
                             status: 200,
@@ -1608,21 +1691,23 @@ impl NativeArchiveAuthFixture {
                                 name: "content-type".into(),
                                 value: "application/vnd.dasl.star".into(),
                             }],
-                            body: write_star_repo(&space.raw, writer, &rev, &commit, &records)
+                            body: write_star_repo(&space, &writer_did, &rev_tid, &refs)
                                 .map_err(failure)?,
                         },
+                        "atproto-space-commit",
                         mac_headers,
                     ));
                 }
                 if nsid == "com.atproto.space.getLatestCommit" {
                     return Ok(with_mac(
                         reply(200, json!({"commit": commit_json})),
+                        "atproto-space-commit",
                         mac_headers,
                     ));
                 }
                 let mut ops = world
                     .ops
-                    .get(&(space.raw.clone(), writer.into()))
+                    .get(&(space.as_str().to_owned(), writer.into()))
                     .cloned()
                     .unwrap_or_default();
                 ops.retain(|op| {
@@ -1645,7 +1730,7 @@ impl NativeArchiveAuthFixture {
                 if params.get("excludeValues").map(String::as_str) != Some("true") {
                     for op in &mut selected {
                         if let Some(record) = world.records.get(&(
-                            space.raw.clone(),
+                            space.as_str().to_owned(),
                             writer.into(),
                             text(op, "collection")?.into(),
                             text(op, "rkey")?.into(),
@@ -1664,6 +1749,7 @@ impl NativeArchiveAuthFixture {
                 } else {
                     Ok(with_mac(
                         reply(200, json!({"ops": selected, "commit": commit_json})),
+                        "atproto-space-commit",
                         mac_headers,
                     ))
                 }
@@ -1685,23 +1771,21 @@ impl NativeArchiveAuthFixture {
 }
 
 fn commitment(entries: &[(&RecordKey, &Record)]) -> Result<[u8; 32], MLSError> {
-    let mut hash = LtHash::empty();
+    let mut hash = LtHash::new();
     for ((_, _, collection, rkey), record) in entries {
-        let cid = record.cid.parse().map_err(failure)?;
-        hash.add_record(collection, rkey, &cid);
+        hash.add_entry(&format!("{collection}/{rkey}"), &record.cid);
     }
-    Ok(hash.commitment())
+    Ok(hash.digest())
 }
 
 fn record(value: &Value) -> Result<Record, MLSError> {
     let raw = serde_json::to_vec(value).map_err(failure)?;
     let typed: petrel_core::Value = petrel_core::from_json(&raw).map_err(failure)?;
     let dagcbor = petrel_core::to_dag_cbor(&typed).map_err(failure)?;
-    validate_canonical_dagcbor_record(&dagcbor).map_err(failure)?;
     // Served exactly as written, never re-rendered from the decoded value.
     Ok(Record {
         value: value.clone(),
-        cid: compute_dagcbor_cid(&dagcbor).to_string(),
+        cid: PetrelCid::for_dag_cbor(&dagcbor).to_string(),
         dagcbor,
     })
 }
@@ -1710,21 +1794,22 @@ fn shared_secret(
     writer: &str,
     accept_signature: Option<&str>,
     profile: MacProfile,
-) -> Result<(String, String, [u8; 32]), MLSError> {
+) -> Result<(NamedMacRequest, [u8; 32]), MLSError> {
     let header = accept_signature.ok_or_else(|| failure("Accept-Signature missing"))?;
-    let (label, share) = parse_accept_signature(header, profile).map_err(failure)?;
-    let secret = decapsulate_p256(&key(writer, b"kem"), &share).map_err(failure)?;
-    Ok((label, share, secret))
+    let parsed = parse_accept_signature_for_profile(header, profile).map_err(failure)?;
+    let sk_bytes: [u8; 32] = key(writer, b"kem").to_bytes().into();
+    let secret = decapsulate_p256(&sk_bytes, parsed.keyid()).map_err(failure)?;
+    Ok((parsed, *secret))
 }
 
-fn key(did: &str, purpose: &[u8]) -> P256SecretKey {
+fn key(did: &str, purpose: &[u8]) -> p256::SecretKey {
     for attempt in 0u32..128 {
         let mut hash = Sha256::new();
         hash.update(b"catbird-native-archive-fixture-only\0");
         hash.update(purpose);
         hash.update(did.as_bytes());
         hash.update(attempt.to_be_bytes());
-        if let Ok(secret) = P256SecretKey::from_slice(&hash.finalize()) {
+        if let Ok(secret) = p256::SecretKey::from_slice(&hash.finalize()) {
             return secret;
         }
     }
@@ -1733,25 +1818,28 @@ fn key(did: &str, purpose: &[u8]) -> P256SecretKey {
 
 /// The authority's signed refusal of `requester`'s credential request under PoP key `kid`,
 /// exactly as mls-ds `space_host` mints it.
-fn signed_denial(space: &SpaceUri, requester: &str, kid: &str, group: &[u8], now: u64) -> String {
+fn signed_denial(space: &SpaceRef, requester: &str, kid: &str, group: &[u8], now: u64) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use p256_spaces::ecdsa::signature::Signer as _;
-    let (conversation, generation) = space.rkey.rsplit_once('-').expect("conversation Space key");
+    let (conversation, generation) = space
+        .skey()
+        .as_str()
+        .rsplit_once('-')
+        .expect("conversation Space key");
     let encode = |value: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap());
     let input = format!(
         "{}.{}",
         encode(json!({"alg": "ES256", "typ": "catbird-space-denial+jwt", "kid": "#atproto"})),
         encode(json!({
-            "iss": space.authority, "sub": space.raw, "aud": requester, "iat": now, "exp": now + 60,
+            "iss": space.space_did().as_str(), "sub": space.as_str(), "aud": requester, "iat": now, "exp": now + 60,
             "jti": format!("denial-{now}"), "cnf": {"kid": kid},
             "conversationId": conversation, "generation": generation.parse::<u64>().unwrap(),
             "groupId": hex::encode(group), "reason": "notActiveMember",
         })),
     );
-    let signature: p256_spaces::ecdsa::Signature =
-        p256_spaces::ecdsa::SigningKey::from(&key(&space.authority, b"sign"))
-            .sign(input.as_bytes());
-    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+    let signature = signing_key_for(space.space_did().as_str())
+        .sign(input.as_bytes())
+        .expect("sign denial");
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
 }
 
 fn tid(sequence: u64) -> String {
@@ -1844,11 +1932,12 @@ fn reply(status: u16, body: Value) -> PlatformHttpResponse {
 }
 fn with_mac(
     mut response: PlatformHttpResponse,
-    mac: SpaceMacResponseHeaders,
+    covered_header_name: &str,
+    mac: SpaceMacHeaders,
 ) -> PlatformHttpResponse {
     response.headers.push(PlatformHttpHeader {
-        name: mac.covered_header_name.into(),
-        value: mac.covered_header,
+        name: covered_header_name.into(),
+        value: mac.covered_signature,
     });
     response.headers.push(PlatformHttpHeader {
         name: SIGNATURE_INPUT_HEADER.into(),

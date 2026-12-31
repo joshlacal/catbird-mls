@@ -92,14 +92,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 fn receipt_authority() -> (p256::ecdsa::SigningKey, Vec<u8>, String) {
     let key = p256::ecdsa::SigningKey::from_slice(&[41; 32]).unwrap();
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     let id = protocol::direct_request_receipt_key_id(point.as_bytes()).unwrap();
     let doc = direct_request_i13::authority_document(&key, &id, "did:web:chat.catbird.blue");
     (key, doc, id)
 }
 fn es256(key: &p256::ecdsa::SigningKey, bytes: &[u8]) -> String {
     let sig: p256::ecdsa::Signature = key.sign(bytes);
-    STANDARD.encode(sig.normalize_s().unwrap_or(sig).to_bytes())
+    STANDARD.encode(sig.normalize_s().to_bytes())
 }
 fn utc(delta: i64) -> String {
     (chrono::Utc::now() + chrono::Duration::seconds(delta))
@@ -1552,7 +1552,7 @@ async fn sender_closes(f: SenderFixture, state: Value) {
     let rotated = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
     let rotated_kid = format!("{authority_did}#mls-receipt-2");
     let rotated_request_method = protocol::direct_request_receipt_key_id(
-        rotated.verifying_key().to_encoded_point(true).as_bytes(),
+        rotated.verifying_key().to_sec1_point(true).as_bytes(),
     )
     .unwrap();
     let rotated_doc: Value = serde_json::from_slice(&direct_request_i13::authority_document(

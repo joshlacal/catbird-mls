@@ -1,6 +1,5 @@
 //! Proven `chat.declaration` reads.
 
-use p256_spaces::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -14,23 +13,21 @@ const PEER: &str = "did:plc:declpeerbbbbbbbbbbbbbbbb";
 const PEER_PDS: &str = "https://peer-pds.example.net";
 const PEER_DS: &str = "did:web:peer-ds.example.net";
 
-fn atproto_secret(did: &str, salt: &str) -> p256_spaces::SecretKey {
+fn atproto_secret(did: &str, salt: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(did.as_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
-    p256_spaces::SecretKey::from_slice(&digest).unwrap()
+    hasher.finalize().into()
 }
 
-fn multikey(secret: &p256_spaces::SecretKey) -> String {
-    let sec1 = P256SigningKey::from(secret)
-        .verifying_key()
-        .to_sec1_point(true)
-        .as_bytes()
-        .to_vec();
-    let mut prefixed = vec![0x80, 0x24];
-    prefixed.extend_from_slice(&sec1);
-    multibase::encode(multibase::Base::Base58Btc, prefixed)
+fn multikey(secret: &[u8; 32]) -> String {
+    petrel_spaces::SigningKeyPair::from_p256_bytes(secret)
+        .unwrap()
+        .did_key()
+        .unwrap()
+        .strip_prefix("did:key:")
+        .unwrap()
+        .to_owned()
 }
 
 fn peer_doc(pds: Option<&str>) -> Value {
@@ -55,10 +52,7 @@ fn peer_doc(pds: Option<&str>) -> Value {
 
 fn declaration_car(rev: &str, delivery_service: Option<&str>, signer_salt: &str) -> Vec<u8> {
     let secret = atproto_secret(PEER, signer_salt);
-    let key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-        &secret,
-        format!("{PEER}#atproto"),
-    );
+    let key = petrel_spaces::SigningKeyPair::from_p256_bytes(&secret).unwrap();
     let records = match delivery_service {
         Some(ds) => {
             let value = json!({

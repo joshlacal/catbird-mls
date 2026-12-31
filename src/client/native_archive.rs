@@ -160,7 +160,7 @@ pub struct OwnerSpaceAuthConfig {
     pub space_uri: String,
     pub host_did: String,
     pub host_endpoint: String,
-    pub host_atproto_key: Option<atproto_spaces::tokens::SpaceVerifyingKey>,
+    pub host_atproto_key: Option<petrel_crypto::PublicKey>,
     pub host_kem_did_key: Option<String>,
 }
 
@@ -170,9 +170,8 @@ pub(crate) struct NativeSpaceAuthCache {
     pub(super) credential_failures: Arc<Mutex<std::collections::BTreeMap<String, (u64, String)>>>,
     pub(super) granted_credentials:
         Mutex<std::collections::BTreeMap<String, Arc<native_archive_space_auth::Credential>>>,
-    pub(super) space_documents: Mutex<
-        std::collections::BTreeMap<String, (u64, Arc<atproto_spaces::did_resolver::DidDocument>)>,
-    >,
+    pub(super) space_documents:
+        Mutex<std::collections::BTreeMap<String, (u64, Arc<petrel_spaces::SpaceDidDocument>)>>,
     pub(super) owner_space_configs:
         Mutex<std::collections::BTreeMap<String, OwnerSpaceAuthConfig>>,
 }
@@ -549,7 +548,7 @@ impl NativeArchiveGateway {
         let doc = self
             .space_document(did)
             .map_err(labyrinth::Error::Backend)?;
-        let Some(ref atproto_key) = doc.atproto_key else {
+        let Some(atproto_key) = crate::labyrinth::decoupled::extract_atproto_public_key(&doc) else {
             return Err(labyrinth::Error::BadSignature);
         };
         let inline_proof = response.get("proof").and_then(|p| {
@@ -567,9 +566,10 @@ impl NativeArchiveGateway {
                 labyrinth::records::nsid::MAILBOX_KEYS,
                 super::chat_wire::urlencode_form_component(rkey),
             );
-            let pds = doc
-                .pds_endpoint()
-                .map_err(|e| labyrinth::Error::Backend(e.to_string()))?;
+            let pds = crate::labyrinth::decoupled::did_doc_service_endpoint(&doc, "#atproto_pds")
+                .ok_or_else(|| {
+                    labyrinth::Error::Backend("missing #atproto_pds service endpoint".into())
+                })?;
             let car_resp = self
                 .public_get(
                     pds,
@@ -603,7 +603,7 @@ impl NativeArchiveGateway {
             rkey,
             Some(expected_cid),
             record_val,
-            atproto_key,
+            &atproto_key,
         )
         .map_err(|_| labyrinth::Error::BadSignature)?;
         crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(
@@ -1253,9 +1253,7 @@ impl NativeLocalAuthority {
             .ok_or_else(|| {
                 OrchestratorError::Credential(format!("DID document unavailable for `{did}`"))
             })?;
-        let signing_key = atproto_spaces::did_resolver::DidDocument::parse_json(did, &document)
-            .map_err(|error| OrchestratorError::Credential(error.to_string()))?
-            .atproto_key
+        let signing_key = chat_wire::extract_atproto_key_from_did_doc(did, &document)
             .ok_or_else(|| {
                 OrchestratorError::Credential(format!(
                     "missing #atproto repository signing key for `{did}`"
@@ -2750,7 +2748,7 @@ impl CatbirdMlsClient {
         if let Ok(cache) = self.space_auth_cache.space_documents.lock() {
             if let Some((fetched_at, doc)) = cache.get(bare) {
                 if now_secs >= *fetched_at && now_secs.saturating_sub(*fetched_at) < 60 {
-                    return if doc.atproto_kem_did_key.is_some() {
+                    return if petrel_spaces::extract_kem_key(doc).is_ok() {
                         self.clear_missing_atproto_kem()?;
                         Ok(None)
                     } else {
@@ -2768,13 +2766,12 @@ impl CatbirdMlsClient {
             bare,
         );
         if let Ok(Some(bytes)) = resolved {
-            if let Ok(parsed) = atproto_spaces::did_resolver::DidDocument::parse_json(bare, &bytes)
-            {
+            if let Ok(parsed) = crate::labyrinth::decoupled::parse_did_document(bare, &bytes) {
                 let arc = Arc::new(parsed);
                 if let Ok(mut cache) = self.space_auth_cache.space_documents.lock() {
                     cache.insert(bare.to_owned(), (now_secs, Arc::clone(&arc)));
                 }
-                return if arc.atproto_kem_did_key.is_some() {
+                return if petrel_spaces::extract_kem_key(&arc).is_ok() {
                     self.clear_missing_atproto_kem()?;
                     Ok(None)
                 } else {
@@ -5874,11 +5871,8 @@ impl CatbirdMlsClient {
         };
         let unavailable = || MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into());
         let unverified = || MLSError::InvalidState("ArchiveDeletionUnverified".into());
-        let atproto_key =
-            atproto_spaces::did_resolver::DidDocument::parse_json(sender_did, &doc_bytes)
-                .ok()
-                .and_then(|d| d.atproto_key)
-                .ok_or_else(unavailable)?;
+        let atproto_key = chat_wire::extract_atproto_key_from_did_doc(sender_did, &doc_bytes)
+            .ok_or_else(unavailable)?;
         let fetch_sync = |method: &str, cid: Option<&str>| {
             let mut url = format!(
                 "{}/xrpc/com.atproto.sync.{method}?did={}",
@@ -6366,6 +6360,10 @@ impl CatbirdMlsClient {
             if history.not_recipient != 0 {
                 tracing::debug!(conversation_id, skipped = history.not_recipient,
                     "labyrinth restore: skipped authenticated records outside this account's recipient interval");
+            }
+            if !history.shredded.is_empty() {
+                tracing::debug!(conversation_id, skipped = history.shredded.len(),
+                    "labyrinth restore: skipped records whose key material was intentionally shredded");
             }
             if !history.missing_receipt_seqs.is_empty() {
                 tracing::warn!(
@@ -10645,7 +10643,7 @@ mod native_restore_tests {
                     did: SEQUENCER.into(),
                     public_key_sec1: sequencer
                         .verifying_key()
-                        .to_encoded_point(true)
+                        .to_sec1_point(true)
                         .as_bytes()
                         .to_vec(),
                 },

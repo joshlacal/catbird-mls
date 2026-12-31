@@ -536,15 +536,33 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         }
     }
     let space_uri = "at:space/did:plc:alice/blue.catbird.partridge.mailbox/self";
-    let key_share = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
+    let key_share_sk = p256::SecretKey::from_slice(&[0x42u8; 32]).expect("valid p256 key");
+    let key_share = petrel_spaces::kem::encode_p256_did_key(
+        key_share_sk.public_key().to_sec1_point(true).as_bytes(),
+    )
+    .expect("valid p256 did:key");
     let secret = [0x91u8; 32];
     let verifier =
-        AtprotoSpaceMacVerifier::new(Arc::new(StaticMacLookup(secret, key_share.into())));
-    let record_uri = format!("{space_uri}/blue.catbird.partridge.epoch/000000000000");
+        AtprotoSpaceMacVerifier::new(Arc::new(StaticMacLookup(secret, key_share.clone())));
+    let space_ref = petrel_core::SpaceRef::parse(space_uri).expect("valid space ref");
+    let record_at_uri = space_ref
+        .record_uri(
+            space_ref.space_did(),
+            &petrel_core::Nsid::parse("blue.catbird.partridge.epoch").expect("valid nsid"),
+            &petrel_core::RecordKey::parse("000000000000").expect("valid rkey"),
+        )
+        .expect("valid record uri");
+    let record_uri = record_at_uri.as_str().to_owned();
     let cid_str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    let (hdrs, valid_mac) =
-        atproto_spaces::mac::sign_record_mac(&secret, key_share, "mac", &record_uri, cid_str)
-            .expect("sign_record_mac");
+    let hdrs = petrel_spaces::mac_header::sign_record_mac(
+        &secret,
+        &record_at_uri,
+        &petrel_core::Cid::parse(cid_str).expect("valid cid"),
+        &key_share,
+    )
+    .expect("sign_record_mac");
+    let valid_mac = hdrs.mac;
     let mac_req = LabyrinthSpaceRequest {
         nsid: "com.atproto.space.getRecord".into(),
         method: "GET".into(),
@@ -563,7 +581,10 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
         content_type: Some("application/json".into()),
         body: body.clone(),
         headers: vec![
-            ("Atproto-Space-Record".into(), hdrs.covered_header.clone()),
+            (
+                "Atproto-Space-Record".into(),
+                hdrs.covered_signature.clone(),
+            ),
             ("Signature-Input".into(), hdrs.signature_input.clone()),
             ("Signature".into(), hdrs.signature.clone()),
         ],
@@ -587,7 +608,10 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
             content_type: Some("application/json".into()),
             body: body.clone(),
             headers: vec![
-                ("Atproto-Space-Record".into(), hdrs.covered_header.clone()),
+                (
+                    "Atproto-Space-Record".into(),
+                    hdrs.covered_signature.clone(),
+                ),
                 ("Signature-Input".into(), hdrs.signature_input.clone()),
                 ("Signature".into(), sig0.clone()),
             ],
@@ -599,7 +623,10 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
             content_type: Some("application/json".into()),
             body: body.clone(),
             headers: vec![
-                ("Atproto-Space-Record".into(), hdrs.covered_header.clone()),
+                (
+                    "Atproto-Space-Record".into(),
+                    hdrs.covered_signature.clone(),
+                ),
                 ("Signature-Input".into(), hdrs.signature_input.clone()),
                 ("Signature".into(), sig1.clone()),
             ],
@@ -613,8 +640,8 @@ fn dudect_i13_archive_commitment_and_mac_comparisons() {
     let err1 = verifier
         .verify_space_response(&mac_req, &pool1[0])
         .unwrap_err();
-    assert!(err0.contains("Space MAC verification failed"), "{err0}");
-    assert!(err1.contains("Space MAC verification failed"), "{err1}");
+    assert!(err0.contains("Space MAC mismatch"), "{err0}");
+    assert!(err1.contains("Space MAC mismatch"), "{err1}");
 
     let mut next = [0usize; 2];
     assert_constant_time(

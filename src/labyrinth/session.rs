@@ -706,12 +706,21 @@ fn control_seqs(markers: &[labyrinth::client::LoadedControlMarker]) -> Vec<u64> 
     markers.iter().map(|loaded| loaded.marker.seq).collect()
 }
 
-fn history_error_counts(items: &[labyrinth::client::Undecryptable]) -> (usize, usize) {
-    let not_recipient = items
-        .iter()
-        .filter(|item| item.error == labyrinth::Error::NotRecipient)
-        .count();
-    (items.len() - not_recipient, not_recipient)
+fn history_error_counts(items: &[labyrinth::client::Undecryptable]) -> (usize, usize, usize) {
+    let mut not_recipient = 0;
+    let mut shredded = 0;
+    for item in items {
+        match item.error {
+            labyrinth::Error::NotRecipient => not_recipient += 1,
+            labyrinth::Error::Shredded => shredded += 1,
+            _ => {}
+        }
+    }
+    (
+        items.len() - not_recipient - shredded,
+        not_recipient,
+        shredded,
+    )
 }
 
 /// What importing a conversation's history into local storage did.
@@ -1374,10 +1383,10 @@ impl SessionDeps {
                 .or_else(|| entry["space"].as_str());
             uri.is_some_and(|u| {
                 u == expected_mailbox
-                    || atproto_spaces::SpaceUri::parse_hedged(u).is_ok_and(|parsed| {
-                        parsed.authority == self.did
-                            && parsed.space_type == "blue.catbird.partridge.mailbox"
-                            && parsed.rkey == "self"
+                    || petrel_spaces::SpaceRef::parse(u).is_ok_and(|parsed| {
+                        parsed.space_did().as_str() == self.did
+                            && parsed.space_type().as_str() == "blue.catbird.partridge.mailbox"
+                            && parsed.skey().as_str() == "self"
                     })
             })
         });
@@ -4280,7 +4289,8 @@ impl LabyrinthSession {
         }
         .await;
         let history = self.finish(raw)?;
-        let (undecryptable, not_recipient) = history_error_counts(&history.undecryptable);
+        let (undecryptable, not_recipient, _shredded) =
+            history_error_counts(&history.undecryptable);
         if undecryptable > 0 {
             return Err(OrchestratorError::Api(
                 "labyrinth: owner archive contains undecryptable messages".into(),
@@ -4338,7 +4348,7 @@ impl LabyrinthSession {
         .await;
         let h = self.finish(raw)?;
         self.verify_loaded_history_mls_bindings(conversation_id, &h.messages)?;
-        let (undecryptable, not_recipient) = history_error_counts(&h.undecryptable);
+        let (undecryptable, not_recipient, _shredded) = history_error_counts(&h.undecryptable);
         if !h.missing_receipt_seqs.is_empty() {
             tracing::warn!(
                 conversation_id,
@@ -4379,7 +4389,8 @@ impl LabyrinthSession {
         .await;
         let p = self.finish(raw)?;
         self.verify_loaded_history_mls_bindings(conversation_id, &p.history.messages)?;
-        let (undecryptable, not_recipient) = history_error_counts(&p.history.undecryptable);
+        let (undecryptable, not_recipient, _shredded) =
+            history_error_counts(&p.history.undecryptable);
         if !p.history.missing_receipt_seqs.is_empty() {
             tracing::warn!(
                 conversation_id,
@@ -5306,13 +5317,19 @@ mod history_error_tests {
                 error: labyrinth::Error::NotRecipient,
             },
             labyrinth::client::Undecryptable {
-                message_id: "tampered".into(),
+                message_id: "shredded".into(),
                 timestamp: 2,
+                sender: Some("did:plc:alice".into()),
+                error: labyrinth::Error::Shredded,
+            },
+            labyrinth::client::Undecryptable {
+                message_id: "tampered".into(),
+                timestamp: 3,
                 sender: Some("did:plc:alice".into()),
                 error: labyrinth::Error::BadSignature,
             },
         ];
-        assert_eq!(history_error_counts(&items), (1, 1));
+        assert_eq!(history_error_counts(&items), (1, 1, 1));
     }
 
     #[test]

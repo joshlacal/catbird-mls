@@ -4,10 +4,17 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
-use atproto_spaces::lthash::compute_dagcbor_cid;
-use atproto_spaces::tokens::{SpaceSigningKey, SpaceVerifyingKey};
 use cid::Cid;
+use petrel_crypto::PublicKey as SpaceVerifyingKey;
+use petrel_spaces::SigningKeyPair as SpaceSigningKey;
 use serde::{Deserialize, Serialize};
+
+fn compute_dagcbor_cid(bytes: &[u8]) -> Cid {
+    petrel_core::Cid::for_dag_cbor(bytes)
+        .to_string()
+        .parse()
+        .expect("petrel-core CID is valid cid::Cid")
+}
 
 pub const MAX_CAR_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CAR_HEADER_BYTES: usize = 64 * 1024;
@@ -59,17 +66,10 @@ mod cbor_bytes {
 }
 
 fn sign_space_key_raw(signing_key: &SpaceSigningKey, signing_input: &[u8]) -> Vec<u8> {
-    match signing_key {
-        SpaceSigningKey::P256 { signing_key, .. } => {
-            use p256_spaces::ecdsa::signature::Signer as _;
-            let sig: p256_spaces::ecdsa::Signature = signing_key.sign(signing_input);
-            sig.normalize_s().to_bytes().to_vec()
-        }
-        SpaceSigningKey::K256 { signing_key, .. } => {
-            let (sig, _) = signing_key.sign_recoverable(signing_input);
-            sig.normalize_s().to_bytes().to_vec()
-        }
-    }
+    signing_key
+        .sign(signing_input)
+        .expect("signing key signs raw commit bytes")
+        .to_vec()
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,7 +467,7 @@ pub fn verify_atproto_v3_commit_with_rev(
     };
     let unsigned_bytes = serde_ipld_dagcbor::to_vec(&unsigned)
         .map_err(|_| "failed to encode unsigned ATProto commit".to_owned())?;
-    if !atproto_key.verify_raw(atproto_key.expected_alg(), &unsigned_bytes, &commit.sig) {
+    if !atproto_key.verify_strict(&commit.sig, &unsigned_bytes) {
         return Err("ATProto commit signature failed verification under #atproto key".to_owned());
     }
     Ok((commit.data, commit.rev))
@@ -1178,7 +1178,7 @@ mod tests {
     fn range_inventory_requests_every_intersecting_subtree_and_skips_its_neighbors() {
         let did = "did:plc:inventory";
         let rev = "3lb2zzzzzzzzz";
-        let signer = SpaceSigningKey::random_p256();
+        let signer = SpaceSigningKey::generate_p256().unwrap();
         let omitted = compute_dagcbor_cid(&[0]);
         let record = compute_dagcbor_cid(&[1]);
         let entry = |path: &str, child| MstEntry {
@@ -1223,7 +1223,7 @@ mod tests {
         let head = compute_dagcbor_cid(&commit);
         let build = || {
             let mut inventory =
-                RevocationInventory::new(did, &head.to_string(), rev, &signer.verifying_key())
+                RevocationInventory::new(did, &head.to_string(), rev, &signer.public_key())
                     .unwrap();
             inventory.ingest(&block_response(head, &commit)).unwrap();
             assert_eq!(inventory.next_block(), Some(data.to_string()));
@@ -1247,11 +1247,11 @@ mod tests {
     fn inventory_requires_current_signed_head_and_covers_empty_collections() {
         let did = "did:plc:inventory";
         let rev = "3lb2zzzzzzzzz";
-        let key = SpaceSigningKey::random_p256();
+        let key = SpaceSigningKey::generate_p256().unwrap();
         let (record, bytes) = encode_atproto_json_record_dagcbor(&json!({"value": "one"})).unwrap();
         let (root, car) = build_repo_proof_car_v1(did, rev, &[], &key).unwrap();
         let verify = |car: &[u8], head: &Cid| {
-            verify_revocation_inventory(car, did, &head.to_string(), rev, &key.verifying_key())
+            verify_revocation_inventory(car, did, &head.to_string(), rev, &key.public_key())
         };
         assert!(verify(&car, &root).unwrap().is_empty());
         let (filled, snapshot) = build_repo_proof_car_v1(
@@ -1271,7 +1271,7 @@ mod tests {
         assert!(verify(&car, &filled).is_err());
         let (root_block, mut blocks) = parse_verified_car_v1(&snapshot).unwrap();
         let mut partial =
-            RevocationInventory::new(did, &filled.to_string(), rev, &key.verifying_key()).unwrap();
+            RevocationInventory::new(did, &filled.to_string(), rev, &key.public_key()).unwrap();
         let mut count = 0;
         while let Some(requested) = partial.next_block() {
             let cid: Cid = requested.parse().unwrap();
@@ -1288,7 +1288,7 @@ mod tests {
             verify(&snapshot, &filled).unwrap()
         );
         let mut seeded =
-            RevocationInventory::new(did, &filled.to_string(), rev, &key.verifying_key()).unwrap();
+            RevocationInventory::new(did, &filled.to_string(), rev, &key.public_key()).unwrap();
         assert_eq!(seeded.wanted_blocks(), vec![filled.to_string()]);
         assert_eq!(seeded.offer(blocks.clone()).unwrap(), 2);
         assert!(seeded.wanted_blocks().is_empty());
@@ -1310,7 +1310,7 @@ mod tests {
         header_only.extend(cid_bytes);
         header_only.extend(commit);
         assert!(verify(&header_only, &root_block).is_err());
-        let next = SpaceSigningKey::random_p256();
+        let next = SpaceSigningKey::generate_p256().unwrap();
         let (_, reanchored) = build_repo_proof_car_v1(
             did,
             rev,
@@ -1325,7 +1325,7 @@ mod tests {
                 did,
                 "blue.catbird.chat.deviceRevocation",
                 "device",
-                &next.verifying_key()
+                &next.public_key()
             )
             .unwrap(),
             rev
@@ -1336,7 +1336,7 @@ mod tests {
             did,
             "blue.catbird.chat.deviceRevocation",
             "device",
-            &key.verifying_key()
+            &key.public_key()
         )
         .is_err());
     }
@@ -1345,9 +1345,9 @@ mod tests {
     fn car_v1_inclusion_and_exclusion_proofs_verify_and_reject_tampering() {
         let did = "did:plc:proofpeer000000000000000";
         let rev = "3lb2zzzzzzzzz";
-        let signing_key = SpaceSigningKey::random_p256();
-        let verifying_key = signing_key.verifying_key();
-        let wrong_key = SpaceSigningKey::random_p256().verifying_key();
+        let signing_key = SpaceSigningKey::generate_p256().unwrap();
+        let verifying_key = signing_key.public_key();
+        let wrong_key = SpaceSigningKey::generate_p256().unwrap().public_key();
 
         let record_json = json!({
             "$type": "blue.catbird.chat.device",
@@ -1428,8 +1428,8 @@ mod tests {
     #[test]
     fn car_v1_commit_rev_is_extracted_and_monotonic_floor_rejects_rollback() {
         let did = "did:plc:proofpeer222222222222222";
-        let signing_key = SpaceSigningKey::random_p256();
-        let verifying_key = signing_key.verifying_key();
+        let signing_key = SpaceSigningKey::generate_p256().unwrap();
+        let verifying_key = signing_key.public_key();
         let record_json = json!({
             "$type": "blue.catbird.chat.device",
             "deviceId": "11111111-1111-4111-8111-111111111111",

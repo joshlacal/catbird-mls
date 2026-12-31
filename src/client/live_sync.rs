@@ -85,11 +85,10 @@ fn state_view_sequencer_did(state: &Value) -> Option<&str> {
 
 pub(crate) fn conversation_space_uri(sequencer_did: &str, cid: &str, generation: i64) -> String {
     let rkey = format!("{cid}-{generation}");
-    atproto_spaces::SpaceUri::new(sequencer_did, "blue.catbird.partridge.conversation", &rkey)
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| {
-            format!("at:space/{sequencer_did}/blue.catbird.partridge.conversation/{rkey}")
-        })
+    let candidate = format!("at:space/{sequencer_did}/blue.catbird.partridge.conversation/{rkey}");
+    petrel_spaces::SpaceRef::parse(&candidate)
+        .map(|u| u.as_str().to_owned())
+        .unwrap_or(candidate)
 }
 
 /// Which cryptographic `admissionProof` branch verified a `requestLeafRecovery` (`add`) request (`P0 S2b`).
@@ -3201,11 +3200,16 @@ impl CatbirdMlsClient {
             let space_uri = row
                 .space_uri
                 .as_deref()
-                .and_then(|uri| atproto_spaces::SpaceUri::parse_hedged(uri).ok())
+                .and_then(|uri| petrel_spaces::SpaceRef::parse(uri).ok())
                 .and_then(|uri| {
-                    atproto_spaces::SpaceUri::new(authority, &uri.space_type, &uri.rkey).ok()
+                    petrel_spaces::SpaceRef::parse(format!(
+                        "at:space/{authority}/{}/{}",
+                        uri.space_type(),
+                        uri.skey()
+                    ))
+                    .ok()
                 })
-                .map(|uri| uri.to_string())
+                .map(|uri| uri.as_str().to_owned())
                 .unwrap_or_else(|| conversation_space_uri(authority, cid, row.generation));
             tx.conn()
                 .execute(
@@ -5045,10 +5049,7 @@ impl CatbirdMlsClient {
         let resolved = self.resolve_did_document(target_did)?;
         let atproto_key = resolved
             .as_deref()
-            .and_then(|bytes| {
-                atproto_spaces::did_resolver::DidDocument::parse_json(target_did, bytes).ok()
-            })
-            .and_then(|d| d.atproto_key)
+            .and_then(|bytes| chat_wire::extract_atproto_key_from_did_doc(target_did, bytes))
             .ok_or_else(|| {
                 MLSError::Cryptography(format!(
                     "S2b missing #atproto key in DID document for `{target_did}`"

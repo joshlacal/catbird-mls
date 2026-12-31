@@ -143,7 +143,7 @@ impl DeterministicMockTransport {
         #[cfg(not(feature = "labyrinth"))]
         let _ = &clock;
         let sk = P256SigningKey::from_bytes((&[0x33u8; 32]).into()).unwrap();
-        let sec1_compressed = sk.verifying_key().to_encoded_point(true);
+        let sec1_compressed = sk.verifying_key().to_sec1_point(true);
         // multicodec p256-pub = 0x1200 -> varint [0x80, 0x24]
         let mut codec_prefixed = vec![0x80, 0x24];
         codec_prefixed.extend_from_slice(sec1_compressed.as_bytes());
@@ -1147,12 +1147,15 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Re-pinned 2026-12-25 (macOS and Linux agree): the control-marker flush first asks for this
     // account's member devices. That is the only added request; the others keep their order and
     // shape, and differ only in the clock ticks and nonces drawn after it.
-    // Re-pinned 2026-12-28 (macOS and Linux agree, with and without `--features sim`): labyrinth
-    // pin bumped to `ca42a73394bf` (#55/#73/#76/#89/#90/#91/#93) + `catbird-atproto@0bb157717dec`
-    // (parallel `getRecord` fan-out, bounded epoch scans, compacted CAS, and atomic recovery setup).
+    // Re-pinned 2026-12-28 (two separate processes agree, with and without `--features sim`):
+    // migrating from `atproto-spaces` to `petrel-spaces` changes the minted Space delegation and
+    // credential JWT bytes (`aud` is the bare authority DID rather than `{authority}#atproto_pds`,
+    // and `JwtHeader` serializes `alg` before `typ`) on top of `labyrinth@8c92039b`
+    // (#55/#73/#76/#78/#89/#90/#91/#93/#94) + `catbird-atproto@6ad1c928`. The HTTP request count,
+    // order, URLs, canonical `at:space/...` URIs, and write/read-back parity are unchanged.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "5f498a7635e8165e8e50da5c6a6439a05c533bb3dd94a6c2aff3c9ec93e8af2a",
+        "90b8161077a67574cce5043a8d21b12837aae2048f77363853d84467e034346e",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }

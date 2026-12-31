@@ -151,7 +151,7 @@ struct TailTransport {
 impl TailTransport {
     fn new() -> Self {
         let sequencer_key = P256SigningKey::from_bytes((&[0x34u8; 32]).into()).unwrap();
-        let point = sequencer_key.verifying_key().to_encoded_point(true);
+        let point = sequencer_key.verifying_key().to_sec1_point(true);
         let mut prefixed = vec![0x80, 0x24];
         prefixed.extend_from_slice(point.as_bytes());
         let sequencer_multibase = multibase::encode(multibase::Base::Base58Btc, &prefixed);
@@ -274,10 +274,10 @@ impl PlatformTransport for TailTransport {
                 });
                 let (cid, dag) =
                     crate::repo_proof::encode_atproto_json_record_dagcbor(&value).unwrap();
-                let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-                    &p256_spaces::SecretKey::from_slice(&self.sequencer_key.to_bytes()).unwrap(),
-                    format!("{did}#atproto"),
-                );
+                let signing_key = petrel_spaces::SigningKeyPair::from_p256_bytes(
+                    &self.sequencer_key.to_bytes(),
+                )
+                .unwrap();
                 let (_, car) = crate::repo_proof::build_repo_proof_car_v1(
                     did,
                     "3lb2zzzzzzzzz",
@@ -1184,7 +1184,7 @@ fn setup_push_unit_fixture(
     let conversation_id = "a1234567-89ab-4cde-8123-456789abcdef".to_string();
     let group_id = b"push-unit-group-id-32-bytes-0001".to_vec();
     let sequencer_signer = P256SigningKey::from_bytes((&[0x34u8; 32]).into()).unwrap();
-    let point = sequencer_signer.verifying_key().to_encoded_point(true);
+    let point = sequencer_signer.verifying_key().to_sec1_point(true);
     let mut prefixed = vec![0x80, 0x24];
     prefixed.extend_from_slice(point.as_bytes());
     let sequencer_multibase = multibase::encode(multibase::Base::Base58Btc, &prefixed);

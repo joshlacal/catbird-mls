@@ -1138,9 +1138,10 @@ pub struct PartridgeHardShredReport {
 
 /// Canonical personal mailbox Space URI for an account (`Spec §6.4`, `D4`).
 pub fn personal_mailbox_space_uri(account_did: &str) -> String {
-    atproto_spaces::SpaceUri::new(account_did, "blue.catbird.partridge.mailbox", "self")
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| format!("at:space/{account_did}/blue.catbird.partridge.mailbox/self"))
+    let candidate = format!("at:space/{account_did}/blue.catbird.partridge.mailbox/self");
+    petrel_spaces::SpaceRef::parse(&candidate)
+        .map(|u| u.as_str().to_owned())
+        .unwrap_or(candidate)
 }
 
 /// Generate a 40-character GF(32) Labyrinth recovery code and derive its 16-byte virtual device ID (`Spec §6.7`, `D4`).

@@ -11,11 +11,16 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use atproto_spaces::kem::{encode_p256_did_key, P256SecretKey};
-use atproto_spaces::mac::{
-    format_accept_signature, sign_commit_mac, sign_record_mac, MacProfile, ACCEPT_SIGNATURE_HEADER,
-    DEFAULT_MAC_LABEL, SIGNATURE_HEADER, SIGNATURE_INPUT_HEADER,
+use petrel_core::{AtUri, Cid as PetrelCid, Did, SpaceRef, Tid};
+use petrel_spaces::kem::encode_p256_did_key;
+use petrel_spaces::mac_header::{
+    format_accept_signature, sign_commit_mac, sign_record_mac, MacProfile,
 };
+
+const ACCEPT_SIGNATURE_HEADER: &str = "accept-signature";
+const SIGNATURE_HEADER: &str = "signature";
+const SIGNATURE_INPUT_HEADER: &str = "signature-input";
+const DEFAULT_MAC_LABEL: &str = "mac";
 use catbird_mls::labyrinth::journal::{
     recover_pending_labyrinth_rotations, RotationCommitTransport, RotationJournalPayload,
     RotationJournalStage,
@@ -222,11 +227,15 @@ impl LabyrinthSpaceGateway for MockMacSpaceGateway {
 #[tokio::test]
 async fn gate7_space_mac_verifier_and_mek_conversation_group_binding() {
     let secret = [0x77u8; 32];
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
     let key_share = encode_p256_did_key(
-        &P256SecretKey::from_slice(&[0x33u8; 32])
+        p256::SecretKey::from_slice(&[0x33u8; 32])
             .unwrap()
-            .public_key(),
-    );
+            .public_key()
+            .to_sec1_point(true)
+            .as_bytes(),
+    )
+    .unwrap();
     let space_uri =
         "at:space/did:web:ds.catbird.blue/blue.catbird.partridge.conversation/convo-1-0";
     let repo_did = "did:plc:alice0000000000000000000";
@@ -234,9 +243,9 @@ async fn gate7_space_mac_verifier_and_mek_conversation_group_binding() {
     let rkey = "batch-001";
     let record_uri = format!("{space_uri}/{repo_did}/{collection}/{rkey}");
 
-    // Deterministic valid CIDv1 bytes + multibase string
-    let cid_bytes = vec![0x01, 0x71, 0x12, 0x20, 0xAA, 0xBB, 0xCC, 0xDD];
-    let cid_str = multibase::encode(multibase::Base::Base32Lower, &cid_bytes);
+    // Deterministic valid CIDv1 string
+    let cid = PetrelCid::for_dag_cbor(b"\xa0");
+    let cid_str = cid.to_string();
     let body_json = serde_json::to_vec(&serde_json::json!({
         "uri": record_uri,
         "cid": cid_str,
@@ -244,12 +253,11 @@ async fn gate7_space_mac_verifier_and_mek_conversation_group_binding() {
     }))
     .unwrap();
 
-    let (valid_record_headers, _) = sign_record_mac(
+    let valid_record_headers = sign_record_mac(
         &secret,
+        &AtUri::parse(&record_uri).unwrap(),
+        &cid,
         &key_share,
-        DEFAULT_MAC_LABEL,
-        &record_uri,
-        &cid_str,
     )
     .unwrap();
 
@@ -281,8 +289,8 @@ async fn gate7_space_mac_verifier_and_mek_conversation_group_binding() {
         content_type: Some("application/json".into()),
         headers: vec![
             (
-                valid_record_headers.covered_header_name.into(),
-                valid_record_headers.covered_header.clone(),
+                "atproto-space-record".into(),
+                valid_record_headers.covered_signature.clone(),
             ),
             (
                 SIGNATURE_INPUT_HEADER.into(),
@@ -313,8 +321,8 @@ async fn gate7_space_mac_verifier_and_mek_conversation_group_binding() {
         content_type: Some("application/json".into()),
         headers: vec![
             (
-                valid_record_headers.covered_header_name.into(),
-                valid_record_headers.covered_header,
+                "atproto-space-record".into(),
+                valid_record_headers.covered_signature,
             ),
             (
                 SIGNATURE_INPUT_HEADER.into(),
@@ -332,18 +340,18 @@ async fn gate7_space_mac_verifier_and_mek_conversation_group_binding() {
 
     // 4. Commit MAC (`listRepoOps` / `Atproto-Space-Commit` + `Accept-Signature`) verification:
     let data_32 = [0x55u8; 32];
-    let (commit_headers, _) = sign_commit_mac(
+    let rev_str = "3klmno2222222";
+    let commit_headers = sign_commit_mac(
         &secret,
-        &key_share,
-        DEFAULT_MAC_LABEL,
-        space_uri,
-        repo_did,
-        "3klmno",
+        &SpaceRef::parse(space_uri).unwrap(),
+        &Did::parse(repo_did).unwrap(),
+        &Tid::parse(rev_str).unwrap(),
         &data_32,
+        &key_share,
     )
     .unwrap();
     let commit_body = serde_json::to_vec(&serde_json::json!({
-        "rev": "3klmno",
+        "rev": rev_str,
         "data": { "$bytes": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data_32) },
         "ops": []
     }))
@@ -353,8 +361,8 @@ async fn gate7_space_mac_verifier_and_mek_conversation_group_binding() {
         content_type: Some("application/json".into()),
         headers: vec![
             (
-                commit_headers.covered_header_name.into(),
-                commit_headers.covered_header,
+                "atproto-space-commit".into(),
+                commit_headers.covered_signature,
             ),
             (
                 SIGNATURE_INPUT_HEADER.into(),

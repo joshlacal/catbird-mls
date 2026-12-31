@@ -19,7 +19,7 @@ pub fn authority_document(
     authority_did: &str,
 ) -> Vec<u8> {
     let mut multikey = vec![0x80, 0x24];
-    multikey.extend(key.verifying_key().to_encoded_point(true).as_bytes());
+    multikey.extend(key.verifying_key().to_sec1_point(true).as_bytes());
     let encoded = multibase::encode(multibase::Base::Base58Btc, multikey);
     let i13_method = expected_receipt_key_id(authority_did);
     let methods = [request_receipt_method, i13_method.as_str()]

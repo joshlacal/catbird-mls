@@ -542,7 +542,7 @@ fn native_unpublished_journal_survives_reopen_without_live_inventory() {
         sequencer_did: "did:web:chat.catbird.blue".into(),
         sequencer_receipt_authority_key: sequencer_authority
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec(),
         text: "protected draft remains readable".into(),
@@ -725,7 +725,7 @@ fn native_unpublished_journal_survives_reopen_without_live_inventory() {
     let authority = p256::ecdsa::SigningKey::from_slice(&[17; 32]).unwrap();
     let authority_key = authority
         .verifying_key()
-        .to_encoded_point(true)
+        .to_sec1_point(true)
         .as_bytes()
         .to_vec();
     let sequencer_receipt =
@@ -767,7 +767,7 @@ fn native_unpublished_journal_survives_reopen_without_live_inventory() {
         )
         .unwrap();
         let sig: p256::ecdsa::Signature = authority.sign(&input);
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig = sig.normalize_s();
         serde_json::to_vec(
             &serde_json::json!({"body":body,"signature":STANDARD.encode(sig.to_bytes())}),
         )
