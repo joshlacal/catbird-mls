@@ -253,10 +253,11 @@ struct NativeArchiveGateway {
     signer: Arc<NativeArchiveSigner>,
     hooks: crate::sim_hooks::SimClientHooks,
     verified_inventories: Mutex<std::collections::BTreeMap<String, VerifiedArchiveInventory>>,
-    /// Personal-mailbox STAR snapshots by `space\nwriter`: `(repo rev, verified records)`.
-    /// Cleared on every write through this gateway, so a listing never misses this device's own
-    /// write; a gateway lives for one archive operation.
-    mailbox_snapshots:
+    /// Verified STAR snapshots by `space\nwriter` (for both personal mailboxes and
+    /// owner-authority conversation shards): `(repo rev, verified records)`.
+    /// Cleared on every write through this gateway and by `reset_operation_caches`, so a
+    /// listing never misses this device's own write; a gateway lives for one archive operation.
+    star_snapshots:
         Mutex<std::collections::BTreeMap<String, (String, Arc<Vec<VerifiedArchiveRecord>>)>>,
     /// Space credential exchanges the server just refused, keyed by Space and exchange kind,
     /// with the refusal and when it may be retried. A refusal is replayed until then so one
@@ -273,7 +274,7 @@ impl NativeArchiveGateway {
         if let Ok(mut inventories) = self.verified_inventories.lock() {
             inventories.clear();
         }
-        if let Ok(mut snapshots) = self.mailbox_snapshots.lock() {
+        if let Ok(mut snapshots) = self.star_snapshots.lock() {
             snapshots.clear();
         }
     }
@@ -2267,7 +2268,7 @@ impl CatbirdMlsClient {
             signer: signer.clone(),
             hooks: self.hooks.clone(),
             verified_inventories: Mutex::new(std::collections::BTreeMap::new()),
-            mailbox_snapshots: Mutex::new(std::collections::BTreeMap::new()),
+            star_snapshots: Mutex::new(std::collections::BTreeMap::new()),
             credential_failures: Arc::clone(&self.space_auth_cache.credential_failures),
             auth_cache: Arc::clone(&self.space_auth_cache),
         });
@@ -10455,7 +10456,7 @@ impl CatbirdMlsClient {
                 signer: rogue_arc_signer.clone(),
                 hooks: self.hooks.clone(),
                 verified_inventories: Mutex::new(std::collections::BTreeMap::new()),
-                mailbox_snapshots: Mutex::new(std::collections::BTreeMap::new()),
+                star_snapshots: Mutex::new(std::collections::BTreeMap::new()),
                 credential_failures: Arc::clone(&rogue_auth_cache.credential_failures),
                 auth_cache: rogue_auth_cache,
             });
