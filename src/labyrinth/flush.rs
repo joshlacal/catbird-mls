@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::hooks::roster_members;
 use super::queue::{ArchiveQueueStore, PendingArchive, MAX_FAILURES};
-use super::session::{LabyrinthSession, SessionDeps};
+use super::session::{ExclusiveArchiveResult, LabyrinthSession, SessionDeps};
 use super::status::{now_ms, MemberExclusion};
 use super::transport::map_xrpc_error;
 use crate::orchestrator::error::Result;
@@ -50,6 +50,27 @@ pub(crate) fn is_transient(e: &labyrinth::Error) -> bool {
     }
 }
 
+enum ConversationFlushOutcome {
+    Flushed,
+    /// Another caller already holds staged sender or owner entries for this
+    /// conversation; leave both the staged work and durable queue rows untouched.
+    Deferred,
+    Failed {
+        error: labyrinth::Error,
+        disposition: super::PendingFlushDisposition,
+    },
+}
+
+fn failed_outcome(
+    error: labyrinth::Error,
+    epoch_before: u64,
+    session: &LabyrinthSession,
+) -> ConversationFlushOutcome {
+    let forward_rotation_observed = session.latest_epoch() > epoch_before;
+    let disposition = super::classify_pending_flush_error(&error, forward_rotation_observed);
+    ConversationFlushOutcome::Failed { error, disposition }
+}
+
 /// Archives every pending, unquarantined row of the session's account.
 pub async fn flush_queue(
     session: &mut LabyrinthSession,
@@ -65,7 +86,7 @@ pub async fn flush_queue(
     }
     let mut report = FlushReport::default();
     for (conversation, rows) in todo {
-        if let Err(error) = flush_conversation(
+        match flush_conversation(
             session,
             deps,
             store,
@@ -75,9 +96,11 @@ pub async fn flush_queue(
         )
         .await?
         {
-            session.discard_pending(&conversation);
-            report.failed_conversations += 1;
-            fail_rows(store, rows, &error, &mut report)?;
+            ConversationFlushOutcome::Flushed | ConversationFlushOutcome::Deferred => {}
+            ConversationFlushOutcome::Failed { error, disposition } => {
+                report.failed_conversations += 1;
+                fail_rows(store, rows, &error, disposition, &mut report)?;
+            }
         }
     }
     Ok(report)
@@ -90,9 +113,19 @@ async fn flush_conversation(
     conversation: &str,
     rows: Vec<PendingArchive>,
     report: &mut FlushReport,
-) -> Result<labyrinth::Result<()>> {
+) -> Result<ConversationFlushOutcome> {
+    if session.has_pending(conversation) {
+        tracing::debug!(
+            conversation,
+            queued = rows.len(),
+            "labyrinth: deferring queued archive flush while conversation has active staged work"
+        );
+        return Ok(ConversationFlushOutcome::Deferred);
+    }
+    let epoch_before = session.latest_epoch();
     let did = session.did().to_owned();
     let mut todo = Vec::with_capacity(rows.len());
+    let mut previously_inflight = BTreeSet::new();
     let mut quarantined_legacy = false;
     for mut row in rows {
         let has_snapshot = row
@@ -112,15 +145,21 @@ async fn flush_conversation(
             continue;
         }
         if row.inflight {
+            previously_inflight.insert(row.message_id.clone());
             match session.has_archived(conversation, &row.message_id).await? {
                 Ok(true) => {
                     store.remove(&did, &row.message_id)?;
                     report.archived += 1;
                     continue;
                 }
-                // A deleted conversation holds no copy; the rescue below archives the row.
+                // A deleted or missing conversation Space holds no sender copy;
+                // the owner-fallback rescue below checks owner history before writing.
+                // `load_message` already degrades a denied conversation Space read to
+                // `space_readable = false`, so `Err(Forbidden)` here comes from the
+                // subsequent personal mailbox read and must fail/retry rather than
+                // fall through to a duplicate sender append.
                 Ok(false) | Err(labyrinth::Error::NotFound("space" | "conversation")) => {}
-                Err(e) => return Ok(Err(e)),
+                Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
             }
         } else {
             row.inflight = true;
@@ -132,7 +171,7 @@ async fn flush_conversation(
         if quarantined_legacy {
             report.failed_conversations += 1;
         }
-        return Ok(Ok(()));
+        return Ok(ConversationFlushOutcome::Flushed);
     }
 
     let first_group_id_hex = todo.first().and_then(|r| r.group_id_hex.as_deref());
@@ -152,25 +191,50 @@ async fn flush_conversation(
                 count = todo.len(),
                 "labyrinth: kicked/forbidden on conversation state; rescuing queued messages into personal mailbox Space"
             );
-            return rescue_as_owner(session, store, report, &did, conversation, &todo).await;
+            return rescue_as_owner(
+                session,
+                store,
+                report,
+                &did,
+                conversation,
+                &todo,
+                &previously_inflight,
+                epoch_before,
+            )
+            .await;
         }
         Err(labyrinth::Error::NotFound("conversation")) => {
             let local_has_self = local_snapshot
                 .as_ref()
                 .is_some_and(|snap| snap.member_dids.iter().any(|m| m == &did));
             if local_has_self {
-                return Ok(Err(labyrinth::Error::Backend(
-                    "xrpc 503: conversation missing on mls-ds while local MLS group exists".into(),
-                )));
+                return Ok(failed_outcome(
+                    labyrinth::Error::Backend(
+                        "xrpc 503: conversation missing on mls-ds while local MLS group exists"
+                            .into(),
+                    ),
+                    epoch_before,
+                    session,
+                ));
             }
             tracing::info!(
                 conversation,
                 count = todo.len(),
                 "labyrinth: conversation deleted on mls-ds; rescuing queued messages into personal mailbox Space"
             );
-            return rescue_as_owner(session, store, report, &did, conversation, &todo).await;
+            return rescue_as_owner(
+                session,
+                store,
+                report,
+                &did,
+                conversation,
+                &todo,
+                &previously_inflight,
+                epoch_before,
+            )
+            .await;
         }
-        Err(e) => return Ok(Err(e)),
+        Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
     };
     let ds_set: BTreeSet<&str> = ds_members.iter().map(String::as_str).collect();
     if !ds_set.contains(did.as_str()) {
@@ -179,7 +243,17 @@ async fn flush_conversation(
             count = todo.len(),
             "labyrinth: local DID removed from conversation roster; rescuing queued messages into personal mailbox Space"
         );
-        return rescue_as_owner(session, store, report, &did, conversation, &todo).await;
+        return rescue_as_owner(
+            session,
+            store,
+            report,
+            &did,
+            conversation,
+            &todo,
+            &previously_inflight,
+            epoch_before,
+        )
+        .await;
     }
 
     type ChunkKey = (Option<String>, Option<u64>, Vec<String>);
@@ -211,14 +285,18 @@ async fn flush_conversation(
         };
 
         if ds_set.iter().any(|d| !authoritative_ds_set.contains(*d)) {
-            return Ok(Err(labyrinth::Error::Malformed(
-                "ds roster contains non-mls participant",
-            )));
+            return Ok(failed_outcome(
+                labyrinth::Error::Malformed("ds roster contains non-mls participant"),
+                epoch_before,
+                session,
+            ));
         }
         if authoritative_ds_set.iter().any(|d| !ds_set.contains(*d)) {
-            return Ok(Err(labyrinth::Error::Malformed(
-                "ds roster omits mls participant",
-            )));
+            return Ok(failed_outcome(
+                labyrinth::Error::Malformed("ds roster omits mls participant"),
+                epoch_before,
+                session,
+            ));
         }
 
         let items = chunk_rows
@@ -226,44 +304,38 @@ async fn flush_conversation(
             .map(|r| Ok((r.message_id.clone(), r.timestamp_ms, r.frame_bytes()?)))
             .collect::<Result<Vec<_>>>()?;
         let excluded = match session
-            .archive_conversation(conversation, &expected_members, &items)
+            .archive_conversation_exclusive(conversation, &expected_members, &items)
             .await?
         {
-            Ok(x) => x,
-            Err(
+            ExclusiveArchiveResult::Busy => return Ok(ConversationFlushOutcome::Deferred),
+            ExclusiveArchiveResult::Attempted(Ok(x)) => x,
+            ExclusiveArchiveResult::Attempted(Err(
                 labyrinth::Error::Forbidden | labyrinth::Error::NotFound("space" | "conversation"),
-            ) => {
+            )) => {
                 tracing::info!(
                     conversation,
                     count = chunk_rows.len(),
                     "labyrinth: Space write forbidden/missing (kicked or deleted mid-flush); rescuing chunk into personal mailbox Space"
                 );
-                let owner_items = chunk_rows
-                    .iter()
-                    .map(|r| {
-                        Ok((
-                            r.message_id.clone(),
-                            r.timestamp_ms,
-                            did.clone(),
-                            r.frame_bytes()?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                match session
-                    .archive_owner_fallback(conversation, &owner_items)
-                    .await?
+                match rescue_as_owner(
+                    session,
+                    store,
+                    report,
+                    &did,
+                    conversation,
+                    &chunk_rows,
+                    &previously_inflight,
+                    epoch_before,
+                )
+                .await?
                 {
-                    Ok(_) => {
-                        for row in &chunk_rows {
-                            store.remove(&did, &row.message_id)?;
-                            report.archived += 1;
-                        }
-                        continue;
-                    }
-                    Err(e) => return Ok(Err(e)),
+                    ConversationFlushOutcome::Flushed => continue,
+                    other => return Ok(other),
                 }
             }
-            Err(e) => return Ok(Err(e)),
+            ExclusiveArchiveResult::Attempted(Err(e)) => {
+                return Ok(failed_outcome(e, epoch_before, session));
+            }
         };
         for row in &chunk_rows {
             store.remove(&did, &row.message_id)?;
@@ -297,9 +369,83 @@ async fn flush_conversation(
             );
         }
     }
-    Ok(Ok(()))
+    Ok(ConversationFlushOutcome::Flushed)
 }
 
+enum OwnerReconcileMatch {
+    /// Confirmed in verified owner history (exact non-conflicting owner copy,
+    /// or verified author redaction / delete-for-me tombstone / hard-shred cut).
+    Confirmed,
+    /// No owner-history entry exists for this `message_id`; safe to append.
+    Absent,
+    /// An owner-history entry already exists for this `message_id` (conflicting
+    /// copy, mismatched sender/timestamp/payload, or undecryptable record);
+    /// preserve and report the row without blindly appending again.
+    Ambiguous(labyrinth::Error),
+}
+
+fn reconcile_owner_history(
+    history: &labyrinth::client::ThreadHistory,
+    conversation: &str,
+    did: &str,
+    row: &PendingArchive,
+    frame: &[u8],
+) -> OwnerReconcileMatch {
+    if history
+        .redacted
+        .iter()
+        .any(|r| r.message_id == row.message_id && r.sender == did)
+        || history
+            .deleted_for_me
+            .iter()
+            .any(|id| id == &row.message_id)
+        || history
+            .shredded
+            .iter()
+            .any(|s| s.message_id == row.message_id)
+    {
+        return OwnerReconcileMatch::Confirmed;
+    }
+
+    let mut existing = history.messages.iter().filter(|m| {
+        m.thread_id == conversation
+            && m.source == labyrinth::client::MessageSource::Owner
+            && m.message_id == row.message_id
+    });
+    if let Some(first) = existing.next() {
+        let has_multiple = existing.next().is_some();
+        let exact_unconflicted = !has_multiple
+            && !first.conflict
+            && first.sender.as_deref() == Some(did)
+            && first.timestamp == row.timestamp_ms
+            && first.frame.as_slice() == frame;
+        if exact_unconflicted {
+            return OwnerReconcileMatch::Confirmed;
+        }
+        let reason = if first.conflict || has_multiple {
+            "owner archive contains conflicting copies for message"
+        } else if first.sender.as_deref() != Some(did) {
+            "owner archive copy sender mismatch"
+        } else if first.timestamp != row.timestamp_ms {
+            "owner archive copy timestamp mismatch"
+        } else {
+            "owner archive copy payload mismatch"
+        };
+        return OwnerReconcileMatch::Ambiguous(labyrinth::Error::Malformed(reason));
+    }
+
+    if let Some(undecryptable) = history
+        .undecryptable
+        .iter()
+        .find(|u| u.message_id == row.message_id && u.error != labyrinth::Error::NotRecipient)
+    {
+        return OwnerReconcileMatch::Ambiguous(undecryptable.error.clone());
+    }
+
+    OwnerReconcileMatch::Absent
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn rescue_as_owner(
     session: &mut LabyrinthSession,
     store: &dyn ArchiveQueueStore,
@@ -307,30 +453,74 @@ async fn rescue_as_owner(
     did: &str,
     conversation: &str,
     rows_to_rescue: &[PendingArchive],
-) -> Result<labyrinth::Result<()>> {
-    let owner_items = rows_to_rescue
+    previously_inflight: &BTreeSet<String>,
+    epoch_before: u64,
+) -> Result<ConversationFlushOutcome> {
+    let has_previously_inflight = rows_to_rescue
         .iter()
-        .map(|r| {
-            Ok((
-                r.message_id.clone(),
-                r.timestamp_ms,
-                did.to_owned(),
-                r.frame_bytes()?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .any(|r| previously_inflight.contains(&r.message_id));
+    let owner_history = if has_previously_inflight {
+        match session
+            .load_owner_thread_for_reconcile(conversation)
+            .await?
+        {
+            Ok(history) => Some(history),
+            Err(e) => return Ok(failed_outcome(e, epoch_before, session)),
+        }
+    } else {
+        None
+    };
+
+    let mut remaining_rows = Vec::with_capacity(rows_to_rescue.len());
+    let mut owner_items = Vec::with_capacity(rows_to_rescue.len());
+    let mut first_ambiguous: Option<labyrinth::Error> = None;
+    for row in rows_to_rescue {
+        let frame = row.frame_bytes()?;
+        if let Some(history) = &owner_history {
+            if previously_inflight.contains(&row.message_id) {
+                match reconcile_owner_history(history, conversation, did, row, &frame) {
+                    OwnerReconcileMatch::Confirmed => {
+                        store.remove(did, &row.message_id)?;
+                        report.archived += 1;
+                        continue;
+                    }
+                    OwnerReconcileMatch::Ambiguous(err) => {
+                        if first_ambiguous.is_none() {
+                            first_ambiguous = Some(err);
+                        }
+                        continue;
+                    }
+                    OwnerReconcileMatch::Absent => {}
+                }
+            }
+        }
+        owner_items.push((
+            row.message_id.clone(),
+            row.timestamp_ms,
+            did.to_owned(),
+            frame,
+        ));
+        remaining_rows.push(row);
+    }
+    if let Some(err) = first_ambiguous {
+        return Ok(failed_outcome(err, epoch_before, session));
+    }
+    if remaining_rows.is_empty() {
+        return Ok(ConversationFlushOutcome::Flushed);
+    }
     match session
-        .archive_owner_fallback(conversation, &owner_items)
+        .archive_owner_fallback_exclusive(conversation, &owner_items)
         .await?
     {
-        Ok(_) => {
-            for row in rows_to_rescue {
+        ExclusiveArchiveResult::Busy => Ok(ConversationFlushOutcome::Deferred),
+        ExclusiveArchiveResult::Attempted(Ok(_)) => {
+            for row in remaining_rows {
                 store.remove(did, &row.message_id)?;
                 report.archived += 1;
             }
-            Ok(Ok(()))
+            Ok(ConversationFlushOutcome::Flushed)
         }
-        Err(e) => Ok(Err(e)),
+        ExclusiveArchiveResult::Attempted(Err(e)) => Ok(failed_outcome(e, epoch_before, session)),
     }
 }
 
@@ -338,10 +528,17 @@ fn fail_rows(
     store: &dyn ArchiveQueueStore,
     rows: Vec<PendingArchive>,
     error: &labyrinth::Error,
+    disposition: super::PendingFlushDisposition,
     report: &mut FlushReport,
 ) -> Result<()> {
-    let transient = is_transient(error);
-    tracing::warn!(%error, transient, "labyrinth: conversation archive failed");
+    let retry_without_penalty =
+        is_transient(error) || disposition == super::PendingFlushDisposition::RetryForwardRotation;
+    tracing::warn!(
+        %error,
+        ?disposition,
+        retry_without_penalty,
+        "labyrinth: conversation archive failed"
+    );
     let Some(did) = rows.first().map(|r| r.did.clone()) else {
         return Ok(());
     };
@@ -356,7 +553,7 @@ fn fail_rows(
         };
         row.inflight = current.inflight;
         row.last_error = Some(error.to_string());
-        if !transient {
+        if !retry_without_penalty {
             row.failures = current.failures + 1;
             if row.failures >= MAX_FAILURES && !current.quarantined {
                 row.quarantined = true;
