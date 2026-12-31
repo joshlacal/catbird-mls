@@ -1691,6 +1691,7 @@ impl RecoveryKind {
             _ => None,
         }
     }
+
 }
 
 /// Borrowed canonical wire coordinate view for leaf-recovery and Welcome admission checks.
@@ -2208,6 +2209,7 @@ pub fn apply_roster_effects(roster: &mut Value, kind: SignedMutationKind, body: 
             _ => {}
         }
     }
+
 }
 
 /// `did` is an active participant of the verified `roster`.
@@ -3302,6 +3304,174 @@ pub fn fallback_did_web_from_endpoint(endpoint: &str) -> String {
     let authority = without_scheme.split('/').next().unwrap_or("localhost");
     let encoded = authority.replace(':', "%3A");
     format!("did:web:{encoded}")
+}
+
+/// Supported `#mls-receipt-N` verification key algorithms (additive alongside legacy P-256 helpers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequencerReceiptPublicKey {
+    /// P-256 (`0x1200` / `[0x80, 0x24]`), 33B compressed SEC1 point.
+    P256(Vec<u8>),
+    /// P-384 (`0x1201` / `[0x81, 0x24]`), 49B compressed SEC1 point.
+    P384(Vec<u8>),
+    /// ML-DSA-65 (provisional `0x1211` / `[0x91, 0x24]`), 1,952B encoded verifying key.
+    MlDsa65(Vec<u8>),
+}
+
+impl SequencerReceiptPublicKey {
+    pub fn algorithm(&self) -> &'static str {
+        match self {
+            Self::P256(_) => "ES256",
+            Self::P384(_) => "ES384",
+            Self::MlDsa65(_) => "ML-DSA-65",
+        }
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        match self {
+            Self::P256(b) | Self::P384(b) | Self::MlDsa65(b) => b.as_slice(),
+        }
+    }
+
+}
+
+/// Decode an `#mls-receipt-N` public key (`ES256` P-256, `ES384` P-384, or `ML-DSA-65`)
+/// from a DID document's `verificationMethod`.
+pub fn decode_sequencer_receipt_key_from_did_doc(
+    did_doc_bytes: &[u8],
+    expected_did: &str,
+    fragment_or_kid: &str,
+) -> Result<SequencerReceiptPublicKey, MLSError> {
+    let doc: Value = serde_json::from_slice(did_doc_bytes)
+        .map_err(|e| MLSError::Cryptography(format!("invalid DID document JSON: {e}")))?;
+    if doc.get("id").and_then(|v| v.as_str()) != Some(expected_did) {
+        return Err(MLSError::Cryptography(format!(
+            "DID document id {:?} does not match expected `{expected_did}`",
+            doc.get("id")
+        )));
+    }
+    let fragment = if let Some((_, frag)) = fragment_or_kid.split_once('#') {
+        format!("#{frag}")
+    } else if fragment_or_kid.starts_with('#') {
+        fragment_or_kid.to_string()
+    } else {
+        format!("#{fragment_or_kid}")
+    };
+    let full_id = format!("{expected_did}{fragment}");
+    let methods = doc
+        .get("verificationMethod")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| MLSError::Cryptography("DID document missing verificationMethod".into()))?;
+    for method in methods {
+        let id = method.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if id != full_id && id != fragment {
+            continue;
+        }
+        if let Some(multibase_str) = method.get("publicKeyMultibase").and_then(|v| v.as_str()) {
+            let (_, raw) = multibase::decode(multibase_str).map_err(|e| {
+                MLSError::Cryptography(format!("invalid publicKeyMultibase on `{id}`: {e}"))
+            })?;
+            if raw.len() == 35 && raw[0] == 0x80 && raw[1] == 0x24 {
+                let _ = p256::PublicKey::from_sec1_bytes(&raw[2..]).map_err(|e| {
+                    MLSError::Cryptography(format!("invalid P-256 SEC1 point on `{id}`: {e}"))
+                })?;
+                return Ok(SequencerReceiptPublicKey::P256(raw[2..].to_vec()));
+            }
+            if raw.len() == 51 && raw[0] == 0x81 && raw[1] == 0x24 {
+                let _ = p384::ecdsa::VerifyingKey::from_sec1_bytes(&raw[2..]).map_err(|e| {
+                    MLSError::Cryptography(format!("invalid P-384 SEC1 point on `{id}`: {e}"))
+                })?;
+                return Ok(SequencerReceiptPublicKey::P384(raw[2..].to_vec()));
+            }
+            if raw.len() == 1954 && raw[0] == 0x91 && raw[1] == 0x24 {
+                return Ok(SequencerReceiptPublicKey::MlDsa65(raw[2..].to_vec()));
+            }
+            if raw.len() == 33 || raw.len() == 65 {
+                use p256::elliptic_curve::sec1::ToEncodedPoint;
+                let pk = p256::PublicKey::from_sec1_bytes(&raw).map_err(|e| {
+                    MLSError::Cryptography(format!("invalid P-256 SEC1 point on `{id}`: {e}"))
+                })?;
+                return Ok(SequencerReceiptPublicKey::P256(
+                    pk.to_encoded_point(true).as_bytes().to_vec(),
+                ));
+            }
+            return Err(MLSError::Cryptography(format!(
+                "unexpected multicodec key length {} on `{id}`",
+                raw.len()
+            )));
+        }
+    }
+    Err(MLSError::Cryptography(format!(
+        "DID document missing verificationMethod `{full_id}`"
+    )))
+}
+
+/// Verify raw canonical I13 transcript bytes against an algorithm-agile `#mls-receipt-N` key.
+/// Enforces low-S on ES256 and ES384; verifies ML-DSA-65 with empty context `&[]`.
+pub fn verify_i13_receipt_signature_for_key(
+    key: &SequencerReceiptPublicKey,
+    canonical_transcript: &[u8],
+    signature: &[u8],
+) -> Result<(), MLSError> {
+    match key {
+        SequencerReceiptPublicKey::P256(sec1) => {
+            use p256::ecdsa::signature::Verifier as _;
+            let sig = p256::ecdsa::Signature::from_slice(signature)
+                .map_err(|_| MLSError::Cryptography("invalid ES256 receipt signature".into()))?;
+            if sig.normalize_s().is_some() {
+                return Err(MLSError::Cryptography(
+                    "ES256 receipt signature must be low-S".into(),
+                ));
+            }
+            let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(sec1)
+                .map_err(|_| MLSError::Cryptography("invalid P-256 receipt key".into()))?;
+            vk.verify(canonical_transcript, &sig)
+                .map_err(|_| MLSError::Cryptography("ES256 receipt signature mismatch".into()))
+        }
+        SequencerReceiptPublicKey::P384(sec1) => {
+            use p384::ecdsa::signature::Verifier as _;
+            if signature.len() != 96 {
+                return Err(MLSError::Cryptography(
+                    "ES384 receipt signature must be 96 bytes".into(),
+                ));
+            }
+            let sig = p384::ecdsa::Signature::from_slice(signature)
+                .map_err(|_| MLSError::Cryptography("invalid ES384 receipt signature".into()))?;
+            if sig.normalize_s() != sig {
+                return Err(MLSError::Cryptography(
+                    "ES384 receipt signature must be low-S".into(),
+                ));
+            }
+            let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(sec1)
+                .map_err(|_| MLSError::Cryptography("invalid P-384 receipt key".into()))?;
+            vk.verify(canonical_transcript, &sig)
+                .map_err(|_| MLSError::Cryptography("ES384 receipt signature mismatch".into()))
+        }
+        SequencerReceiptPublicKey::MlDsa65(pk_bytes) => {
+            if signature.len() != 3309 {
+                return Err(MLSError::Cryptography(
+                    "ML-DSA-65 receipt signature must be 3309 bytes".into(),
+                ));
+            }
+            let pk_enc: ml_dsa::EncodedVerifyingKey<ml_dsa::MlDsa65> = pk_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| MLSError::Cryptography("invalid ML-DSA-65 key length".into()))?;
+            let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&pk_enc);
+            let sig_enc: ml_dsa::EncodedSignature<ml_dsa::MlDsa65> = signature
+                .try_into()
+                .map_err(|_| MLSError::Cryptography("invalid ML-DSA-65 sig length".into()))?;
+            let sig = ml_dsa::Signature::<ml_dsa::MlDsa65>::decode(&sig_enc)
+                .ok_or_else(|| MLSError::Cryptography("malformed ML-DSA-65 signature".into()))?;
+            if vk.verify_with_context(canonical_transcript, &[], &sig) {
+                Ok(())
+            } else {
+                Err(MLSError::Cryptography(
+                    "ML-DSA-65 receipt signature mismatch".into(),
+                ))
+            }
+        }
+    }
+
 }
 
 /// Decode a compressed P-256 SEC1 public key (`33` bytes) from a DID document's `verificationMethod`
@@ -6256,6 +6426,46 @@ mod tests {
                 "expected mismatch on field {field}"
             );
         }
+    }
+
+    #[test]
+    fn agile_did_doc_receipt_keys_parse_and_verify() {
+        use ml_dsa::Keypair as _;
+        use p384::ecdsa::signature::Signer as _;
+        let did = "did:web:ds.catbird.example";
+        let sk256 = p256::ecdsa::SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let mut mk256 = vec![0x80, 0x24];
+        mk256.extend_from_slice(sk256.verifying_key().to_encoded_point(true).as_bytes());
+        let sk384 = p384::ecdsa::SigningKey::from_bytes((&[0x33u8; 48]).into()).unwrap();
+        let mut mk384 = vec![0x81, 0x24];
+        mk384.extend_from_slice(sk384.verifying_key().to_sec1_point(true).as_bytes());
+        let sk_pq = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&([0x55u8; 32].into()));
+        let mut mk_pq = vec![0x91, 0x24];
+        mk_pq.extend_from_slice(sk_pq.verifying_key().encode().as_slice());
+
+        let doc = serde_json::to_vec(&json!({
+            "id": did,
+            "verificationMethod": [
+                { "id": format!("{did}#mls-receipt-1"), "type": "Multikey", "controller": did, "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, &mk256) },
+                { "id": format!("{did}#mls-receipt-2"), "type": "Multikey", "controller": did, "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, &mk384) },
+                { "id": format!("{did}#mls-receipt-3"), "type": "Multikey", "controller": did, "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, &mk_pq) }
+            ]
+        }))
+        .unwrap();
+
+        let k1 = decode_sequencer_receipt_key_from_did_doc(&doc, did, "#mls-receipt-1").unwrap();
+        let k2 = decode_sequencer_receipt_key_from_did_doc(&doc, did, "#mls-receipt-2").unwrap();
+        let k3 = decode_sequencer_receipt_key_from_did_doc(&doc, did, "#mls-receipt-3").unwrap();
+        assert_eq!(k1.algorithm(), "ES256");
+        assert_eq!(k2.algorithm(), "ES384");
+        assert_eq!(k3.algorithm(), "ML-DSA-65");
+
+        let msg = b"catbird-mls-agile-receipt-test";
+        let sig384: p384::ecdsa::Signature = sk384.sign(msg);
+        verify_i13_receipt_signature_for_key(&k2, msg, &sig384.normalize_s().to_bytes()).unwrap();
+        let sig_pq = ml_dsa::signature::Signer::sign(&sk_pq, msg);
+        verify_i13_receipt_signature_for_key(&k3, msg, sig_pq.encode().as_slice()).unwrap();
+        assert!(verify_i13_receipt_signature_for_key(&k1, msg, sig_pq.encode().as_slice()).is_err());
     }
 }
 

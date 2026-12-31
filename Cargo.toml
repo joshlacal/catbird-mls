@@ -398,6 +398,8 @@ aes-gcm = "0.11"
 # The receipt API still exposes 0.13 keys. Spaces uses the 0.14 curve types.
 p256 = { version = "0.13", features = ["ecdsa"] }
 p256-spaces = { package = "p256", version = "0.14", features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc", "sha384"] }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 uuid = { version = "1.11", features = ["v4", "js"] }
 uniffi = { version = "0.28", features = ["cli"] }
 async-trait = "0.1"
@@ -491,6 +493,7 @@ tokio = { version = "1", features = ["net", "io-util", "process", "rt-multi-thre
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 petrel = { path = "../Petrel/rust/petrel", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 shuttle = { version = "0.8.1", optional = true }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
