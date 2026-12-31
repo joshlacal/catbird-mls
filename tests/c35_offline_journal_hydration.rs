@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 fn receipt_authority() -> (p256::ecdsa::SigningKey, Vec<u8>, String) {
     let key = p256::ecdsa::SigningKey::from_slice(&[41; 32]).unwrap();
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     let id = protocol::direct_request_receipt_key_id(point.as_bytes()).unwrap();
     let mut multikey = vec![0x80, 0x24];
     multikey.extend(point.as_bytes());
@@ -376,7 +376,7 @@ async fn test_c35_core_offline_journal_hydration_and_ownership_protection() {
         )
         .unwrap(),
     );
-    let signature_b64 = STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes());
+    let signature_b64 = STANDARD.encode(signature.normalize_s().to_bytes());
 
     // Network returns: every transport call succeeds again, and the delivery
     // service now responds with the signed receipt for this exact request.

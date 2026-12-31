@@ -160,7 +160,7 @@ pub struct OwnerSpaceAuthConfig {
     pub space_uri: String,
     pub host_did: String,
     pub host_endpoint: String,
-    pub host_atproto_key: Option<atproto_spaces::tokens::SpaceVerifyingKey>,
+    pub host_atproto_key: Option<petrel_crypto::PublicKey>,
     pub host_kem_did_key: Option<String>,
 }
 
@@ -170,9 +170,8 @@ pub(crate) struct NativeSpaceAuthCache {
     pub(super) credential_failures: Arc<Mutex<std::collections::BTreeMap<String, (u64, String)>>>,
     pub(super) granted_credentials:
         Mutex<std::collections::BTreeMap<String, Arc<native_archive_space_auth::Credential>>>,
-    pub(super) space_documents: Mutex<
-        std::collections::BTreeMap<String, (u64, Arc<atproto_spaces::did_resolver::DidDocument>)>,
-    >,
+    pub(super) space_documents:
+        Mutex<std::collections::BTreeMap<String, (u64, Arc<petrel_spaces::SpaceDidDocument>)>>,
     pub(super) owner_space_configs:
         Mutex<std::collections::BTreeMap<String, OwnerSpaceAuthConfig>>,
 }
@@ -253,10 +252,11 @@ struct NativeArchiveGateway {
     signer: Arc<NativeArchiveSigner>,
     hooks: crate::sim_hooks::SimClientHooks,
     verified_inventories: Mutex<std::collections::BTreeMap<String, VerifiedArchiveInventory>>,
-    /// Personal-mailbox STAR snapshots by `space\nwriter`: `(repo rev, verified records)`.
-    /// Cleared on every write through this gateway, so a listing never misses this device's own
-    /// write; a gateway lives for one archive operation.
-    mailbox_snapshots:
+    /// Verified STAR snapshots by `space\nwriter` (for both personal mailboxes and
+    /// owner-authority conversation shards): `(repo rev, verified records)`.
+    /// Cleared on every write through this gateway and by `reset_operation_caches`, so a
+    /// listing never misses this device's own write; a gateway lives for one archive operation.
+    star_snapshots:
         Mutex<std::collections::BTreeMap<String, (String, Arc<Vec<VerifiedArchiveRecord>>)>>,
     /// Space credential exchanges the server just refused, keyed by Space and exchange kind,
     /// with the refusal and when it may be retried. A refusal is replayed until then so one
@@ -273,7 +273,7 @@ impl NativeArchiveGateway {
         if let Ok(mut inventories) = self.verified_inventories.lock() {
             inventories.clear();
         }
-        if let Ok(mut snapshots) = self.mailbox_snapshots.lock() {
+        if let Ok(mut snapshots) = self.star_snapshots.lock() {
             snapshots.clear();
         }
     }
@@ -548,7 +548,7 @@ impl NativeArchiveGateway {
         let doc = self
             .space_document(did)
             .map_err(labyrinth::Error::Backend)?;
-        let Some(ref atproto_key) = doc.atproto_key else {
+        let Some(atproto_key) = crate::labyrinth::decoupled::extract_atproto_public_key(&doc) else {
             return Err(labyrinth::Error::BadSignature);
         };
         let inline_proof = response.get("proof").and_then(|p| {
@@ -566,9 +566,10 @@ impl NativeArchiveGateway {
                 labyrinth::records::nsid::MAILBOX_KEYS,
                 super::chat_wire::urlencode_form_component(rkey),
             );
-            let pds = doc
-                .pds_endpoint()
-                .map_err(|e| labyrinth::Error::Backend(e.to_string()))?;
+            let pds = crate::labyrinth::decoupled::did_doc_service_endpoint(&doc, "#atproto_pds")
+                .ok_or_else(|| {
+                    labyrinth::Error::Backend("missing #atproto_pds service endpoint".into())
+                })?;
             let car_resp = self
                 .public_get(
                     pds,
@@ -602,7 +603,7 @@ impl NativeArchiveGateway {
             rkey,
             Some(expected_cid),
             record_val,
-            atproto_key,
+            &atproto_key,
         )
         .map_err(|_| labyrinth::Error::BadSignature)?;
         crate::labyrinth::repo_proof::observe_pds_repo_rev_floor(
@@ -1252,9 +1253,7 @@ impl NativeLocalAuthority {
             .ok_or_else(|| {
                 OrchestratorError::Credential(format!("DID document unavailable for `{did}`"))
             })?;
-        let signing_key = atproto_spaces::did_resolver::DidDocument::parse_json(did, &document)
-            .map_err(|error| OrchestratorError::Credential(error.to_string()))?
-            .atproto_key
+        let signing_key = chat_wire::extract_atproto_key_from_did_doc(did, &document)
             .ok_or_else(|| {
                 OrchestratorError::Credential(format!(
                     "missing #atproto repository signing key for `{did}`"
@@ -2267,7 +2266,7 @@ impl CatbirdMlsClient {
             signer: signer.clone(),
             hooks: self.hooks.clone(),
             verified_inventories: Mutex::new(std::collections::BTreeMap::new()),
-            mailbox_snapshots: Mutex::new(std::collections::BTreeMap::new()),
+            star_snapshots: Mutex::new(std::collections::BTreeMap::new()),
             credential_failures: Arc::clone(&self.space_auth_cache.credential_failures),
             auth_cache: Arc::clone(&self.space_auth_cache),
         });
@@ -2749,7 +2748,7 @@ impl CatbirdMlsClient {
         if let Ok(cache) = self.space_auth_cache.space_documents.lock() {
             if let Some((fetched_at, doc)) = cache.get(bare) {
                 if now_secs >= *fetched_at && now_secs.saturating_sub(*fetched_at) < 60 {
-                    return if doc.atproto_kem_did_key.is_some() {
+                    return if petrel_spaces::extract_kem_key(doc).is_ok() {
                         self.clear_missing_atproto_kem()?;
                         Ok(None)
                     } else {
@@ -2767,13 +2766,12 @@ impl CatbirdMlsClient {
             bare,
         );
         if let Ok(Some(bytes)) = resolved {
-            if let Ok(parsed) = atproto_spaces::did_resolver::DidDocument::parse_json(bare, &bytes)
-            {
+            if let Ok(parsed) = crate::labyrinth::decoupled::parse_did_document(bare, &bytes) {
                 let arc = Arc::new(parsed);
                 if let Ok(mut cache) = self.space_auth_cache.space_documents.lock() {
                     cache.insert(bare.to_owned(), (now_secs, Arc::clone(&arc)));
                 }
-                return if arc.atproto_kem_did_key.is_some() {
+                return if petrel_spaces::extract_kem_key(&arc).is_ok() {
                     self.clear_missing_atproto_kem()?;
                     Ok(None)
                 } else {
@@ -4705,7 +4703,7 @@ impl CatbirdMlsClient {
         })?;
         if local_only {
             // Marker and erase commit together: the row, its evidence and queued copies go.
-            self.db.write_tx(|tx| {
+            let erased = self.db.write_tx(|tx| {
                 erase_message_content(
                     tx,
                     conversation_id,
@@ -4718,6 +4716,9 @@ impl CatbirdMlsClient {
             self.notify(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conversation_id.to_owned(),
             });
+            if erased.unread_changed {
+                self.notify(PlatformChangeEvent::ConversationsUpdated);
+            }
             return Ok(0);
         }
         if !self.labyrinth_status()?.backup_enabled {
@@ -4726,7 +4727,7 @@ impl CatbirdMlsClient {
             ));
         }
         self.pin_native_conversation(conversation_id)?;
-        let count = self.native_archive_run(async {
+        let (count, erased) = self.native_archive_run(async {
             let mut session = self
                 .native_archive_deps()?
                 .enable()
@@ -4740,7 +4741,7 @@ impl CatbirdMlsClient {
             // The redaction is durable. Erase the local content and write the marker in one
             // transaction: no later flush, kick rescue, restore or reindex brings it back. The
             // marker replaces the evidence for own-echo recognition in sync.
-            self.db.write_tx(|tx| {
+            let erased = self.db.write_tx(|tx| {
                 erase_message_content(
                     tx,
                     conversation_id,
@@ -4750,11 +4751,16 @@ impl CatbirdMlsClient {
                     self.hooks.now_ms(),
                 )
             })?;
-            u32::try_from(count).map_err(|_| MLSError::Internal("unsend count overflow".into()))
+            let count = u32::try_from(count)
+                .map_err(|_| MLSError::Internal("unsend count overflow".into()))?;
+            Ok::<_, MLSError>((count, erased))
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
             conversation_id: conversation_id.to_owned(),
         });
+        if erased.unread_changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         Ok(count)
     }
 
@@ -4823,8 +4829,8 @@ impl CatbirdMlsClient {
             timestamp_ms: u64::try_from(message.created_at_ms.max(0)).unwrap_or(0),
             sender_did: message.sender_did.clone(),
         };
-        self.db.write_tx(|tx| {
-            erase_message_content(
+        let erased = self.db.write_tx(|tx| {
+            let erased = erase_message_content(
                 tx,
                 conversation_id,
                 message_id,
@@ -4840,11 +4846,14 @@ impl CatbirdMlsClient {
                     now_ms,
                 )?;
             }
-            Ok(())
+            Ok(erased)
         })?;
         self.notify(PlatformChangeEvent::MessagesUpdated {
             conversation_id: conversation_id.to_owned(),
         });
+        if erased.unread_changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
+        }
         if publish {
             let published = self.native_archive_run(async {
                 let mut session = self
@@ -5195,8 +5204,9 @@ impl CatbirdMlsClient {
             return Ok(0);
         }
         let now_ms = self.hooks.now_ms();
-        let erased = self.db.write_tx(|tx| {
+        let (erased, unread_changed) = self.db.write_tx(|tx| {
             let mut erased = 0u32;
+            let mut unread_changed = false;
             for item in redacted {
                 // Labyrinth verifies the redaction's signer, not that its signer wrote the id.
                 // The marker and the erase are bound to the verified author: another sender's
@@ -5204,18 +5214,18 @@ impl CatbirdMlsClient {
                 if is_erased_for(tx, conversation_id, &item.message_id, &item.sender)? {
                     continue;
                 }
-                if erase_message_content(
+                let result = erase_message_content(
                     tx,
                     conversation_id,
                     &item.message_id,
                     Some(&item.sender),
                     EraseKind::Unsent("unsent-peer"),
                     now_ms,
-                )?
-                .existed
-                {
+                )?;
+                if result.existed {
                     erased += 1;
                 }
+                unread_changed |= result.unread_changed;
             }
             for message_id in deleted_for_me {
                 let key = deleted_for_me_key(conversation_id, message_id);
@@ -5224,25 +5234,28 @@ impl CatbirdMlsClient {
                 }
                 // This account's own tombstone: bound to the local row's sender when there is
                 // one, otherwise to every sender.
-                if erase_message_content(
+                let result = erase_message_content(
                     tx,
                     conversation_id,
                     message_id,
                     None,
                     EraseKind::DeletedForMe { published: true },
                     now_ms,
-                )?
-                .existed
-                {
+                )?;
+                if result.existed {
                     erased += 1;
                 }
+                unread_changed |= result.unread_changed;
             }
-            Ok(erased)
+            Ok((erased, unread_changed))
         })?;
         if erased > 0 {
             self.notify(PlatformChangeEvent::MessagesUpdated {
                 conversation_id: conversation_id.to_owned(),
             });
+        }
+        if unread_changed {
+            self.notify(PlatformChangeEvent::ConversationsUpdated);
         }
         Ok(erased)
     }
@@ -5858,11 +5871,8 @@ impl CatbirdMlsClient {
         };
         let unavailable = || MLSError::InvalidState("ArchiveDeletionInventoryUnavailable".into());
         let unverified = || MLSError::InvalidState("ArchiveDeletionUnverified".into());
-        let atproto_key =
-            atproto_spaces::did_resolver::DidDocument::parse_json(sender_did, &doc_bytes)
-                .ok()
-                .and_then(|d| d.atproto_key)
-                .ok_or_else(unavailable)?;
+        let atproto_key = chat_wire::extract_atproto_key_from_did_doc(sender_did, &doc_bytes)
+            .ok_or_else(unavailable)?;
         let fetch_sync = |method: &str, cid: Option<&str>| {
             let mut url = format!(
                 "{}/xrpc/com.atproto.sync.{method}?did={}",
@@ -6350,6 +6360,10 @@ impl CatbirdMlsClient {
             if history.not_recipient != 0 {
                 tracing::debug!(conversation_id, skipped = history.not_recipient,
                     "labyrinth restore: skipped authenticated records outside this account's recipient interval");
+            }
+            if !history.shredded.is_empty() {
+                tracing::debug!(conversation_id, skipped = history.shredded.len(),
+                    "labyrinth restore: skipped records whose key material was intentionally shredded");
             }
             if !history.missing_receipt_seqs.is_empty() {
                 tracing::warn!(
@@ -10440,7 +10454,7 @@ impl CatbirdMlsClient {
                 signer: rogue_arc_signer.clone(),
                 hooks: self.hooks.clone(),
                 verified_inventories: Mutex::new(std::collections::BTreeMap::new()),
-                mailbox_snapshots: Mutex::new(std::collections::BTreeMap::new()),
+                star_snapshots: Mutex::new(std::collections::BTreeMap::new()),
                 credential_failures: Arc::clone(&rogue_auth_cache.credential_failures),
                 auth_cache: rogue_auth_cache,
             });
@@ -10629,7 +10643,7 @@ mod native_restore_tests {
                     did: SEQUENCER.into(),
                     public_key_sec1: sequencer
                         .verifying_key()
-                        .to_encoded_point(true)
+                        .to_sec1_point(true)
                         .as_bytes()
                         .to_vec(),
                 },

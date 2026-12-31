@@ -445,9 +445,7 @@ impl CatbirdMlsClient {
         rkey: &str,
     ) -> Option<Vec<u8>> {
         let pds = chat_wire::extract_pds_endpoint_from_did_doc(document, did)?;
-        let key = atproto_spaces::did_resolver::DidDocument::parse_json(did, document)
-            .ok()?
-            .atproto_key?;
+        let key = chat_wire::extract_atproto_key_from_did_doc(did, document)?;
         let current = self
             .fetch_pds_record_car(&pds, did, collection, rkey)
             .ok()?;

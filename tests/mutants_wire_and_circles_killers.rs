@@ -86,10 +86,7 @@ fn sample_coord(cid: &str, gen: i64, sv: i64, ep: i64, gid_byte: u8) -> Value {
 }
 
 fn sec1(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
-    key.verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .to_vec()
+    key.verifying_key().to_sec1_point(true).as_bytes().to_vec()
 }
 
 fn signed_receipt(key: &p256::ecdsa::SigningKey, kid: &str, seq: u64, gid: &[u8]) -> Value {
@@ -2332,4 +2329,124 @@ fn chat_wire_0x0010_mls_commit_i4_signed_mutation_and_i13_kill_all_mutants() {
         4,
     )
     .is_err());
+}
+
+#[test]
+fn chat_wire_verify_signed_mutation_reset_request_new_sequencer_did() {
+    let alice_did = "did:plc:alicewireaaaaaaaaaaaaaaa";
+    let alice_dev = "33333333-3333-4333-8333-333333333333";
+    let rr_id = "00000000-0000-4000-8000-00000000e511";
+    let signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+    let key_id = derive_key_id(signer.public());
+
+    let valid_reset_req = json!({
+        "$type": "blue.catbird.chat.defs#resetRequestBody",
+        "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+        "resetRequestId": rr_id,
+        "actorDid": alice_did,
+        "actorDeviceId": alice_dev,
+        "keyId": key_id,
+        "authGeneration": 1,
+        "prior": sample_coord(CID, 0, 1, 2, 7),
+        "reason": "manualRecovery",
+        "idempotencyKey": rr_id,
+        "signedAt": "2026-11-13T00:00:00.000Z",
+        "newSequencerDid": "did:web:new-seq.example.com",
+    });
+
+    let prepared = sign_clean_chat_mutation(
+        alice_did,
+        alice_dev,
+        Some(1),
+        CanonicalOperation::RequestReset,
+        &valid_reset_req,
+        &signer,
+    )
+    .unwrap();
+    let submitted: Value = serde_json::from_slice(&prepared.body.unwrap()).unwrap();
+    let (verified_body, digest) = verify_signed_mutation_body_and_digest(
+        &submitted["signedRequest"],
+        SignedMutationKind::ResetRequest,
+        signer.public(),
+    )
+    .unwrap();
+    assert_eq!(
+        verified_body["newSequencerDid"],
+        "did:web:new-seq.example.com"
+    );
+    assert_ne!(digest, [0u8; 32]);
+
+    // Tampering newSequencerDid to an invalid bare DID is rejected fail-closed.
+    let mut bad_signed = submitted["signedRequest"].clone();
+    bad_signed["body"]["newSequencerDid"] = json!("not-a-valid-did");
+    assert!(verify_signed_mutation_body_and_digest(
+        &bad_signed,
+        SignedMutationKind::ResetRequest,
+        signer.public(),
+    )
+    .is_err());
+
+    // Direct check on the defense-in-depth parser called for ResetRequest.
+    let err = catbird_mls::client::sequencer_migration::extract_reset_request_new_sequencer_did(
+        &json!({ "newSequencerDid": "not-a-valid-did" }),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("reset request: invalid newSequencerDid bare DID"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn chat_wire_verify_coordinate_step_rejects_single_side_conversation_id_mismatch() {
+    let c0 = sample_coord(CID, 1, 5, 4, 1);
+    let c1 = sample_coord(CID, 1, 6, 4, 1);
+
+    let err_from =
+        verify_coordinate_step(&sample_coord("other", 1, 5, 4, 1), &c1, CID, "active").unwrap_err();
+    assert!(
+        err_from.to_string().contains("not this conversation"),
+        "expected 'not this conversation', got: {err_from}"
+    );
+
+    let err_to =
+        verify_coordinate_step(&c0, &sample_coord("other", 1, 6, 4, 1), CID, "active").unwrap_err();
+    assert!(
+        err_to.to_string().contains("not this conversation"),
+        "expected 'not this conversation', got: {err_to}"
+    );
+}
+
+#[test]
+fn chat_wire_own_leaf_recovery_open_rejects_join_add_mismatched_gen_without_coord() {
+    let exp = 1_762_000_000_000i64;
+    let current_gen2 = sample_coord(CID, 2, 0, 0, 1);
+
+    let rec_absent = json!({
+        "recoveryRequestId": "req-join-add-no-coord",
+        "recoveryKind": "joinAdd",
+        "boundGeneration": 1,
+        "expiresAtMs": exp,
+    });
+    assert!(!own_leaf_recovery_open(
+        &rec_absent,
+        &current_gen2,
+        CID,
+        exp - 1
+    ));
+
+    let rec_null = json!({
+        "recoveryRequestId": "req-join-add-null-coord",
+        "recoveryKind": "joinAdd",
+        "boundGeneration": 1,
+        "boundCoordinate": Value::Null,
+        "expiresAtMs": exp,
+    });
+    assert!(!own_leaf_recovery_open(
+        &rec_null,
+        &current_gen2,
+        CID,
+        exp - 1
+    ));
 }

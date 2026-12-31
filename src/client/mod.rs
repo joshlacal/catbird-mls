@@ -1138,9 +1138,10 @@ pub struct PartridgeHardShredReport {
 
 /// Canonical personal mailbox Space URI for an account (`Spec §6.4`, `D4`).
 pub fn personal_mailbox_space_uri(account_did: &str) -> String {
-    atproto_spaces::SpaceUri::new(account_did, "blue.catbird.partridge.mailbox", "self")
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| format!("at:space/{account_did}/blue.catbird.partridge.mailbox/self"))
+    let candidate = format!("at:space/{account_did}/blue.catbird.partridge.mailbox/self");
+    petrel_spaces::SpaceRef::parse(&candidate)
+        .map(|u| u.as_str().to_owned())
+        .unwrap_or(candidate)
 }
 
 /// Generate a 40-character GF(32) Labyrinth recovery code and derive its 16-byte virtual device ID (`Spec §6.7`, `D4`).
@@ -3732,6 +3733,21 @@ pub(crate) mod native_client {
                 else {
                     return Ok((0, false));
                 };
+                let local_key = format!(
+                    "{}{conv_id_db}",
+                    super::message_erase::LOCAL_READ_WATERMARK_PREFIX
+                );
+                let prev = tx
+                    .get_account_meta(&local_key)?
+                    .and_then(|raw| raw.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                if read_through_seq > prev {
+                    tx.put_account_meta(
+                        &local_key,
+                        &read_through_seq.to_string(),
+                        self.hooks.now_ms(),
+                    )?;
+                }
                 #[cfg(feature = "labyrinth")]
                 self.maybe_enqueue_pending_read_state_tx(tx, &conv_id_db, read_through_seq as u64)?;
                 Ok((remaining, changed))

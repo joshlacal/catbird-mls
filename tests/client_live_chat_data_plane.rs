@@ -345,7 +345,7 @@ impl SharedMockDs {
     fn new_with_now_fn(now_fn: Arc<dyn Fn() -> i64 + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(MockDsState {
-                receipt_sk: P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng),
+                receipt_sk: <P256SigningKey as p256::elliptic_curve::Generate>::generate(),
                 historical_receipt_sk: None,
                 rotated_outcome_sk: None,
                 rotate_outcome_key_on_next_publish: false,
@@ -451,10 +451,7 @@ impl SharedMockDs {
         let g = self.inner.lock().unwrap();
         let method = dr_transcript::direct_request_receipt_key_id_for_authority(
             authority_did,
-            g.receipt_sk
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
+            g.receipt_sk.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap();
         let mut document: Value = serde_json::from_slice(&direct_request_i13::authority_document(
@@ -467,7 +464,7 @@ impl SharedMockDs {
             if let Some(rotated) = &g.rotated_outcome_sk {
                 let rotated_method = dr_transcript::direct_request_receipt_key_id_for_authority(
                     DS_DID,
-                    rotated.verifying_key().to_encoded_point(true).as_bytes(),
+                    rotated.verifying_key().to_sec1_point(true).as_bytes(),
                 )
                 .unwrap();
                 let rotated_document: Value = serde_json::from_slice(
@@ -482,7 +479,7 @@ impl SharedMockDs {
             if let Some(historical) = &g.historical_receipt_sk {
                 let request_method = dr_transcript::direct_request_receipt_key_id_for_authority(
                     DS_DID,
-                    historical.verifying_key().to_encoded_point(true).as_bytes(),
+                    historical.verifying_key().to_sec1_point(true).as_bytes(),
                 )
                 .unwrap();
                 let historical_document: Value = serde_json::from_slice(
@@ -590,7 +587,7 @@ fn expired_prepare_receipt(sk: &P256SigningKey, b: &Value, fault: &str) -> Value
         "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
         "protocolVersion": "2", "authorityDid": DS_DID,
         "keyId": dr_transcript::direct_request_receipt_key_id_for_authority(
-            DS_DID, sk.verifying_key().to_encoded_point(true).as_bytes(),
+            DS_DID, sk.verifying_key().to_sec1_point(true).as_bytes(),
         ).unwrap(),
         "receipt": {
             "$type": "blue.catbird.chat.defs#directRequestExpiredReceipt",
@@ -606,10 +603,10 @@ fn expired_prepare_receipt(sk: &P256SigningKey, b: &Value, fault: &str) -> Value
         &serde_json::to_vec(&body).unwrap(),
     )
     .unwrap();
-    let forger = P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let forger = <P256SigningKey as p256::elliptic_curve::Generate>::generate();
     let signer = if fault == "badSignature" { &forger } else { sk };
     let signature: p256::ecdsa::Signature = signer.sign(&transcript);
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     json!({
         "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
         "body": body, "signature": STANDARD.encode(signature.to_bytes()),
@@ -1799,7 +1796,7 @@ impl SharedMockDs {
                     "conversationId": cid,
                     "authorityDid": DS_DID,
                     "receiptKeyId": dr_transcript::direct_request_receipt_key_id_for_authority(
-                        DS_DID, preparation_outcome_key.verifying_key().to_encoded_point(true).as_bytes(),
+                        DS_DID, preparation_outcome_key.verifying_key().to_sec1_point(true).as_bytes(),
                     ).unwrap(),
                     "preparationDigest": { "$bytes": prep_digest },
                     "selectedDevices": selected,
@@ -1827,7 +1824,7 @@ impl SharedMockDs {
                     )
                     .unwrap();
                     let signature: p256::ecdsa::Signature = outcome_key.sign(&transcript);
-                    let signature = signature.normalize_s().unwrap_or(signature);
+                    let signature = signature.normalize_s();
                     json!({
                         "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
                         "body": body,
@@ -1850,7 +1847,7 @@ impl SharedMockDs {
                 "authorityDid": DS_DID,
                 "keyId": dr_transcript::direct_request_receipt_key_id_for_authority(
                     DS_DID,
-                    outcome_key.verifying_key().to_encoded_point(true).as_bytes(),
+                    outcome_key.verifying_key().to_sec1_point(true).as_bytes(),
                 )
                 .unwrap(),
                 "receipt": {
@@ -1872,7 +1869,7 @@ impl SharedMockDs {
             )
             .unwrap();
             let signature: p256::ecdsa::Signature = outcome_key.sign(&transcript);
-            let signature = signature.normalize_s().unwrap_or(signature);
+            let signature = signature.normalize_s();
             return ok_json(json!({
                 "outcome": {
                     "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
@@ -1898,9 +1895,8 @@ impl SharedMockDs {
                 _ => direct_request_i13::receipt(&g.receipt_sk, b, 1, DS_DID),
             };
             if std::mem::take(&mut g.rotate_outcome_key_on_next_publish) {
-                g.rotated_outcome_sk = Some(P256SigningKey::random(
-                    &mut p256::elliptic_curve::rand_core::OsRng,
-                ));
+                g.rotated_outcome_sk =
+                    Some(<P256SigningKey as p256::elliptic_curve::Generate>::generate());
             }
             let outcome_key = g
                 .rotated_outcome_sk
@@ -1916,7 +1912,7 @@ impl SharedMockDs {
                 "signatureDomain": "CATBIRD-DIRECT-REQUEST-OUTCOME\0",
                 "protocolVersion": "2", "authorityDid": DS_DID,
                 "keyId": dr_transcript::direct_request_receipt_key_id_for_authority(
-                    DS_DID, outcome_key.verifying_key().to_encoded_point(true).as_bytes(),
+                    DS_DID, outcome_key.verifying_key().to_sec1_point(true).as_bytes(),
                 ).unwrap(),
                 "receipt": {
                     "$type": "blue.catbird.chat.defs#directRequestPublishedReceipt",
@@ -1939,7 +1935,7 @@ impl SharedMockDs {
             )
             .unwrap();
             let signature: p256::ecdsa::Signature = outcome_key.sign(&transcript);
-            let signature = signature.normalize_s().unwrap_or(signature);
+            let signature = signature.normalize_s();
             let outcome = json!({
                 "$type": "blue.catbird.chat.defs#signedDirectRequestReceipt",
                 "body": outcome_body, "signature": STANDARD.encode(signature.to_bytes()),
@@ -3607,7 +3603,7 @@ fn signed_account_deletion_at(
         message.extend_from_slice(field.as_bytes());
     }
     let signature: p256::ecdsa::Signature = key.sign(&message);
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     json!({
         "$type": "blue.catbird.chat.defs#accountDeletedEntry",
         "entryId": entry_id,
@@ -3810,7 +3806,7 @@ fn run_live_catbird_mls_client_c33_dm_i4_i13_i14_labyrinth_and_group_sync(
             state
                 .receipt_sk
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes(),
         )
         .unwrap()
@@ -3828,7 +3824,7 @@ fn run_live_catbird_mls_client_c33_dm_i4_i13_i14_labyrinth_and_group_sync(
             .expect("publish rotated the retained outcome key");
         dr_transcript::direct_request_receipt_key_id_for_authority(
             DS_DID,
-            rotated.verifying_key().to_encoded_point(true).as_bytes(),
+            rotated.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap()
     };
@@ -6341,7 +6337,7 @@ fn c33_peer_quarantines_account_deletion_and_restore_reconciles_complete_invento
     let service_key_id = format!("{DS_DID}#atproto");
     let foreign_did = "did:web:other.example";
     let foreign_key_id = format!("{foreign_did}#mls-receipt-1");
-    let foreign_sk = P256SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let foreign_sk = <P256SigningKey as p256::elliptic_curve::Generate>::generate();
     let rogue = |seq: i64| {
         let mut tampered =
             signed_account_deletion(&sequencer_sk, &key_id_1, DS_DID, &cid, EVE_DID, seq);
@@ -8603,7 +8599,7 @@ fn acceptance_commit_receipt(sk: &P256SigningKey, entry: &Value) -> Value {
         "authorityDid": DS_DID,
         "keyId": dr_transcript::direct_request_receipt_key_id_for_authority(
             DS_DID,
-            sk.verifying_key().to_encoded_point(true).as_bytes(),
+            sk.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap(),
         "requestId": accepted["requestId"],
@@ -8622,7 +8618,7 @@ fn acceptance_commit_receipt(sk: &P256SigningKey, entry: &Value) -> Value {
     )
     .unwrap();
     let signature: p256::ecdsa::Signature = sk.sign(&transcript);
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     json!({ "body": body, "signature": STANDARD.encode(signature.to_bytes()) })
 }
 
@@ -9368,6 +9364,11 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
         Err(MLSError::DirectRequestPending {
             last_error_code, ..
         }) => last_error_code,
+        Err(MLSError::Transport { message, .. }) => message
+            .rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .map(str::to_owned)
+            .unwrap_or(message),
         other => panic!("expected a refusal, got {other:?}"),
     };
 
@@ -9493,7 +9494,11 @@ fn c33_transient_refusal_replays_the_journaled_publication_after_retry_after() {
     refuse(ACCEPT, "CapacityUnavailable", None);
     assert!(matches!(
         bob.accept_direct_request(&request_id),
-        Err(MLSError::InvalidState(code)) if code == "CapacityUnavailable"
+        Err(MLSError::Transport {
+            status: Some(503),
+            retryable: true,
+            ref message,
+        }) if message.contains("CapacityUnavailable")
     ));
     assert!(acceptance().is_some());
     bob.accept_direct_request(&request_id)
@@ -11150,8 +11155,23 @@ fn rate_limited_discovery_keeps_authorized_room_delivery_and_resumes_at_retry_af
             ("<conversation-inventory>", "RateLimited"),
             (denied.as_str(), "NotEntitled"),
         ] {
-            assert!(failures.iter().any(|f| f.conversation_id == cid
-                && matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)), "{error}");
+            assert!(
+                failures.iter().any(|f| f.conversation_id == cid
+                    && matches!(
+                        f.error.as_ref(),
+                        MLSError::InvalidState(reason) if reason == code
+                    )
+                    || (f.conversation_id == cid
+                        && matches!(
+                            f.error.as_ref(),
+                            MLSError::Transport {
+                                status: Some(429),
+                                retryable: true,
+                                message,
+                            } if message.contains(code)
+                        ))),
+                "{error}"
+            );
         }
         assert_eq!(last_seq(&alice, &denied), denied_seq);
         assert_eq!(watermark(&denied), denied_ack);
@@ -11234,7 +11254,8 @@ fn rate_limited_discovery_requires_both_http_status_and_protocol_code() {
         assert!(
             matches!(error, MLSError::SyncIncomplete { applied: 0, ref failures }
             if matches!(failures.as_slice(), [f] if f.conversation_id == "<conversation-inventory>"
-                && matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code))),
+                && (matches!(f.error.as_ref(), MLSError::InvalidState(reason) if reason == code)
+                    || matches!(f.error.as_ref(), MLSError::Transport { retryable: true, message, .. } if message.contains(code))))),
             "{error}"
         );
         assert_eq!(last_seq(&bob, &cid), baseline);
@@ -16790,7 +16811,14 @@ fn enroll_device_only_adopts_own_device_on_device_already_exists_refusal() {
         .enroll_device(&scopes)
         .expect_err("non-DeviceAlreadyExists error must not adopt DS enrollment");
     assert!(
-        matches!(&err, MLSError::InvalidState(code) if code == "RateLimited"),
+        matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(429),
+                retryable: true,
+                message,
+            } if message.contains("RateLimited")
+        ),
         "expected RateLimited refusal, got {err:?}"
     );
     let pds_writes = ds
@@ -17590,7 +17618,17 @@ fn c33_explicit_direct_request_and_server_verified_cancellation() {
     let err = alice
         .create_direct_request(&dm_cid, BOB_DID, "Hey Bob!")
         .expect_err("transient prepare failure");
-    assert!(matches!(err, MLSError::InvalidState(ref c) if c == "CapacityUnavailable"));
+    assert!(
+        matches!(
+            &err,
+            MLSError::Transport {
+                status: Some(503),
+                retryable: true,
+                message,
+            } if message.contains("CapacityUnavailable")
+        ),
+        "expected retryable CapacityUnavailable transport error, got {err:?}"
+    );
 
     let status = alice
         .pending_direct_request_status(BOB_DID)

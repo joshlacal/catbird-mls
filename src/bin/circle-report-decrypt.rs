@@ -22,7 +22,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use atproto_spaces::did_resolver::DidDocument;
 use catbird_mls::circles::error::CircleError;
 use catbird_mls::circles::post::open_post_with_post_key;
 use catbird_mls::circles::records::{
@@ -32,6 +31,7 @@ use catbird_mls::client::deletion_authority::device_key_from_key_proof;
 use catbird_mls::repo_proof::verify_car_record_json_match_with_rev;
 use labyrinth::mailbox::EpochPublic;
 use labyrinth::records::MailboxKeysRecord;
+use petrel_spaces::{extract_signing_key, SpaceDidDocument};
 
 const EXIT_TRUST: u8 = 2;
 const EXIT_FAILURE: u8 = 3;
@@ -194,11 +194,22 @@ fn parse_and_verify_author_epoch(
     }
     let expected_cid = envelope["cid"].as_str().filter(|c| !c.is_empty());
 
-    let parsed_doc = DidDocument::parse_json(author_did, did_doc_bytes)
+    let parsed_doc = SpaceDidDocument::from_json_bytes(did_doc_bytes)
         .map_err(|e| Failure::Trust(format!("author DID document invalid: {e}")))?;
-    let atproto_key = parsed_doc.atproto_key.ok_or_else(|| {
-        Failure::Trust("author DID document missing #atproto repository signing key".into())
-    })?;
+    if parsed_doc.id.as_str() != author_did {
+        return Err(Failure::Trust(format!(
+            "author DID document id {} does not match {author_did}",
+            parsed_doc.id.as_str()
+        )));
+    }
+    let atproto_key = extract_signing_key(&parsed_doc, "#atproto")
+        .and_then(|k| {
+            k.public_key()
+                .map_err(|e| petrel_spaces::SpaceError::DidResolutionFailed(e.to_string()))
+        })
+        .map_err(|_| {
+            Failure::Trust("author DID document missing #atproto repository signing key".into())
+        })?;
 
     let record_val = envelope
         .get("value")

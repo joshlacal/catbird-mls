@@ -1416,13 +1416,28 @@ pub fn verify_recovery_chain_proof_anchored(
 }
 
 /// Verify a CARv1 repository inclusion proof (`com.atproto.sync.getRecord`) for
+/// Parse a DID document JSON payload, verify `doc.id == expected_did`, and extract the
+/// `#atproto` repository signing public key.
+pub(crate) fn extract_atproto_key_from_did_doc(
+    expected_did: &str,
+    did_document: &[u8],
+) -> Option<petrel_crypto::PublicKey> {
+    let doc = petrel_spaces::SpaceDidDocument::from_json_bytes(did_document).ok()?;
+    if doc.id.as_str() != expected_did {
+        return None;
+    }
+    petrel_spaces::extract_signing_key(&doc, "#atproto")
+        .ok()
+        .and_then(|k| k.public_key().ok())
+}
+
 /// `blue.catbird.partridge.mailboxKeys/{rkey}` under `atproto_key` and parse its
 /// verified record block into `(EpochPublicHeader, commit_rev)`.
 pub fn decode_verified_car_mailbox_keys_header(
     car_bytes: &[u8],
     expected_did: &str,
     rkey: &str,
-    atproto_key: &atproto_spaces::tokens::SpaceVerifyingKey,
+    atproto_key: &petrel_crypto::PublicKey,
 ) -> Result<Option<(labyrinth_protocol::EpochPublicHeader, String)>, MLSError> {
     const COLLECTION: &str = "blue.catbird.partridge.mailboxKeys";
     let (proved, commit_rev) = crate::repo_proof::verify_car_record_proof_with_rev(
@@ -2610,7 +2625,7 @@ fn account_deletion_signature_valid(
     };
     p256::ecdsa::Signature::from_slice(signature)
         .ok()
-        .filter(|signature| signature.normalize_s().is_none())
+        .filter(|signature| signature.normalize_s() == *signature)
         .zip(p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).ok())
         .is_some_and(|(signature, key)| {
             use p256::ecdsa::signature::Verifier as _;
@@ -3345,11 +3360,11 @@ pub fn decode_p256_sec1_from_did_doc(
                 return Ok(raw[2..].to_vec());
             }
             if raw.len() == 33 || raw.len() == 65 {
-                use p256::elliptic_curve::sec1::ToEncodedPoint;
+                use p256::elliptic_curve::sec1::ToSec1Point;
                 let pk = p256::PublicKey::from_sec1_bytes(&raw).map_err(|e| {
                     MLSError::Cryptography(format!("invalid P-256 SEC1 point on `{id}`: {e}"))
                 })?;
-                return Ok(pk.to_encoded_point(true).as_bytes().to_vec());
+                return Ok(pk.to_sec1_point(true).as_bytes().to_vec());
             }
             return Err(MLSError::Cryptography(format!(
                 "unexpected multicodec key length {} on `{id}`",
@@ -3387,11 +3402,11 @@ pub fn decode_p256_sec1_from_did_doc(
             sec1.push(0x04);
             sec1.extend_from_slice(&x);
             sec1.extend_from_slice(&y);
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
+            use p256::elliptic_curve::sec1::ToSec1Point;
             let pk = p256::PublicKey::from_sec1_bytes(&sec1).map_err(|e| {
                 MLSError::Cryptography(format!("JWK `{id}` invalid P-256 curve point: {e}"))
             })?;
-            return Ok(pk.to_encoded_point(true).as_bytes().to_vec());
+            return Ok(pk.to_sec1_point(true).as_bytes().to_vec());
         }
         return Err(MLSError::Cryptography(format!(
             "verificationMethod `{id}` missing publicKeyMultibase and publicKeyJwk"
@@ -4894,11 +4909,10 @@ pub fn build_space_apply_writes_for_queue_payload(
     }
     let convo_space = match payload.space_uri.clone() {
         Some(uri) => uri,
-        None => atproto_spaces::SpaceUri::new(
-            &payload.sequencer_did,
-            "blue.catbird.partridge.conversation",
-            &format!("{}-0", payload.conversation_id),
-        )
+        None => petrel_spaces::SpaceRef::parse(format!(
+            "at:space/{}/blue.catbird.partridge.conversation/{}-0",
+            payload.sequencer_did, payload.conversation_id
+        ))
         .map(|u| u.as_str().to_owned())
         .map_err(|e| MLSError::invalid_input(format!("invalid conversation Space URI: {e}")))?,
     };
@@ -5039,10 +5053,7 @@ mod tests {
     }
 
     fn sec1(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
-        key.verifying_key()
-            .to_encoded_point(true)
-            .as_bytes()
-            .to_vec()
+        key.verifying_key().to_sec1_point(true).as_bytes().to_vec()
     }
 
     fn signed_receipt(key: &p256::ecdsa::SigningKey, kid: &str, seq: u64) -> Value {
@@ -5232,14 +5243,10 @@ mod tests {
         let key = SigningKey::from_slice(&[7; 32]).unwrap();
         let sign = |message: &[u8]| {
             let signature: Signature = key.sign(message);
-            signature
-                .normalize_s()
-                .unwrap_or(signature)
-                .to_bytes()
-                .to_vec()
+            signature.normalize_s().to_bytes().to_vec()
         };
         let signature = sign(&transcript);
-        let public_key = key.verifying_key().to_encoded_point(true);
+        let public_key = key.verifying_key().to_sec1_point(true);
         assert!(account_deletion_signature_valid(
             public_key.as_bytes(),
             &signature,
@@ -5323,10 +5330,7 @@ mod tests {
         let wrong_signature: Signature = wrong_key.sign(&transcript);
         assert!(!account_deletion_signature_valid(
             public_key.as_bytes(),
-            &wrong_signature
-                .normalize_s()
-                .unwrap_or(wrong_signature)
-                .to_bytes(),
+            &wrong_signature.normalize_s().to_bytes(),
             KEY_ID,
             &fields,
         ));
@@ -5969,15 +5973,11 @@ mod tests {
         use p256::ecdsa::{Signature, SigningKey};
 
         let key = SigningKey::from_slice(&[5u8; 32]).unwrap();
-        let pub_sec1 = key
-            .verifying_key()
-            .to_encoded_point(true)
-            .as_bytes()
-            .to_vec();
+        let pub_sec1 = key.verifying_key().to_sec1_point(true).as_bytes().to_vec();
         let other_sec1 = SigningKey::from_slice(&[6u8; 32])
             .unwrap()
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let deleted = "did:plc:deleteduseraaaaaaaaaaaaa";
@@ -5986,7 +5986,7 @@ mod tests {
         let fields = [SEQUENCER, CONVERSATION, deleted, "1", ENTRY, received_at];
         let transcript = account_deletion_authority_signing_bytes(&key_id, &fields).unwrap();
         let sig: Signature = key.sign(&transcript);
-        let sig_bytes = sig.normalize_s().unwrap_or(sig).to_bytes().to_vec();
+        let sig_bytes = sig.normalize_s().to_bytes().to_vec();
 
         let valid = json!({
             "$type": crate::chat_v2::wire::ACCOUNT_DELETED_ENTRY_KIND,

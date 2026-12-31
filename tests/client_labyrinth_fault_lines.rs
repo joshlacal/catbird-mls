@@ -863,7 +863,7 @@ fn offline_committed_owner_frames_authenticate_before_open_or_restore() {
     let timestamp_ms = 1_700_300_000_000;
     let signing_key = p256::ecdsa::SigningKey::from_bytes((&[0x73; 32]).into()).unwrap();
     let sender_transport = SenderTransport(ed25519_dalek::SigningKey::from_bytes(&[0x74; 32]));
-    let point = signing_key.verifying_key().to_encoded_point(false);
+    let point = signing_key.verifying_key().to_sec1_point(false);
     let did_doc = serde_json::json!({
         "id": ds_did,
         "verificationMethod": [{

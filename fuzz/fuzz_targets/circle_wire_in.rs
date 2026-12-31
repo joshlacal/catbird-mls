@@ -345,8 +345,7 @@ fuzz_target!(|data: &[u8]| {
             post_rec.to_sealed(),
             header_from_record(&post_rec, VALID_POST_URI, MEMBER_DID),
         ) {
-            if let Ok(opened) = open_post(&sealed, &hdr, &s.circle_key, &s.member_keys.sig_public)
-            {
+            if let Ok(opened) = open_post(&sealed, &hdr, &s.circle_key, &s.member_keys.sig_public) {
                 let _ = check_record_payload_consistency(&post_rec, &opened);
             }
         }
@@ -540,7 +539,8 @@ fuzz_target!(|data: &[u8]| {
                 &custom_hdr.post_uri,
             );
             let aad = catbird_mls::circles::post::post_aad(&custom_hdr);
-            let mut bad_padded = pad(b"{\"post\":{},\"media\":[],\"created_at\":\"2026-11-07T12:05:00.000Z\"}");
+            let mut bad_padded =
+                pad(b"{\"post\":{},\"media\":[],\"created_at\":\"2026-11-07T12:05:00.000Z\"}");
             if let Some(last) = bad_padded.last_mut() {
                 *last ^= 0xff;
             }

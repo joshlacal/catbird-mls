@@ -49,7 +49,9 @@ fn build_seed() -> &'static Mls0x0010Seed {
         let pinned_lifetime = Lifetime::init(1_700_000_000, 4_102_444_800);
         let caps = Capabilities::builder()
             .ciphersuites(vec![SUITE_0X0010])
-            .extensions(vec![ExtensionType::Unknown(ROSTER_ATTESTATION_EXTENSION_TYPE)])
+            .extensions(vec![ExtensionType::Unknown(
+                ROSTER_ATTESTATION_EXTENSION_TYPE,
+            )])
             .credentials(vec![CredentialType::Basic])
             .build();
 
@@ -60,8 +62,8 @@ fn build_seed() -> &'static Mls0x0010Seed {
                 Arc::clone(&entropy),
                 MemoryStorage::default(),
             );
-            let sig = sim_signature_keypair(entropy.as_ref(), SignatureScheme::ED25519)
-                .expect("sig");
+            let sig =
+                sim_signature_keypair(entropy.as_ref(), SignatureScheme::ED25519).expect("sig");
             sig.store(provider.storage()).expect("store sig");
             let cred = CredentialWithKey {
                 credential: BasicCredential::new(identity.to_vec()).into(),
@@ -105,11 +107,11 @@ fn build_seed() -> &'static Mls0x0010Seed {
         let join_cfg = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
             .build();
-        let MlsMessageBodyIn::Welcome(w1) = MlsMessageIn::tls_deserialize_exact(
-            &welcome1.tls_serialize_detached().expect("w1"),
-        )
-        .expect("parse w1")
-        .extract() else {
+        let MlsMessageBodyIn::Welcome(w1) =
+            MlsMessageIn::tls_deserialize_exact(&welcome1.tls_serialize_detached().expect("w1"))
+                .expect("parse w1")
+                .extract()
+        else {
             unreachable!();
         };
         let mut bob_group = build_staged_welcome_at(&bob_p, &join_cfg, w1, None, NOW_SECS)
@@ -195,12 +197,7 @@ fn build_seed() -> &'static Mls0x0010Seed {
         let proposal_epoch2_wire = prop2.tls_serialize_detached().expect("prop2");
         let _ = bob_group.clear_pending_proposals(bob_p.storage());
 
-        let carol_kp_storage = carol_p
-            .storage()
-            .values
-            .read()
-            .expect("read carol")
-            .clone();
+        let carol_kp_storage = carol_p.storage().values.read().expect("read carol").clone();
 
         Mls0x0010Seed {
             bob_epoch1_storage,
@@ -303,11 +300,7 @@ fn provider_with_snapshot(
     SeededOpenMlsCryptoProvider::with_storage(entropy, storage)
 }
 
-fn try_process_group_msg(
-    snapshot: &HashMap<Vec<u8>, Vec<u8>>,
-    group_id: &GroupId,
-    wire: &[u8],
-) {
+fn try_process_group_msg(snapshot: &HashMap<Vec<u8>, Vec<u8>>, group_id: &GroupId, wire: &[u8]) {
     let Ok(msg_in) = MlsMessageIn::tls_deserialize_exact(wire) else {
         return;
     };
@@ -419,7 +412,11 @@ fuzz_target!(|data: &[u8]| {
         &input.xor_mask,
         input.truncate_len,
     );
-    try_stage_welcome(&s.carol_kp_storage, &mut_welcome, Some(&s.ratchet_tree_epoch2_wire));
+    try_stage_welcome(
+        &s.carol_kp_storage,
+        &mut_welcome,
+        Some(&s.ratchet_tree_epoch2_wire),
+    );
     try_stage_welcome(&s.carol_kp_storage, &s.carol_welcome_wire, Some(&mut_rt));
 
     // Exercise raw TLS MlsMessageIn / GroupInfo / KeyPackageIn / Proposal deserialization.
@@ -463,8 +460,7 @@ fuzz_target!(|data: &[u8]| {
         }
         InviteMutation::BadAllowedDidsOrder => {
             att_val["activeInviteLinks"][0]["mode"] = json!("allowlist");
-            att_val["activeInviteLinks"][0]["allowedDids"] =
-                json!(["did:plc:z", "did:plc:a"]);
+            att_val["activeInviteLinks"][0]["allowedDids"] = json!(["did:plc:z", "did:plc:a"]);
             serde_json::to_vec(&att_val).unwrap()
         }
         InviteMutation::BadDidSyntax => {
@@ -506,7 +502,9 @@ fuzz_target!(|data: &[u8]| {
         InviteMutation::NonBoolHistoryBackup => {
             // Malformed historyBackup must fail closed to Some(false) opt-out.
             assert_eq!(
-                attested_history_backup(&att_bytes, CONVO_ID, GENERATION).ok().flatten(),
+                attested_history_backup(&att_bytes, CONVO_ID, GENERATION)
+                    .ok()
+                    .flatten(),
                 Some(false)
             );
         }

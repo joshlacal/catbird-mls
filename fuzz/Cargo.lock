@@ -193,41 +193,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "atproto-spaces"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "blake3",
- "bytes",
- "ciborium",
- "cid",
- "ed25519-dalek",
- "getrandom 0.4.4",
- "hkdf",
- "hmac 0.13.0",
- "http",
- "ipld-core",
- "k256",
- "multibase",
- "multihash",
- "p256 0.14.0",
- "petrel-api",
- "petrel-core",
- "serde",
- "serde_bytes",
- "serde_ipld_dagcbor",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "url",
- "uuid",
- "web-time",
- "zeroize",
-]
-
-[[package]]
 name = "audiopus"
 version = "0.3.0-rc.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -427,9 +392,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "camino"
@@ -468,7 +430,6 @@ name = "catbird-mls-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
- "atproto-spaces",
  "base64 0.22.1",
  "catbird_mls",
  "ed25519-dalek",
@@ -480,7 +441,9 @@ dependencies = [
  "openmls_libcrux_crypto",
  "openmls_memory_storage",
  "openmls_traits",
- "p256 0.13.2",
+ "p256 0.14.0",
+ "petrel-core",
+ "petrel-spaces",
  "serde_ipld_dagcbor",
  "serde_json",
  "tls_codec",
@@ -492,7 +455,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
- "atproto-spaces",
  "audiopus",
  "audiopus_sys",
  "base64 0.23.1",
@@ -523,17 +485,17 @@ dependencies = [
  "openmls_memory_storage",
  "openmls_rust_crypto",
  "openmls_traits",
- "p256 0.13.2",
  "p256 0.14.0",
  "petrel",
  "petrel-catbird",
  "petrel-core",
+ "petrel-crypto",
+ "petrel-spaces",
  "rand",
  "rand_chacha",
  "reqwest",
  "rusqlite",
  "rustix",
- "scopeguard",
  "serde",
  "serde_ipld_dagcbor",
  "serde_json",
@@ -1974,7 +1936,6 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.3",
- "signature 3.0.0",
  "wnaf",
 ]
 
@@ -2006,7 +1967,6 @@ dependencies = [
  "aes",
  "aes-gcm",
  "async-trait",
- "atproto-spaces",
  "base64 0.23.1",
  "blake3",
  "chacha20",
@@ -2019,7 +1979,7 @@ dependencies = [
  "hmac 0.13.0",
  "labyrinth-protocol",
  "ml-kem",
- "p256 0.13.2",
+ "p256 0.14.0",
  "petrel-crypto",
  "petrel-spaces",
  "serde",
@@ -2048,7 +2008,9 @@ dependencies = [
  "hmac 0.13.0",
  "ml-kem",
  "p256 0.13.2",
+ "p256 0.14.0",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
@@ -4571,7 +4533,6 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
- "serde_core",
  "wasm-bindgen",
 ]
 

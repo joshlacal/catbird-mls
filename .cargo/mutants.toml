@@ -25,10 +25,6 @@ profile = "mutants"
 exclude_re = [
     # `STATIC_PREFIX_LEN` only sizes `Vec::with_capacity(...)` before extending AAD bytes, so arithmetic mutations cannot alter output bytes.
     "src/circles/keys\\.rs:156:\\d+: replace \\+ with (-|\\*) in circle_key_aad_from_encoded",
-    # `project_signed_body` at line 351 already validates `newSequencerDid: #bareDid` on `ResetRequest` and rejects it on all other non-`ResetActivation` kinds.
-    "src/client/chat_wire\\.rs:358:20: replace == with != in verify_signed_mutation_body_and_digest",
-    # Line 747 (`to != expected`) already enforces `from["conversationId"] == to["conversationId"]`, so either both differ from `cid` or `to != expected` rejects.
-    "src/client/chat_wire\\.rs:737:53: replace \\|\\| with && in verify_coordinate_step",
-    # Line 1799 (`canonicalize_wire_coordinate`) guarantees `current["generation"].as_i64()` is `Some(_)`, so `bound_gen.is_none()` implies `bound_gen != current["generation"].as_i64()`.
-    "src/client/chat_wire\\.rs:1812:32: replace \\|\\| with && in own_leaf_recovery_open",
+    # `project_signed_body` at line 360 already validates `newSequencerDid: #bareDid` on `ResetRequest` and rejects it on all other non-`ResetActivation` kinds.
+    "src/client/chat_wire\\.rs:367:20: replace == with != in verify_signed_mutation_body_and_digest",
 ]

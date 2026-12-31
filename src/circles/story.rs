@@ -28,7 +28,7 @@ use ::labyrinth::encoding::{kdf32, random};
 use ::labyrinth::mailbox::{EpochPublic, MailboxKeys};
 use ::labyrinth::padding::{pad, unpad};
 use ::labyrinth::records::{datetime_from_ms, ms_from_datetime};
-use atproto_spaces::{is_valid_nsid, SpaceUri};
+use petrel_spaces::{Nsid, SpaceRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
@@ -191,11 +191,11 @@ fn validate_header(h: &StoryHeader) -> Result<(u64, u64), CircleError> {
         return Err(malformed("story circle id is empty or too long"));
     }
     let space =
-        SpaceUri::parse(&h.space_uri).map_err(|_| malformed("story space uri is invalid"))?;
-    if space.space_type != CIRCLE_SPACE_TYPE {
+        SpaceRef::parse(&h.space_uri).map_err(|_| malformed("story space uri is invalid"))?;
+    if space.space_type().as_str() != CIRCLE_SPACE_TYPE {
         return Err(malformed("story is not in a circle"));
     }
-    if space.authority != h.author_did {
+    if space.space_did().as_str() != h.author_did {
         return Err(CircleError::UntrustedSender {
             reason: "author is not the space authority".into(),
         });
@@ -207,7 +207,7 @@ fn validate_header(h: &StoryHeader) -> Result<(u64, u64), CircleError> {
         .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.split_once('/'))
         .ok_or_else(|| malformed("story uri is not in the author's repo"))?;
-    if !is_valid_nsid(collection) || !is_record_key(rkey) {
+    if Nsid::parse(collection).is_err() || !is_record_key(rkey) {
         return Err(malformed("story uri does not name one record"));
     }
     let (starts, ends) = (milliseconds(&h.created_at)?, milliseconds(&h.expires_at)?);

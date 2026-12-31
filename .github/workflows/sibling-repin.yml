@@ -2,8 +2,9 @@ name: Sibling drift validation
 
 # Daily and manual read-only check against current sibling `main` HEADs.
 # Non-blocking on pull requests: runs only on schedule and workflow_dispatch.
-# Publishes a drift summary table to $GITHUB_STEP_SUMMARY and validates the
-# workspace against sibling `main` heads without writing branches or PRs.
+# Publishes a drift summary table to $GITHUB_STEP_SUMMARY, validates the
+# workspace against sibling `main` heads, and uploads a candidate repin
+# artifact when drift is detected without writing branches or PRs.
 
 on:
   schedule:
@@ -30,6 +31,8 @@ jobs:
     name: Test against sibling main heads
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,11 +40,19 @@ jobs:
           persist-credentials: false
 
       - name: Prepare fresh temporary workspace and clone sibling main heads
+        id: heads
         run: |
           set -euo pipefail
           ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-repin.XXXXXX")"
           cp -a . "${ws}/catbird-mls"
-          ./.github/scripts/clone-sibling-heads.sh --dest "${ws}"
+          candidate_dir="${RUNNER_TEMP}/sibling-repin-candidate"
+          mkdir -p "${candidate_dir}"
+          GITHUB_STEP_SUMMARY="${candidate_dir}/drift-summary.md" \
+            ./.github/scripts/clone-sibling-heads.sh \
+              --dest "${ws}" \
+              --write-heads "${candidate_dir}/sibling-pins.json" \
+              --github-output "${GITHUB_OUTPUT}"
+          cat "${candidate_dir}/drift-summary.md" >> "${GITHUB_STEP_SUMMARY}"
           echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "${GITHUB_ENV}"
 
@@ -60,8 +71,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sibling-repin
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
 
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
 
@@ -98,3 +110,43 @@ jobs:
           cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} \
             --test labyrinth_service_auth \
             --test labyrinth_decoupling_survival
+
+      - name: Validate candidate repin manifest
+        if: steps.heads.outputs.drift == 'true'
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          candidate_dir="${RUNNER_TEMP}/sibling-repin-candidate"
+          candidate_manifest="${candidate_dir}/sibling-pins.json"
+
+          python3 - "${candidate_manifest}" <<'PY'
+          import json, pathlib, re, sys
+
+          current_path = pathlib.Path(".github/sibling-pins.json")
+          candidate_path = pathlib.Path(sys.argv[1])
+          old_pins = json.loads(current_path.read_text(encoding="utf-8"))
+          new_pins = json.loads(candidate_path.read_text(encoding="utf-8"))
+
+          if set(new_pins) != set(old_pins):
+              sys.exit(f"Sibling set mismatch: old={sorted(old_pins)} new={sorted(new_pins)}")
+          for repo, sha in new_pins.items():
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  sys.exit(f"Invalid SHA for {repo}: {sha!r}")
+
+          formatted = json.dumps(new_pins, indent=2, sort_keys=True) + "\n"
+          candidate_path.write_text(formatted, encoding="utf-8")
+          current_path.write_text(formatted, encoding="utf-8")
+          PY
+
+          python3 .github/scripts/check-sibling-pins.py
+
+      - name: Upload candidate repin artifact
+        if: steps.heads.outputs.drift == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sibling-repin-candidate
+          path: |
+            ${{ runner.temp }}/sibling-repin-candidate/sibling-pins.json
+            ${{ runner.temp }}/sibling-repin-candidate/drift-summary.md
+          retention-days: 14
+          if-no-files-found: error

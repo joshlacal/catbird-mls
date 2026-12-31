@@ -54,7 +54,9 @@ impl BytesEncoding {
             Self::DollarBytesStd => Some(json!({ "$bytes": STANDARD.encode(bytes) })),
             Self::DollarBytesNoPad => Some(json!({ "$bytes": STANDARD_NO_PAD.encode(bytes) })),
             Self::BareStd => Some(Value::String(STANDARD.encode(bytes))),
-            Self::BareWithWhitespace => Some(Value::String(format!("  {} \n", STANDARD.encode(bytes)))),
+            Self::BareWithWhitespace => {
+                Some(Value::String(format!("  {} \n", STANDARD.encode(bytes))))
+            }
             Self::UrlSafeBad => Some(json!({ "$bytes": URL_SAFE.encode(bytes) })),
             Self::InvalidBase64 => Some(json!({ "$bytes": "!!!not-base64!!!" })),
             Self::RawJsonArray => Some(Value::Array(
@@ -400,13 +402,15 @@ fuzz_target!(|data: &[u8]| {
     if !matches!(input.kind, KindChoice::JoinAdd)
         && (bound_canon_cid.is_err() || current_canon_cid.is_err())
     {
-        assert!(!open, "Add/Replace must fail closed on uncanonical coordinate");
+        assert!(
+            !open,
+            "Add/Replace must fail closed on uncanonical coordinate"
+        );
     }
 
     // Fail-closed assertions on `own_recovery_welcome_conflicts` (even if raw JSON `bound_json == prior_json`!).
     let conflicts = own_recovery_welcome_conflicts(&own, &body, &prior_json, &recipient_ref);
-    if !matches!(input.kind, KindChoice::JoinAdd)
-        && (bound_canon.is_err() || prior_canon.is_err())
+    if !matches!(input.kind, KindChoice::JoinAdd) && (bound_canon.is_err() || prior_canon.is_err())
     {
         // Even when `clone_raw_a_to_b` makes raw `own["boundCoordinate"] == prior`, canonicalization failure
         // MUST NOT fall back to raw JSON equality: `claims_scope` and `admissible` must be `false`.

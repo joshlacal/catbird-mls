@@ -180,10 +180,9 @@ fn seed_recovery_chain_proof(
         "2026-11-13T00:01:00.000Z".into(),
     ))
     .unwrap();
-    let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-        &plc_atproto_secret(did),
-        format!("{did}#atproto"),
-    );
+    let signing_key =
+        petrel_spaces::SigningKeyPair::from_p256_bytes(&plc_atproto_secret(did).to_bytes())
+            .unwrap();
     let (_, cbor0) = crate::repo_proof::encode_atproto_json_record_dagcbor(&rec0).unwrap();
     let (_, cbor1) = crate::repo_proof::encode_atproto_json_record_dagcbor(&rec1).unwrap();
     let (_, car0) = crate::repo_proof::build_repo_proof_car_v1(
@@ -291,7 +290,7 @@ fn query_params(url: &str) -> BTreeMap<String, String> {
 }
 
 fn authority_did_doc(did: &str, sk: &P256SigningKey) -> Value {
-    let sec1 = sk.verifying_key().to_encoded_point(true);
+    let sec1 = sk.verifying_key().to_sec1_point(true);
     let mut multikey = vec![0x80, 0x24];
     multikey.extend_from_slice(sec1.as_bytes());
     let multibase_str = multibase::encode(multibase::Base::Base58Btc, multikey);
@@ -306,16 +305,23 @@ fn authority_did_doc(did: &str, sk: &P256SigningKey) -> Value {
     })
 }
 
-fn plc_atproto_secret(did: &str) -> p256_spaces::SecretKey {
+fn plc_atproto_secret(did: &str) -> p256::SecretKey {
     let mut hasher = Sha256::new();
     hasher.update(b"catbird-sync-mock-atproto:");
     hasher.update(did.as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
-    p256_spaces::SecretKey::from_slice(&digest).unwrap()
+    p256::SecretKey::from_slice(&digest).unwrap()
 }
 
 fn plc_did_doc(did: &str) -> Value {
-    let did_key = atproto_spaces::kem::encode_p256_did_key(&plc_atproto_secret(did).public_key());
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
+    let did_key = petrel_spaces::kem::encode_p256_did_key(
+        plc_atproto_secret(did)
+            .public_key()
+            .to_sec1_point(true)
+            .as_bytes(),
+    )
+    .unwrap();
     json!({
         "id": did,
         "verificationMethod": [{
@@ -439,10 +445,10 @@ impl PlatformTransport for SyncMockTransport {
                     })
                 })
                 .collect();
-            let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
-                &plc_atproto_secret(&repo),
-                format!("{repo}#atproto"),
-            );
+            let signing_key = petrel_spaces::SigningKeyPair::from_p256_bytes(
+                &plc_atproto_secret(&repo).to_bytes(),
+            )
+            .unwrap();
             let mut paths = Vec::new();
             for row in &mut records {
                 let (cid, dag) =
@@ -1486,11 +1492,7 @@ fn record_undecryptable_entry_tracks_sibling_counter_without_touching_own_device
         .get(SEQUENCER_DID)
         .unwrap()
         .clone();
-    let receipt_sec1 = sk
-        .verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .to_vec();
+    let receipt_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     let keys = vec![
         AuthorizedPeerDeviceKey {
             did: ALICE_DID.to_string(),
@@ -1643,11 +1645,7 @@ fn record_undecryptable_entry_persists_history_gap_and_emits_event() {
         .get(SEQUENCER_DID)
         .unwrap()
         .clone();
-    let receipt_sec1 = sk
-        .verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .to_vec();
+    let receipt_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     let keys = vec![AuthorizedPeerDeviceKey {
         did: ALICE_DID.to_string(),
         device_id: DEV_A1.to_string(),

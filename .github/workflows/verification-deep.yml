@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       use_self_hosted_macos:
-        description: 'Run macOS verification job on a self-hosted Apple Silicon macOS runner (["self-hosted", "macOS", "ARM64"])'
+        description: 'Run macOS verification jobs on a self-hosted Apple Silicon macOS runner (["self-hosted", "macOS", "ARM64"])'
         type: boolean
         default: false
 
@@ -27,7 +27,7 @@ env:
 
 jobs:
   kani:
-    name: Kani CBMC proofs
+    name: Kani CBMC proofs (shard ${{ matrix.shard }}/4)
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -39,6 +39,10 @@ jobs:
         || 'ubuntu-24.04'
       }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,21 +79,40 @@ jobs:
           set -euo pipefail
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
-      - name: Run all Kani library proofs sequentially
+      - name: Run Kani library proofs (shard ${{ matrix.shard }}/4)
         working-directory: ${{ env.CI_REPO }}
+        env:
+          KANI_SHARD: ${{ matrix.shard }}
+          KANI_SHARDS: '4'
         run: |
           set -euo pipefail
-          harnesses="$(python3 -c 'import re; src = open("src/kani_proofs.rs").read(); print("\n".join(re.findall(r"#\[kani::proof\](?:\s*#\[[^\]]+\])*\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\s*\(", src)))')"
+          harnesses="$(python3 - <<'PY'
+          import os, re
+          shard = int(os.environ["KANI_SHARD"])
+          shards = int(os.environ["KANI_SHARDS"])
+          with open("src/kani_proofs.rs", "r", encoding="utf-8") as fh:
+              src = fh.read()
+          all_harnesses = re.findall(
+              r"#\[kani::proof\](?:\s*#\[[^\]]+\])*\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\s*\(",
+              src,
+          )
+          assert all_harnesses, "no #[kani::proof] harnesses found in src/kani_proofs.rs"
+          selected = [h for i, h in enumerate(all_harnesses) if i % shards == shard]
+          assert selected, f"no harnesses assigned to shard {shard}/{shards}"
+          print("\n".join(selected))
+          PY
+          )"
           test -n "${harnesses}"
-          for h in ${harnesses}; do
-            echo "=== Kani harness: ${h} ==="
+          while IFS= read -r h; do
+            [[ -n "${h}" ]] || continue
+            echo "=== Kani harness (shard ${KANI_SHARD}/${KANI_SHARDS}): ${h} ==="
             cargo kani --manifest-path Cargo.toml \
               -Z unstable-options -Z stubbing \
               --harness-timeout 600s \
               --lib \
               --harness "${h}" \
               --cbmc-args --object-bits 16
-          done
+          done <<< "${harnesses}"
 
   miri:
     name: Miri strict provenance & aliasing
@@ -205,7 +228,7 @@ jobs:
           shared-key: mutants
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-mutants@27.1.0
       - name: Run cargo-mutants shard ${{ matrix.shard }}/16 and enforce 0 missed/timeout
@@ -375,7 +398,7 @@ jobs:
             --test mutants_wire_and_circles_killers
 
   sanitizers-and-dudect-macos:
-    name: ASan/UBSan + TSan + leaks + FFI diff + WAL chaos + dudect (macOS)
+    name: ASan/UBSan + TSan + leaks + FFI diff + WAL chaos (macOS)
     runs-on: >-
       ${{
         github.event_name == 'workflow_dispatch'
@@ -535,7 +558,56 @@ jobs:
           print(f"{r['mode']}: verified={r['verified_messages']}/{r['witnessed_messages']}, cycles={r['cycles']} OK")
           PY
           done
-      - name: Pass 2 - Release dudect constant-time Welch t-test
+      - name: Upload multiproc-wal-chaos reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catbird-mls-wal-chaos-reports
+          path: |
+            ${{ runner.temp }}/chaos-full/report.json
+            ${{ runner.temp }}/chaos-normal/report.json
+          if-no-files-found: ignore
+
+  dudect-macos:
+    name: Constant-time dudect Welch t-test (macOS)
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-mls'
+        && github.ref == 'refs/heads/main'
+        && vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'
+        && inputs.use_self_hosted_macos
+        && fromJSON('["self-hosted", "macOS", "ARM64"]')
+        || 'macos-15'
+      }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: catbird-mls
+          persist-credentials: false
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        working-directory: catbird-mls
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-mls-dudect.XXXXXX")"
+          cp -a . "${ws}/catbird-mls"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" catbird-atproto Petrel PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-mls/target" >> "${GITHUB_ENV}"
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: catbird-mls
+          shared-key: dudect-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run release dudect constant-time Welch t-test
         working-directory: ${{ env.CI_REPO }}
         env:
           CATBIRD_RUN_DUDECT_CI: '1'

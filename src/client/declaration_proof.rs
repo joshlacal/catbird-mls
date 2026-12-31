@@ -173,9 +173,7 @@ impl CatbirdMlsClient {
         let pds = self
             .repo_pds_endpoint(target_did, Some(&doc))
             .map_err(DeclarationReadError::Invalid)?;
-        let atproto_key = atproto_spaces::did_resolver::DidDocument::parse_json(target_did, &doc)
-            .ok()
-            .and_then(|d| d.atproto_key)
+        let atproto_key = chat_wire::extract_atproto_key_from_did_doc(target_did, &doc)
             .ok_or_else(|| {
                 invalid(format!(
                     "no #atproto repository signing key in the DID document of `{target_did}`"

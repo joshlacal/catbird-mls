@@ -19,7 +19,8 @@ base64 = "0.22"
 ed25519-dalek = "3"
 libfuzzer-sys = "0.4"
 catbird_mls = { path = "..", features = ["sim"] }
-atproto-spaces = { path = "../../catbird-atproto/atproto-spaces", default-features = false }
+petrel-core = { path = "../../Petrel/rust/petrel-core" }
+petrel-spaces = { path = "../../Petrel/rust/petrel-spaces", default-features = false }
 labyrinth = { path = "../../labyrinth" }
 labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
 # Keep `draft-ietf-mls-pq-ciphersuites` on the sibling openmls_* crates rather
@@ -32,7 +33,7 @@ openmls_memory_storage = { version = "=0.7.0-rc.1", git = "https://github.com/jo
 tls_codec = "=0.5.0"
 serde_ipld_dagcbor = "0.6"
 serde_json = "1"
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
 
 [[bin]]
 name = "mls_message_in"

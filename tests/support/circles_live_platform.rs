@@ -16,12 +16,12 @@ mod native_archive_auth;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use atproto_spaces::lthash::compute_dagcbor_cid;
 use catbird_mls::client::{
     CatbirdMlsClient, CatbirdMlsClientConfig, PlatformHttpRequest, PlatformHttpResponse,
     PlatformKeyStore, PlatformTransport,
 };
 use catbird_mls::MLSError;
+use petrel_core::Cid as PetrelCid;
 use serde_json::{json, Value};
 
 pub const DS_DID: &str = "did:web:ds.circles.test";
@@ -319,7 +319,7 @@ fn canonical_record_cid(value: &Value) -> Result<String, MLSError> {
         .map_err(|e| MLSError::Internal(format!("circles live fixture record decode: {e}")))?;
     let dagcbor = petrel_core::to_dag_cbor(&typed)
         .map_err(|e| MLSError::Internal(format!("circles live fixture record encode: {e}")))?;
-    Ok(compute_dagcbor_cid(&dagcbor).to_string())
+    Ok(PetrelCid::for_dag_cbor(&dagcbor).to_string())
 }
 
 impl LiveTransport {

@@ -388,7 +388,7 @@ pub(crate) fn record_sequencer_equivocation_alert(
     tx: &SqlTx<'_>,
     alert: &SequencerEquivocationAlert,
     now_ms: i64,
-) -> Result<(), MLSError> {
+) -> Result<bool, MLSError> {
     let mut alerts = read_sequencer_equivocation_alerts(tx, &alert.conversation_id)?;
     let duplicate = alerts.iter().any(|existing| {
         existing.generation == alert.generation
@@ -397,7 +397,7 @@ pub(crate) fn record_sequencer_equivocation_alert(
             && existing.competing_sequencer_did == alert.competing_sequencer_did
     });
     if duplicate {
-        return Ok(());
+        return Ok(false);
     }
     alerts.push(alert.clone());
     let encoded = serde_json::to_string(&alerts)
@@ -406,7 +406,8 @@ pub(crate) fn record_sequencer_equivocation_alert(
         &sequencer_equivocation_key(&alert.conversation_id),
         &encoded,
         now_ms,
-    )
+    )?;
+    Ok(true)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -619,5 +620,48 @@ mod tests {
             "newSequencerTerm": 1,
         }))
         .is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn record_sequencer_equivocation_alert_reports_insert_vs_dedup() {
+        let db = crate::storage::MlsAccountDb::open_in_memory_for_test().unwrap();
+        let alert = SequencerEquivocationAlert {
+            conversation_id: CID.to_owned(),
+            generation: 1,
+            sequencer_term: 1,
+            winning_sequencer_did: BETA.to_owned(),
+            competing_sequencer_did: GAMMA.to_owned(),
+            observed_at_ms: 1_000,
+        };
+
+        let first = db
+            .write_tx(|tx| record_sequencer_equivocation_alert(tx, &alert, 1_000))
+            .unwrap();
+        assert!(first, "first alert insertion must return true");
+
+        let duplicate_later = SequencerEquivocationAlert {
+            observed_at_ms: 2_000,
+            ..alert.clone()
+        };
+        let second = db
+            .write_tx(|tx| record_sequencer_equivocation_alert(tx, &duplicate_later, 2_000))
+            .unwrap();
+        assert!(!second, "duplicate alert must return false");
+
+        let distinct = SequencerEquivocationAlert {
+            sequencer_term: 2,
+            observed_at_ms: 3_000,
+            ..alert.clone()
+        };
+        let third = db
+            .write_tx(|tx| record_sequencer_equivocation_alert(tx, &distinct, 3_000))
+            .unwrap();
+        assert!(third, "distinct alert must return true");
+
+        let persisted = db
+            .read_tx(|tx| read_sequencer_equivocation_alerts(tx, CID))
+            .unwrap();
+        assert_eq!(persisted, vec![alert, distinct]);
     }
 }

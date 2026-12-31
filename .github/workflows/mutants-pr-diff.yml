@@ -68,7 +68,7 @@ jobs:
         with:
           shared-key: mutants-pr-diff
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         if: steps.diff.outputs.changed == 'true'
         with:
           tool: cargo-mutants@27.1.0

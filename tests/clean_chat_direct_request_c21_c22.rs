@@ -147,10 +147,9 @@ fn pruned_opening(captured: &Value, cid: &str, actor: &Value) -> (Vec<u8>, Value
     use catbird_mls::chat_v2::transcript::direct_request as protocol;
     use p256::ecdsa::signature::Signer;
     let key = p256::ecdsa::SigningKey::from_slice(&[41; 32]).unwrap();
-    let method = protocol::direct_request_receipt_key_id(
-        key.verifying_key().to_encoded_point(true).as_bytes(),
-    )
-    .unwrap();
+    let method =
+        protocol::direct_request_receipt_key_id(key.verifying_key().to_sec1_point(true).as_bytes())
+            .unwrap();
     let doc = direct_request_i13::authority_document(&key, &method, AUTHORITY);
     let state = &captured["getConversationState"]["state"];
     let mut coordinates = state["coordinates"].clone();
@@ -190,7 +189,7 @@ fn pruned_opening(captured: &Value, cid: &str, actor: &Value) -> (Vec<u8>, Value
         )
         .unwrap(),
     );
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     let entry = json!({
         "$type": "blue.catbird.chat.defs#directRequestEntry",
         "entryId": first_message_id, "conversationId": cid, "seq": 1,
