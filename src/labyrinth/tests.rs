@@ -4063,23 +4063,38 @@ async fn flush_queue_preserves_unrelated_staged_sender_and_owner_work_and_resume
     assert!(queue.list(alice).unwrap().is_empty());
     assert_eq!(alice_s1.pending_count(conv_busy), 0);
 
-    let alice_busy = alice_s1
+    let bob_busy = bob_s1
         .load_history(conv_busy, TimeRange::ALL)
         .await
-        .expect("alice load conv_busy");
-    let ids: Vec<&str> = alice_busy
+        .expect("bob load conv_busy after phase 2");
+    let sender_ids: Vec<&str> = bob_busy
         .messages
         .iter()
         .map(|m| m.message_id.as_str())
         .collect();
     assert_eq!(
-        ids,
+        sender_ids,
         vec![
             "msg-staged-sender-1",
             "msg-queued-busy-1",
-            "msg-staged-owner-1",
             "msg-queued-busy-2",
         ]
+    );
+
+    let alice_owner = alice_s1
+        .load_owner_thread_for_reconcile(conv_busy)
+        .await
+        .expect("alice load owner thread for conv_busy")
+        .expect("owner history for conv_busy");
+    let owner_ids: Vec<&str> = alice_owner
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_str())
+        .collect();
+    assert_eq!(owner_ids, vec!["msg-staged-owner-1"]);
+    assert_eq!(
+        alice_owner.messages[0].frame,
+        b"unrelated staged owner work"
     );
 }
 
