@@ -240,10 +240,16 @@ pub fn sim_signature_keypair(
 pub struct SimClientHooks {
     pub clock: Arc<dyn SimClock>,
     pub entropy: Arc<dyn SimEntropy>,
-    /// Maximum time in one MLS epoch before an automatic sender self-update.
+    /// Maximum time in one MLS epoch before an automatic sender self-update (`group`).
     pub pcs_max_age_ms: i64,
-    /// Maximum durable application messages in one MLS epoch before an automatic self-update.
+    /// Maximum durable application messages in one MLS epoch before an automatic self-update (`group`).
     pub pcs_max_messages: u64,
+    /// Relaxed active-sender PCS age threshold on `channel` (default 14 days, `Spec §6.3 #5`).
+    pub channel_pcs_max_age_ms: i64,
+    /// Relaxed active-sender PCS sent-message count threshold on `channel` (default 500, `Spec §6.3 #5`).
+    pub channel_pcs_max_sent_messages: u64,
+    /// Per-channel cooldown (ms) between blank-subtree healing self-updates (default 10 min, `Spec §6.3 #4`).
+    pub channel_tree_heal_rate_limit_ms: i64,
 }
 
 impl fmt::Debug for SimClientHooks {
@@ -261,6 +267,12 @@ impl Default for SimClientHooks {
 impl SimClientHooks {
     pub const DEFAULT_PCS_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
     pub const DEFAULT_PCS_MAX_MESSAGES: u64 = 100;
+    pub const DEFAULT_CHANNEL_PCS_MAX_AGE_MS: i64 =
+        crate::client::channel_scaling::CHANNEL_PCS_MAX_ACTIVE_AGE_MS;
+    pub const DEFAULT_CHANNEL_PCS_MAX_SENT_MESSAGES: u64 =
+        crate::client::channel_scaling::CHANNEL_PCS_MAX_SENT_MESSAGES;
+    pub const DEFAULT_CHANNEL_TREE_HEAL_RATE_LIMIT_MS: i64 =
+        crate::client::channel_scaling::TREE_HEALING_DEFAULT_RATE_LIMIT_MS;
 
     pub fn system_default() -> Self {
         Self {
@@ -268,6 +280,9 @@ impl SimClientHooks {
             entropy: Arc::new(OsSimEntropy),
             pcs_max_age_ms: Self::DEFAULT_PCS_MAX_AGE_MS,
             pcs_max_messages: Self::DEFAULT_PCS_MAX_MESSAGES,
+            channel_pcs_max_age_ms: Self::DEFAULT_CHANNEL_PCS_MAX_AGE_MS,
+            channel_pcs_max_sent_messages: Self::DEFAULT_CHANNEL_PCS_MAX_SENT_MESSAGES,
+            channel_tree_heal_rate_limit_ms: Self::DEFAULT_CHANNEL_TREE_HEAL_RATE_LIMIT_MS,
         }
     }
 
@@ -277,6 +292,9 @@ impl SimClientHooks {
             entropy,
             pcs_max_age_ms: Self::DEFAULT_PCS_MAX_AGE_MS,
             pcs_max_messages: Self::DEFAULT_PCS_MAX_MESSAGES,
+            channel_pcs_max_age_ms: Self::DEFAULT_CHANNEL_PCS_MAX_AGE_MS,
+            channel_pcs_max_sent_messages: Self::DEFAULT_CHANNEL_PCS_MAX_SENT_MESSAGES,
+            channel_tree_heal_rate_limit_ms: Self::DEFAULT_CHANNEL_TREE_HEAL_RATE_LIMIT_MS,
         }
     }
 
@@ -284,6 +302,19 @@ impl SimClientHooks {
     pub fn with_pcs_policy(mut self, max_age_ms: i64, max_messages: u64) -> Self {
         self.pcs_max_age_ms = max_age_ms.max(0);
         self.pcs_max_messages = max_messages;
+        self
+    }
+
+    /// Override `channel` relaxed active-sender PCS and blank-subtree healing cooldown thresholds.
+    pub fn with_channel_scaling_policy(
+        mut self,
+        channel_pcs_max_age_ms: i64,
+        channel_pcs_max_sent_messages: u64,
+        channel_tree_heal_rate_limit_ms: i64,
+    ) -> Self {
+        self.channel_pcs_max_age_ms = channel_pcs_max_age_ms.max(0);
+        self.channel_pcs_max_sent_messages = channel_pcs_max_sent_messages;
+        self.channel_tree_heal_rate_limit_ms = channel_tree_heal_rate_limit_ms.max(0);
         self
     }
 
@@ -414,6 +445,38 @@ pub fn build_staged_welcome_at<P: openmls::storage::OpenMlsProvider>(
     .map(|(staged, _)| staged)
 }
 
+/// Inspect an incoming `Welcome` inside a read-only overlay to extract its unverified
+/// `GroupContext` coordinates (`epoch`, 32-byte `tree_hash`) and whether it omitted the inline
+/// RFC 9420 `RatchetTree` extension `2` (requiring out-of-band `blue.catbird.chat.getRatchetTree`
+/// fetch before staging, `Spec §6.2 #1`).
+///
+/// MUST ONLY be called against a throwaway copy-on-write overlay (`KvWriteOverlay`) because
+/// `StagedWelcome::build_from_welcome` deletes the matched one-time KeyPackage from storage.
+pub fn peek_welcome_oob_ratchet_tree_info<P: openmls::storage::OpenMlsProvider>(
+    provider: &P,
+    join_config: &MlsGroupJoinConfig,
+    welcome: Welcome,
+) -> Result<WelcomeOobRatchetTreeInfo, WelcomeError<P::StorageError>> {
+    let builder = StagedWelcome::build_from_welcome(provider, join_config, welcome)?;
+    let gi = builder.processed_welcome().unverified_group_info();
+    let has_inline_ratchet_tree = gi.extensions().ratchet_tree().is_some();
+    let epoch = gi.group_context().epoch().as_u64();
+    let tree_hash = gi.group_context().tree_hash().to_vec();
+    Ok(WelcomeOobRatchetTreeInfo {
+        has_inline_ratchet_tree,
+        epoch,
+        tree_hash,
+    })
+}
+
+/// Metadata extracted from a Welcome's decrypted `GroupInfo` before full ratchet-tree staging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WelcomeOobRatchetTreeInfo {
+    pub has_inline_ratchet_tree: bool,
+    pub epoch: u64,
+    pub tree_hash: Vec<u8>,
+}
+
 /// [`build_staged_welcome_at`] that also returns the bytes of the GroupInfo extension of the
 /// private-use type `extension_type`, if the GroupInfo carries one. Staging verifies the GroupInfo
 /// signature that covers them under the Welcome sender's leaf (`StagedWelcome::welcome_sender`):
@@ -426,9 +489,41 @@ pub fn build_staged_welcome_with_extension_at<P: openmls::storage::OpenMlsProvid
     now_secs: u64,
     extension_type: Option<u16>,
 ) -> Result<(StagedWelcome, Option<Vec<u8>>), WelcomeError<P::StorageError>> {
+    let (staged, first, _) = build_staged_welcome_with_extensions_at(
+        provider,
+        join_config,
+        welcome,
+        ratchet_tree,
+        now_secs,
+        extension_type,
+        None,
+    )?;
+    Ok((staged, first))
+}
+
+/// [`build_staged_welcome_at`] returning up to two private-use GroupInfo extensions (e.g.
+/// `0xFF01` attestation + `0xFF03` `history_keyring_transfer`), both covered by the verified
+/// Welcome GroupInfo signature.
+pub fn build_staged_welcome_with_extensions_at<P: openmls::storage::OpenMlsProvider>(
+    provider: &P,
+    join_config: &MlsGroupJoinConfig,
+    welcome: Welcome,
+    ratchet_tree: Option<RatchetTreeIn>,
+    now_secs: u64,
+    first_extension_type: Option<u16>,
+    second_extension_type: Option<u16>,
+) -> Result<(StagedWelcome, Option<Vec<u8>>, Option<Vec<u8>>), WelcomeError<P::StorageError>> {
     let sim_time = sim_unix_system_time(now_secs);
     let mut builder = StagedWelcome::build_from_welcome(provider, join_config, welcome)?;
-    let extension = extension_type.and_then(|extension_type| {
+    let first_ext = first_extension_type.and_then(|extension_type| {
+        builder
+            .processed_welcome()
+            .unverified_group_info()
+            .extensions()
+            .unknown(extension_type)
+            .map(|extension| extension.0.clone())
+    });
+    let second_ext = second_extension_type.and_then(|extension_type| {
         builder
             .processed_welcome()
             .unverified_group_info()
@@ -448,7 +543,7 @@ pub fn build_staged_welcome_with_extension_at<P: openmls::storage::OpenMlsProvid
             .validate_with_time(sim_time)
             .map_err(LeafNodeValidationError::Lifetime)?;
     }
-    Ok((staged, extension))
+    Ok((staged, first_ext, second_ext))
 }
 
 /// Shareable probe allowing `SimTransport::execute_http` to assert that no SQLite

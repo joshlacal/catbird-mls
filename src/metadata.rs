@@ -37,6 +37,398 @@ pub enum MetadataError {
 
     #[error("ciphertext too short (need at least nonce + tag)")]
     CiphertextTooShort,
+
+    #[error("invalid workspace binding: {0}")]
+    InvalidWorkspaceBinding(String),
+
+    #[error(
+        "workspace binding groupDid is immutable once set (expected `{expected}`, got `{actual}`)"
+    )]
+    ImmutableWorkspaceGroupDid { expected: String, actual: String },
+
+    #[error("only an active MLS admin (`roleAtOrigin == \"admin\"`) may set or mutate workspaceBinding (got `{role}`)")]
+    UnauthorizedWorkspaceBindingMutation { role: String },
+
+    #[error("UnverifiedWorkspaceBinding: {0}")]
+    UnverifiedWorkspaceBinding(String),
+}
+
+/// Who may post application messages in a workspace channel (`CHAT_PROTOCOL.md` §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelPostPolicy {
+    AllMembers,
+    ModeratorsAndAdmins,
+    AdminsOnly,
+}
+
+impl ChannelPostPolicy {
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::AllMembers => "allMembers",
+            Self::ModeratorsAndAdmins => "moderatorsAndAdmins",
+            Self::AdminsOnly => "adminsOnly",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Result<Self, MetadataError> {
+        match raw {
+            "allMembers" => Ok(Self::AllMembers),
+            "moderatorsAndAdmins" => Ok(Self::ModeratorsAndAdmins),
+            "adminsOnly" => Ok(Self::AdminsOnly),
+            other => Err(MetadataError::InvalidWorkspaceBinding(format!(
+                "unsupported postPolicy `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Partridge v2 history visibility policy carried in a channel's workspace binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelHistoryPolicy {
+    Shared,
+    FromJoin,
+}
+
+impl ChannelHistoryPolicy {
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::FromJoin => "fromJoin",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Result<Self, MetadataError> {
+        match raw {
+            "shared" => Ok(Self::Shared),
+            "fromJoin" => Ok(Self::FromJoin),
+            other => Err(MetadataError::InvalidWorkspaceBinding(format!(
+                "unsupported historyPolicy `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Typed, MLS admin-only workspace binding stored inside encrypted [`GroupMetadataV1`].
+///
+/// Establishes the MLS-authenticated reverse half of mandatory two-way channel binding
+/// (`CHAT_PROTOCOL.md` §7.2):
+/// - `group_did` is immutable forever once set.
+/// - Only an active MLS `admin` (`metadataAuthorProof.roleAtOrigin == "admin"`, never `moderator`)
+///   may set `workspace_binding` or update `channel_space_uri` / `channel_rkey` within the same
+///   `group_did`.
+/// - `history_policy` and `history_rolling_days` are fixed when the channel is created. Every member
+///   reads them from here to decide what a later joiner may read, so they never change afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBinding {
+    pub group_did: String,
+    pub channel_space_uri: String,
+    pub channel_rkey: String,
+    pub channel_mode: String,
+    pub history_policy: ChannelHistoryPolicy,
+    pub post_policy: ChannelPostPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_conversation_id: Option<String>,
+    /// Rolling history window in days for a [`ChannelHistoryPolicy::Shared`] channel. `None` shares
+    /// the whole history. Lives only in this encrypted, MLS-authenticated copy: the delivery
+    /// service's `setWorkspaceBinding` body does not carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(target_arch = "wasm32"), uniffi(default = None))]
+    pub history_rolling_days: Option<u32>,
+}
+
+/// Longest rolling history window a channel may be created with.
+pub const MAX_HISTORY_ROLLING_DAYS: u32 = 3650;
+
+impl WorkspaceBinding {
+    /// Restore the rolling window on a binding that came from a `setWorkspaceBinding` body, which
+    /// cannot express it. Only fills a missing value from an authenticated prior binding with the
+    /// same policy, so it can never hide a real change of history policy.
+    pub fn with_rolling_days_from(mut self, prior: Option<&WorkspaceBinding>) -> Self {
+        if self.history_rolling_days.is_none() {
+            if let Some(prior) = prior {
+                if prior.history_policy == self.history_policy {
+                    self.history_rolling_days = prior.history_rolling_days;
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Result of verifying two-way cryptographic binding between a group's `blue.catbird.chat.channel`
+/// Space record and an MLS conversation's admin-signed `GroupMetadataV1.workspace_binding`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+pub enum WorkspaceBindingStatus {
+    /// Both directions match and `workspace_binding` was authored by an MLS `admin`.
+    Verified,
+    /// Temporary `group-host` outage; non-blocking banner while existing MLS chat continues.
+    HostUnreachable { reason: String },
+    /// Channel record was deleted on `group-host`; non-blocking banner while existing MLS chat continues.
+    ChannelUnlinked,
+    /// Fail-closed mismatch (spoofed group DID, space URI, rkey, conversation ID, or non-admin author).
+    UnverifiedWorkspaceBinding { reason: String },
+}
+
+/// Observation of the forward direction (Atmosphere Group `blue.catbird.chat.channel` Space record)
+/// fed into [`verify_two_way_workspace_binding`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceSpaceRecordObservation<'a> {
+    Found {
+        group_did: &'a str,
+        channel_space_uri: &'a str,
+        channel_rkey: &'a str,
+        record_conversation_id: &'a str,
+        record_sequencer_did: &'a str,
+    },
+    HostUnreachable {
+        reason: &'a str,
+    },
+    RecordDeleted,
+}
+
+/// Space type NSID for workspace channel directory Spaces.
+pub const WORKSPACE_CHANNELS_SPACE_TYPE: &str = "blue.catbird.chat.channels";
+
+/// Validate a [`WorkspaceBinding`]'s DID, Space URI authority/type, record key, and channel mode.
+pub fn validate_workspace_binding(binding: &WorkspaceBinding) -> Result<(), MetadataError> {
+    let group_did = petrel_core::Did::parse(binding.group_did.as_str()).map_err(|e| {
+        MetadataError::InvalidWorkspaceBinding(format!(
+            "invalid groupDid `{}`: {e}",
+            binding.group_did
+        ))
+    })?;
+    if binding.group_did.contains('#') || binding.group_did.contains('?') {
+        return Err(MetadataError::InvalidWorkspaceBinding(
+            "groupDid must be a bare ATProto DID".into(),
+        ));
+    }
+    let space_ref =
+        petrel_core::SpaceRef::parse(binding.channel_space_uri.as_str()).map_err(|e| {
+            MetadataError::InvalidWorkspaceBinding(format!(
+                "invalid channelSpaceUri `{}`: {e}",
+                binding.channel_space_uri
+            ))
+        })?;
+    if binding.channel_space_uri.contains('#') {
+        return Err(MetadataError::InvalidWorkspaceBinding(
+            "channelSpaceUri must not carry a fragment".into(),
+        ));
+    }
+    if space_ref.space_did().as_str() != group_did.as_str() {
+        return Err(MetadataError::InvalidWorkspaceBinding(format!(
+            "channelSpaceUri authority `{}` does not match groupDid `{}`",
+            space_ref.space_did().as_str(),
+            group_did.as_str()
+        )));
+    }
+    if space_ref.space_type().as_str() != WORKSPACE_CHANNELS_SPACE_TYPE {
+        return Err(MetadataError::InvalidWorkspaceBinding(format!(
+            "channelSpaceUri space type `{}` must be `{WORKSPACE_CHANNELS_SPACE_TYPE}`",
+            space_ref.space_type().as_str()
+        )));
+    }
+    if space_ref.skey().as_str().is_empty() {
+        return Err(MetadataError::InvalidWorkspaceBinding(
+            "channelSpaceUri skey must not be empty".into(),
+        ));
+    }
+    let rkey_trimmed = binding.channel_rkey.trim();
+    if rkey_trimmed.is_empty()
+        || rkey_trimmed != binding.channel_rkey
+        || rkey_trimmed.parse::<petrel_core::RecordKey>().is_err()
+    {
+        return Err(MetadataError::InvalidWorkspaceBinding(format!(
+            "invalid channelRkey `{}`",
+            binding.channel_rkey
+        )));
+    }
+    if binding.channel_mode != "mls" {
+        return Err(MetadataError::InvalidWorkspaceBinding(format!(
+            "unsupported channelMode `{}` (expected `mls`)",
+            binding.channel_mode
+        )));
+    }
+    if let Some(ref pred) = binding.predecessor_conversation_id {
+        let parsed = Uuid::parse_str(pred).map_err(|e| {
+            MetadataError::InvalidWorkspaceBinding(format!(
+                "invalid predecessorConversationId `{pred}`: {e}"
+            ))
+        })?;
+        if parsed.get_version_num() != 4 || parsed.hyphenated().to_string() != *pred {
+            return Err(MetadataError::InvalidWorkspaceBinding(format!(
+                "predecessorConversationId `{pred}` must be canonical lowercase UUIDv4"
+            )));
+        }
+    }
+    if let Some(days) = binding.history_rolling_days {
+        if binding.history_policy != ChannelHistoryPolicy::Shared {
+            return Err(MetadataError::InvalidWorkspaceBinding(
+                "historyRollingDays requires the shared history policy".into(),
+            ));
+        }
+        if !(1..=MAX_HISTORY_ROLLING_DAYS).contains(&days) {
+            return Err(MetadataError::InvalidWorkspaceBinding(format!(
+                "historyRollingDays `{days}` must be within 1..={MAX_HISTORY_ROLLING_DAYS}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `CHAT_PROTOCOL.md` §7.2 authorization and immutability rules on a `workspace_binding`
+/// metadata transition:
+/// - Any set or mutation requires `role_at_origin == "admin"` (rejecting `"moderator"` and `"member"`).
+/// - Once set, `group_did` is immutable forever (cannot change `group_did` or clear the binding).
+/// - An active MLS `admin` MAY update `channel_space_uri` / `channel_rkey` (and `post_policy`)
+///   within the same `group_did`.
+/// - `history_policy` and `history_rolling_days` are immutable once set: members hand past keys to
+///   joiners under the policy they joined with, so a later change could not take back what was
+///   already shared and would leave devices disagreeing about what to share next.
+pub fn validate_workspace_binding_transition(
+    prior: Option<&WorkspaceBinding>,
+    next: Option<&WorkspaceBinding>,
+    role_at_origin: &str,
+) -> Result<(), MetadataError> {
+    if prior == next {
+        if let Some(binding) = next {
+            validate_workspace_binding(binding)?;
+        }
+        return Ok(());
+    }
+    if role_at_origin != "admin" {
+        return Err(MetadataError::UnauthorizedWorkspaceBindingMutation {
+            role: role_at_origin.to_owned(),
+        });
+    }
+    match (prior, next) {
+        (Some(p), None) => Err(MetadataError::ImmutableWorkspaceGroupDid {
+            expected: p.group_did.clone(),
+            actual: "<removed>".into(),
+        }),
+        (Some(p), Some(n)) => {
+            validate_workspace_binding(n)?;
+            if n.group_did != p.group_did {
+                return Err(MetadataError::ImmutableWorkspaceGroupDid {
+                    expected: p.group_did.clone(),
+                    actual: n.group_did.clone(),
+                });
+            }
+            if n.history_policy != p.history_policy
+                || n.history_rolling_days != p.history_rolling_days
+            {
+                return Err(MetadataError::InvalidWorkspaceBinding(
+                    "channel history visibility cannot change after the channel is created".into(),
+                ));
+            }
+            Ok(())
+        }
+        (None, Some(n)) => validate_workspace_binding(n),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Verify mandatory two-way cryptographic binding between a group's `blue.catbird.chat.channel`
+/// Space record and an MLS conversation's admin-signed `GroupMetadataV1.workspace_binding`.
+///
+/// Fails closed (`WorkspaceBindingStatus::UnverifiedWorkspaceBinding`) on any spoof or mismatch
+/// (including a different `groupDid`, mismatched Space/rkey, mismatched `conversationId` or
+/// `sequencerDid`, absent MLS `workspace_binding`, or non-admin `roleAtOrigin`). Returns
+/// non-blocking [`WorkspaceBindingStatus::HostUnreachable`] or
+/// [`WorkspaceBindingStatus::ChannelUnlinked`] when the MLS binding itself is valid and the group
+/// host is temporarily unreachable or the Space record was deleted.
+pub fn verify_two_way_workspace_binding(
+    conversation_id: &str,
+    sequencer_did: &str,
+    mls_binding: Option<&WorkspaceBinding>,
+    metadata_role_at_origin: Option<&str>,
+    space_observation: WorkspaceSpaceRecordObservation<'_>,
+) -> WorkspaceBindingStatus {
+    let Some(binding) = mls_binding else {
+        return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+            reason: "MLS GroupMetadataV1 carries no workspaceBinding".into(),
+        };
+    };
+    if let Err(err) = validate_workspace_binding(binding) {
+        return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+            reason: err.to_string(),
+        };
+    }
+    if metadata_role_at_origin != Some("admin") {
+        return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+            reason: format!(
+                "workspaceBinding metadataAuthorProof.roleAtOrigin must be `admin` (got `{}`)",
+                metadata_role_at_origin.unwrap_or("<missing>")
+            ),
+        };
+    }
+
+    match space_observation {
+        WorkspaceSpaceRecordObservation::HostUnreachable { reason } => {
+            WorkspaceBindingStatus::HostUnreachable {
+                reason: reason.to_owned(),
+            }
+        }
+        WorkspaceSpaceRecordObservation::RecordDeleted => WorkspaceBindingStatus::ChannelUnlinked,
+        WorkspaceSpaceRecordObservation::Found {
+            group_did,
+            channel_space_uri,
+            channel_rkey,
+            record_conversation_id,
+            record_sequencer_did,
+        } => {
+            if binding.group_did != group_did {
+                return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                    reason: format!(
+                        "two-way binding groupDid mismatch: Space claims `{group_did}`, MLS metadata binds `{}`",
+                        binding.group_did
+                    ),
+                };
+            }
+            if binding.channel_space_uri != channel_space_uri {
+                return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                    reason: format!(
+                        "two-way binding channelSpaceUri mismatch: Space `{channel_space_uri}` != MLS metadata `{}`",
+                        binding.channel_space_uri
+                    ),
+                };
+            }
+            if binding.channel_rkey != channel_rkey {
+                return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                    reason: format!(
+                        "two-way binding channelRkey mismatch: Space `{channel_rkey}` != MLS metadata `{}`",
+                        binding.channel_rkey
+                    ),
+                };
+            }
+            if record_conversation_id != conversation_id {
+                return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                    reason: format!(
+                        "two-way binding conversationId mismatch: Space `{record_conversation_id}` != MLS `{conversation_id}`"
+                    ),
+                };
+            }
+            let local_seq = sequencer_did.split('#').next().unwrap_or(sequencer_did);
+            let remote_seq = record_sequencer_did
+                .split('#')
+                .next()
+                .unwrap_or(record_sequencer_did);
+            if local_seq != remote_seq {
+                return WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                    reason: format!(
+                        "two-way binding sequencerDid mismatch: Space `{remote_seq}` != MLS `{local_seq}`"
+                    ),
+                };
+            }
+            WorkspaceBindingStatus::Verified
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -76,6 +468,13 @@ pub struct GroupMetadataV1 {
     /// `1A` encrypted avatar blob pointer in `setter_did`'s conversation Space repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_avatar: Option<crate::groups::metadata_v1::SpaceAvatarPointer>,
+    /// Typed, MLS admin-only Atmosphere Group workspace binding (`CHAT_PROTOCOL.md` §7.2).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "workspaceBinding"
+    )]
+    pub workspace_binding: Option<WorkspaceBinding>,
     /// Every field this build does not know, kept so a rebuild of the snapshot (re-title,
     /// add/remove, leaf recovery, reset, re-encryption for a new epoch) carries it unchanged.
     /// `disappearingTtlSecs` and `retentionDays` are reserved names: kept, never interpreted.
@@ -97,6 +496,7 @@ impl GroupMetadataV1 {
             avatar_blob_locator: None,
             avatar_content_type: None,
             space_avatar: None,
+            workspace_binding: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -606,6 +1006,7 @@ mod tests {
             avatar_blob_locator: None,
             avatar_content_type: None,
             space_avatar: None,
+            workspace_binding: None,
             extra: Default::default(),
         }
     }
@@ -618,6 +1019,7 @@ mod tests {
             avatar_blob_locator: Some("a1b2c3d4-e5f6-7890-abcd-ef1234567890".to_string()),
             avatar_content_type: Some("image/jpeg".to_string()),
             space_avatar: None,
+            workspace_binding: None,
             extra: Default::default(),
         }
     }
@@ -923,5 +1325,178 @@ mod tests {
         non_minimal[..4].copy_from_slice(&(msg.len() as u32).to_be_bytes());
         non_minimal[4..4 + msg.len()].copy_from_slice(msg);
         assert!(unpad_metadata_bucket(&non_minimal).is_err());
+    }
+
+    fn sample_workspace_binding(group_did: &str, skey: &str, rkey: &str) -> WorkspaceBinding {
+        WorkspaceBinding {
+            group_did: group_did.to_owned(),
+            channel_space_uri: format!("at:space/{group_did}/blue.catbird.chat.channels/{skey}"),
+            channel_rkey: rkey.to_owned(),
+            channel_mode: "mls".to_owned(),
+            history_policy: ChannelHistoryPolicy::Shared,
+            post_policy: ChannelPostPolicy::AllMembers,
+            predecessor_conversation_id: None,
+            history_rolling_days: None,
+        }
+    }
+
+    #[test]
+    fn test_two_way_binding_spoof_fails_closed() {
+        let victim_group = "did:plc:victimgroupaaaaaaaaaaaaa";
+        let rogue_group = "did:plc:roguegroupbbbbbbbbbbbbbb";
+        let convo_id = "11111111-1111-4111-8111-111111111111";
+        let seq_did = "did:web:chat.catbird.blue";
+        let victim_binding = sample_workspace_binding(victim_group, "default", "3k2a4b5c6d7e8");
+
+        // 1. Valid two-way binding succeeds.
+        assert_eq!(
+            verify_two_way_workspace_binding(
+                convo_id,
+                seq_did,
+                Some(&victim_binding),
+                Some("admin"),
+                WorkspaceSpaceRecordObservation::Found {
+                    group_did: victim_group,
+                    channel_space_uri: &victim_binding.channel_space_uri,
+                    channel_rkey: &victim_binding.channel_rkey,
+                    record_conversation_id: convo_id,
+                    record_sequencer_did: seq_did,
+                },
+            ),
+            WorkspaceBindingStatus::Verified
+        );
+
+        // 2. Rogue Atmosphere Group lists victim's conversationId in rogue's channels Space -> FAIL CLOSED!
+        let rogue_space = format!("at:space/{rogue_group}/blue.catbird.chat.channels/default");
+        assert!(matches!(
+            verify_two_way_workspace_binding(
+                convo_id,
+                seq_did,
+                Some(&victim_binding),
+                Some("admin"),
+                WorkspaceSpaceRecordObservation::Found {
+                    group_did: rogue_group,
+                    channel_space_uri: &rogue_space,
+                    channel_rkey: "3k2a4b5c6d7e8",
+                    record_conversation_id: convo_id,
+                    record_sequencer_did: seq_did,
+                },
+            ),
+            WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. }
+        ));
+
+        // 3. Rogue Atmosphere Group lists an unbound private group (workspace_binding == None) -> FAIL CLOSED!
+        assert!(matches!(
+            verify_two_way_workspace_binding(
+                convo_id,
+                seq_did,
+                None,
+                Some("admin"),
+                WorkspaceSpaceRecordObservation::Found {
+                    group_did: rogue_group,
+                    channel_space_uri: &rogue_space,
+                    channel_rkey: "3k2a4b5c6d7e8",
+                    record_conversation_id: convo_id,
+                    record_sequencer_did: seq_did,
+                },
+            ),
+            WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. }
+        ));
+
+        // 4. Non-admin metadataAuthorProof.roleAtOrigin -> FAIL CLOSED!
+        assert!(matches!(
+            verify_two_way_workspace_binding(
+                convo_id,
+                seq_did,
+                Some(&victim_binding),
+                Some("moderator"),
+                WorkspaceSpaceRecordObservation::Found {
+                    group_did: victim_group,
+                    channel_space_uri: &victim_binding.channel_space_uri,
+                    channel_rkey: &victim_binding.channel_rkey,
+                    record_conversation_id: convo_id,
+                    record_sequencer_did: seq_did,
+                },
+            ),
+            WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. }
+        ));
+
+        // 5. Outage / deleted record stays non-blocking for valid admin-bound channels.
+        assert!(matches!(
+            verify_two_way_workspace_binding(
+                convo_id,
+                seq_did,
+                Some(&victim_binding),
+                Some("admin"),
+                WorkspaceSpaceRecordObservation::HostUnreachable {
+                    reason: "503 Service Unavailable",
+                },
+            ),
+            WorkspaceBindingStatus::HostUnreachable { .. }
+        ));
+        assert_eq!(
+            verify_two_way_workspace_binding(
+                convo_id,
+                seq_did,
+                Some(&victim_binding),
+                Some("admin"),
+                WorkspaceSpaceRecordObservation::RecordDeleted,
+            ),
+            WorkspaceBindingStatus::ChannelUnlinked
+        );
+    }
+
+    #[test]
+    fn test_moderator_cannot_move_workspace_binding_space() {
+        let group_a = "did:plc:groupaaaaaaaaaaaaaaaaaaa";
+        let group_b = "did:plc:groupbbbbbbbbbbbbbbbbbbb";
+        let initial = sample_workspace_binding(group_a, "default", "3k2a4b5c6d7e8");
+        let moved_same_group = sample_workspace_binding(group_a, "3k9private000", "3k9rkey000001");
+        let moved_cross_group = sample_workspace_binding(group_b, "default", "3k9rkey000002");
+
+        // Moderator attempting to move channel_space_uri / channel_rkey -> REJECTED.
+        assert!(matches!(
+            validate_workspace_binding_transition(
+                Some(&initial),
+                Some(&moved_same_group),
+                "moderator"
+            ),
+            Err(MetadataError::UnauthorizedWorkspaceBindingMutation { ref role }) if role == "moderator"
+        ));
+
+        // Member attempting to set initial binding -> REJECTED.
+        assert!(matches!(
+            validate_workspace_binding_transition(None, Some(&initial), "member"),
+            Err(MetadataError::UnauthorizedWorkspaceBindingMutation { ref role }) if role == "member"
+        ));
+
+        // Admin moving channel between Spaces within the SAME group_did -> ALLOWED.
+        assert!(validate_workspace_binding_transition(
+            Some(&initial),
+            Some(&moved_same_group),
+            "admin"
+        )
+        .is_ok());
+
+        // Even admin changing group_did once set -> REJECTED (immutable group_did).
+        assert!(matches!(
+            validate_workspace_binding_transition(
+                Some(&initial),
+                Some(&moved_cross_group),
+                "admin"
+            ),
+            Err(MetadataError::ImmutableWorkspaceGroupDid { .. })
+        ));
+
+        // Even admin clearing workspace_binding once set -> REJECTED.
+        assert!(matches!(
+            validate_workspace_binding_transition(Some(&initial), None, "admin"),
+            Err(MetadataError::ImmutableWorkspaceGroupDid { .. })
+        ));
+
+        // Carrying unchanged workspace_binding across epoch Commit -> ALLOWED.
+        assert!(
+            validate_workspace_binding_transition(Some(&initial), Some(&initial), "member").is_ok()
+        );
     }
 }

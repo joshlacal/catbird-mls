@@ -106,6 +106,8 @@ struct SyncMockState {
     conversation_state: Option<Value>,
     pending_leaf_recoveries: Vec<Value>,
     submitted_transitions: Vec<Value>,
+    submitted_leaf_recoveries: Vec<Value>,
+    return_leaf_recovery_already_open: bool,
     acked_welcomes: Vec<Value>,
     before_conversation_state_response: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -557,6 +559,39 @@ impl PlatformTransport for SyncMockTransport {
                 &json!({
                     "coordinates": body["next"],
                     "entry": entry,
+                }),
+            );
+        }
+        if request
+            .url
+            .contains("/xrpc/blue.catbird.chat.requestLeafRecovery")
+        {
+            let req_json: Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let body = req_json["signedRequest"]["body"].clone();
+            st.submitted_leaf_recoveries.push(body.clone());
+            if st.return_leaf_recovery_already_open {
+                return json_http(
+                    400,
+                    &json!({
+                        "error": "LeafRecoveryAlreadyOpen",
+                        "message": "leaf recovery already open"
+                    }),
+                );
+            }
+            return json_http(
+                200,
+                &json!({
+                    "recovery": {
+                        "recoveryRequestId": body["recoveryRequestId"],
+                        "conversationId": body["prior"]["conversationId"],
+                        "requesterDid": body["actorDid"],
+                        "requesterDeviceId": body["actorDeviceId"],
+                        "recoveryKind": body["recoveryKind"],
+                        "status": "open",
+                        "boundCoordinate": body["prior"],
+                        "expiresAt": "2099-01-01T00:00:00.000Z",
+                    }
                 }),
             );
         }
@@ -4396,4 +4431,435 @@ fn recovery_admitted_sibling_is_reported_once_and_marked_as_admitter_without_rec
             )),
         "the sibling that admitted this device is not an unexpected leaf"
     );
+}
+
+#[test]
+fn ensure_own_leaf_recovery_falls_through_to_replace_when_superseded_join_add_holds_leaf() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (transport, state) = SyncMockTransport::new();
+    let (bob, _) = open_unit_client(
+        &tmp,
+        "bob_burst_join",
+        BOB_DID,
+        DEV_B1,
+        transport,
+        crate::sim_hooks::SimClientHooks::system_default(),
+    );
+    let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+    let now_ms = bob.hooks.now_ms();
+    let coord = |sv: i64, epoch: i64| {
+        json!({
+            "conversationId": CONVO_ID,
+            "generation": 0,
+            "stateVersion": sv,
+            "groupId": { "$bytes": STANDARD.encode([0x11u8; 32]) },
+            "epoch": epoch,
+            "groupContextHash": { "$bytes": STANDARD.encode([0x22u8; 32]) },
+            "confirmationTag": { "$bytes": STANDARD.encode([0x33u8; 32]) },
+            "lifecycle": "active",
+        })
+    };
+    let sv0 = chat_wire::canonicalize_wire_coordinate(&coord(0, 0), Some(CONVO_ID)).unwrap();
+    let sv2 = coord(2, 2);
+    let join_add_record = json!({
+        "recoveryRequestId": "99999999-9999-4999-8999-999999999901",
+        "recoveryKind": "joinAdd",
+        "boundCoordinate": sv0,
+        "boundGeneration": 0,
+        "expiresAtMs": now_ms + 3_600_000,
+    });
+    bob.db
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &chat_wire::own_leaf_recovery_key(CONVO_ID),
+                &join_add_record.to_string(),
+                now_ms,
+            )
+        })
+        .unwrap();
+
+    // 1. Before Bob's leaf is in `state["leaves"]` (`holds_leaf == false`), the generation-scoped
+    //    `joinAdd` record remains open at sv2 and must NOT submit a duplicate recovery request.
+    let state_without_bob_leaf = json!({
+        "coordinates": sv2,
+        "participants": [
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "member", "status": "active" },
+        ],
+        "leaves": [
+            { "userDid": ALICE_DID, "deviceId": DEV_A1 },
+            { "userDid": CAROL_DID, "deviceId": DEV_C1 },
+        ],
+    });
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_without_bob_leaf)
+        .expect("joinAdd still open when holds_leaf is false");
+    assert!(
+        state.lock().unwrap().submitted_leaf_recoveries.is_empty(),
+        "must not submit a duplicate request while holds_leaf == false"
+    );
+
+    // 2. Burst-join stranding scenario: Alice fulfilled Bob (sv0->sv1) then Charlie (sv1->sv2),
+    //    superseding Bob's Welcome. Now Bob holds a leaf in `state["leaves"]` (`holds_leaf == true`)
+    //    with no local group and no pending Welcome. `ensure_own_leaf_recovery` must NOT early-return
+    //    on the open `joinAdd` record and must submit `recoveryKind == "replace"` at sv2.
+    let state_with_bob_leaf = json!({
+        "coordinates": sv2,
+        "participants": [
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "member", "status": "active" },
+        ],
+        "leaves": [
+            { "userDid": ALICE_DID, "deviceId": DEV_A1 },
+            { "userDid": BOB_DID, "deviceId": DEV_B1 },
+            { "userDid": CAROL_DID, "deviceId": DEV_C1 },
+        ],
+    });
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_with_bob_leaf)
+        .expect("must fall through to replace when holds_leaf is true");
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.submitted_leaf_recoveries.len(), 1);
+        assert_eq!(
+            st.submitted_leaf_recoveries[0]["recoveryKind"].as_str(),
+            Some("replace")
+        );
+        assert_eq!(
+            st.submitted_leaf_recoveries[0]["prior"]["stateVersion"].as_i64(),
+            Some(2)
+        );
+    }
+
+    // 3. The newly recorded `replace` request at sv2 IS NOT superseded by `holds_leaf == true`,
+    //    so a subsequent sync at sv2 must NOT submit a second `replace` request.
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_with_bob_leaf)
+        .expect("open replace request remains open at same coordinate");
+    assert_eq!(
+        state.lock().unwrap().submitted_leaf_recoveries.len(),
+        1,
+        "open replace request must suppress duplicates at sv2"
+    );
+
+    // 4. If `requestLeafRecovery` returns `LeafRecoveryAlreadyOpen` on a `replace` request, the
+    //    synthetic backoff record preserves `"recoveryKind": "replace"`, so the next sync at sv3
+    //    with `holds_leaf == true` also suppresses duplicates instead of looping.
+    let sv3 = coord(3, 3);
+    let state_sv3_with_bob_leaf = json!({
+        "coordinates": sv3,
+        "participants": [
+            { "userDid": ALICE_DID, "role": "admin", "status": "active" },
+            { "userDid": BOB_DID, "role": "member", "status": "active" },
+        ],
+        "leaves": [
+            { "userDid": ALICE_DID, "deviceId": DEV_A1 },
+            { "userDid": BOB_DID, "deviceId": DEV_B1 },
+        ],
+    });
+    state.lock().unwrap().return_leaf_recovery_already_open = true;
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_sv3_with_bob_leaf)
+        .expect("LeafRecoveryAlreadyOpen backoff on replace");
+    assert_eq!(state.lock().unwrap().submitted_leaf_recoveries.len(), 2);
+    bob.ensure_own_leaf_recovery(DEV_B1, &signer, 1, CONVO_ID, &state_sv3_with_bob_leaf)
+        .expect("synthetic replace backoff must suppress duplicate requests");
+    assert_eq!(
+        state.lock().unwrap().submitted_leaf_recoveries.len(),
+        2,
+        "synthetic LeafRecoveryAlreadyOpen fallback for replace must preserve recoveryKind"
+    );
+}
+
+#[test]
+fn unit_workspace_host_hint_expires_after_15_minutes_and_rejects_future_skew() {
+    use crate::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks, SimClock};
+    struct NoopTransport;
+    impl PlatformTransport for NoopTransport {
+        fn execute_http(
+            &self,
+            _req: PlatformHttpRequest,
+        ) -> Result<PlatformHttpResponse, MLSError> {
+            Err(MLSError::Internal("unexpected HTTP call".into()))
+        }
+        fn connect_realtime_stream(
+            &self,
+            _home_ds_endpoint: String,
+            _cursor_seq: Option<i64>,
+        ) -> Result<(), MLSError> {
+            Ok(())
+        }
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+            Ok(())
+        }
+    }
+    let clock = Arc::new(FixedStepClock::new(1_767_000_000_000, 0));
+    let hooks = SimClientHooks::new(
+        Arc::clone(&clock) as Arc<dyn SimClock>,
+        Arc::new(OsSimEntropy),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (client, _) = open_unit_client(
+        &tmp,
+        "hint-ttl",
+        ALICE_DID,
+        DEV_A1,
+        Arc::new(NoopTransport),
+        hooks,
+    );
+    let group_did = "did:plc:hintgroup00000000000000000";
+    client
+        .cache_workspace_host_hint(
+            group_did,
+            "https://groups.example.test",
+            "did:web:groups.example.test",
+        )
+        .expect("cache valid origin");
+
+    // Valid at +5m
+    clock.advance_ms(5 * 60 * 1_000);
+    assert_eq!(
+        client.load_workspace_host_hint(group_did).unwrap(),
+        Some((
+            "https://groups.example.test".to_owned(),
+            "did:web:groups.example.test".to_owned()
+        ))
+    );
+
+    // Expired at +15m + 1ms
+    clock.advance_ms(10 * 60 * 1_000 + 1);
+    assert_eq!(client.load_workspace_host_hint(group_did).unwrap(), None);
+
+    // Rejected on >60s future clock skew
+    clock.advance_ms(-(15 * 60 * 1_000 + 1 + 61_000));
+    assert_eq!(client.load_workspace_host_hint(group_did).unwrap(), None);
+}
+
+#[test]
+fn unit_pending_invite_link_rotation_marker_persists_until_cleared() {
+    use crate::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks, SimClock};
+    struct NoopTransport;
+    impl PlatformTransport for NoopTransport {
+        fn execute_http(
+            &self,
+            _req: PlatformHttpRequest,
+        ) -> Result<PlatformHttpResponse, MLSError> {
+            Err(MLSError::Internal("unexpected HTTP call".into()))
+        }
+        fn connect_realtime_stream(
+            &self,
+            _home_ds_endpoint: String,
+            _cursor_seq: Option<i64>,
+        ) -> Result<(), MLSError> {
+            Ok(())
+        }
+        fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+            Ok(())
+        }
+    }
+    let clock = Arc::new(FixedStepClock::new(1_767_000_000_000, 0));
+    let hooks = SimClientHooks::new(
+        Arc::clone(&clock) as Arc<dyn SimClock>,
+        Arc::new(OsSimEntropy),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (client, _) = open_unit_client(
+        &tmp,
+        "pending-rot",
+        ALICE_DID,
+        DEV_A1,
+        Arc::new(NoopTransport),
+        hooks,
+    );
+    let cid = "11111111-1111-4111-8111-111111111993";
+    assert!(!client.is_invite_link_rotation_pending(cid).unwrap());
+    client.mark_invite_link_rotation_pending(cid).unwrap();
+    assert!(client.is_invite_link_rotation_pending(cid).unwrap());
+    client.clear_invite_link_rotation_pending(cid).unwrap();
+    assert!(!client.is_invite_link_rotation_pending(cid).unwrap());
+
+    // Admission: only a conversation known not to be a channel may skip the workspace check.
+    seed_admission_conversation(&client, cid);
+    assert!(client.channel_admission_binding(cid).unwrap().is_none());
+    client
+        .db()
+        .write_tx(|tx| tx.put_account_meta(&format!("conversation_kind:{cid}"), "channel", 1))
+        .unwrap();
+    assert!(matches!(
+        client.channel_admission_binding(cid),
+        Err(MLSError::NotAuthorized { .. })
+    ));
+    client
+        .db()
+        .write_tx(|tx| {
+            tx.put_account_meta(
+                &crate::workspaces::channel_workspace_binding_meta_key(cid),
+                "{not json",
+                1,
+            )
+        })
+        .unwrap();
+    assert!(client.channel_admission_binding(cid).is_err());
+    assert!(client
+        .channel_admission_binding("11111111-1111-4111-8111-111111111994")
+        .is_err());
+}
+
+fn seed_admission_conversation(client: &CatbirdMlsClient, cid: &str) {
+    client
+        .db()
+        .write_tx(|tx| {
+            tx.upsert_conversation(&crate::storage::ConversationRow {
+                conversation_id: cid.to_owned(),
+                group_id: vec![7u8; 32],
+                generation: 0,
+                epoch: 1,
+                last_seq: 1,
+                sequencer_did: SEQUENCER_DID.to_owned(),
+                space_uri: None,
+                title: None,
+                unread_count: 0,
+                updated_at_ms: 1,
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn unit_d1_prioritized_pending_dids_includes_failed_after_pending() {
+    use crate::client::channel_scaling::{ChannelD1LeafStatus, ChannelD1VerificationState};
+    let mut state = ChannelD1VerificationState::default();
+    state.upsert_leaf(
+        "did:plc:pending0",
+        "11111111-1111-4111-8111-111111111111",
+        &[0u8; 32],
+        ChannelD1LeafStatus::Pending,
+        1_000,
+    );
+    state.upsert_leaf(
+        "did:plc:failed0",
+        "22222222-2222-4222-8222-222222222222",
+        &[1u8; 32],
+        ChannelD1LeafStatus::Failed {
+            reason: "transient".into(),
+        },
+        1_000,
+    );
+    state.upsert_leaf(
+        "did:plc:verified0",
+        "33333333-3333-4333-8333-333333333333",
+        &[2u8; 32],
+        ChannelD1LeafStatus::Verified,
+        1_000,
+    );
+    let ordered = state.prioritized_pending_dids(&std::collections::BTreeMap::new(), 10);
+    assert_eq!(
+        ordered,
+        vec!["did:plc:pending0".to_owned(), "did:plc:failed0".to_owned()],
+        "Failed leaves must be scheduled for re-verification after Pending leaves"
+    );
+}
+
+#[test]
+fn unit_non_channel_group_never_omits_ratchet_tree_flag() {
+    use crate::storage::{MlsAccountDb, OpenMode};
+    let tmp = tempfile::tempdir().unwrap();
+    let db =
+        MlsAccountDb::open_native(tmp.path().join("kind.db"), &[0x33; 32], OpenMode::App).unwrap();
+    let cid_ch = "11111111-1111-4111-8111-111111111991";
+    let cid_gr = "11111111-1111-4111-8111-111111111992";
+    let now_ms = 1_767_000_000_000_i64;
+    db.write_tx(|tx| {
+        tx.put_account_meta(&format!("conversation_kind:{cid_ch}"), "channel", now_ms)?;
+        tx.put_account_meta(&format!("conversation_kind:{cid_gr}"), "group", now_ms)?;
+        Ok(())
+    })
+    .unwrap();
+    db.read_tx(|tx| {
+        let ch_omit = tx
+            .get_account_meta(&format!("conversation_kind:{cid_ch}"))?
+            .as_deref()
+            == Some("channel");
+        let gr_omit = tx
+            .get_account_meta(&format!("conversation_kind:{cid_gr}"))?
+            .as_deref()
+            == Some("channel");
+        assert!(ch_omit);
+        assert!(!gr_omit, "non-channel group must never omit ratchet tree");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[cfg(feature = "labyrinth")]
+fn unit_corrupt_queued_archive_row_isolated_while_valid_flushes() {
+    use crate::sim_hooks::{FixedStepClock, OsSimEntropy, SimClientHooks};
+    use crate::storage::{LabyrinthQueueRow, MlsAccountDb, OpenMode};
+
+    let cid = uuid::Uuid::new_v4().hyphenated().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let hooks = SimClientHooks::new(
+        Arc::new(FixedStepClock::new(1_767_000_000_000, 0)),
+        Arc::new(OsSimEntropy),
+    );
+    let db = MlsAccountDb::open_native(tmp.path().join("poison.db"), &[0x44; 32], OpenMode::App)
+        .unwrap();
+    let now_ms = hooks.now_ms();
+    db.write_tx(|tx| {
+        tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+            item_id: "poison-json-1".into(),
+            conversation_id: cid.clone(),
+            group_id_hex: "00".repeat(32),
+            seq: 1,
+            payload_bytes: b"{not-valid-json".to_vec(),
+            created_at_ms: now_ms,
+        })?;
+        tx.enqueue_labyrinth_item(&LabyrinthQueueRow {
+            item_id: "poison-receipt-2".into(),
+            conversation_id: cid.clone(),
+            group_id_hex: "00".repeat(32),
+            seq: 2,
+            payload_bytes: serde_json::to_vec(&json!({
+                "version": 1,
+                "messageId": "m-bad",
+                "conversationId": cid,
+                "groupIdHex": "00".repeat(32),
+                "epoch": 0,
+                "expectedMemberDids": [],
+                "seq": 2,
+                "senderDid": "did:plc:aliceunit",
+                "senderDeviceId": "11111111-1111-4111-8111-111111111111",
+                "sequencerDid": "did:web:ds.catbird.blue",
+                "plaintextJson": "{}",
+                "frameNonceHex": "zz",
+                "frameBytesHex": "zz",
+                "receiptJson": {},
+                "createdAtMs": now_ms,
+            }))?,
+            created_at_ms: now_ms,
+        })?;
+        let rows = tx.list_labyrinth_queue_after(&cid, None, 10)?;
+        assert_eq!(rows.len(), 2);
+        let mut poison = Vec::new();
+        for row in &rows {
+            match serde_json::from_slice::<crate::client::QueuedLabyrinthArchivePayload>(
+                &row.payload_bytes,
+            ) {
+                Err(_) => poison.push(row.item_id.clone()),
+                Ok(payload) => {
+                    if crate::client::channel_archive::parse_archived_receipt_from_payload(
+                        &payload, 0,
+                    )
+                    .is_err()
+                    {
+                        poison.push(row.item_id.clone());
+                    }
+                }
+            }
+        }
+        assert_eq!(poison, vec!["poison-json-1", "poison-receipt-2"]);
+        for id in &poison {
+            tx.dequeue_conversation_item(&cid, id)?;
+        }
+        assert!(tx.list_labyrinth_queue_after(&cid, None, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
 }

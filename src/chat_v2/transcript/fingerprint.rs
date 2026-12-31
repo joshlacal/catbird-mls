@@ -155,6 +155,20 @@ control_entry_kinds!(
         &["recovery"],
         true
     ),
+    (
+        BatchMembershipFulfillment,
+        "batchMembershipFulfillmentEntry",
+        None,
+        &[],
+        true
+    ),
+    (
+        SetWorkspaceBinding,
+        "setWorkspaceBindingEntry",
+        None,
+        &[],
+        true
+    ),
 );
 
 /// Why a fingerprint could not be computed.

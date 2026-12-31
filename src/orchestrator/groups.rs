@@ -684,6 +684,7 @@ mod tests {
             description: "".to_string(),
             avatar_blob_locator: None,
             avatar_content_type: None,
+            workspace_binding: None,
             extra: Default::default(),
             space_avatar: None,
         };
@@ -817,6 +818,7 @@ mod tests {
             description: String::new(),
             avatar_blob_locator: None,
             avatar_content_type: None,
+            workspace_binding: None,
             extra: Default::default(),
             space_avatar: None,
         };
@@ -3916,6 +3918,7 @@ where
             description: _description.unwrap_or("").to_string(),
             avatar_blob_locator: None,
             avatar_content_type: None,
+            workspace_binding: None,
             extra: Default::default(),
             space_avatar: None,
         };

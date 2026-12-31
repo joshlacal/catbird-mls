@@ -143,3 +143,49 @@ where
         rearchived_blob_cids,
     })
 }
+
+/// Kind-aware voluntary leave helper (`Spec §7.2`):
+/// - For `direct` / `group` (Partridge v1): re-archives to `OwnerMailbox`, clears conversation
+///   Space records (`clear_records_step`), and submits the MLS leave (`leave_commit_step`).
+/// - For `channel` (Partridge v2): NEVER invokes `clear_records_step`, preserving the departing
+///   member's messages and encrypted media attachments for remaining members and late joiners.
+pub async fn execute_leave_with_rearchive_for_kind<
+    RearchiveFn,
+    RearchiveFut,
+    ClearFn,
+    ClearFut,
+    LeaveFn,
+    LeaveFut,
+>(
+    conversation_id: &str,
+    conversation_kind: &str,
+    rearchive_step: RearchiveFn,
+    clear_records_step: ClearFn,
+    leave_commit_step: LeaveFn,
+) -> Result<LeaveRearchiveReport, MLSError>
+where
+    RearchiveFn: FnOnce(String) -> RearchiveFut,
+    RearchiveFut: Future<Output = Result<(usize, Vec<String>), MLSError>>,
+    ClearFn: FnOnce(String) -> ClearFut,
+    ClearFut: Future<Output = Result<(), MLSError>>,
+    LeaveFn: FnOnce(String) -> LeaveFut,
+    LeaveFut: Future<Output = Result<(), MLSError>>,
+{
+    if conversation_id.trim().is_empty() {
+        return Err(MLSError::invalid_input("conversation_id must not be empty"));
+    }
+    let cid = conversation_id.to_owned();
+    let (messages_rearchived, rearchived_blob_cids) = rearchive_step(cid.clone()).await?;
+    if crate::client::channel_archive::should_clear_shard_records_on_voluntary_leave(
+        conversation_kind,
+    ) {
+        clear_records_step(cid.clone()).await?;
+    }
+    leave_commit_step(cid.clone()).await?;
+
+    Ok(LeaveRearchiveReport {
+        conversation_id: cid,
+        messages_rearchived,
+        rearchived_blob_cids,
+    })
+}

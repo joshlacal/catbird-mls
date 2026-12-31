@@ -38,6 +38,8 @@ fn sample_pending_group_creation(
         retry_code: retry_code.map(str::to_owned),
         rate_limited_until_ms: None,
         last_server_refusal: None,
+        conversation_kind: None,
+        workspace_binding: None,
     }
 }
 

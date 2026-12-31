@@ -1966,6 +1966,7 @@ fn live_plane_c33_retry_and_publication_outcome_binding_boundaries() {
                             description: String::new(),
                             avatar_blob_locator: None,
                             avatar_content_type: None,
+                            workspace_binding: None,
                             extra: Default::default(),
                             space_avatar: None,
                         },
@@ -2374,6 +2375,8 @@ fn build_journaled_group_creation(
         retry_code: None,
         rate_limited_until_ms: None,
         last_server_refusal: None,
+        conversation_kind: None,
+        workspace_binding: None,
     };
     (pending, create_body)
 }
@@ -7303,6 +7306,7 @@ fn p1_4c_existing_direct_tie_preserves_and_delivers_intro_text() {
                                 description: String::new(),
                                 avatar_blob_locator: None,
                                 avatar_content_type: None,
+                                workspace_binding: None,
                                 extra: Default::default(),
                                 space_avatar: None,
                             },

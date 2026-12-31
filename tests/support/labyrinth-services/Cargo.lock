@@ -1610,6 +1610,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.3",
+ "signature 3.0.0",
  "wnaf",
 ]
 
@@ -1646,7 +1647,9 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.13.0",
+ "k256",
  "ml-kem",
+ "multibase",
  "p256 0.13.2",
  "p256 0.14.0",
  "serde",
@@ -1665,13 +1668,13 @@ dependencies = [
  "aes-gcm",
  "axum",
  "base64 0.23.1",
- "chrono",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hex",
  "hmac 0.13.0",
  "labyrinth-protocol",
  "labyrinth-service-auth",
+ "labyrinth-service-common",
  "multibase",
  "rusqlite",
  "serde",
@@ -1681,7 +1684,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1695,6 +1697,25 @@ dependencies = [
  "petrel-atproto",
  "petrel-crypto",
  "thiserror",
+]
+
+[[package]]
+name = "labyrinth-service-common"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "hex",
+ "labyrinth-protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -1719,22 +1740,18 @@ name = "labyrinth-witness"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.23.1",
- "chrono",
  "ed25519-dalek",
  "getrandom 0.4.4",
- "hex",
  "labyrinth-protocol",
  "labyrinth-service-auth",
+ "labyrinth-service-common",
  "multibase",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 

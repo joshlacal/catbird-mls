@@ -77,10 +77,9 @@ be **the same bytes the server embeds** — the server reaches it through
 | | |
 |---|---|
 | Source path | `PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json` (canonical); mls-ds mirror `lexicon/blue/catbird/chat/blue.catbird.chat.defs.json` |
-| Source revision | `e782e46ca8489c881517186fe0bf1a9c35c99634` (PetrelCatbird, tree `d9a3c6cfc19c439435332b7d85c8ff80e5edb3af`) |
-| SHA-256 | `cf931d0fda7b68082f7f0ac9105dd62122692ee35afbf0ddf7eb2d134340f848` |
-| Size / defs | 236,397 bytes / 258 definitions |
-| Prior SHA-256 | `1c21d1b04555c800a0491e997b74e3185520b0634362e68a2a27e6b8babdb075` @ PetrelCatbird `e4227af6`, 235,876 bytes / 258 definitions; `3764fc1be74a50e72ca9201eb2793357aaec3b27a7024a3e97e1d9e33ef7aab6` @ `b740c2cc`, 234,853 bytes / 258 definitions |
+| Source revision | `33807be74870` (PetrelCatbird Wave 0 Atmosphere Groups / Channels extension) |
+| SHA-256 | `9a3511ca41697819b6000db23e674584375e180708f49f458f7269519f1a44b4` |
+| Prior SHA-256 | `cf931d0fda7b68082f7f0ac9105dd62122692ee35afbf0ddf7eb2d134340f848` @ PetrelCatbird `e782e46ca8489c881517186fe0bf1a9c35c99634` (236,397 bytes / 258 definitions); `1c21d1b04555c800a0491e997b74e3185520b0634362e68a2a27e6b8babdb075` @ `e4227af6`; `3764fc1be74a50e72ca9201eb2793357aaec3b27a7024a3e97e1d9e33ef7aab6` @ `b740c2cc` |
 | Earlier SHA-256 | `eb3af0eb332f4ea28d99b97f83aface8e7409d456b69be0d19b4bcb9f108c8ad` @ PetrelCatbird `0f4f58a2`, 233,296 bytes; `125b7462eac11e4a46cfda5c1d6de154567c8903844cf2be93ca2d7c0f301581` @ `c517b5db`, 232,961 bytes; `fca4178c643f4468fc896b38ad258e477f14e6565d094f7f3237c1863be97e39` @ `df7653aa`, 231,566 bytes / 257 definitions; `a2e783d38ababcb5e7572c0b4b95d7db9a8d50427a2aeca28db279bfaca0da5d` @ `f102084e` (unchanged through `854142ea`), 230,449 bytes / 257 definitions |
 
 **The changes from `a2e783d3…` to `fca4178c…`** are the C33 opening-evidence

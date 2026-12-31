@@ -1153,9 +1153,12 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // and `JwtHeader` serializes `alg` before `typ`) on top of `labyrinth@8c92039b`
     // (#55/#73/#76/#78/#89/#90/#91/#93/#94) + `catbird-atproto@6ad1c928`. The HTTP request count,
     // order, URLs, canonical `at:space/...` URIs, and write/read-back parity are unchanged.
+    // Re-pinned 2026-12-31 (two separate processes agree): enrollment first reads the account's
+    // public `org.atgrp.declaration/self`, because a workspace's own account must not enroll as a
+    // device. That is the only added request; every other recorded byte matches the old transcript.
     assert_eq!(
         hash_recorded_calls(&t1),
-        "90b8161077a67574cce5043a8d21b12837aae2048f77363853d84467e034346e",
+        "09d002bfe71dcf62f464e00c6483d0059441255300985195094ffa1e36180f56",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }

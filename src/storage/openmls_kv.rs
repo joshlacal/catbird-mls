@@ -787,6 +787,32 @@ impl<B: KvBackend> OpenMlsKvStorage<B> {
         &self.backend
     }
 
+    /// Create a temporary copy-on-write staging storage backed by a [`KvWriteOverlay`] over a
+    /// clone of `self.backend`, preserving any platform Keychain hooks (`Workstream C C-Q1`).
+    ///
+    /// Dropping the returned storage without calling [`KvWriteBatch::apply`] discards every
+    /// write/delete (including OpenMLS's premature one-time KeyPackage consumption in
+    /// `StagedWelcome::new_from_welcome`, `openmls#2316`).
+    pub fn staging_overlay(&self) -> OpenMlsKvStorage<KvWriteOverlay<B>>
+    where
+        B: Clone,
+    {
+        OpenMlsKvStorage {
+            backend: KvWriteOverlay::new(self.backend.clone()),
+            #[cfg(test)]
+            legacy_json_writes: self.legacy_json_writes,
+            #[cfg(not(target_arch = "wasm32"))]
+            keychain: self.keychain.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_keychain: self.sync_keychain.clone(),
+        }
+    }
+
+    /// Consume this storage and return its underlying backend.
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
     #[cfg(test)]
     fn new_legacy_json_for_test(backend: B) -> Self {
         let mut storage = Self::new(backend);

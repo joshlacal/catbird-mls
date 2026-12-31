@@ -41,6 +41,7 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
+use shuttle::rand::Rng;
 use shuttle::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use shuttle::sync::Mutex as ShuttleMutex;
 use shuttle::thread;
@@ -939,7 +940,12 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
         let t_bg = {
             let c = Arc::clone(&client);
             thread::spawn(move || {
-                thread::yield_now();
+                // Going to the background after a random wait lets some schedules close the client
+                // before the send starts, some during it and some after it.
+                let turns = shuttle::rand::thread_rng().gen_range(1..200);
+                for _ in 0..turns {
+                    thread::yield_now();
+                }
                 let bg = c.prepare_for_background();
                 if bg.is_ok() {
                     assert!(c.is_handle_closed());
@@ -975,8 +981,8 @@ fn shuttle_real_client_send_sync_wakeup_background_i6_o1() {
         let _ = std::fs::remove_dir_all(&root);
     });
 
-    // Most random schedules close the client for the background before the send starts, so one
-    // batch can miss the send path by chance. Run more batches until both paths were reached.
+    // A batch can still miss the send or the sync by chance. Run more batches until both paths
+    // were reached.
     for _ in 0..MAX_BATCHES {
         // Debug-mode ML-KEM-768 key generation needs more stack than Shuttle's small default
         // coroutine stack.

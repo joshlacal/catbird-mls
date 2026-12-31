@@ -1175,11 +1175,27 @@ mod native_archive_space_auth {
                 .map_err(|e| format!("native_space_encode_key: {e}"))?;
             let now = self.hooks.now_secs();
             let response = if let Some(cfg) = owner_cfg {
-                let (sk_seed, _) = derive_space_read_capability_keypair(
-                    &cfg.gen_secret,
-                    &cfg.conversation_id,
-                    cfg.generation,
-                );
+                let (sk_seed, _) = if let Some(era_id) = cfg.era_id {
+                    let secret_32: [u8; 32] = cfg
+                        .gen_secret
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "native_space_era_read_secret_len".to_owned())?;
+                    let read_secret =
+                        labyrinth::channel_archive::EraReadSecret::from_bytes(secret_32);
+                    labyrinth::channel_archive::derive_channel_era_read_capability(
+                        &read_secret,
+                        &cfg.conversation_id,
+                        cfg.generation,
+                        era_id,
+                    )
+                } else {
+                    derive_space_read_capability_keypair(
+                        &cfg.gen_secret,
+                        &cfg.conversation_id,
+                        cfg.generation,
+                    )
+                };
                 let sk_seed = Zeroizing::new(sk_seed);
                 let cap_claims = SpaceReadCapClaims {
                     iss: self.config.account_did.clone(),
@@ -5387,6 +5403,7 @@ mod native_archive_space_auth {
                         host_endpoint: "https://spaces-sidecar.example".into(),
                         host_atproto_key: Some(verifying),
                         host_kem_did_key: Some(kem_did_key),
+                        era_id: None,
                     },
                 );
                 owner_space

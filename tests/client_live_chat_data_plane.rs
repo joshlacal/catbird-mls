@@ -50,6 +50,8 @@ mod typed_send_payloads;
 mod verified_roster;
 #[path = "client_live_chat_data_plane/wave2_unified.rs"]
 mod wave2_unified;
+#[path = "client_live_chat_data_plane/workspaces_live.rs"]
+mod workspaces_live;
 use native_archive_auth::NativeArchiveAuthFixture;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
@@ -330,6 +332,10 @@ struct MockDsState {
     #[allow(clippy::type_complexity)]
     recovery_shares: BTreeMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     mock_clock_ms: Option<i64>,
+    // Phase 2 channel scaling: PublicGroup ratchet-tree tracker and OOB tree cache.
+    public_groups: BTreeMap<(String, i64), PublicGroup>,
+    ratchet_trees: BTreeMap<(String, i64, u64, String), Vec<u8>>,
+    roster_versions: BTreeMap<String, i64>,
 }
 
 struct SharedMockDs {
@@ -441,6 +447,9 @@ impl SharedMockDs {
                 invite_links: BTreeMap::new(),
                 join_requests: BTreeMap::new(),
                 pds_repo_status_for: BTreeMap::new(),
+                public_groups: BTreeMap::new(),
+                ratchet_trees: BTreeMap::new(),
+                roster_versions: BTreeMap::new(),
                 mock_clock_ms: None,
             }),
             archive_auth: NativeArchiveAuthFixture::new(ALICE_DID, now_fn),
@@ -2027,7 +2036,7 @@ impl SharedMockDs {
             g.conversations.insert(
                 cid.clone(),
                 json!({
-                    "conversationKind": "group",
+                    "conversationKind": b["conversationKind"].as_str().unwrap_or("group"),
                     "sequencerDid": DS_DID,
                     "coordinates": coords.clone(),
                     "participants": parts,
@@ -2041,6 +2050,37 @@ impl SharedMockDs {
                 "entryId": b["transitionId"], "conversationId": cid, "seq": 1,
                 "signedRequest": sr, "receivedAt": b["signedAt"],
             });
+            // Track genesis PublicGroup for Phase 2 out-of-band `getRatchetTree`.
+            if let Ok(ggi_bytes) = chat_wire::json_bytes(&b["genesisGroupInfo"]["bytes"]) {
+                use tls_codec::{Deserialize as _, Serialize as _};
+                if let Ok(msg) = MlsMessageIn::tls_deserialize_exact(&ggi_bytes) {
+                    if let MlsMessageBodyIn::GroupInfo(vgi) = msg.extract() {
+                        if let Some(rt_ext) = vgi.extensions().ratchet_tree() {
+                            let rt_in = rt_ext.ratchet_tree().clone();
+                            let prov = catbird_mls::sim_hooks::SimClientHooks::system_default()
+                                .openmls_provider(openmls_memory_storage::MemoryStorage::default());
+                            if let Ok((pg, _)) = PublicGroup::from_external_with_lifetime_policy(
+                                prov.crypto(),
+                                prov.storage(),
+                                rt_in,
+                                vgi,
+                                ProposalStore::new(),
+                                LeafNodeLifetimePolicy::Skip,
+                            ) {
+                                let th = hex::encode(pg.group_context().tree_hash());
+                                let epoch = pg.group_context().epoch().as_u64();
+                                let gen = coords["generation"].as_i64().unwrap_or(0);
+                                if let Ok(bytes) = pg.export_ratchet_tree().tls_serialize_detached()
+                                {
+                                    g.ratchet_trees.insert((cid.clone(), gen, epoch, th), bytes);
+                                }
+                                g.public_groups.insert((cid.clone(), gen), pg);
+                            }
+                        }
+                    }
+                }
+            }
+            g.roster_versions.insert(cid.clone(), 1);
             entry["sequencerReceipt"] = control_sequencer_receipt(&g, &entry, &coords);
             g.entries
                 .entry(cid.clone())
@@ -2381,6 +2421,7 @@ impl SharedMockDs {
             let btype = b["$type"].as_str().unwrap_or("");
             let is_commit = btype.ends_with("commitTransitionBody")
                 || btype.ends_with("leafRecoveryFulfillmentBody")
+                || btype.ends_with("batchMembershipFulfillmentBody")
                 || btype.ends_with("leaveCommitFulfillmentBody");
             if is_commit {
                 if let Some(status) = g.fail_next_commit_status.take() {
@@ -2457,11 +2498,50 @@ impl SharedMockDs {
             let entry_kind = match btype.trim_start_matches("blue.catbird.chat.defs#") {
                 "commitTransitionBody" => "commitEntry",
                 "leafRecoveryFulfillmentBody" => "leafRecoveryFulfillmentEntry",
+                "batchMembershipFulfillmentBody" => "batchMembershipFulfillmentEntry",
                 "leaveCommitFulfillmentBody" => "leaveCommitFulfillmentEntry",
                 "policyTransitionBody" => "policyEntry",
                 "metadataTransitionBody" => "metadataEntry",
                 other => panic!("fixture has no entry kind for {other}"),
             };
+
+            if is_commit {
+                if let Ok(commit_bytes) = chat_wire::json_bytes(&b["commit"]["bytes"]) {
+                    use tls_codec::{Deserialize as _, Serialize as _};
+                    let gen = next_coords["generation"].as_i64().unwrap_or(0);
+                    if let Some(pg) = g.public_groups.get_mut(&(cid.clone(), gen)) {
+                        let prov = catbird_mls::sim_hooks::SimClientHooks::system_default()
+                            .openmls_provider(openmls_memory_storage::MemoryStorage::default());
+                        if let Ok(proto) = MlsMessageIn::tls_deserialize_exact(&commit_bytes)
+                            .and_then(|m| {
+                                m.try_into_protocol_message()
+                                    .map_err(|_| tls_codec::Error::InvalidInput)
+                            })
+                        {
+                            if let Ok(processed) = pg.process_message_with_lifetime_policy(
+                                prov.crypto(),
+                                proto,
+                                LeafNodeLifetimePolicy::Skip,
+                            ) {
+                                if let ProcessedMessageContent::StagedCommitMessage(staged) =
+                                    processed.into_content()
+                                {
+                                    if pg.merge_commit(prov.storage(), *staged).is_ok() {
+                                        let th = hex::encode(pg.group_context().tree_hash());
+                                        let ep = pg.group_context().epoch().as_u64();
+                                        if let Ok(bytes) =
+                                            pg.export_ratchet_tree().tls_serialize_detached()
+                                        {
+                                            g.ratchet_trees
+                                                .insert((cid.clone(), gen, ep, th), bytes);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if btype.ends_with("leafRecoveryFulfillmentBody") {
                 let wb = &b["manifest"]["welcomeBundle"];
@@ -2483,6 +2563,43 @@ impl SharedMockDs {
                             "opaqueWelcome": opaque,
                             "metadataSnapshot": snap,
                         }));
+                }
+            } else if btype.ends_with("batchMembershipFulfillmentBody") {
+                if let Some(wb) = b["manifest"].get("welcomeBundle").filter(|v| v.is_object()) {
+                    let welcome_id = wb["welcomeId"].as_str().unwrap().to_string();
+                    let multi_bytes = chat_wire::json_bytes(&wb["opaqueWelcome"]).unwrap();
+                    let parsed = catbird_mls::parse_welcome_wire_components(&multi_bytes).unwrap();
+                    let snap = b["metadataSnapshot"].clone();
+                    for del in wb["deliveries"].as_array().cloned().unwrap_or_default() {
+                        let r_did = del["recipientDid"].as_str().unwrap().to_string();
+                        let r_dev = del["recipientDeviceId"].as_str().unwrap().to_string();
+                        let kp_ref = chat_wire::json_bytes(&del["keyPackageRef"]).unwrap();
+                        let secret = parsed
+                            .secrets
+                            .iter()
+                            .find(|s| s.key_package_ref == kp_ref)
+                            .expect("matching batch secret");
+                        let rebuilt = catbird_mls::rebuild_single_recipient_welcome(
+                            parsed.ciphersuite,
+                            &secret.raw_tls_bytes,
+                            &parsed.encrypted_group_info,
+                        )
+                        .unwrap();
+                        g.pending_welcomes
+                            .entry((r_did, r_dev))
+                            .or_default()
+                            .push(json!({
+                                "welcomeId": welcome_id,
+                                "conversationId": cid,
+                                "sequencerDid": DS_DID,
+                                "transitionSeq": next_seq,
+                                "coordinates": next_coords,
+                                "opaqueWelcome": { "$bytes": STANDARD.encode(&rebuilt) },
+                                "sharedEncryptedGroupInfoSha256": STANDARD.encode(parsed.shared_encrypted_group_info_sha256),
+                                "encryptedGroupSecretsSha256": STANDARD.encode(secret.sha256),
+                                "metadataSnapshot": snap,
+                            }));
+                    }
                 }
             }
 
@@ -2539,6 +2656,14 @@ impl SharedMockDs {
                         if let Some(parts) = st["participants"].as_array_mut() {
                             parts.retain(|p| p["userDid"] != change["userDid"]);
                         }
+                    } else if change["$type"] == "blue.catbird.chat.defs#changeParticipantRole" {
+                        if let Some(parts) = st["participants"].as_array_mut() {
+                            for p in parts.iter_mut() {
+                                if p["userDid"] == change["userDid"] {
+                                    p["role"] = change["role"].clone();
+                                }
+                            }
+                        }
                     }
                 }
                 let leaves_snap = st["leaves"].as_array().cloned().unwrap_or_default();
@@ -2552,25 +2677,55 @@ impl SharedMockDs {
                     }
                 }
             }
+            let batch_rec_ids: BTreeSet<&str> = b
+                .pointer("/manifest/recoveryRequestIds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let is_channel_convo = g
+                .conversations
+                .get(&cid)
+                .and_then(|st| st["conversationKind"].as_str())
+                == Some("channel");
             for request in g.leaf_recoveries.get_mut(&cid).into_iter().flatten() {
                 if request["status"] == "open" {
-                    let fulfilled = request["recoveryRequestId"] == b["recoveryRequestId"];
+                    let fulfilled = request["recoveryRequestId"] == b["recoveryRequestId"]
+                        || request["recoveryRequestId"]
+                            .as_str()
+                            .is_some_and(|id| batch_rec_ids.contains(id));
                     if fulfilled {
                         request["status"] = json!("fulfilled");
                         request["reservation"]["status"] = json!("consumed");
-                    } else if request["recoveryKind"] != "joinAdd" {
+                    } else if request["recoveryKind"] != "joinAdd" && !is_channel_convo {
                         request["status"] = json!("superseded");
                         request["reservation"]["status"] = json!("released");
                     }
                 }
             }
+            let batch_leave_ids: BTreeSet<&str> = b
+                .pointer("/manifest/leaveRequestIds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             for leave_req in g.leave_requests.get_mut(&cid).into_iter().flatten() {
                 if leave_req["status"] == "pending" {
-                    let fulfilled = btype.ends_with("leaveCommitFulfillmentBody")
-                        && leave_req["leaveRequestId"] == b["leaveRequestId"];
-                    leave_req["status"] = json!(if fulfilled { "fulfilled" } else { "superseded" });
+                    let fulfilled = (btype.ends_with("leaveCommitFulfillmentBody")
+                        && leave_req["leaveRequestId"] == b["leaveRequestId"])
+                        || leave_req["leaveRequestId"]
+                            .as_str()
+                            .is_some_and(|id| batch_leave_ids.contains(id));
+                    if fulfilled {
+                        leave_req["status"] = json!("fulfilled");
+                    } else if !is_channel_convo {
+                        leave_req["status"] = json!("superseded");
+                    }
                 }
             }
+            *g.roster_versions.entry(cid.clone()).or_insert(1) += 1;
             if is_commit && std::mem::take(&mut g.lose_next_commit_response) {
                 return Err(MLSError::Internal(
                     "transition response lost after acceptance".into(),
@@ -2816,6 +2971,72 @@ impl SharedMockDs {
                 .to_string();
             g.acked_welcomes.push(wid);
             return ok_json(json!({ "acknowledged": true }));
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.getRatchetTree") {
+            let cid = q.get("conversationId").cloned().unwrap_or_default();
+            let gen = q
+                .get("generation")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let epoch = q
+                .get("epoch")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let th = q.get("treeHash").cloned().unwrap_or_default();
+            if let Some(bytes) = g.ratchet_trees.get(&(cid, gen, epoch, th)) {
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![PlatformHttpHeader {
+                        name: "content-type".to_owned(),
+                        value: "application/octet-stream".to_owned(),
+                    }],
+                    body: bytes.clone(),
+                });
+            }
+            return xrpc_error(404, "RatchetTreeNotFound", "ratchet tree not found");
+        }
+
+        if url.contains("/xrpc/blue.catbird.chat.getConversationRoster") {
+            let cid = q.get("conversationId").cloned().unwrap_or_default();
+            let Some(state) = g.conversations.get(&cid) else {
+                return xrpc_error(404, "ConversationNotFound", "conversation not found");
+            };
+            let rv = *g.roster_versions.get(&cid).unwrap_or(&1);
+            let participants_json = state["participants"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let leaves_json = state["leaves"].as_array().cloned().unwrap_or_default();
+            let mut dto_parts = Vec::with_capacity(participants_json.len());
+            for p in &participants_json {
+                let prov = p.get("invitationProvenance").filter(|v| v.is_object());
+                dto_parts.push(catbird_mls::ChannelRosterParticipant {
+                    user_did: p["userDid"].as_str().unwrap_or_default().to_owned(),
+                    role: p["role"].as_str().unwrap_or("member").to_owned(),
+                    status: p["status"].as_str().unwrap_or("active").to_owned(),
+                    leaf_count: p["leafCount"].as_u64().unwrap_or(0) as u32,
+                    invitation_transition_id: prov
+                        .and_then(|pr| pr["invitationTransitionId"].as_str())
+                        .map(str::to_owned),
+                    invited_by_did: prov
+                        .and_then(|pr| pr["invitedByDid"].as_str())
+                        .map(str::to_owned),
+                    invited_by_device_id: prov
+                        .and_then(|pr| pr["invitedByDeviceId"].as_str())
+                        .map(str::to_owned),
+                });
+            }
+            let hash = catbird_mls::compute_canonical_roster_hash(&dto_parts).unwrap();
+            return ok_json(json!({
+                "conversationId": cid,
+                "rosterVersion": rv,
+                "rosterHash": { "$bytes": STANDARD.encode(hash) },
+                "memberCount": participants_json.len(),
+                "leafCount": leaves_json.len(),
+                "participants": participants_json,
+                "leaves": leaves_json,
+            }));
         }
 
         if url.contains("/xrpc/blue.catbird.chat.getConversationState") {

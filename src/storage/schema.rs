@@ -16,8 +16,8 @@ pub const CHAT_DATA_GENERATION_KEY: &str = "chat_data_generation";
 /// Active clean-slate data generation stamp for the OpenMLS 0.10 / suite `0x0010` cutover.
 pub const CHAT_DATA_GENERATION: &str = "2026-12-pq0010";
 
-/// Canonical 15 tables in every per-account Catbird MLS database (`Spec §6.1`).
-pub const UNIFIED_SCHEMA_TABLES: &[&str; 15] = &[
+/// Canonical 16 tables in every per-account Catbird MLS database (`Spec §6.1` + Wave 4 OD-1C).
+pub const UNIFIED_SCHEMA_TABLES: &[&str; 16] = &[
     "openmls_kv",
     "account_meta",
     "conversations",
@@ -33,7 +33,31 @@ pub const UNIFIED_SCHEMA_TABLES: &[&str; 15] = &[
     "routing_cache",
     "labyrinth_state",
     "labyrinth_queue",
+    "channel_delegation_leases",
 ];
+
+/// Base 15 tables required before additive format-3 migrations (such as `channel_delegation_leases`).
+pub const BASE_UNIFIED_SCHEMA_TABLE_COUNT: usize = 15;
+
+/// Additive DDL for `channel_delegation_leases` (also included in [`UNIFIED_SCHEMA_DDL`]).
+pub const CHANNEL_DELEGATION_LEASES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS channel_delegation_leases (
+    member_did TEXT NOT NULL,
+    channel_space_uri TEXT NOT NULL,
+    group_did TEXT NOT NULL,
+    last_verified_at_ms INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+    stale_allow_active INTEGER NOT NULL DEFAULT 0,
+    stale_grace_expires_at_ms INTEGER,
+    retry_after_until_ms INTEGER,
+    retry_after_seconds INTEGER,
+    outage_message TEXT,
+    refresh_holder_id TEXT,
+    refresh_slot_expires_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (member_did, channel_space_uri)
+);
+"#;
 
 /// Public base schema consumed directly by the web storage backend. Its raw SQL also
 /// relies on these version-1 keys. Native opens install their versioned overrides first.
@@ -212,6 +236,23 @@ CREATE TABLE IF NOT EXISTS labyrinth_queue (
 
 CREATE INDEX IF NOT EXISTS idx_labyrinth_queue_convo_seq
     ON labyrinth_queue (conversation_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS channel_delegation_leases (
+    member_did TEXT NOT NULL,
+    channel_space_uri TEXT NOT NULL,
+    group_did TEXT NOT NULL,
+    last_verified_at_ms INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+    stale_allow_active INTEGER NOT NULL DEFAULT 0,
+    stale_grace_expires_at_ms INTEGER,
+    retry_after_until_ms INTEGER,
+    retry_after_seconds INTEGER,
+    outage_message TEXT,
+    refresh_holder_id TEXT,
+    refresh_slot_expires_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (member_did, channel_space_uri)
+);
 "#;
 
 /// Native-only secondary indexes, created on fresh databases and on first open of an existing one.

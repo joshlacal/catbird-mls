@@ -482,8 +482,10 @@ fn build_deps(
         signature: Vec::new(),
     };
     binding
-        .sign(&signer.signing)
-        .expect("sign custodian binding");
+        .validate_structure()
+        .expect("valid custodian binding");
+    let msg = binding.canonical_signable_bytes();
+    binding.signature = signer.signing.sign(&msg).to_bytes().to_vec();
     super::recovery_shares::verify_and_pin_custodian_binding(
         placements.as_ref(),
         &binding,
