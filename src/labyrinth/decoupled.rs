@@ -49,9 +49,9 @@ use labyrinth::store::space::{
     MAX_SPACE_SMALL_RESPONSE_BYTES,
 };
 use labyrinth::store::{
-    push_quarantine, AuthorQuarantine, ChatDeviceKey, KeyPublisher, MailboxDirectory, MailboxStore,
-    MaybeSend, MaybeSync, MemberDeviceKey, QuarantineReason, SequencerReceiptKey, Stored,
-    ThreadListing, ThreadStore, TimeRange,
+    push_quarantine, AuthorQuarantine, ChatDeviceKey, EpochHeadRead, KeyPublisher,
+    MailboxDirectory, MailboxStore, MaybeSend, MaybeSync, MemberDeviceKey, QuarantineReason,
+    SequencerReceiptKey, Stored, ThreadListing, ThreadStore, TimeRange,
 };
 use labyrinth::virtual_device::OtcPayload;
 use labyrinth::virtual_device::{seal_virtual_device_with_share, Mechanism};
@@ -2538,6 +2538,54 @@ impl WitnessDirectoryClient {
         Ok(Some(val))
     }
 
+    fn verified_epoch(&self, did: &str, val: &Value, seq: Option<u64>) -> Result<EpochPublic> {
+        let epoch_def: EpochPublicDef = serde_json::from_value(val["epoch"].clone())
+            .map_err(|_| Error::Malformed("getEpochHead epoch"))?;
+        let public = epoch_def.to_public()?;
+        if seq.is_some_and(|seq| public.seq != seq) {
+            return Err(Error::Malformed("witness returned wrong epochNumber"));
+        }
+        self.verify_epoch_witness_sig(
+            did,
+            &public.to_protocol_header(),
+            val.get("witnessSignature"),
+            val["witnessKeyId"].as_str(),
+        )?;
+        Ok(public)
+    }
+
+    async fn read_epoch_head(&self, did: &str) -> EpochHeadRead {
+        let val = match self.fetch_epoch_head_raw(did, None).await {
+            Ok(Some(val)) => val,
+            Ok(None) => return EpochHeadRead::missing(),
+            Err(error) => return EpochHeadRead::failed(error),
+        };
+        // Both views depend on the same witnessed head. A bad signature
+        // invalidates both, while a malformed chain remains a chain error.
+        let latest = match self.verified_epoch(did, &val, None) {
+            Ok(epoch) => epoch,
+            Err(error) => return EpochHeadRead::failed(error),
+        };
+        let floor = val["floorSeq"].as_u64().unwrap_or(0);
+        let headers = match val["chain"].as_array() {
+            Some(arr) if !arr.is_empty() => {
+                serde_json::from_value::<Vec<EpochPublicDef>>(Value::Array(arr.clone()))
+                    .map_err(|_| Error::Malformed("getEpochHead chain"))
+                    .and_then(|chain| {
+                        chain
+                            .into_iter()
+                            .map(|item| Ok(item.to_public()?.to_protocol_header()))
+                            .collect::<Result<Vec<_>>>()
+                    })
+            }
+            _ => Ok(vec![latest.to_protocol_header()]),
+        };
+        EpochHeadRead {
+            chain: headers.map(|headers| Some((headers, floor))),
+            latest: Ok(Some(latest)),
+        }
+    }
+
     /// Publish and witness a device-signed [`RecoveryCustodianBinding`] (`CB-48`).
     pub async fn publish_custodian_binding(
         &self,
@@ -2656,64 +2704,25 @@ impl WitnessDirectoryClient {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl MailboxDirectory for WitnessDirectoryClient {
     async fn latest(&self, did: &str) -> Result<Option<EpochPublic>> {
-        let Some(val) = self.fetch_epoch_head_raw(did, None).await? else {
-            return Ok(None);
-        };
-        let epoch_def: EpochPublicDef = serde_json::from_value(val["epoch"].clone())
-            .map_err(|_| Error::Malformed("getEpochHead epoch"))?;
-        let public = epoch_def.to_public()?;
-        self.verify_epoch_witness_sig(
-            did,
-            &public.to_protocol_header(),
-            val.get("witnessSignature"),
-            val["witnessKeyId"].as_str(),
-        )?;
-        Ok(Some(public))
+        self.fetch_epoch_head_raw(did, None)
+            .await?
+            .map(|val| self.verified_epoch(did, &val, None))
+            .transpose()
     }
 
     async fn epoch(&self, did: &str, seq: u64) -> Result<Option<EpochPublic>> {
-        let Some(val) = self.fetch_epoch_head_raw(did, Some(seq)).await? else {
-            return Ok(None);
-        };
-        let epoch_def: EpochPublicDef = serde_json::from_value(val["epoch"].clone())
-            .map_err(|_| Error::Malformed("getEpochHead epoch"))?;
-        let public = epoch_def.to_public()?;
-        if public.seq != seq {
-            return Err(Error::Malformed("witness returned wrong epochNumber"));
-        }
-        self.verify_epoch_witness_sig(
-            did,
-            &public.to_protocol_header(),
-            val.get("witnessSignature"),
-            val["witnessKeyId"].as_str(),
-        )?;
-        Ok(Some(public))
+        self.fetch_epoch_head_raw(did, Some(seq))
+            .await?
+            .map(|val| self.verified_epoch(did, &val, Some(seq)))
+            .transpose()
     }
 
     async fn epoch_chain(&self, did: &str) -> Result<Option<(Vec<EpochPublicHeader>, u64)>> {
-        let Some(val) = self.fetch_epoch_head_raw(did, None).await? else {
-            return Ok(None);
-        };
-        let floor_seq = val["floorSeq"].as_u64().unwrap_or(0);
-        let epoch_def: EpochPublicDef = serde_json::from_value(val["epoch"].clone())
-            .map_err(|_| Error::Malformed("getEpochHead epoch"))?;
-        let latest = epoch_def.to_public()?;
-        self.verify_epoch_witness_sig(
-            did,
-            &latest.to_protocol_header(),
-            val.get("witnessSignature"),
-            val["witnessKeyId"].as_str(),
-        )?;
-        let chain_defs: Vec<EpochPublicDef> = match val["chain"].as_array() {
-            Some(arr) if !arr.is_empty() => serde_json::from_value(Value::Array(arr.clone()))
-                .map_err(|_| Error::Malformed("getEpochHead chain"))?,
-            _ => vec![epoch_def],
-        };
-        let headers = chain_defs
-            .iter()
-            .map(|d| Ok(d.to_public()?.to_protocol_header()))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some((headers, floor_seq)))
+        self.read_epoch_head(did).await.chain
+    }
+
+    async fn epoch_chain_and_latest(&self, did: &str) -> Option<EpochHeadRead> {
+        Some(self.read_epoch_head(did).await)
     }
 
     async fn device_transport_keys(&self, did: &str) -> Result<Vec<ChatDeviceKey>> {

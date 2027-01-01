@@ -15,8 +15,8 @@ use labyrinth::mailbox::EpochPublic;
 use labyrinth::records::{ms_from_datetime, EpochPublicDef, MailboxKeysRecord};
 use labyrinth::store::pds::PublicRepoBackend;
 use labyrinth::store::{
-    ChatDeviceKey, ChatDeviceStatus, KeyPublisher, MailboxDirectory, MaybeSend, MaybeSync,
-    MemberDeviceKey, SequencerReceiptKey,
+    ChatDeviceKey, ChatDeviceStatus, EpochHeadRead, KeyPublisher, MailboxDirectory, MaybeSend,
+    MaybeSync, MemberDeviceKey, SequencerReceiptKey,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -551,6 +551,22 @@ struct GetEpochHeadOut {
     chain: Vec<EpochPublicDef>,
     #[serde(default)]
     floor_seq: Option<u64>,
+}
+
+impl GetEpochHeadOut {
+    fn decoded_chain(
+        &self,
+    ) -> labyrinth::Result<(Vec<labyrinth_protocol::EpochPublicHeader>, u64)> {
+        let headers = if self.chain.is_empty() {
+            vec![self.epoch.to_public()?.to_protocol_header()]
+        } else {
+            self.chain
+                .iter()
+                .map(|item| Ok(item.to_public()?.to_protocol_header()))
+                .collect::<labyrinth::Result<Vec<_>>>()?
+        };
+        Ok((headers, self.floor_seq.unwrap_or(0)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1132,19 +1148,23 @@ impl MailboxDirectory for DsDirectoryStore {
         &self,
         did: &str,
     ) -> labyrinth::Result<Option<(Vec<labyrinth_protocol::EpochPublicHeader>, u64)>> {
-        let Some(out) = self.fetch_head(did, None).await? else {
-            return Ok(None);
-        };
-        let floor_seq = out.floor_seq.unwrap_or(0);
-        let headers = if out.chain.is_empty() {
-            vec![out.epoch.to_public()?.to_protocol_header()]
-        } else {
-            out.chain
-                .iter()
-                .map(|item| Ok(item.to_public()?.to_protocol_header()))
-                .collect::<labyrinth::Result<Vec<_>>>()?
-        };
-        Ok(Some((headers, floor_seq)))
+        self.fetch_head(did, None)
+            .await?
+            .map(|out| out.decoded_chain())
+            .transpose()
+    }
+
+    async fn epoch_chain_and_latest(&self, did: &str) -> Option<EpochHeadRead> {
+        // Only the unnumbered query supplies both views. Keep their decode
+        // results separate so the caller can check the chain and its floor first.
+        Some(match self.fetch_head(did, None).await {
+            Ok(Some(out)) => EpochHeadRead {
+                chain: out.decoded_chain().map(Some),
+                latest: out.epoch.to_public().map(Some),
+            },
+            Ok(None) => EpochHeadRead::missing(),
+            Err(error) => EpochHeadRead::failed(error),
+        })
     }
 
     async fn device_transport_keys(&self, did: &str) -> labyrinth::Result<Vec<ChatDeviceKey>> {
