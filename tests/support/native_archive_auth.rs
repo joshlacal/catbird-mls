@@ -59,16 +59,14 @@ fn lthash_add_inventory_entry(
     space_rev: &str,
     data: &[u8; 32],
 ) {
-    let mut hasher = petrel_crypto::blake3::Hasher::new_derive_key(WRITER_INVENTORY_DOMAIN);
-    for part in [
-        did.as_bytes(),
-        repo_rev.as_bytes(),
-        space_rev.as_bytes(),
-        data.as_slice(),
-    ] {
-        hasher.update(&(part.len() as u32).to_be_bytes());
-        hasher.update(part);
+    let mut hasher = petrel_crypto::blake3::Hasher::new();
+    hasher.update(WRITER_INVENTORY_DOMAIN.as_bytes());
+    for field in [did, repo_rev, space_rev] {
+        let length = u16::try_from(field.len()).expect("inventory field length");
+        hasher.update(&length.to_be_bytes());
+        hasher.update(field.as_bytes());
     }
+    hasher.update(data);
     let mut mask = [0u8; LTHASH_BYTES];
     hasher.finalize_xof().fill(&mut mask);
     let mut state = *hash.state();
