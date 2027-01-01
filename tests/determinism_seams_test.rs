@@ -1158,19 +1158,22 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // device. That is the only added request; every other recorded byte matches the old transcript.
     // 2027-01-01: six audits can each take the chain and latest epoch from one witnessed
     // response. Replaying the old schedule produced the old digest. With time held fixed,
-    // all five Space writes matched. The normal advancing clock still checks the full wire.
+    // all five Space writes matched for that change in isolation.
+    // The sender also skips a duplicate pre-roster audit (one head, three record and two
+    // device-key reads). This shifts the simulated clock and two seeded draws before the
+    // last three writes. Restoring that audit alone reproduces the paired-read digest.
     assert_eq!(
         t1.iter()
             .filter(|call| call
                 .url
                 .contains("/xrpc/blue.catbird.partridge.getEpochHead"))
             .count(),
-        7,
+        6,
         "the wire fixture must share each unnumbered epoch head within its audit"
     );
     assert_eq!(
         hash_recorded_calls(&t1),
-        "0e790cda657c3ceda58e0b9bcb5fc1eab8d19657530b8c3c5ef56cf0999e8a40",
+        "bc7b9d6fde685b21aa53c9e12f1277f96922a1e54f46ab6e4399ebb1a55c328d",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
