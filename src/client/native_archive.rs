@@ -6411,7 +6411,13 @@ impl CatbirdMlsClient {
                     }
                 },
             };
-            let mut session = deps.open().await.map_err(native_archive_error)?.ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))?;
+            // Use the fresh open only for this immediate read. Owner evidence or a
+            // change in offline bindings forces a new sync before reading history.
+            let mut session = deps
+                .open_for_native_restore()
+                .await
+                .map_err(native_archive_error)?
+                .ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))?;
             if let Some(bindings) = self.load_offline_thread_bindings(conversation_id)? {
                 session
                     .import_thread_bindings(bindings)
@@ -6466,7 +6472,10 @@ impl CatbirdMlsClient {
                 // subsequent read asks the Space authority directly.
                 self.space_auth_cache.clear();
             }
-            let history = session.load_history(conversation_id, labyrinth::store::TimeRange::ALL).await.map_err(native_archive_error)?;
+            let (session, history) = session
+                .load_history(conversation_id, labyrinth::store::TimeRange::ALL)
+                .await
+                .map_err(native_archive_error)?;
             let exported_bindings = session.export_thread_bindings(conversation_id);
             if !exported_bindings.receipt_key_bindings.is_empty()
                 || !exported_bindings.member_device_bindings.is_empty()

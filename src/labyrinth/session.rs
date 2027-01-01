@@ -1497,6 +1497,23 @@ impl SessionDeps {
 
     /// Opens the saved session and catches up with the mailbox; `None` if never enabled here.
     pub async fn open(self) -> Result<Option<LabyrinthSession>> {
+        Ok(self
+            .open_with_sync_status()
+            .await?
+            .map(|(session, _)| session))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn open_for_native_restore(self) -> Result<Option<NativeRestoreSession>> {
+        Ok(self
+            .open_with_sync_status()
+            .await?
+            .map(|(session, synced)| NativeRestoreSession { session, synced }))
+    }
+
+    // The status is local to this open. Neither a recently checked-out session nor
+    // a publication retry qualifies for reusing the check on an immediate read.
+    async fn open_with_sync_status(self) -> Result<Option<(LabyrinthSession, bool)>> {
         let Some(saved) = self
             .vault
             .load_zeroizing(&self.did)
@@ -1520,8 +1537,12 @@ impl SessionDeps {
             // Another open of this device's session reconciled the directory and caught up with
             // the mailbox moments ago; an operation that meets an epoch it does not know fails
             // and clears this mark (`finish`), so the next open catches up again.
-            return Ok(Some(s));
+            return Ok(Some((s, false)));
         }
+        let stable_epoch = (s.epoch_sync_mark.is_none()
+            && s.pending_directory_epoch().is_none()
+            && !s.has_pending_removals())
+        .then(|| s.latest_epoch());
         let publication = self.reconcile_directory_publication(&mut s).await;
         s.note_directory_publication(&publication);
         if publication.is_ok() {
@@ -1530,7 +1551,11 @@ impl SessionDeps {
         } else {
             s.save()?;
         }
-        Ok(Some(s))
+        let synced = publication.is_ok()
+            && stable_epoch == Some(s.latest_epoch())
+            && s.pending_directory_epoch().is_none()
+            && !s.has_pending_removals();
+        Ok(Some((s, synced)))
     }
 
     fn mailbox_space_exists_key(&self) -> String {
@@ -2374,6 +2399,51 @@ pub struct LabyrinthSession {
     directory_publish_attempted: bool,
     directory_publish_error: Option<String>,
     epoch_sync_mark: Option<EpochSyncMark>,
+}
+
+/// Only the immediate native restore can consume the sync performed by open.
+/// No freshness flag escapes onto a reusable session. Reading owner evidence
+/// or importing a changed binding requires a new sync before loading history.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct NativeRestoreSession {
+    session: LabyrinthSession,
+    synced: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeRestoreSession {
+    pub(crate) fn import_thread_bindings(
+        &mut self,
+        bindings: labyrinth::client::ThreadBindings,
+    ) -> Result<()> {
+        let before = std::mem::take(&mut self.synced)
+            .then(|| self.session.export_thread_bindings(&bindings.thread_id));
+        // Always validate and checkpoint, even for an identical offline copy.
+        self.session.import_thread_bindings(bindings)?;
+        self.synced =
+            before.is_some_and(|old| self.session.export_thread_bindings(&old.thread_id) == old);
+        Ok(())
+    }
+
+    pub(crate) async fn load_owner_history_page(
+        &mut self,
+        conversation_id: &str,
+    ) -> Result<HistoryPage> {
+        self.synced = false;
+        self.session.load_owner_history_page(conversation_id).await
+    }
+
+    pub(crate) async fn load_history(
+        mut self,
+        conversation_id: &str,
+        range: TimeRange,
+    ) -> Result<(LabyrinthSession, HistoryPage)> {
+        let page = self
+            .session
+            .load_history_inner(conversation_id, range, !self.synced)
+            .await?;
+        Ok((self.session, page))
+    }
 }
 
 impl LabyrinthSession {
@@ -4422,8 +4492,19 @@ impl LabyrinthSession {
         conversation_id: &str,
         range: TimeRange,
     ) -> Result<HistoryPage> {
+        self.load_history_inner(conversation_id, range, true).await
+    }
+
+    async fn load_history_inner(
+        &mut self,
+        conversation_id: &str,
+        range: TimeRange,
+        sync: bool,
+    ) -> Result<HistoryPage> {
         let raw = async {
-            self.sync_epochs_healing_squats().await?;
+            if sync {
+                self.sync_epochs_healing_squats().await?;
+            }
             self.lab.load_thread(conversation_id, range).await
         }
         .await;
