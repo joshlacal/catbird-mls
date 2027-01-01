@@ -137,6 +137,7 @@ struct MockDsState {
     did_docs: HashMap<String, Vec<u8>>,
     recovery_shares: HashMap<(String, [u8; 16]), ([u8; 32], [u8; 32])>,
     publish_epoch_failures: usize,
+    own_head_reads: usize,
     /// `(conversationId, did)` to the seq that added the leaf of that DID; 0 when absent.
     leaf_joined_seq: HashMap<(String, String), u64>,
     /// Conversations whose member devices the server refuses to list, with status and error.
@@ -306,6 +307,9 @@ impl LabyrinthGateway for MockSixEndpointGateway {
             }
             "blue.catbird.partridge.getEpochHead" => {
                 let did = query_param(&request.path, "did").unwrap_or_default();
+                if did == self.actor_did {
+                    st.own_head_reads += 1;
+                }
                 let seq =
                     query_param(&request.path, "epochNumber").and_then(|s| s.parse::<u64>().ok());
                 let list = st.heads.get(&did).cloned().unwrap_or_default();
@@ -2044,11 +2048,25 @@ async fn p2_6_session_control_markers_eliminate_false_gaps_and_surface_genuine_c
     );
     let m3 = make_queued_app(conv_clean, "m3", 3, 1, 1_791_300_003_000, 0x33, "after");
 
+    let take_own_heads = || std::mem::take(&mut ds_state.lock().unwrap().own_head_reads);
+    take_own_heads();
     assert!(!alice_s
         .archive_native_sender(conv_clean, &members, &[m1, m3])
         .await
         .expect("archive clean msgs")
         .expect("not denied"));
+    let sender_reads = take_own_heads();
+    alice_s
+        .resolve_roster_report(&[])
+        .await
+        .expect("fresh own roster");
+    let one_audit = take_own_heads();
+    assert!(one_audit > 0);
+    assert_eq!(
+        sender_reads,
+        2 * one_audit,
+        "one fresh roster before sealing and one fresh check before publishing"
+    );
     assert!(alice_s
         .archive_control_markers(conv_clean, &members, &[c2])
         .await

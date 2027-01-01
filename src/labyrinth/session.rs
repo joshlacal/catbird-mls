@@ -3996,6 +3996,29 @@ impl LabyrinthSession {
         self.local_authority.as_deref()?.member_outage()
     }
 
+    /// Roster resolution starts with a fresh `sync_epochs_for_archive` for our own
+    /// account, before reading any peer. On the ordinary forced-open flush path,
+    /// doing that same audit immediately beforehand just doubles its requests.
+    /// Retain the explicit sync for publication retries, removals, freshness marks
+    /// and recovery from a squatted epoch. All other failures propagate directly.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn native_sender_roster(
+        &mut self,
+        members: &[&str],
+    ) -> labyrinth::Result<ResolvedRoster> {
+        if self.epoch_sync_mark.is_none()
+            && self.pending_directory_epoch().is_none()
+            && !self.has_pending_removals()
+        {
+            match self.lab.resolve_roster_report(members).await {
+                Err(labyrinth::Error::EpochSquatted { .. }) => {}
+                result => return result,
+            }
+        }
+        self.sync_epochs_healing_squats().await?;
+        self.lab.resolve_roster_report(members).await
+    }
+
     /// Native queue entries keep the verified receipt and blinded frame nonce;
     /// delegate MEK verification/distribution and sender sealing to Labyrinth.
     ///
@@ -4013,9 +4036,8 @@ impl LabyrinthSession {
         use base64::Engine as _;
         let _write = self.begin_backup_write(members);
         let raw = async {
-            self.sync_epochs_healing_squats().await?;
             let members: Vec<&str> = members.iter().map(String::as_str).collect();
-            let resolved = self.lab.resolve_roster_report(&members).await?;
+            let resolved = self.native_sender_roster(&members).await?;
             for excluded in &resolved.excluded {
                 tracing::warn!(conversation_id, did = %excluded.did, error = %excluded.error,
                     "labyrinth: member excluded from the native archive roster");
