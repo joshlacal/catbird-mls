@@ -635,6 +635,192 @@ async fn revoked_device_surfaces_rekeyed_code_when_ds_head_publish_fails() {
     assert_eq!(report.new_epoch, second_session.latest_epoch());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn native_restore_reuses_only_the_immediately_preceding_forced_sync() {
+    use labyrinth::protocol::bindings::MemberDeviceKeyBinding;
+
+    let did = "did:plc:archiveowner000000000000000";
+    let thread = "11111111-2222-4333-8444-555555555555";
+    let ds = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            thread.to_owned(),
+            ("did:web:ds.catbird.test".to_owned(), vec![did.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+    let deps = build_deps(
+        did,
+        "dev-a1",
+        11,
+        ds.clone(),
+        &MemorySpaceHost::default(),
+        &MemoryPublicRepoHost::default(),
+        None,
+    );
+    let take_heads = || std::mem::take(&mut ds.lock().unwrap().own_head_reads);
+    let mut baseline = deps.clone().enable().await.unwrap();
+    take_heads();
+    baseline.refresh_epochs_if_due().await.unwrap();
+    let one_sync = take_heads();
+    assert!(one_sync > 0);
+    baseline.load_history(thread, TimeRange::ALL).await.unwrap();
+    let full_read = take_heads();
+    assert!(full_read >= one_sync);
+    drop(baseline);
+
+    let open = || deps.clone().open_for_native_restore();
+    let opened = open().await.unwrap().unwrap();
+    assert!(take_heads() >= one_sync, "open must still catch up");
+    let (mut session, page) = opened.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert!(page.messages.is_empty());
+    assert_eq!(take_heads() + one_sync, full_read);
+    session.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert_eq!(take_heads(), full_read, "later reads must sync again");
+
+    let mut bindings = session.export_thread_bindings(thread);
+    bindings
+        .member_device_bindings
+        .push(MemberDeviceKeyBinding {
+            account_did: did.to_owned(),
+            device_id: "dev-a1".to_owned(),
+            signing_public_key: deps.signer.public_key(),
+            joined_seq: 1,
+            removed_seq: None,
+        });
+    drop(session);
+    let mut changed = open().await.unwrap().unwrap();
+    changed.import_thread_bindings(bindings.clone()).unwrap();
+    take_heads();
+    changed.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert_eq!(take_heads(), full_read, "new bindings require another sync");
+
+    let mut repeated = open().await.unwrap().unwrap();
+    repeated.import_thread_bindings(bindings.clone()).unwrap();
+    take_heads();
+    repeated.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert_eq!(take_heads() + one_sync, full_read);
+
+    let mut invalid = open().await.unwrap().unwrap();
+    bindings.member_device_bindings[0].device_id.clear();
+    assert!(invalid.import_thread_bindings(bindings).is_err());
+
+    let mut owner = open().await.unwrap().unwrap();
+    take_heads();
+    owner.load_owner_history_page(thread).await.unwrap();
+    assert!(take_heads() >= one_sync);
+    owner.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert_eq!(
+        take_heads(),
+        full_read,
+        "owner evidence requires another sync"
+    );
+
+    let mut marked = deps.clone();
+    marked.epoch_sync_mark = Some(Default::default());
+    marked.clone().open().await.unwrap().unwrap();
+    let cached = marked.open_for_native_restore().await.unwrap().unwrap();
+    take_heads();
+    cached.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert_eq!(take_heads(), full_read, "cached open must not waive a sync");
+
+    // The first publication fails during rotation. With two failures the
+    // reconcile inside open also fails, leaving the retry to load_history.
+    for failures in [1, 2] {
+        let mut pending = deps.clone().open().await.unwrap().unwrap();
+        ds.lock().unwrap().publish_epoch_failures = failures;
+        assert!(pending.rotate_epoch().await.is_err());
+        assert!(pending.pending_directory_epoch().is_some());
+        drop(pending);
+        let retry = open().await.unwrap().unwrap();
+        take_heads();
+        let (reconciled, _) = retry.load_history(thread, TimeRange::ALL).await.unwrap();
+        assert!(reconciled.pending_directory_epoch().is_none());
+        assert!(
+            take_heads() >= one_sync,
+            "a publication retry must still sync"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn native_restore_catches_sibling_rotation_between_open_and_history_read() {
+    let alice = "did:plc:alice0000000000000000000";
+    let bob = "did:plc:bob000000000000000000000";
+    let thread = "11111111-2222-4333-8444-555555555555";
+    let spaces = MemorySpaceHost::default();
+    let repo = MemoryPublicRepoHost::default();
+    let ds = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            thread.to_owned(),
+            (
+                "did:web:ds.catbird.test".to_owned(),
+                vec![alice.to_owned(), bob.to_owned()],
+            ),
+        )]),
+        ..Default::default()
+    }));
+    let device = |did, id, seed| build_deps(did, id, seed, ds.clone(), &spaces, &repo, None);
+    let phone = device(alice, "dev-a1", 11);
+    let mut initial = phone.clone().enable().await.unwrap();
+    let code = initial.create_recovery_code().await.unwrap();
+    drop(initial);
+    let mut sibling = device(alice, "dev-a2", 12)
+        .restore_with_recovery_code(&code)
+        .await
+        .unwrap();
+    let mut sender = device(bob, "dev-b1", 22).enable().await.unwrap();
+    let recipients = [alice.to_owned()];
+    sender
+        .archive_sent(thread, &recipients, "one", 1_700_000_001_000, b"before")
+        .await
+        .unwrap();
+
+    // Start at the same epoch so the open is eligible for the single-use fast path.
+    let saved = phone.clone().open().await.unwrap().unwrap();
+    let old_epoch = saved.latest_epoch();
+    let bindings = saved.export_thread_bindings(thread);
+    assert_eq!(old_epoch, sibling.latest_epoch());
+    drop(saved);
+    let mut opened = phone
+        .clone()
+        .open_for_native_restore()
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Interleave a real publication and a second send without timing or scheduler tricks.
+    let new_epoch = sibling.rotate_epoch().await.unwrap().new_epoch;
+    assert!(new_epoch > old_epoch);
+    sender
+        .archive_sent(thread, &recipients, "two", 1_700_000_002_000, b"after")
+        .await
+        .unwrap();
+    opened.import_thread_bindings(bindings).unwrap();
+    let assert_complete = |page: &super::session::HistoryPage| {
+        assert_eq!(
+            (page.undecryptable, page.not_recipient, page.rejected),
+            (0, 0, 0)
+        );
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.messages[0].message_id, "one");
+        assert_eq!(page.messages[0].frame, b"before");
+        assert_eq!(page.messages[1].message_id, "two");
+        assert_eq!(page.messages[1].frame, b"after");
+    };
+    let (session, page) = opened.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert_complete(&page);
+    assert_eq!(session.latest_epoch(), new_epoch);
+    drop(session);
+
+    // Reopening from the same device's vault must still return both frames exactly once.
+    let reopened = phone.open_for_native_restore().await.unwrap().unwrap();
+    let (session, page) = reopened.load_history(thread, TimeRange::ALL).await.unwrap();
+    assert_complete(&page);
+    assert_eq!(session.latest_epoch(), new_epoch);
+}
+
 #[tokio::test]
 async fn spaces_only_enable_archive_flush_restore_and_rearchive_before_leave() {
     let alice = "did:plc:alice0000000000000000000";
@@ -703,6 +889,15 @@ async fn spaces_only_enable_archive_flush_restore_and_rearchive_before_leave() {
         .expect("bob load_history");
     assert_eq!(bob_hist.messages.len(), 1);
     assert_eq!(bob_hist.messages[0].frame, b"hello spaces");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // The native restore also verifies and returns the actual sender frame.
+        let opened = bob_d1.open_for_native_restore().await.unwrap().unwrap();
+        let (_, page) = opened.load_history(conv_id, TimeRange::ALL).await.unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].frame, b"hello spaces");
+    }
 
     // Alice's second device restores via 40-char recovery code (`Gate 3`).
     let alice_d2 = build_deps(
