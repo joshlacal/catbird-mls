@@ -122,23 +122,25 @@ mod native_archive_space_auth {
         })
     }
 
+    /// Adds one `listWriters` row to the inventory commitment. This must match the Space hosts
+    /// byte for byte (mls-ds `space_host::wire::add_inventory_entry`): the domain, then each text
+    /// field behind its big-endian `u16` length, then the 32-byte repository commitment.
     fn lthash_add_inventory_entry(
         hash: &mut LtHash,
         did: &str,
         repo_rev: &str,
         space_rev: &str,
         data: &[u8; 32],
-    ) {
-        let mut hasher = petrel_crypto::blake3::Hasher::new_derive_key(WRITER_INVENTORY_DOMAIN);
-        for part in [
-            did.as_bytes(),
-            repo_rev.as_bytes(),
-            space_rev.as_bytes(),
-            data.as_slice(),
-        ] {
-            hasher.update(&(part.len() as u32).to_be_bytes());
-            hasher.update(part);
+    ) -> Result<(), String> {
+        let mut hasher = petrel_crypto::blake3::Hasher::new();
+        hasher.update(WRITER_INVENTORY_DOMAIN.as_bytes());
+        for field in [did, repo_rev, space_rev] {
+            let length = u16::try_from(field.len())
+                .map_err(|_| "native_space_inventory_field_too_long".to_owned())?;
+            hasher.update(&length.to_be_bytes());
+            hasher.update(field.as_bytes());
         }
+        hasher.update(data);
         let mut mask = [0u8; LTHASH_BYTES];
         hasher.finalize_xof().fill(&mut mask);
         let mut state = *hash.state();
@@ -150,6 +152,7 @@ mod native_archive_space_auth {
             state[offset + 1] = next[1];
         }
         *hash = LtHash::from_state(state);
+        Ok(())
     }
 
     struct WriterSyncState {
@@ -1840,7 +1843,7 @@ mod native_archive_space_auth {
                     &row.repo_rev,
                     &row.space_rev,
                     &row.data,
-                );
+                )?;
             }
             {
                 use subtle::ConstantTimeEq as _;
@@ -3361,6 +3364,23 @@ mod native_archive_space_auth {
             });
         }
 
+        /// Fixed value computed outside this crate from the Space host formula. The mock host in
+        /// these tests shares the client's helper, so only a constant can catch a change to it.
+        #[test]
+        fn writer_inventory_commitment_matches_the_space_host_vector() {
+            let mut hash = LtHash::new();
+            for (did, repo_rev, space_rev, data) in [
+                ("did:plc:alice", "3m2aaaaaaaaa2", "3m2aaaaaaaab2", [1; 32]),
+                ("did:plc:bob", "3m2aaaaaaaac2", "3m2aaaaaaaad2", [2; 32]),
+            ] {
+                lthash_add_inventory_entry(&mut hash, did, repo_rev, space_rev, &data).unwrap();
+            }
+            assert_eq!(
+                hex::encode(hash.digest()),
+                "1197cfddcb0d71ce01296f8e10ad6e2b0a9211bdc0de381eed6d245291995c6c"
+            );
+        }
+
         #[cfg(feature = "sim")]
         #[test]
         fn p17_omits_only_the_space_mac_headers() {
@@ -3779,7 +3799,7 @@ mod native_archive_space_auth {
                             repo_rev,
                             space_rev,
                             data,
-                        );
+                        ).unwrap();
                     }
                     let inventory_data = inventory_hash.digest();
                     let second_page = params.contains_key("cursor");
@@ -5614,7 +5634,7 @@ mod native_archive_space_auth {
                             repo_rev,
                             &space_rev,
                             &repo_data,
-                        );
+                        ).unwrap();
                         repos.push(json!({
                             "$type": "com.atproto.space.defs#repoWrite",
                             "repo": did,
