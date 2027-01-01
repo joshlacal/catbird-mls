@@ -1161,7 +1161,9 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // all five Space writes matched. The normal advancing clock still checks the full wire.
     assert_eq!(
         t1.iter()
-            .filter(|call| call.url.contains("/xrpc/blue.catbird.partridge.getEpochHead"))
+            .filter(|call| call
+                .url
+                .contains("/xrpc/blue.catbird.partridge.getEpochHead"))
             .count(),
         7,
         "the wire fixture must share each unnumbered epoch head within its audit"
