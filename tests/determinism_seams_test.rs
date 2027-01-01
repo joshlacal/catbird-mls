@@ -1156,9 +1156,19 @@ fn two_seeded_clients_produce_identical_full_http_wire_transcripts_and_enforce_i
     // Re-pinned 2026-12-31 (two separate processes agree): enrollment first reads the account's
     // public `org.atgrp.declaration/self`, because a workspace's own account must not enroll as a
     // device. That is the only added request; every other recorded byte matches the old transcript.
+    // 2027-01-01: six audits can each take the chain and latest epoch from one witnessed
+    // response. Replaying the old schedule produced the old digest. With time held fixed,
+    // all five Space writes matched. The normal advancing clock still checks the full wire.
+    assert_eq!(
+        t1.iter()
+            .filter(|call| call.url.contains("/xrpc/blue.catbird.partridge.getEpochHead"))
+            .count(),
+        7,
+        "the wire fixture must share each unnumbered epoch head within its audit"
+    );
     assert_eq!(
         hash_recorded_calls(&t1),
-        "09d002bfe71dcf62f464e00c6483d0059441255300985195094ffa1e36180f56",
+        "0e790cda657c3ceda58e0b9bcb5fc1eab8d19657530b8c3c5ef56cf0999e8a40",
         "cross-process HTTP wire transcript blake3 digest drifted"
     );
 }
@@ -1268,9 +1278,13 @@ fn two_seeded_clients_produce_byte_identical_recovery_code_and_mailbox_epoch_wri
     // Re-pinned 2026-12-28 (macOS and Linux agree, with and without `--features sim`): labyrinth#55
     // (`ca42a73394bf`) commits share-backed `setup_recovery_code` inside an epoch rotation (#922)
     // with post-commit verification (#924), alongside #76/#90/#91 and `catbird-atproto@0bb157717dec`.
+    // 2027-01-01: the six fewer getEpochHead calls also move the simulated clock in this
+    // flow. Holding time fixed reproduced both recovery strings and every write byte.
+    // Keep the original advancing clock, seeds, value comparisons and digest coverage.
+    assert_eq!(m1.2.len(), 8, "recovery must retain all eight Space writes");
     assert_eq!(
         hasher.finalize().to_hex().to_string(),
-        "d03bb7c904ca869a5b321d41d5b07e01a4e78b80f2257e7d2573b9c20d096bf8",
+        "12c733d5402287741778b4c82b098f13a426f4e76ffe9ab1fc7d572e321bd2cd",
         "cross-process Labyrinth recovery code + EpochPublic XEdDSA applyWrites digest drifted"
     );
 }
