@@ -670,3 +670,178 @@ async fn existing_store_consumer_compatibility_single_and_multi_key_witness_rota
         .expect("updated gen-2 pin");
     assert_eq!(pinned, outcome.binding);
 }
+
+mod paired_head {
+    use super::*;
+    use catbird_mls::canonical_transport::{GatewayResponse, PreparedRequest};
+    use catbird_mls::labyrinth::decoupled::witness_epoch_signing_bytes;
+    use catbird_mls::labyrinth::{
+        ChatKeySigner, DsDirectoryStore, GatewayXrpcTransport, LabyrinthGateway, LabyrinthRequest,
+    };
+    use labyrinth::mailbox::{EpochPublic, MailboxKeys};
+    use labyrinth::records::EpochPublicDef;
+    use labyrinth::store::MailboxDirectory;
+
+    #[derive(Default)]
+    struct Replies {
+        paths: Mutex<Vec<String>>,
+        next: Mutex<(u16, Value)>,
+    }
+
+    impl Replies {
+        fn reply(&self, status: u16, body: Value) {
+            *self.next.lock().unwrap() = (status, body);
+        }
+
+        fn assert_one_query(&self, seq: Option<u64>) {
+            let paths = std::mem::take(&mut *self.paths.lock().unwrap());
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            let path = &paths[0];
+            assert!(path.contains("getEpochHead?"));
+            assert!(path.contains("did=did%3Aplc%3Astaleepochowner"));
+            match seq {
+                Some(n) => assert!(path.contains(&format!("epochNumber={n}"))),
+                None => assert!(!path.contains("epochNumber=")),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LabyrinthGateway for Replies {
+        async fn submit_labyrinth(&self, req: LabyrinthRequest) -> Result<GatewayResponse, String> {
+            self.paths.lock().unwrap().push(req.path);
+            let (status, body) = self.next.lock().unwrap().clone();
+            Ok(GatewayResponse {
+                status,
+                content_type: Some("application/json".into()),
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+
+        async fn submit_canonical(
+            &self,
+            _: PreparedRequest,
+            _: Vec<(String, String)>,
+        ) -> Result<GatewayResponse, String> {
+            unreachable!("only the epoch endpoint is needed")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for Replies {
+        async fn send(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+            self.paths.lock().unwrap().push(req.url);
+            let (status, body) = self.next.lock().unwrap().clone();
+            Ok(HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    impl ChatKeySigner for Signer {
+        fn public_key(&self) -> [u8; 32] {
+            self.transport_public_key()
+        }
+
+        fn sign(&self, bytes: &[u8]) -> Result<[u8; 64], String> {
+            Ok(self.sign_transport(bytes))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_matching_head_and_chain_queries_share_one_response() {
+        let replies = Arc::new(Replies::default());
+        let ds = DsDirectoryStore::new(
+            Arc::new(GatewayXrpcTransport::new(
+                replies.clone(),
+                Arc::new(signer(1)),
+                DID.into(),
+                "11111111-1111-4111-8111-111111111111".into(),
+            )),
+            None,
+        );
+        let key = witness_signing_key();
+        let witness = WitnessDirectoryClient::with_transport(
+            DID,
+            WITNESS,
+            "https://witness.test",
+            key.verifying_key().to_bytes(),
+            replies.clone(),
+            Arc::new(PdsServiceAuth::new(
+                FakeServices::new(0),
+                "https://pds.test",
+            )),
+        );
+        let public = EpochPublic::sign(
+            DID,
+            7,
+            &MailboxKeys::derive(&[11; 32], 7),
+            [0; 32],
+            None,
+            None,
+            &signer(1),
+        )
+        .unwrap();
+        let epoch = EpochPublicDef::from_public(&public);
+        let header = public.to_protocol_header();
+        let signed = witness_epoch_signing_bytes(WITNESS, DID, &header);
+        let signature = ed25519_dalek::Signer::sign(&key, &signed).to_bytes();
+        let response = json!({
+            "epoch": epoch, "floorSeq": 7, "chain": [epoch],
+            "witnessSignature": STANDARD_NO_PAD.encode(signature)
+        });
+        for directory in [&ds as &dyn MailboxDirectory, &witness] {
+            replies.reply(200, response.clone());
+            let read = directory.epoch_chain_and_latest(DID).await.unwrap();
+            replies.assert_one_query(None);
+            assert_eq!(read.latest.unwrap(), Some(public.clone()));
+            assert_eq!(read.chain.unwrap(), Some((vec![header.clone()], 7)));
+
+            // Explicit historical reads still select and check the requested epoch.
+            assert_eq!(directory.epoch(DID, 7).await.unwrap(), Some(public.clone()));
+            replies.assert_one_query(Some(7));
+            assert!(matches!(
+                directory.epoch(DID, 6).await,
+                Err(Error::Malformed(_))
+            ));
+            replies.assert_one_query(Some(6));
+
+            // Preserve the server's floor even when only the latest record is supplied.
+            let mut legacy = response.clone();
+            legacy["chain"] = json!([]);
+            legacy["floorSeq"] = json!(8);
+            replies.reply(200, legacy);
+            let read = directory.epoch_chain_and_latest(DID).await.unwrap();
+            assert_eq!(read.chain.unwrap(), Some((vec![header.clone()], 8)));
+            replies.assert_one_query(None);
+
+            let mut invalid = response.clone();
+            invalid["chain"][0]["epochHead"] = json!({"$bytes":"AQ"});
+            replies.reply(200, invalid);
+            let read = directory.epoch_chain_and_latest(DID).await.unwrap();
+            assert!(read.chain.is_err());
+            assert_eq!(read.latest.unwrap(), Some(public.clone()));
+            replies.assert_one_query(None);
+
+            replies.reply(404, json!({"error":"EpochNotFound"}));
+            let missing = directory.epoch_chain_and_latest(DID).await.unwrap();
+            assert_eq!(missing.chain.unwrap(), None);
+            assert_eq!(missing.latest.unwrap(), None);
+            replies.assert_one_query(None);
+            replies.reply(503, json!({"error":"Unavailable"}));
+            let failed = directory.epoch_chain_and_latest(DID).await.unwrap();
+            assert!(failed.chain.is_err() && failed.latest.is_err());
+            replies.assert_one_query(None);
+        }
+
+        let mut invalid = response;
+        invalid["witnessSignature"] = json!(STANDARD_NO_PAD.encode([0u8; 64]));
+        replies.reply(200, invalid);
+        let read = witness.epoch_chain_and_latest(DID).await.unwrap();
+        assert_eq!(read.chain, Err(Error::BadSignature));
+        assert_eq!(read.latest, Err(Error::BadSignature));
+        replies.assert_one_query(None);
+    }
+}
