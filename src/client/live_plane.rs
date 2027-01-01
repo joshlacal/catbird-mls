@@ -137,6 +137,7 @@ pub(crate) fn read_settled_device_directory<T, E>(
 /// Without a worker the second response is absent and the normal paginator loads
 /// it only after the device collection succeeds.
 pub(crate) fn directory_first_pages<R: Send>(
+    hooks: &crate::sim_hooks::SimClientHooks,
     did: &str,
     get: impl Fn(&str) -> R + Sync,
 ) -> (R, Option<R>) {
@@ -144,7 +145,7 @@ pub(crate) fn directory_first_pages<R: Send>(
     let fetch = |collection| get(&directory_page_path(did, collection, None));
     // Simulation transports bind the run to the current thread. Preserve the
     // original request order for them and for host-language fixture callbacks.
-    if cfg!(any(feature = "sim", feature = "fixture-public-reads")) {
+    if !hooks.permits_parallel_reads() {
         return (fetch(DEVICE_RECORD_COLLECTION), None);
     }
     std::thread::scope(|scope| {
@@ -2498,7 +2499,7 @@ impl CatbirdMlsClient {
 
         let generation = self.verified_device_directories.generation();
         let read = read_settled_device_directory(std::convert::identity, || {
-            let (devices, revocations) = directory_first_pages(target_did, |path| {
+            let (devices, revocations) = directory_first_pages(&self.hooks, target_did, |path| {
                 self.transport.get_public(
                     &format!("{}{path}", pds_endpoint.trim_end_matches('/')),
                     chat_wire::MAX_PDS_LIST_PAGE_BYTES,

@@ -5179,11 +5179,35 @@ fn live_push_device_keys_reuse_the_persisted_directory_row() {
     assert!(warm.iter().any(|k| k.device_id == DEV_B1));
 }
 
+#[test]
+fn directory_first_pages_preserve_injected_replay_order_even_without_sim_feature() {
+    use crate::sim_hooks::{
+        ChaChaSimEntropy, FixedStepClock, OsSimEntropy, SimClientHooks, SystemClock,
+    };
+    use std::sync::Arc;
+    let caller = std::thread::current().id();
+    let seeded = || Arc::new(ChaChaSimEntropy::from_seed(42, b"archive-read-order"));
+    for hooks in [
+        SimClientHooks::new(Arc::new(SystemClock), seeded()),
+        SimClientHooks::new(Arc::new(FixedStepClock::new(0, 0)), seeded()),
+        SimClientHooks::new(Arc::new(FixedStepClock::new(0, 1)), Arc::new(OsSimEntropy)),
+    ] {
+        let (devices, revocations) = directory_first_pages(&hooks, ALICE_DID, |path| {
+            assert_eq!(std::thread::current().id(), caller);
+            assert!(path.ends_with("collection=blue.catbird.chat.device&limit=100"));
+            path.to_owned()
+        });
+        assert!(devices.contains("repo=did%3Aplc%3A"));
+        assert!(revocations.is_none());
+    }
+}
+
 #[cfg(any(feature = "sim", feature = "fixture-public-reads"))]
 #[test]
 fn directory_first_pages_defer_revocations_for_thread_bound_fixtures() {
     let caller = std::thread::current().id();
-    let (devices, revocations) = directory_first_pages(ALICE_DID, |path| {
+    let hooks = crate::sim_hooks::SimClientHooks::system_default();
+    let (devices, revocations) = directory_first_pages(&hooks, ALICE_DID, |path| {
         assert_eq!(std::thread::current().id(), caller);
         assert!(path.ends_with("collection=blue.catbird.chat.device&limit=100"));
         path.to_owned()
@@ -5200,7 +5224,8 @@ fn directory_first_pages_overlap_and_keep_collection_order() {
 
     let started = Mutex::new(0);
     let both = Condvar::new();
-    let (devices, revocations) = directory_first_pages(ALICE_DID, |path| {
+    let hooks = crate::sim_hooks::SimClientHooks::system_default();
+    let (devices, revocations) = directory_first_pages(&hooks, ALICE_DID, |path| {
         let mut count = started.lock().unwrap();
         *count += 1;
         both.notify_all();

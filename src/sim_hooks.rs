@@ -68,6 +68,12 @@ pub fn format_ms_rfc3339_millis(ms: i64) -> String {
 
 /// Deterministic or wall-clock time source for [`crate::client::CatbirdMlsClient`].
 pub trait SimClock: Send + Sync {
+    /// Opt in only if scheduling read callbacks on different threads cannot
+    /// change the sequence observed by a deterministic replay.
+    fn permits_parallel_reads(&self) -> bool {
+        false
+    }
+
     /// Current Unix timestamp in milliseconds.
     fn now_ms(&self) -> i64;
 
@@ -87,6 +93,10 @@ pub trait SimClock: Send + Sync {
 pub struct SystemClock;
 
 impl SimClock for SystemClock {
+    fn permits_parallel_reads(&self) -> bool {
+        true
+    }
+
     fn now_ms(&self) -> i64 {
         Utc::now().timestamp_millis()
     }
@@ -119,6 +129,12 @@ impl FixedStepClock {
 }
 
 impl SimClock for FixedStepClock {
+    fn permits_parallel_reads(&self) -> bool {
+        // A frozen clock never advances on read. Advancing clocks must
+        // observe reads in the same order on every seeded replay.
+        self.step_ms == 0
+    }
+
     fn now_ms(&self) -> i64 {
         self.next_ms.fetch_add(self.step_ms, Ordering::SeqCst)
     }
@@ -130,6 +146,12 @@ impl SimClock for FixedStepClock {
 
 /// Deterministic or OS CSPRNG byte source for [`crate::client::CatbirdMlsClient`].
 pub trait SimEntropy: Send + Sync {
+    /// Opt in only if scheduling read callbacks on different threads cannot
+    /// change the sequence observed by a deterministic replay.
+    fn permits_parallel_reads(&self) -> bool {
+        false
+    }
+
     fn fill_bytes(&self, dest: &mut [u8]);
 }
 
@@ -138,6 +160,10 @@ pub trait SimEntropy: Send + Sync {
 pub struct OsSimEntropy;
 
 impl SimEntropy for OsSimEntropy {
+    fn permits_parallel_reads(&self) -> bool {
+        true
+    }
+
     fn fill_bytes(&self, dest: &mut [u8]) {
         getrandom::fill(dest).expect("OS CSPRNG");
     }
@@ -265,6 +291,15 @@ impl Default for SimClientHooks {
 }
 
 impl SimClientHooks {
+    /// Default-feature clients can also inject a replay clock or seeded entropy.
+    /// Thread-bound fixture callbacks always stay on the caller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn permits_parallel_reads(&self) -> bool {
+        !cfg!(any(feature = "sim", feature = "fixture-public-reads"))
+            && self.clock.permits_parallel_reads()
+            && self.entropy.permits_parallel_reads()
+    }
+
     pub const DEFAULT_PCS_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
     pub const DEFAULT_PCS_MAX_MESSAGES: u64 = 100;
     pub const DEFAULT_CHANNEL_PCS_MAX_AGE_MS: i64 =

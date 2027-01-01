@@ -1263,7 +1263,7 @@ impl NativeLocalAuthority {
         use super::live_plane::{read_settled_device_directory, DeviceDirectoryRead};
         let read = read_settled_device_directory(OrchestratorError::Mls, || {
             let (device_page, revocation_page) =
-                super::live_plane::directory_first_pages(did, |path| {
+                super::live_plane::directory_first_pages(&self.hooks, did, |path| {
                     self.gateway.public_get(
                         &endpoint,
                         path,
@@ -3161,7 +3161,7 @@ impl CatbirdMlsClient {
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
         let deps = self.native_archive_deps()?;
-        let presence = if cfg!(any(feature = "sim", feature = "fixture-public-reads")) {
+        let presence = if !self.hooks.permits_parallel_reads() {
             // Keep replay and host-language test callbacks on their original thread.
             self.native_archive_run(deps.recovery_presence())
                 .map_err(native_archive_error)?
