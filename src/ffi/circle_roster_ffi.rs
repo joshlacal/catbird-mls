@@ -332,16 +332,15 @@ impl CatbirdMlsClient {
         server_member_dids: Vec<String>,
         server_highest_key_version: u64,
     ) -> Result<CircleRoster, CircleFfiError> {
-        self.circles_run(async {
-            let mut session = self.open_archive_session().await?;
+        self.circles_run(self.with_existing_circle_session(async |session| {
             circle_roster_for_session(
-                &mut session,
+                session,
                 &circle_id,
                 &server_member_dids,
                 server_highest_key_version,
             )
             .await
-        })?
+        }))?
     }
 
     /// The list this device verified last, for display while offline.

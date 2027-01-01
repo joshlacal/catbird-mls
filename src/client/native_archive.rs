@@ -1123,32 +1123,27 @@ impl NativeLocalAuthority {
         pds_endpoint: &str,
         did: &str,
         collection: &str,
+        mut first_page: Option<PlatformHttpResponse>,
     ) -> crate::orchestrator::error::Result<Option<Vec<serde_json::Value>>> {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
         let mut all_records = Vec::new();
         let mut total_bytes = 0;
         for page_idx in 0..super::chat_wire::MAX_PDS_LIST_RECORDS_PAGES {
-            let mut path = format!(
-                "/xrpc/com.atproto.repo.listRecords?repo={}&collection={}&limit={}",
-                super::chat_wire::urlencode_form_component(did),
-                super::chat_wire::urlencode_form_component(collection),
-                super::chat_wire::PDS_LIST_RECORDS_PAGE_LIMIT,
-            );
-            if let Some(ref c) = cursor {
-                path.push_str(&format!(
-                    "&cursor={}",
-                    super::chat_wire::urlencode_form_component(c)
-                ));
-            }
-            let resp = self
-                .gateway
-                .public_get(
-                    pds_endpoint,
-                    &path,
-                    super::chat_wire::MAX_PDS_LIST_PAGE_BYTES,
-                )
-                .map_err(crate::orchestrator::error::OrchestratorError::Credential)?;
+            let resp = match first_page.take() {
+                Some(response) => response,
+                None => {
+                    let path =
+                        super::live_plane::directory_page_path(did, collection, cursor.as_deref());
+                    self.gateway
+                        .public_get(
+                            pds_endpoint,
+                            &path,
+                            super::chat_wire::MAX_PDS_LIST_PAGE_BYTES,
+                        )
+                        .map_err(crate::orchestrator::error::OrchestratorError::Credential)?
+                }
+            };
             if page_idx == 0 && Self::is_pds_repo_tombstone_response(resp.status, &resp.body) {
                 self.tombstoned_pds_dids
                     .lock()
@@ -1267,10 +1262,19 @@ impl NativeLocalAuthority {
             })?;
         use super::live_plane::{read_settled_device_directory, DeviceDirectoryRead};
         let read = read_settled_device_directory(OrchestratorError::Mls, || {
+            let (device_page, revocation_page) =
+                super::live_plane::directory_first_pages(did, |path| {
+                    self.gateway.public_get(
+                        &endpoint,
+                        path,
+                        super::chat_wire::MAX_PDS_LIST_PAGE_BYTES,
+                    )
+                });
             let Some(devices) = self.paginate_pds_collection(
                 &endpoint,
                 did,
                 super::deletion_authority::DEVICE_RECORD_COLLECTION,
+                Some(device_page.map_err(OrchestratorError::Credential)?),
             )?
             else {
                 // Only a terminal repository response reaches here. The caller applies the
@@ -1285,6 +1289,9 @@ impl NativeLocalAuthority {
                     &endpoint,
                     did,
                     super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
+                    revocation_page
+                        .transpose()
+                        .map_err(OrchestratorError::Credential)?,
                 )?
                 .ok_or_else(|| {
                     OrchestratorError::Credential(
@@ -2407,6 +2414,25 @@ impl CatbirdMlsClient {
         Ok(self.native_archive_run(future))
     }
 
+    /// Borrow the existing device session for a Circle read under the lifecycle lock.
+    /// Checkout validates the account, signer and vault, and clears request caches.
+    /// The read must still sync epochs and verify the remote roster on every call.
+    pub(crate) async fn with_existing_circle_session<T, E>(
+        &self,
+        read: impl AsyncFnOnce(&mut crate::labyrinth::LabyrinthSession) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<MLSError>,
+    {
+        let (mut session, gateway, generation) = self
+            .checkout_existing_native_session()
+            .await?
+            .ok_or_else(|| MLSError::InvalidState("archive is not enrolled".into()))?;
+        let result = read(&mut session).await;
+        self.park_native_session(session, gateway, generation, result.is_ok());
+        result
+    }
+
     /// Open this account's existing archive while the caller holds the archive lifecycle lock.
     pub(crate) async fn open_archive_session(
         &self,
@@ -3134,19 +3160,47 @@ impl CatbirdMlsClient {
             .outbox_flush_lock
             .lock()
             .map_err(|_| MLSError::lock_poisoned("archive lifecycle"))?;
-        self.native_archive_run(async {
-            let presence = self
-                .native_archive_deps()?
-                .recovery_presence()
-                .await
-                .map_err(native_archive_error)?;
-            Ok(LabyrinthRecoveryPresence {
-                local_state: presence.local_state,
-                mailbox_epoch: presence.mailbox_epoch,
-                pds_head: presence.pds_head,
-                ds_head: presence.ds_head,
-                requires_recovery: presence.requires_recovery(),
-            })
+        let deps = self.native_archive_deps()?;
+        let presence = if cfg!(any(feature = "sim", feature = "fixture-public-reads")) {
+            // Keep replay and host-language test callbacks on their original thread.
+            self.native_archive_run(deps.recovery_presence())
+                .map_err(native_archive_error)?
+        } else {
+            // Native HTTP callbacks block their polling thread. Use at most two
+            // scoped workers and keep the mailbox read on the caller. Join both
+            // before releasing the archive lock, including on errors.
+            let local_state = deps.recovery_local_state().map_err(native_archive_error)?;
+            std::thread::scope(|scope| {
+                let pds = std::thread::Builder::new()
+                    .spawn_scoped(scope, || self.native_archive_run(deps.recovery_pds_head()));
+                let ds = std::thread::Builder::new()
+                    .spawn_scoped(scope, || self.native_archive_run(deps.recovery_ds_head()));
+                let mailbox = self.native_archive_run(deps.recovery_mailbox_epoch());
+                // Run on this thread if the OS couldn't allocate a worker. A
+                // failed read is never retried or interpreted as absence.
+                let pds = match pds {
+                    Ok(worker) => worker.join(),
+                    Err(_) => Ok(self.native_archive_run(deps.recovery_pds_head())),
+                };
+                let ds = match ds {
+                    Ok(worker) => worker.join(),
+                    Err(_) => Ok(self.native_archive_run(deps.recovery_ds_head())),
+                };
+                let worker_error = |_| MLSError::Internal("archive presence worker failed".into());
+                Ok::<_, MLSError>(crate::labyrinth::session::RecoveryPresence {
+                    local_state,
+                    mailbox_epoch: mailbox.map_err(native_archive_error)?,
+                    pds_head: pds.map_err(worker_error)?.map_err(native_archive_error)?,
+                    ds_head: ds.map_err(worker_error)?.map_err(native_archive_error)?,
+                })
+            })?
+        };
+        Ok(LabyrinthRecoveryPresence {
+            local_state: presence.local_state,
+            mailbox_epoch: presence.mailbox_epoch,
+            pds_head: presence.pds_head,
+            ds_head: presence.ds_head,
+            requires_recovery: presence.requires_recovery(),
         })
     }
 

@@ -6167,3 +6167,75 @@ async fn flush_queue_denied_mailbox_read_during_has_archived_does_not_duplicate_
 
 #[path = "stuck_revocation_tests.rs"]
 mod stuck_revocation;
+
+#[tokio::test]
+async fn mailbox_epoch_range_reads_each_page_once_even_when_epochs_are_unordered() {
+    use labyrinth::records::{nsid, Bytes, EpochMember};
+    use labyrinth::store::space::{SpaceError, SpaceMailboxStore, SpaceRef, SpaceRpc};
+    use labyrinth::store::MailboxStore as _;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Pages(AtomicUsize);
+
+    fn member(epoch: u64, key: u8) -> serde_json::Value {
+        let record = EpochMember {
+            type_: nsid::EPOCH_MEMBER.to_owned(),
+            epoch_number: epoch,
+            device_key_pubkey: Bytes::from_slice(&[key; 32]),
+            device_mac: Bytes::from_slice(&[key; 32]),
+            encrypted_entropy: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        json!({"rkey": record.rkey(), "value": record})
+    }
+
+    #[async_trait::async_trait]
+    impl SpaceRpc for Pages {
+        async fn query(
+            &self,
+            method: &str,
+            params: &[(&str, String)],
+        ) -> Result<Vec<u8>, SpaceError> {
+            assert_eq!(method, "com.atproto.space.listRecords");
+            assert!(params
+                .iter()
+                .any(|(k, v)| *k == "collection" && v == nsid::EPOCH_MEMBER));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let cursor = params
+                .iter()
+                .find(|(k, _)| *k == "cursor")
+                .map(|(_, v)| v.as_str());
+            let page = match cursor {
+                None => json!({"records": [member(6, 60), member(1, 10)], "cursor": "next"}),
+                Some("next") => json!({"records": [member(2, 20), member(7, 70), member(6, 61)]}),
+                _ => panic!("unexpected cursor"),
+            };
+            Ok(serde_json::to_vec(&page).unwrap())
+        }
+
+        async fn procedure(&self, _: &str, _: &[u8]) -> Result<Vec<u8>, SpaceError> {
+            panic!("range reads must not write to the mailbox")
+        }
+    }
+
+    let did = "did:plc:abcdefghijklmnopqrstuvwx";
+    let pages = Arc::new(Pages(AtomicUsize::new(0)));
+    let rpc: Arc<dyn SpaceRpc> = pages.clone();
+    let store = SpaceMailboxStore::new(rpc, SpaceRef::mailbox(did), did);
+    let mailbox = super::SpaceMailbox::new(store, None);
+    assert!(mailbox
+        .list_epoch_members_in_range(6, 2)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(pages.0.load(Ordering::Relaxed), 0);
+    let range = mailbox.list_epoch_members_in_range(2, 6).await.unwrap();
+    assert_eq!(range.keys().copied().collect::<Vec<_>>(), vec![2, 6]);
+    assert_eq!(range[&2].len(), 1);
+    assert_eq!(range[&2][0].device_key_pubkey.0, [20; 32]);
+    assert_eq!(range[&6].len(), 2);
+    assert_eq!(range[&6][0].device_key_pubkey.0, [60; 32]);
+    assert_eq!(range[&6][1].device_key_pubkey.0, [61; 32]);
+    assert_eq!(pages.0.load(Ordering::Relaxed), 2);
+}

@@ -1,6 +1,7 @@
 //! ATProto Spaces (`com.atproto.space.*`) transport, placement pins, and
 //! account deletion wrapper (`SPEC §9`, Gates 1, 3, 5, and 7).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use labyrinth::attachment::AttachmentCiphertextMeta;
@@ -479,6 +480,17 @@ impl MailboxStore for SpaceMailbox {
     }
     async fn list_epoch_members(&self, seq: u64) -> labyrinth::Result<Vec<EpochMember>> {
         self.space.list_epoch_members(seq).await
+    }
+    // Keep the Space store's single paginated scan when an audit spans several epochs.
+    // The MailboxStore default repeats the whole member listing for each epoch.
+    async fn list_epoch_members_in_range(
+        &self,
+        from_seq: u64,
+        to_seq_inclusive: u64,
+    ) -> labyrinth::Result<BTreeMap<u64, Vec<EpochMember>>> {
+        self.space
+            .list_epoch_members_in_range(from_seq, to_seq_inclusive)
+            .await
     }
     async fn get_epoch_member(
         &self,

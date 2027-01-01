@@ -1884,3 +1884,53 @@ fn full_flush_does_not_park_or_mark_fresh_after_db_eviction_hook() {
         "post-eviction generation should be marked fresh after succeeding"
     );
 }
+
+#[test]
+fn repeated_roster_reads_reuse_the_session_but_recheck_the_directory_and_owner_state() {
+    let world = LiveWorld::default();
+    let dir = tempfile::tempdir().unwrap();
+    let alice = world.client(ALICE, dir.path());
+    alice.enroll_device(&all_scopes()).unwrap();
+    let read = || alice.circle_roster(CIRCLE_ID.into(), vec![BOB.into()], 0);
+    assert!(read().is_err());
+    assert!(!alice.has_parked_native_session());
+
+    alice
+        .register_passkey_prf(b"cred-warm-roster".to_vec(), vec![0x51; 32])
+        .unwrap();
+    alice
+        .confirm_circle_roster(CircleRosterConfirmRequest {
+            circle_id: CIRCLE_ID.into(),
+            space_uri: CIRCLE_SPACE.into(),
+            approved_dids: vec![BOB.into()],
+            rejected_dids: vec![],
+            server_member_dids: vec![BOB.into()],
+            new_members_see_history: false,
+            server_highest_key_version: 0,
+        })
+        .unwrap();
+    assert!(read().unwrap().members.iter().any(|m| m.did == BOB));
+    assert!(alice.has_parked_native_session());
+
+    world.state.lock().unwrap().log.clear();
+    assert!(read().unwrap().members.iter().any(|m| m.did == BOB));
+    let log = world.state.lock().unwrap().log.clone();
+    let hits = |method: &str| log.iter().filter(|line| line.contains(method)).count();
+    // A full reopen plus the mandatory roster sync used to request the head five times.
+    assert!((1..5).contains(&hits("blue.catbird.partridge.getEpochHead")));
+    assert!(hits("blue.catbird.partridge.getChatDeviceKeys") > 0);
+    assert_eq!(hits("blue.catbird.partridge.circleOwnerState"), 1);
+
+    // A failed freshness check must drop the session and never serve the cached list.
+    world
+        .state
+        .lock()
+        .unwrap()
+        .fail_device_keys_for
+        .insert(ALICE.into());
+    assert!(read().is_err());
+    assert!(!alice.has_parked_native_session());
+    world.state.lock().unwrap().fail_device_keys_for.clear();
+    assert!(read().unwrap().members.iter().any(|m| m.did == BOB));
+    assert!(alice.has_parked_native_session());
+}

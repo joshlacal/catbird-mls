@@ -5179,6 +5179,136 @@ fn live_push_device_keys_reuse_the_persisted_directory_row() {
     assert!(warm.iter().any(|k| k.device_id == DEV_B1));
 }
 
+#[cfg(any(feature = "sim", feature = "fixture-public-reads"))]
+#[test]
+fn directory_first_pages_defer_revocations_for_thread_bound_fixtures() {
+    let caller = std::thread::current().id();
+    let (devices, revocations) = directory_first_pages(ALICE_DID, |path| {
+        assert_eq!(std::thread::current().id(), caller);
+        assert!(path.ends_with("collection=blue.catbird.chat.device&limit=100"));
+        path.to_owned()
+    });
+    assert!(devices.contains("repo=did%3Aplc%3A"));
+    assert!(revocations.is_none());
+}
+
+#[cfg(not(any(feature = "sim", feature = "fixture-public-reads")))]
+#[test]
+fn directory_first_pages_overlap_and_keep_collection_order() {
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    let started = Mutex::new(0);
+    let both = Condvar::new();
+    let (devices, revocations) = directory_first_pages(ALICE_DID, |path| {
+        let mut count = started.lock().unwrap();
+        *count += 1;
+        both.notify_all();
+        let (count, _) = both
+            .wait_timeout_while(count, Duration::from_secs(5), |count| *count < 2)
+            .unwrap();
+        assert_eq!(*count, 2, "device and revocation reads must overlap");
+        path.to_owned()
+    });
+    assert!(devices.ends_with("collection=blue.catbird.chat.device&limit=100"));
+    assert!(revocations
+        .unwrap()
+        .ends_with("collection=blue.catbird.chat.deviceRevocation&limit=100"));
+}
+
+#[cfg(feature = "labyrinth")]
+#[test]
+fn chat_and_archive_consume_each_directory_page_once_with_its_own_cursor() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, signer) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let authority = client
+        .native_archive_session_deps()
+        .unwrap()
+        .local_authority
+        .unwrap();
+    register_pds_device(
+        &mut state.lock().unwrap(),
+        ALICE_DID,
+        DEV_A1,
+        signer.public(),
+    );
+    for archive in [false, true] {
+        client.forget_verified_device_directory(ALICE_DID);
+        {
+            let mut st = state.lock().unwrap();
+            st.seen_urls.clear();
+            for (collection, cursor) in [
+                ("blue.catbird.chat.device", "active/+"),
+                ("blue.catbird.chat.deviceRevocation", "retired/&"),
+            ] {
+                let url = format!("{PDS_URL}/xrpc/com.atproto.repo.listRecords?repo={}&collection={collection}&limit=100", chat_wire::urlencode_form_component(ALICE_DID));
+                st.exact_get.insert(
+                    url,
+                    VecDeque::from([http_json(200, &json!({"records": [], "cursor": cursor}))]),
+                );
+            }
+        }
+        if archive {
+            let (keys, retired) = client
+                .native_archive_run(authority.chat_device_authorization(ALICE_DID))
+                .unwrap();
+            assert_eq!(keys.unwrap()[0].as_slice(), signer.public());
+            assert!(retired.is_empty());
+        } else {
+            let keys = client
+                .authorized_pds_device_keys_for_admission(ALICE_DID, &[DEV_A1])
+                .unwrap();
+            assert_eq!(keys[0].signature_public_key, signer.public());
+        }
+        let st = state.lock().unwrap();
+        let lists = st
+            .seen_urls
+            .iter()
+            .filter(|url| url.contains("com.atproto.repo.listRecords"))
+            .collect::<Vec<_>>();
+        assert_eq!(lists.len(), 4);
+        assert!(lists
+            .iter()
+            .any(|url| url.ends_with("device&limit=100&cursor=active%2F%2B")));
+        assert!(lists
+            .iter()
+            .any(|url| url.ends_with("deviceRevocation&limit=100&cursor=retired%2F%26")));
+    }
+}
+
+#[cfg(feature = "labyrinth")]
+#[test]
+fn archive_device_failure_discards_prefetched_revocation_tombstone() {
+    let (transport, state) = PlaneMockTransport::new();
+    let (_dir, client, _) = new_plane_client(ALICE_DID, DEV_A1, transport);
+    let authority = client
+        .native_archive_session_deps()
+        .unwrap()
+        .local_authority
+        .unwrap();
+    state.lock().unwrap().route_handlers.push((
+        "com.atproto.repo.listRecords".into(),
+        Box::new(|request| {
+            if request.url.contains("deviceRevocation") {
+                http_json(404, &json!({"error": "RepoNotFound"}))
+            } else {
+                http_json(503, &json!({"error": "Unavailable"}))
+            }
+        }),
+    ));
+    let error = client
+        .native_archive_run(authority.chat_device_authorization(ALICE_DID))
+        .unwrap_err();
+    assert!(error.to_string().contains("503"));
+    assert!(!client
+        .native_archive_run(authority.is_pds_repo_tombstoned(ALICE_DID))
+        .unwrap());
+    assert!(client
+        .verified_device_directories
+        .get(ALICE_DID, client.hooks.now_ms())
+        .is_none());
+}
+
 /// The Devices-screen read reuses a directory any `I4` read proved within the last minute;
 /// a change to this account's own devices drops it at once, and message verification
 /// (`fetch_and_cache_authorized_pds_device_keys`) still proves the directory on every call.

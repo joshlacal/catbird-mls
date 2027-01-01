@@ -130,6 +130,53 @@ pub(crate) fn read_settled_device_directory<T, E>(
     )))
 }
 
+/// The two public collections in a device directory are independent. Overlap only
+/// their first GETs. Consume the answers in device-first order, so a failed device
+/// read cannot trigger revocation pagination or apply a speculative tombstone.
+/// Every retry of a moving repository starts a new pair. No proof is cached here.
+/// Without a worker the second response is absent and the normal paginator loads
+/// it only after the device collection succeeds.
+pub(crate) fn directory_first_pages<R: Send>(
+    did: &str,
+    get: impl Fn(&str) -> R + Sync,
+) -> (R, Option<R>) {
+    use super::deletion_authority::{DEVICE_RECORD_COLLECTION, DEVICE_REVOCATION_COLLECTION};
+    let fetch = |collection| get(&directory_page_path(did, collection, None));
+    // Simulation transports bind the run to the current thread. Preserve the
+    // original request order for them and for host-language fixture callbacks.
+    if cfg!(any(feature = "sim", feature = "fixture-public-reads")) {
+        return (fetch(DEVICE_RECORD_COLLECTION), None);
+    }
+    std::thread::scope(|scope| {
+        // Keep one GET on the caller. Failure to start a worker falls back to
+        // ordinary serial pagination.
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, || fetch(DEVICE_REVOCATION_COLLECTION))
+            .ok();
+        let devices = fetch(DEVICE_RECORD_COLLECTION);
+        let revoked = worker.map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        (devices, revoked)
+    })
+}
+
+pub(crate) fn directory_page_path(did: &str, collection: &str, cursor: Option<&str>) -> String {
+    let mut path = format!(
+        "/xrpc/com.atproto.repo.listRecords?repo={}&collection={}&limit={}",
+        chat_wire::urlencode_form_component(did),
+        chat_wire::urlencode_form_component(collection),
+        chat_wire::PDS_LIST_RECORDS_PAGE_LIMIT,
+    );
+    if let Some(cursor) = cursor {
+        path.push_str("&cursor=");
+        path.push_str(&chat_wire::urlencode_form_component(cursor));
+    }
+    path
+}
+
 pub(crate) fn verified_device_directory_key(did: &str) -> String {
     format!("verified_device_directory_v1:{did}")
 }
@@ -2088,6 +2135,7 @@ impl CatbirdMlsClient {
         target_did: &str,
         collection: &str,
         allow_404_empty: bool,
+        mut first_page: Option<PlatformHttpResponse>,
     ) -> Result<Option<Vec<Value>>, MLSError> {
         let mut all_records = Vec::new();
         let mut total_bytes = 0;
@@ -2096,20 +2144,14 @@ impl CatbirdMlsClient {
         let base = pds_endpoint.trim_end_matches('/');
 
         for page_idx in 0..chat_wire::MAX_PDS_LIST_RECORDS_PAGES {
-            let mut list_url = format!(
-                "{base}/xrpc/com.atproto.repo.listRecords?repo={}&collection={}&limit=100",
-                chat_wire::urlencode_form_component(target_did),
-                chat_wire::urlencode_form_component(collection),
-            );
-            if let Some(ref c) = cursor {
-                list_url.push_str(&format!(
-                    "&cursor={}",
-                    chat_wire::urlencode_form_component(c)
-                ));
-            }
-            let resp = self
-                .transport
-                .get_public(&list_url, chat_wire::MAX_PDS_LIST_PAGE_BYTES)?;
+            let resp = match first_page.take() {
+                Some(response) => response,
+                None => {
+                    let path = directory_page_path(target_did, collection, cursor.as_deref());
+                    self.transport
+                        .get_public(&format!("{base}{path}"), chat_wire::MAX_PDS_LIST_PAGE_BYTES)?
+                }
+            };
             chat_wire::account_pds_page_bytes(&mut total_bytes, resp.body.len())?;
             if page_idx == 0
                 && resp.status == 503
@@ -2456,11 +2498,18 @@ impl CatbirdMlsClient {
 
         let generation = self.verified_device_directories.generation();
         let read = read_settled_device_directory(std::convert::identity, || {
+            let (devices, revocations) = directory_first_pages(target_did, |path| {
+                self.transport.get_public(
+                    &format!("{}{path}", pds_endpoint.trim_end_matches('/')),
+                    chat_wire::MAX_PDS_LIST_PAGE_BYTES,
+                )
+            });
             let Some(raw_device_records) = self.paginate_pds_list_records(
                 &pds_endpoint,
                 target_did,
                 super::deletion_authority::DEVICE_RECORD_COLLECTION,
                 false,
+                Some(devices?),
             )?
             else {
                 return Ok(DeviceDirectoryRead::Verified(None));
@@ -2471,6 +2520,7 @@ impl CatbirdMlsClient {
                     target_did,
                     super::deletion_authority::DEVICE_REVOCATION_COLLECTION,
                     false,
+                    revocations.transpose()?,
                 )?
                 .ok_or_else(|| {
                     MLSError::Cryptography("I4 revocation inventory unavailable".into())
@@ -3585,7 +3635,7 @@ impl CatbirdMlsClient {
         let resolved = self.resolve_did_document(did)?;
         let pds_endpoint = self.repo_pds_endpoint(did, resolved.as_deref())?;
         let records = self
-            .paginate_pds_list_records(&pds_endpoint, did, "blue.catbird.chat.device", true)?
+            .paginate_pds_list_records(&pds_endpoint, did, "blue.catbird.chat.device", true, None)?
             .unwrap_or_default();
         Ok(chat_wire::parse_pds_device_entries(did, &records)
             .iter()
