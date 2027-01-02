@@ -78,7 +78,7 @@ mod client_regression_tests {
         let public = if is_receipt {
             authority
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec()
         } else {
@@ -97,7 +97,7 @@ mod client_regression_tests {
         let signature = if is_receipt {
             let signature: p256::ecdsa::Signature =
                 p256::ecdsa::signature::Signer::sign(&authority, &bytes);
-            STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes())
+            STANDARD.encode(signature.normalize_s().to_bytes())
         } else {
             STANDARD.encode(device.sign(&bytes).to_bytes())
         };
@@ -233,7 +233,7 @@ mod client_regression_tests {
             "signature": STANDARD.encode(recipient.sign(&grant_bytes).to_bytes())
         });
         let authority_sk = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
-        let authority_pub = authority_sk.verifying_key().to_encoded_point(true);
+        let authority_pub = authority_sk.verifying_key().to_sec1_point(true);
         let mut prep = json!({
             "protocolVersion": "2",
             "requestId": publication["requestId"],
@@ -273,7 +273,7 @@ mod client_regression_tests {
             direct_request_preparation_signing_bytes(&serde_json::to_vec(&prep).unwrap()).unwrap();
         let prep_sig: p256::ecdsa::Signature =
             p256::ecdsa::signature::Signer::sign(&authority_sk, &prep_bytes);
-        let prep_sig = prep_sig.normalize_s().unwrap_or(prep_sig);
+        let prep_sig = prep_sig.normalize_s();
         prep["preparationDigest"] = json!(STANDARD.encode(Sha256::digest(&prep_bytes)));
         prep["preparationSignature"] = json!(STANDARD.encode(prep_sig.to_bytes()));
         let prep_raw = serde_json::to_vec(&prep).unwrap();
@@ -496,7 +496,7 @@ mod client_regression_tests {
         )
         .unwrap();
         let authority = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
-        let public = authority.verifying_key().to_encoded_point(true);
+        let public = authority.verifying_key().to_sec1_point(true);
         let mut preparation = json!({
             "protocolVersion": "2",
             "requestId": publication["requestId"],
@@ -537,7 +537,7 @@ mod client_regression_tests {
                 .unwrap();
         let signature: p256::ecdsa::Signature =
             p256::ecdsa::signature::Signer::sign(&authority, &bytes);
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = signature.normalize_s();
         preparation["preparationDigest"] = json!(STANDARD.encode(Sha256::digest(bytes)));
         preparation["preparationSignature"] = json!(STANDARD.encode(signature.to_bytes()));
         let preparation = verify_direct_request_preparation(

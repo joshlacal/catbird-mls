@@ -484,7 +484,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "multibase",
- "p256 0.13.2",
+ "p256 0.14.0",
  "serde",
  "serde_ipld_dagcbor",
  "serde_json",
