@@ -7240,8 +7240,9 @@ impl CatbirdMlsClient {
                 }
                 let current = tx.get_conversation(cid)?;
                 if let Some(c) = &current {
-                    if authoritative_seq > c.last_seq.saturating_add(1) {
-                        // Preserve the prior epoch until ordered entries recover this Commit.
+                    if authoritative_seq != c.last_seq.saturating_add(1) {
+                        // Preserve the prior epoch until ordered entries recover this Commit. A
+                        // sync that already applied it may have moved past it: change nothing.
                         return Ok(());
                     }
                 }
@@ -7289,9 +7290,7 @@ impl CatbirdMlsClient {
                         }
                     }
                     c.epoch = next_epoch as i64;
-                    if authoritative_seq == c.last_seq + 1 {
-                        c.last_seq = authoritative_seq;
-                    }
+                    c.last_seq = authoritative_seq;
                     c.updated_at_ms = now_ms;
                     tx.upsert_conversation(&c)?;
                 }
@@ -9792,6 +9791,12 @@ impl CatbirdMlsClient {
                     let Some(mut c) = tx.get_conversation(cid)? else {
                         return Ok((false, Vec::new()));
                     };
+                    // Another pass or this device's own answer applied this Commit while this page was
+                    // in flight. Applying it again would put its older coordinate back over the
+                    // control entries after it, which move `stateVersion` within the same epoch.
+                    if entry_seq <= c.last_seq {
+                        return Ok((false, Vec::new()));
+                    }
                     self.evict_cached_group(&c.group_id);
                     if let Some((key, consent)) = &recovered_leave {
                         if tx.get_account_meta(key)?.is_none() {
@@ -14723,7 +14728,8 @@ impl CatbirdMlsClient {
             }
             let current = tx.get_conversation(cid)?;
             if let Some(c) = &current {
-                if authoritative_seq > c.last_seq.saturating_add(1) {
+                // Behind unseen entries, or already applied by a sync: change nothing here.
+                if authoritative_seq != c.last_seq.saturating_add(1) {
                     return Ok(());
                 }
             }
@@ -14810,9 +14816,7 @@ impl CatbirdMlsClient {
                     }
                 }
                 c.epoch = next_epoch as i64;
-                if authoritative_seq == c.last_seq + 1 {
-                    c.last_seq = authoritative_seq;
-                }
+                c.last_seq = authoritative_seq;
                 c.updated_at_ms = now_ms;
                 tx.upsert_conversation(&c)?;
             }
