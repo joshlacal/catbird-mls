@@ -106,6 +106,8 @@ struct SyncMockState {
     conversation_state: Option<Value>,
     pending_leaf_recoveries: Vec<Value>,
     submitted_transitions: Vec<Value>,
+    /// Sequence number of the next accepted transition; 2 when unset.
+    next_transition_seq: Option<i64>,
     submitted_leaf_recoveries: Vec<Value>,
     return_leaf_recovery_already_open: bool,
     acked_welcomes: Vec<Value>,
@@ -533,7 +535,7 @@ impl PlatformTransport for SyncMockTransport {
                     .unwrap(),
             )
             .unwrap();
-            let seq = 2i64;
+            let seq = st.next_transition_seq.unwrap_or(2);
             let entry_id = body["transitionId"].as_str().unwrap_or("entry-2");
             let sk = st.authority_keys.get(SEQUENCER_DID).unwrap().clone();
             let receipt = sign_control_receipt(
@@ -3570,6 +3572,7 @@ fn kicked_device_rejoins_same_conversation_via_welcome_and_decrypts_new_messages
             "sequencerDid": SEQUENCER_DID,
             "coordinates": epoch2_coords,
         }));
+        st.next_transition_seq = Some(4);
         st.pending_leaf_recoveries = vec![recovery_view];
     }
 

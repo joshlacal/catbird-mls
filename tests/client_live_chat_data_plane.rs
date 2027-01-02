@@ -9319,30 +9319,129 @@ fn late_own_commit_echo_keeps_the_coordinate_of_the_following_policy() {
         "the removal ran during the read"
     );
 
-    let (row, local) = alice
+    assert_saved_coordinate_is_served(&alice, &ds, &cid);
+    alice
+        .add_group_members(&cid, vec![BOB_DID.to_string()])
+        .expect("the removed member can be invited again");
+}
+
+/// Delivers this device's Commit answer only after one of its own syncs has run to the end.
+struct SyncBeforeCommitAnswer {
+    inner: Arc<dyn PlatformTransport>,
+    client: Mutex<Option<std::sync::Weak<CatbirdMlsClient>>>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl PlatformTransport for SyncBeforeCommitAnswer {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        let held = request
+            .url
+            .ends_with("/xrpc/blue.catbird.chat.submitTransition")
+            && self.armed.swap(false, Ordering::SeqCst);
+        let answer = self.inner.execute_http(request)?;
+        if held {
+            let client = self
+                .client
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap();
+            std::thread::spawn(move || client.sync())
+                .join()
+                .expect("sync thread")
+                .expect("the sync applies the Commit and its policy step");
+        }
+        Ok(answer)
+    }
+
+    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), MLSError> {
+        Ok(())
+    }
+
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        Ok(())
+    }
+}
+
+/// mls-ds wakes a device as soon as it sequences a Commit, so a sync can apply that Commit and
+/// complete the removal before the Commit's own answer is saved. The late answer changes nothing.
+///
+/// Fail-before: it put the Commit's older coordinate back over the policy step's.
+#[test]
+fn late_own_commit_answer_keeps_the_coordinate_of_the_following_policy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let cid = new_id();
+    let transport = Arc::new(SyncBeforeCommitAnswer {
+        inner: ds.for_account(ALICE_DID),
+        client: Mutex::new(None),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("alice").to_string_lossy().into(),
+            account_did: ALICE_DID.into(),
+            device_id: new_id(),
+            home_ds_did: DS_DID.into(),
+            home_ds_endpoint: DS_URL.into(),
+            pds_endpoint: PDS_URL.into(),
+        },
+        Arc::new(MemKeyStore::new()),
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+        None,
+    )
+    .unwrap();
+    *transport.client.lock().unwrap() = Some(Arc::downgrade(&alice));
+    let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
+    alice.enroll_device(&oauth_scopes()).unwrap();
+    alice
+        .create_group(
+            &cid,
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Late answer".into()),
+            None,
+        )
+        .expect("create group");
+    bob.sync().expect("bob accepts the invite");
+    alice.sync().expect("alice adds bob");
+    bob.sync().expect("bob joins");
+
+    transport.armed.store(true, Ordering::SeqCst);
+    alice
+        .remove_group_member(MemberRole::Admin, &cid, BOB_DID)
+        .expect("remove bob");
+    assert!(
+        !transport.armed.load(Ordering::SeqCst),
+        "the sync ran before the answer"
+    );
+    assert_saved_coordinate_is_served(&alice, &ds, &cid);
+    alice
+        .add_group_members(&cid, vec![BOB_DID.to_string()])
+        .expect("the removed member can be invited again");
+}
+
+/// `client` has read every entry mls-ds holds and saved the coordinate of the last one.
+fn assert_saved_coordinate_is_served(client: &CatbirdMlsClient, ds: &SharedMockDs, cid: &str) {
+    let (row, local) = client
         .db()
         .read_tx(|tx| {
             Ok((
-                tx.get_conversation(&cid)?.unwrap(),
+                tx.get_conversation(cid)?.unwrap(),
                 tx.get_account_meta(&format!("conversation_coords:{cid}"))?
                     .unwrap(),
             ))
         })
         .unwrap();
     let canonical = |value: &Value| chat_wire::canonicalize_wire_coordinate(value, None).unwrap();
-    let served = {
-        let g = ds.inner.lock().unwrap();
-        assert_eq!(row.last_seq, g.entries[&cid].len() as i64);
-        canonical(&g.entries[&cid].last().unwrap()["signedRequest"]["body"]["next"])
-    };
+    let g = ds.inner.lock().unwrap();
+    assert_eq!(row.last_seq, g.entries[cid].len() as i64);
     assert_eq!(
         canonical(&serde_json::from_str(&local).unwrap()),
-        served,
+        canonical(&g.entries[cid].last().unwrap()["signedRequest"]["body"]["next"]),
         "the saved coordinate is the policy step's, not the older Commit's"
     );
-    alice
-        .add_group_members(&cid, vec![BOB_DID.to_string()])
-        .expect("the removed member can be invited again");
 }
 
 /// A late group add signs `participantChanges[].invitationProvenance` as the plain object the

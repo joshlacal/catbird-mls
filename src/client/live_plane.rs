@@ -7651,6 +7651,10 @@ impl CatbirdMlsClient {
 
         let (updated, needs_gap_sync) = self.db.write_tx(|tx| {
             let mut row = tx.get_conversation(conversation_id)?.unwrap_or(existing);
+            if new_seq <= row.last_seq {
+                // A sync already applied this policy and may have moved past it.
+                return Ok((row, false));
+            }
             let mut gap = false;
             if new_seq == row.last_seq.saturating_add(1) {
                 row.last_seq = new_seq;
@@ -9365,10 +9369,11 @@ impl CatbirdMlsClient {
             let needs_gap_sync = self.db.write_tx(|tx| {
                 let current = tx.get_conversation(conversation_id)?;
                 if let Some(c) = &current {
-                    if auth_seq > c.last_seq.saturating_add(1) {
+                    if auth_seq != c.last_seq.saturating_add(1) {
                         // Prior applications still need this epoch's roster for strict I4.
-                        // Keep the journal and recover this Commit at its ordered entry.
-                        return Ok(true);
+                        // Keep the journal and recover this Commit at its ordered entry. A sync
+                        // that already applied it may have moved past it: change nothing.
+                        return Ok(auth_seq > c.last_seq);
                     }
                 }
                 kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
@@ -9388,9 +9393,7 @@ impl CatbirdMlsClient {
                 }
                 if let Some(mut c) = current {
                     c.epoch = next_epoch as i64;
-                    if auth_seq == c.last_seq.saturating_add(1) {
-                        c.last_seq = auth_seq;
-                    }
+                    c.last_seq = auth_seq;
                     c.updated_at_ms = now_ms;
                     tx.upsert_conversation(&c)?;
                 }
@@ -10682,6 +10685,13 @@ impl CatbirdMlsClient {
                 ));
             }
             let needs_gap_sync = self.db.write_tx(|tx| {
+                if tx
+                    .get_conversation(conversation_id)?
+                    .is_some_and(|c| auth_seq <= c.last_seq)
+                {
+                    // A sync already applied this change and may have moved past it.
+                    return Ok(false);
+                }
                 kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
                 self.evict_cached_group(&group_id);
                 tx.upsert_group_metadata(&staged_row)?;
@@ -10878,6 +10888,10 @@ impl CatbirdMlsClient {
                 let needs_gap_sync = self.db.write_tx(|tx| {
                     let mut gap = false;
                     if let Some(mut c) = tx.get_conversation(&req.conversation_id)? {
+                        if accepted_seq <= c.last_seq {
+                            // A sync already applied this acceptance and may have moved past it.
+                            return Ok(false);
+                        }
                         if accepted_seq == c.last_seq.saturating_add(1) {
                             c.last_seq = accepted_seq;
                         } else if accepted_seq > c.last_seq.saturating_add(1) {
@@ -13148,8 +13162,9 @@ impl CatbirdMlsClient {
         let needs_gap_sync = self.db.write_tx(|tx| {
             let current = tx.get_conversation(conversation_id)?;
             if let Some(c) = &current {
-                if auth_seq > c.last_seq.saturating_add(1) {
-                    return Ok(true);
+                // Behind unseen entries, or already applied by a sync: change nothing here.
+                if auth_seq != c.last_seq.saturating_add(1) {
+                    return Ok(auth_seq > c.last_seq);
                 }
             }
             kv_batch.apply(&RusqliteKvBackend(tx.conn()))?;
@@ -13161,9 +13176,7 @@ impl CatbirdMlsClient {
             )?;
             if let Some(mut c) = current {
                 c.epoch = next_epoch as i64;
-                if auth_seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = auth_seq;
-                }
+                c.last_seq = auth_seq;
                 c.updated_at_ms = now_ms;
                 tx.upsert_conversation(&c)?;
             }
@@ -14139,7 +14152,8 @@ impl CatbirdMlsClient {
         self.db.write_tx(|tx| {
             let current = tx.get_conversation(cid)?;
             if let Some(c) = &current {
-                if auth_seq > c.last_seq.saturating_add(1) {
+                // Behind unseen entries, or already applied by a sync: change nothing here.
+                if auth_seq != c.last_seq.saturating_add(1) {
                     return Ok(());
                 }
             }
@@ -14209,9 +14223,7 @@ impl CatbirdMlsClient {
                     }
                 }
                 c.epoch = next_epoch as i64;
-                if auth_seq == c.last_seq.saturating_add(1) {
-                    c.last_seq = auth_seq;
-                }
+                c.last_seq = auth_seq;
                 c.updated_at_ms = now_ms;
                 tx.upsert_conversation(&c)?;
             }
