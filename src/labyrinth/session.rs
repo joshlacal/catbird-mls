@@ -1503,6 +1503,24 @@ impl SessionDeps {
             .map(|(session, _)| session))
     }
 
+    /// Opens an enrolled mailbox and reads history without an intervening operation.
+    /// A cached open, a change of epoch or outstanding work still forces a refresh.
+    /// As with `open`, an unenrolled device stays unenrolled.
+    #[cfg(any(feature = "browser", test))]
+    pub async fn open_and_load_history(
+        self,
+        conversation_id: &str,
+        range: TimeRange,
+    ) -> Result<Option<HistoryPage>> {
+        let Some((mut session, synced)) = self.open_with_sync_status().await? else {
+            return Ok(None);
+        };
+        session
+            .load_history_inner(conversation_id, range, !synced)
+            .await
+            .map(Some)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn open_for_native_restore(self) -> Result<Option<NativeRestoreSession>> {
         Ok(self
