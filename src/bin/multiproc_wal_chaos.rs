@@ -12,7 +12,7 @@ use catbird_mls::{MLSError, CLEAN_CHAT_CIPHERSUITE};
 use clap::{Parser, ValueEnum};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
@@ -782,14 +782,14 @@ fn run_host_worker(cli: Cli) -> Result<(), String> {
                     if report.busy > 0 {
                         busy_count.fetch_add(1, Ordering::SeqCst);
                     }
-                    let sleep_us = rng.gen_range(100..=1500);
+                    let sleep_us = rng.random_range(100..=1500);
                     std::thread::sleep(Duration::from_micros(sleep_us));
                     db.resume_from_background()
                         .map_err(|e| format!("resume_from_background: {e:?}"))?;
                     verify_connection_pragmas(&db, mode, None)?;
                     bg_cycles.fetch_add(1, Ordering::SeqCst);
                 } else {
-                    std::thread::sleep(Duration::from_micros(rng.gen_range(50..=400)));
+                    std::thread::sleep(Duration::from_micros(rng.random_range(50..=400)));
                 }
             }
         })
@@ -983,7 +983,7 @@ fn run_nse_worker(cli: Cli) -> Result<(), String> {
 
     loop {
         seq += 1;
-        let choice = rng.gen_range(0..10);
+        let choice = rng.random_range(0..10);
         let mut busy_inc = 0u64;
         let mut ckpt_inc = 0u64;
         let mut write_inc = 0u64;
@@ -1151,7 +1151,7 @@ fn run_nse_worker(cli: Cli) -> Result<(), String> {
             let _ = writeln!(stdout, "STAT {line}");
             let _ = stdout.flush();
         }
-        std::thread::sleep(Duration::from_micros(rng.gen_range(20..=250)));
+        std::thread::sleep(Duration::from_micros(rng.random_range(20..=250)));
     }
 }
 
@@ -1337,7 +1337,7 @@ fn run_supervisor(cli: Cli) -> Result<(), String> {
         if cycle % 10 == 9 {
             // Early-open / recovery-boundary SIGKILL right after process launch.
             kill_early_open += 1;
-            let delay_ms = rng.gen_range(1..=8);
+            let delay_ms = rng.random_range(1..=8);
             std::thread::sleep(Duration::from_millis(delay_ms));
             kill_nse_worker(nse_pid);
         } else if cycle % 5 == 4 {
@@ -1360,7 +1360,7 @@ fn run_supervisor(cli: Cli) -> Result<(), String> {
                                 total_checkpointed_frames += st.checkpointed_frames;
                             }
                         } else if t == "CHECKPOINT_STARTING" {
-                            std::thread::sleep(Duration::from_micros(rng.gen_range(0..=350)));
+                            std::thread::sleep(Duration::from_micros(rng.random_range(0..=350)));
                             break;
                         }
                     }
@@ -1385,7 +1385,7 @@ fn run_supervisor(cli: Cli) -> Result<(), String> {
                     Err(_) => break,
                 }
             }
-            let interval_us = rng.gen_range(50..=35_000);
+            let interval_us = rng.random_range(50..=35_000);
             std::thread::sleep(Duration::from_micros(interval_us));
             kill_nse_worker(nse_pid);
         }

@@ -504,6 +504,64 @@ fn own_recovery_welcome_binding_follows_recovery_kind() {
 }
 
 #[test]
+fn join_add_reservation_refuses_a_bound_coordinate_for_another_conversation() {
+    let cid = "11111111-1111-4111-8111-111111111111";
+    let kp_ref = json!({ "$bytes": STANDARD.encode([5u8; 32]) });
+    let bound = sample_coordinate(cid, 3, 10, 4);
+    let current = sample_coordinate(cid, 3, 12, 6);
+    let authorization = json!({
+        "recoveryRequestId": "req-1",
+        "recoveryKind": "joinAdd",
+        "requesterDid": "did:plc:bob",
+        "requesterDeviceId": "dev-bob",
+        "keyId": "kid-1",
+        "authGeneration": 1,
+        "boundGeneration": 3,
+        "keyPackageRef": kp_ref,
+    });
+    let request = json!({
+        "recoveryRequestId": "req-1",
+        "conversationId": cid,
+        "recoveryKind": "joinAdd",
+        "requesterDid": "did:plc:bob",
+        "requesterDeviceId": "dev-bob",
+        "status": "open",
+        "boundCoordinate": bound,
+        "reservation": {
+            "recoveryRequestId": "req-1",
+            "conversationId": cid,
+            "requesterDid": "did:plc:bob",
+            "requesterDeviceId": "dev-bob",
+            "requesterKeyId": "kid-1",
+            "requesterAuthGeneration": 1,
+            "boundCoordinate": bound,
+            "keyPackageRef": kp_ref,
+            "keyPackage": { "bytes": { "$bytes": STANDARD.encode(b"kp-bytes") } },
+        },
+    });
+    let admit = |request: &Value| {
+        authorized_recovery_reservation(&authorization, request, &current, &current, cid)
+    };
+    assert!(admit(&request).is_ok());
+
+    for holder in ["", "/reservation"] {
+        let pointer = format!("{holder}/boundCoordinate");
+        let mut other = request.clone();
+        other.pointer_mut(&pointer).unwrap()["conversationId"] =
+            json!("22222222-2222-4222-8222-222222222222");
+        assert!(admit(&other).is_err(), "{pointer} names another chat");
+
+        let mut missing = request.clone();
+        missing
+            .pointer_mut(&pointer)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove("conversationId");
+        assert!(admit(&missing).is_err(), "{pointer} names no chat");
+    }
+}
+
+#[test]
 fn group_creation_rate_limit_deadline_is_bounded_and_separate_from_backoff() {
     let now_ms = 10_000_000;
     let mut pending = sample_pending_group_creation(

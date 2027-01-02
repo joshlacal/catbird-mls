@@ -2122,6 +2122,16 @@ pub fn authorized_recovery_reservation_for_kind(
             if auth_gen != current_gen {
                 return Err(refused("joinAdd not bound to current generation"));
             }
+            // `canonicalize_wire_coordinate` substitutes `cid` for the conversation the coordinate
+            // names, so compare the raw value first.
+            if [&request["boundCoordinate"], &reservation["boundCoordinate"]]
+                .into_iter()
+                .any(|bound| bound["conversationId"] != cid)
+            {
+                return Err(refused(
+                    "joinAdd boundCoordinate not bound to this conversation",
+                ));
+            }
             let req_bound_coord =
                 canonicalize_wire_coordinate(&request["boundCoordinate"], Some(cid))?;
             if req_bound_coord["generation"].as_i64() != Some(current_gen) {
