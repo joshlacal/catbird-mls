@@ -882,40 +882,53 @@ impl SessionDeps {
     /// partial publication still blocks a new genesis, and an unavailable
     /// source propagates an error instead of being treated as absent.
     pub async fn recovery_presence(&self) -> Result<RecoveryPresence> {
-        let local_state = self
-            .vault
+        Ok(RecoveryPresence {
+            local_state: self.recovery_local_state()?,
+            mailbox_epoch: self.recovery_mailbox_epoch().await?,
+            pds_head: self.recovery_pds_head().await?,
+            ds_head: self.recovery_ds_head().await?,
+        })
+    }
+
+    // Native status checks also use these probes, but run the blocking platform
+    // calls concurrently. Keep enrollment on the ordered path above.
+    pub(crate) fn recovery_local_state(&self) -> Result<bool> {
+        self.vault
             .has_state(&self.did)
-            .map_err(OrchestratorError::Mls)?;
-        let mailbox_epoch = match self
+            .map_err(OrchestratorError::Mls)
+    }
+
+    pub(crate) async fn recovery_mailbox_epoch(&self) -> Result<bool> {
+        match self
             .space_store()
             .ok_or_else(space_unreachable)?
             .list_epochs()
             .await
         {
-            Ok(epochs) => !epochs.is_empty(),
-            Err(labyrinth::Error::NotFound("space")) => false,
-            Err(err) => return Err(map_error(err)),
+            Ok(epochs) => Ok(!epochs.is_empty()),
+            Err(labyrinth::Error::NotFound("space")) => Ok(false),
+            Err(err) => Err(map_error(err)),
+        }
+    }
+
+    pub(crate) async fn recovery_pds_head(&self) -> Result<bool> {
+        let Some(pds) = &self.pds else {
+            return Ok(false);
         };
-        let pds_head = match &self.pds {
-            Some(pds) => PdsDirectory::new(pds.clone())
-                .latest(&self.did)
-                .await
-                .map_err(map_error)?
-                .is_some(),
-            None => false,
-        };
-        let ds_head = self
+        Ok(PdsDirectory::new(pds.clone())
+            .latest(&self.did)
+            .await
+            .map_err(map_error)?
+            .is_some())
+    }
+
+    pub(crate) async fn recovery_ds_head(&self) -> Result<bool> {
+        Ok(self
             .ds_directory()
             .latest(&self.did)
             .await
             .map_err(map_error)?
-            .is_some();
-        Ok(RecoveryPresence {
-            local_state,
-            mailbox_epoch,
-            pds_head,
-            ds_head,
-        })
+            .is_some())
     }
 
     /// Resolve the typo-corrected code against the live bundle inventory

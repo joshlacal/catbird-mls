@@ -124,8 +124,42 @@ struct EnrolledDeviceRecord {
     status: String,
 }
 
+/// Each read waits for the other two to enter the transport. The deadline
+/// only bounds a failed test and is not a performance assertion.
+#[cfg(not(any(feature = "sim", feature = "fixture-public-reads")))]
+#[derive(Default)]
+struct PresenceReads {
+    seen: Mutex<BTreeSet<&'static str>>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(not(any(feature = "sim", feature = "fixture-public-reads")))]
+impl PresenceReads {
+    fn arrive(&self, url: &str) {
+        let name = if url.contains("/com.atproto.space.getRepo?") {
+            "mailbox"
+        } else if url.contains("/com.atproto.repo.getRecord?") && url.contains(MAILBOX_KEYS) {
+            "pds"
+        } else if url.contains("/blue.catbird.partridge.getEpochHead?") {
+            "ds"
+        } else {
+            return;
+        };
+        let mut seen = self.seen.lock().unwrap();
+        assert!(seen.insert(name), "duplicate {name} probe");
+        self.ready.notify_all();
+        let (seen, _) = self
+            .ready
+            .wait_timeout_while(seen, std::time::Duration::from_secs(5), |set| set.len() < 3)
+            .unwrap();
+        assert_eq!(seen.len(), 3, "probes did not overlap: {seen:?}");
+    }
+}
+
 #[derive(Default)]
 struct PlumbingState {
+    #[cfg(not(any(feature = "sim", feature = "fixture-public-reads")))]
+    presence_reads: Option<Arc<PresenceReads>>,
     repo: BTreeMap<(String, String, String), (Value, String)>,
     heads: HashMap<String, Vec<Value>>,
     head_floors: HashMap<String, u64>,
@@ -725,6 +759,13 @@ impl PlumbingTransport {
 
 impl PlatformTransport for PlumbingTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        #[cfg(not(any(feature = "sim", feature = "fixture-public-reads")))]
+        {
+            let reads = self.state.lock().unwrap().presence_reads.clone();
+            if let Some(reads) = reads {
+                reads.arrive(&request.url);
+            }
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.log.push(format!("{} {}", request.method, request.url));
@@ -1102,6 +1143,41 @@ fn prepare_labyrinth_archive_returns_some_on_fresh_and_none_when_remote_exists()
             .is_none(),
         "must not overwrite an existing remote archive"
     );
+}
+
+#[cfg(not(any(feature = "sim", feature = "fixture-public-reads")))]
+#[test]
+fn recovery_presence_overlaps_independent_reads_and_waits_for_all_sources() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice.ffi_prepare_labyrinth_archive().unwrap().unwrap();
+
+    let reads = Arc::new(PresenceReads::default());
+    world.state.lock().unwrap().presence_reads = Some(reads.clone());
+    let presence = alice.labyrinth_recovery_presence().unwrap();
+    assert_eq!(reads.seen.lock().unwrap().len(), 3);
+    assert!(
+        presence.local_state && presence.mailbox_epoch && presence.pds_head && presence.ds_head
+    );
+    assert!(!presence.requires_recovery);
+}
+
+#[test]
+fn recovery_presence_propagates_directory_failure_and_retries_cleanly() {
+    let (world, clock) = PlumbingWorld::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _, _) = world.client(ALICE, dir.path(), clock);
+    alice.enroll_device(&all_scopes()).unwrap();
+    alice.ffi_prepare_labyrinth_archive().unwrap().unwrap();
+
+    for route in [MAILBOX_KEYS, "blue.catbird.partridge.getEpochHead"] {
+        world.push_json_fault(route, 503, json!({"error": "Unavailable"}));
+        assert!(alice.labyrinth_recovery_presence().is_err(), "{route}");
+        let presence = alice.labyrinth_recovery_presence().unwrap();
+        assert!(presence.mailbox_epoch && presence.pds_head && presence.ds_head);
+    }
 }
 
 #[test]
