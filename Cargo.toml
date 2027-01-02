@@ -364,6 +364,7 @@ petrel-core = { path = "../Petrel/rust/petrel-core" }
 petrel-catbird = { path = "../PetrelCatbird/rust/petrel-catbird" }
 petrel-spaces = { path = "../Petrel/rust/petrel-spaces", default-features = false }
 petrel-crypto = { path = "../Petrel/rust/petrel-crypto", default-features = false }
+catbird-chat-protocol = { path = "../PetrelCatbird/rust/catbird-chat-protocol" }
 labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
 # OpenMLS 0.10 release-candidate cutover (draft PQ suite 0x0010). The exact
 # revision keeps every OpenMLS crate on one coherent source snapshot.
