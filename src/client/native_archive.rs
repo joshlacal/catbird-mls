@@ -1592,27 +1592,32 @@ impl crate::labyrinth::session::LocalConversationAuthority for NativeLocalAuthor
 }
 
 #[cfg(feature = "labyrinth")]
-struct ArchiveThreadWaker(std::thread::Thread);
+struct ArchiveThreadWaker(std::sync::mpsc::SyncSender<()>);
 
 #[cfg(feature = "labyrinth")]
 impl std::task::Wake for ArchiveThreadWaker {
     fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
+        // A pending notification is enough. Late wakes after completion are harmless.
+        let _ = self.0.try_send(());
     }
 }
 
 #[cfg(feature = "labyrinth")]
 fn block_on_sync<F: Future>(future: F) -> F::Output {
-    let waker = std::task::Waker::from(Arc::new(ArchiveThreadWaker(std::thread::current())));
+    // Thread park tokens are shared by all blocking calls on this thread.
+    // Keep the wake for this future even if a nested callback parks before
+    // the current poll returns Pending.
+    let (wake, notified) = std::sync::mpsc::sync_channel(1);
+    let waker = std::task::Waker::from(Arc::new(ArchiveThreadWaker(wake)));
     let mut cx = std::task::Context::from_waker(&waker);
     let mut future = std::pin::pin!(future);
     loop {
         match future.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(out) => return out,
-            std::task::Poll::Pending => std::thread::park(),
+            std::task::Poll::Pending => notified.recv().expect("archive waker is held during poll"),
         }
     }
 }
@@ -10631,6 +10636,35 @@ mod native_restore_tests {
     const ALICE: &str = "did:plc:alice";
     const BOB: &str = "did:plc:bob";
     const CAROL: &str = "did:plc:carol";
+
+    #[test]
+    fn archive_wake_survives_an_unrelated_wait_during_poll() {
+        use std::{sync::mpsc, task::Poll, time::Duration};
+
+        let (finished, done) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut first = true;
+            block_on_sync(std::future::poll_fn(|cx| {
+                if !first {
+                    return Poll::Ready(());
+                }
+                first = false;
+                // A sibling request can wake the outer task while a synchronous
+                // transport is still running, then that transport parks the thread.
+                let notify = cx.waker().clone();
+                std::thread::spawn(move || notify.wake()).join().unwrap();
+                cx.waker().wake_by_ref();
+                std::thread::park_timeout(Duration::from_millis(1));
+                Poll::Pending
+            }));
+            let _ = finished.send(());
+        });
+        let result = done.recv_timeout(Duration::from_secs(3));
+        // Let a broken thread-token implementation exit before reporting failure.
+        thread.thread().unpark();
+        result.expect("archive wake lost inside transport callback");
+        thread.join().unwrap();
+    }
 
     #[test]
     fn repo_status_tells_an_outage_from_an_account_in_service() {
