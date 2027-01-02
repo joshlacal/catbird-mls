@@ -116,7 +116,8 @@ fn committed(ds: &SharedMockDs, space: &str, expected: &[String]) {
 }
 
 #[test]
-fn a_full_page_of_failed_native_writes_allows_another_room_to_commit_and_resumes_after_reopen() {
+fn more_than_a_page_of_failed_native_writes_allows_another_room_to_commit_and_resumes_after_reopen()
+{
     let tmp = tempfile::tempdir().unwrap();
     let ds = SharedMockDs::new();
     let keys = Arc::new(MemKeyStore::new());
@@ -145,7 +146,7 @@ fn a_full_page_of_failed_native_writes_allows_another_room_to_commit_and_resumes
         bob.sync().unwrap();
     }
 
-    let page: Vec<String> = (0..100).map(|_| new_id()).collect();
+    let page: Vec<String> = (0..120).map(|_| new_id()).collect();
     for id in &page {
         alice.send_message(a, id, "queued in room A").unwrap();
     }
@@ -160,7 +161,7 @@ fn a_full_page_of_failed_native_writes_allows_another_room_to_commit_and_resumes
         result.expect_err("the failed room still reports its outage");
         assert!(pass.a_failures_before_b > 0, "A failed before B was tried");
         assert_eq!(pass.refused[1], 0);
-        assert_eq!(pending(&alice, a), page, "retain the full ordered page");
+        assert_eq!(pending(&alice, a), page, "retain every queued row in order");
         assert!(pending(&alice, b).is_empty());
         let [space_a, space_b] = pass.spaces.map(|space| space.expect("room was attempted"));
         committed(&ds, &space_a, &[]);
@@ -174,7 +175,7 @@ fn a_full_page_of_failed_native_writes_allows_another_room_to_commit_and_resumes
     assert_eq!(pending(&reopened, a), page);
     assert!(pending(&reopened, b).is_empty());
     let (result, retry) = flush(&reopened, &ds, rooms, None, "reopened");
-    assert_eq!(result.unwrap(), 100);
+    assert_eq!(result.unwrap(), 120);
     assert_eq!(retry.attempts[1], 0, "do not replay B");
     assert!(pending(&reopened, a).is_empty());
     committed(&ds, &space_a, &page);
