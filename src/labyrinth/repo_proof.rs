@@ -1,66 +1,30 @@
-//! Bounded ATProto CARv1, v3 signed commit, and MST Merkle inclusion/exclusion
-//! proof verification for public repository records (`mailboxKeys`, `chat.device`).
+//! Thin client wrapper over [`labyrinth_protocol::atproto_repo`] for bounded
+//! ATProto CARv1, v3 signed commit, and MST Merkle inclusion/exclusion proof
+//! verification for public repository records (`mailboxKeys`, `chat.device`).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 
 use cid::Cid;
+use labyrinth_protocol::atproto_repo::{
+    self, compute_dagcbor_cid, write_uvarint, CarHeader, CarLimits, MstEntry, MstNodeData,
+    SignedAtprotoCommitV3Encode, UnsignedAtprotoCommitV3,
+};
+use labyrinth_protocol::DecodedMultikey;
 use petrel_crypto::PublicKey as SpaceVerifyingKey;
 use petrel_spaces::SigningKeyPair as SpaceSigningKey;
-use serde::{Deserialize, Serialize};
 
-fn compute_dagcbor_cid(bytes: &[u8]) -> Cid {
-    petrel_core::Cid::for_dag_cbor(bytes)
-        .to_string()
-        .parse()
-        .expect("petrel-core CID is valid cid::Cid")
-}
+pub const MAX_CAR_ARCHIVE_BYTES: usize = atproto_repo::CLIENT_CAR_MAX_ARCHIVE_BYTES;
+pub const MAX_CAR_HEADER_BYTES: usize = atproto_repo::DEFAULT_CAR_HEADER_MAX_BYTES;
+pub const MAX_CAR_SECTIONS: usize = atproto_repo::CLIENT_CAR_MAX_BLOCKS;
+const MST_MAX_DEPTH: usize = atproto_repo::MST_MAX_DEPTH;
 
-pub const MAX_CAR_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_CAR_HEADER_BYTES: usize = 64 * 1024;
-pub const MAX_CAR_SECTIONS: usize = 4_096;
-const DAG_CBOR_CODEC: u64 = 0x71;
-const DAGCBOR_MAX_DEPTH: usize = 32;
-const MST_MAX_DEPTH: usize = 64;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CarHeader {
-    version: u64,
-    roots: Vec<Cid>,
-}
-
-mod cbor_bytes {
-    use serde::{Deserializer, Serializer};
-
-    pub mod vec {
-        use super::*;
-        pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_bytes(bytes)
+fn space_verifying_key_to_multikey(key: &SpaceVerifyingKey) -> DecodedMultikey {
+    match key.curve() {
+        petrel_crypto::ATProtoKeyCurve::P256 => {
+            DecodedMultikey::P256(*key.compressed_representation())
         }
-        pub fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Vec<u8>, D::Error> {
-            struct BytesVisitor;
-            impl serde::de::Visitor<'_> for BytesVisitor {
-                type Value = Vec<u8>;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a CBOR byte string")
-                }
-                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
-                    Ok(v.to_vec())
-                }
-                fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
-                    Ok(v)
-                }
-            }
-            deserializer.deserialize_byte_buf(BytesVisitor)
-        }
-    }
-
-    pub mod slice {
-        use super::*;
-        pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_bytes(bytes)
+        petrel_crypto::ATProtoKeyCurve::Secp256k1 => {
+            DecodedMultikey::Secp256k1(*key.compressed_representation())
         }
     }
 }
@@ -72,371 +36,14 @@ fn sign_space_key_raw(signing_key: &SpaceSigningKey, signing_input: &[u8]) -> Ve
         .to_vec()
 }
 
-#[derive(Debug, Deserialize)]
-struct SignedAtprotoCommitV3 {
-    did: String,
-    version: u64,
-    data: Cid,
-    rev: String,
-    #[serde(default)]
-    prev: Option<Cid>,
-    #[serde(with = "cbor_bytes::vec")]
-    sig: Vec<u8>,
-}
-
-#[derive(Debug, Serialize)]
-struct UnsignedAtprotoCommitV3<'a> {
-    did: &'a str,
-    version: u64,
-    data: Cid,
-    rev: &'a str,
-    prev: Option<Cid>,
-}
-
-#[derive(Debug, Serialize)]
-struct SignedAtprotoCommitV3Encode<'a> {
-    did: &'a str,
-    version: u64,
-    data: Cid,
-    rev: &'a str,
-    prev: Option<Cid>,
-    #[serde(with = "cbor_bytes::slice")]
-    sig: &'a [u8],
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct MstEntry {
-    p: usize,
-    #[serde(with = "cbor_bytes::vec")]
-    k: Vec<u8>,
-    v: Cid,
-    t: Option<Cid>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct MstNodeData {
-    l: Option<Cid>,
-    e: Vec<MstEntry>,
-}
-
-fn read_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
-    let mut value = 0u64;
-    let mut shift = 0u32;
-    for idx in 0..10 {
-        let byte = *bytes
-            .get(*pos)
-            .ok_or_else(|| "truncated varint in CAR archive".to_owned())?;
-        *pos = pos
-            .checked_add(1)
-            .ok_or_else(|| "CAR cursor overflow".to_owned())?;
-        if idx == 9 && byte > 1 {
-            return Err("varint u64 overflow in CAR archive".to_owned());
-        }
-        if byte < 0x80 {
-            if idx > 0 && byte == 0 {
-                return Err("non-minimal varint in CAR archive".to_owned());
-            }
-            return Ok(value | (u64::from(byte) << shift));
-        }
-        value |= u64::from(byte & 0x7f) << shift;
-        shift += 7;
-    }
-    Err("unterminated varint in CAR archive".to_owned())
-}
-
-fn write_uvarint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push(((value as u8) & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn read_cbor_uint(bytes: &[u8], pos: &mut usize, info: u8) -> Result<u64, String> {
-    match info {
-        0..=23 => Ok(u64::from(info)),
-        24 => {
-            let b = *bytes
-                .get(*pos)
-                .ok_or_else(|| "truncated CBOR uint8".to_owned())?;
-            *pos += 1;
-            if b < 24 {
-                return Err("non-canonical CBOR uint8".to_owned());
-            }
-            Ok(u64::from(b))
-        }
-        25 => {
-            let end = pos
-                .checked_add(2)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| "truncated CBOR uint16".to_owned())?;
-            let v = u16::from_be_bytes([bytes[*pos], bytes[*pos + 1]]);
-            *pos = end;
-            if v <= u16::from(u8::MAX) {
-                return Err("non-canonical CBOR uint16".to_owned());
-            }
-            Ok(u64::from(v))
-        }
-        26 => {
-            let end = pos
-                .checked_add(4)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| "truncated CBOR uint32".to_owned())?;
-            let v = u32::from_be_bytes([
-                bytes[*pos],
-                bytes[*pos + 1],
-                bytes[*pos + 2],
-                bytes[*pos + 3],
-            ]);
-            *pos = end;
-            if v <= u32::from(u16::MAX) {
-                return Err("non-canonical CBOR uint32".to_owned());
-            }
-            Ok(u64::from(v))
-        }
-        27 => {
-            let end = pos
-                .checked_add(8)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| "truncated CBOR uint64".to_owned())?;
-            let v = u64::from_be_bytes([
-                bytes[*pos],
-                bytes[*pos + 1],
-                bytes[*pos + 2],
-                bytes[*pos + 3],
-                bytes[*pos + 4],
-                bytes[*pos + 5],
-                bytes[*pos + 6],
-                bytes[*pos + 7],
-            ]);
-            *pos = end;
-            if v <= u64::from(u32::MAX) {
-                return Err("non-canonical CBOR uint64".to_owned());
-            }
-            Ok(v)
-        }
-        _ => Err("indefinite or reserved CBOR integer encoding".to_owned()),
-    }
-}
-
-fn verify_canonical_dagcbor_item(
-    bytes: &[u8],
-    pos: &mut usize,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > DAGCBOR_MAX_DEPTH {
-        return Err("DAG-CBOR nesting depth exceeded".to_owned());
-    }
-    let head = *bytes
-        .get(*pos)
-        .ok_or_else(|| "truncated DAG-CBOR item".to_owned())?;
-    *pos += 1;
-    let major = head >> 5;
-    let info = head & 0x1f;
-    match major {
-        0 | 1 => {
-            read_cbor_uint(bytes, pos, info)?;
-            Ok(())
-        }
-        2 => {
-            let len = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| "CBOR bytes length overflow".to_owned())?;
-            let end = pos
-                .checked_add(len)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| "truncated CBOR bytes".to_owned())?;
-            *pos = end;
-            Ok(())
-        }
-        3 => {
-            let len = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| "CBOR text length overflow".to_owned())?;
-            let end = pos
-                .checked_add(len)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| "truncated CBOR text".to_owned())?;
-            std::str::from_utf8(&bytes[*pos..end])
-                .map_err(|_| "invalid UTF-8 in CBOR text".to_owned())?;
-            *pos = end;
-            Ok(())
-        }
-        4 => {
-            let count = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| "CBOR array length overflow".to_owned())?;
-            for _ in 0..count {
-                verify_canonical_dagcbor_item(bytes, pos, depth + 1)?;
-            }
-            Ok(())
-        }
-        5 => {
-            let count = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| "CBOR map length overflow".to_owned())?;
-            let mut prev_key: Option<&[u8]> = None;
-            for _ in 0..count {
-                let key_head = *bytes
-                    .get(*pos)
-                    .ok_or_else(|| "truncated CBOR map key".to_owned())?;
-                if (key_head >> 5) != 3 {
-                    return Err("DAG-CBOR map key must be a UTF-8 string".to_owned());
-                }
-                *pos += 1;
-                let key_len = usize::try_from(read_cbor_uint(bytes, pos, key_head & 0x1f)?)
-                    .map_err(|_| "CBOR map key length overflow".to_owned())?;
-                let key_end = pos
-                    .checked_add(key_len)
-                    .filter(|&end| end <= bytes.len())
-                    .ok_or_else(|| "truncated CBOR map key".to_owned())?;
-                let key_slice = &bytes[*pos..key_end];
-                std::str::from_utf8(key_slice)
-                    .map_err(|_| "invalid UTF-8 in CBOR map key".to_owned())?;
-                if let Some(prev) = prev_key {
-                    if (prev.len(), prev) >= (key_slice.len(), key_slice) {
-                        return Err("non-canonical or duplicate DAG-CBOR map key order".to_owned());
-                    }
-                }
-                prev_key = Some(key_slice);
-                *pos = key_end;
-                verify_canonical_dagcbor_item(bytes, pos, depth + 1)?;
-            }
-            Ok(())
-        }
-        6 => {
-            let tag = read_cbor_uint(bytes, pos, info)?;
-            if tag != 42 {
-                return Err("unsupported CBOR tag in DAG-CBOR".to_owned());
-            }
-            let payload_head = *bytes
-                .get(*pos)
-                .ok_or_else(|| "truncated CBOR CID tag".to_owned())?;
-            if (payload_head >> 5) != 2 {
-                return Err("DAG-CBOR tag 42 payload must be byte string".to_owned());
-            }
-            *pos += 1;
-            let len = usize::try_from(read_cbor_uint(bytes, pos, payload_head & 0x1f)?)
-                .map_err(|_| "CBOR CID tag length overflow".to_owned())?;
-            let end = pos
-                .checked_add(len)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| "truncated CBOR CID bytes".to_owned())?;
-            let cid_bytes = &bytes[*pos..end];
-            if cid_bytes.first() != Some(&0x00) {
-                return Err("DAG-CBOR tag 42 CID missing identity multibase prefix".to_owned());
-            }
-            let parsed = Cid::try_from(&cid_bytes[1..])
-                .map_err(|_| "invalid CID inside tag 42".to_owned())?;
-            if parsed.to_bytes().as_slice() != &cid_bytes[1..] {
-                return Err("non-canonical CID bytes inside tag 42".to_owned());
-            }
-            *pos = end;
-            Ok(())
-        }
-        7 => match info {
-            20..=22 => Ok(()),
-            _ => Err("floats and undefined are forbidden in ATProto DAG-CBOR".to_owned()),
-        },
-        _ => Err("invalid CBOR major type".to_owned()),
-    }
-}
-
 pub fn verify_canonical_dagcbor(bytes: &[u8]) -> Result<(), String> {
-    let mut pos = 0usize;
-    verify_canonical_dagcbor_item(bytes, &mut pos, 0)?;
-    if pos != bytes.len() {
-        return Err("trailing bytes after DAG-CBOR block".to_owned());
-    }
-    Ok(())
+    atproto_repo::verify_canonical_dagcbor(bytes).map_err(|e| e.to_string())
 }
 
-pub fn is_valid_tid(tid: &str) -> bool {
-    if tid.len() != 13 {
-        return false;
-    }
-    let bytes = tid.as_bytes();
-    if !matches!(bytes[0], b'2'..=b'7' | b'a'..=b'j') {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| matches!(b, b'2'..=b'7' | b'a'..=b'z'))
-}
-
-fn verified_car_blocks(
-    car_bytes: &[u8],
-    rooted: bool,
-) -> Result<(Option<Cid>, HashMap<Cid, Vec<u8>>), String> {
-    if car_bytes.is_empty() || car_bytes.len() > MAX_CAR_ARCHIVE_BYTES {
-        return Err("CARv1 archive empty or exceeds 4 MiB ceiling".to_owned());
-    }
-    let mut pos = 0usize;
-    let header_len = usize::try_from(read_uvarint(car_bytes, &mut pos)?)
-        .map_err(|_| "CAR header length overflow".to_owned())?;
-    if !(1..=MAX_CAR_HEADER_BYTES).contains(&header_len) {
-        return Err("CAR header length outside [1, 65536]".to_owned());
-    }
-    let header_end = pos
-        .checked_add(header_len)
-        .filter(|&end| end <= car_bytes.len())
-        .ok_or_else(|| "truncated CAR header".to_owned())?;
-    let header_bytes = &car_bytes[pos..header_end];
-    pos = header_end;
-    verify_canonical_dagcbor(header_bytes)?;
-    let header: CarHeader = serde_ipld_dagcbor::from_slice(header_bytes)
-        .map_err(|_| "malformed CARv1 header".to_owned())?;
-    if header.version != 1 || header.roots.len() != usize::from(rooted) {
-        return Err("CARv1 header version or root count mismatch".to_owned());
-    }
-    let root_cid = header.roots.first().copied();
-
-    let mut blocks = HashMap::new();
-    while pos < car_bytes.len() {
-        if blocks.len() >= MAX_CAR_SECTIONS {
-            return Err("CARv1 section count exceeds maximum".to_owned());
-        }
-        let section_len = usize::try_from(read_uvarint(car_bytes, &mut pos)?)
-            .map_err(|_| "CAR section length overflow".to_owned())?;
-        if section_len == 0 {
-            return Err("empty CAR block section".to_owned());
-        }
-        let section_end = pos
-            .checked_add(section_len)
-            .filter(|&end| end <= car_bytes.len())
-            .ok_or_else(|| "truncated CAR block section".to_owned())?;
-        let section = &car_bytes[pos..section_end];
-        pos = section_end;
-
-        let mut reader = Cursor::new(section);
-        let block_cid =
-            Cid::read_bytes(&mut reader).map_err(|_| "malformed CID in CAR section".to_owned())?;
-        let cid_len =
-            usize::try_from(reader.position()).map_err(|_| "CAR CID length overflow".to_owned())?;
-        let _data_len = section_len
-            .checked_sub(cid_len)
-            .ok_or_else(|| "CAR section shorter than CID".to_owned())?;
-        if block_cid.to_bytes().as_slice() != &section[..cid_len] {
-            return Err("non-canonical CID encoding in CAR block".to_owned());
-        }
-        if block_cid.version() != cid::Version::V1 || block_cid.codec() != DAG_CBOR_CODEC {
-            return Err("CAR block must use CIDv1 dag-cbor (0x71)".to_owned());
-        }
-        let block_data = &section[cid_len..];
-        verify_canonical_dagcbor(block_data)?;
-        if compute_dagcbor_cid(block_data) != block_cid {
-            return Err("CAR block CID digest mismatch".to_owned());
-        }
-        if blocks.insert(block_cid, block_data.to_vec()).is_some() {
-            return Err("duplicate CID block in CAR proof".to_owned());
-        }
-    }
-
-    if root_cid.is_some_and(|root| !blocks.contains_key(&root)) {
-        return Err("CARv1 proof missing root commit block".to_owned());
-    }
-    Ok((root_cid, blocks))
-}
+pub use labyrinth_protocol::atproto_repo::is_valid_tid;
 
 pub fn parse_verified_car_v1(car_bytes: &[u8]) -> Result<(Cid, HashMap<Cid, Vec<u8>>), String> {
-    let (root, blocks) = verified_car_blocks(car_bytes, true)?;
-    Ok((root.ok_or("missing CAR root")?, blocks))
+    atproto_repo::parse_verified_car_v1(car_bytes, CarLimits::CLIENT).map_err(|e| e.to_string())
 }
 
 pub fn verify_atproto_v3_commit_with_rev(
@@ -444,33 +51,9 @@ pub fn verify_atproto_v3_commit_with_rev(
     expected_did: &str,
     atproto_key: &SpaceVerifyingKey,
 ) -> Result<(Cid, String), String> {
-    let commit: SignedAtprotoCommitV3 = serde_ipld_dagcbor::from_slice(commit_bytes)
-        .map_err(|_| "malformed ATProto v3 commit".to_owned())?;
-    if commit.version != 3 {
-        return Err("ATProto commit version must be 3".to_owned());
-    }
-    if commit.did != expected_did {
-        return Err("ATProto commit DID does not match target DID".to_owned());
-    }
-    if !is_valid_tid(&commit.rev) {
-        return Err("ATProto commit rev is not a valid TID".to_owned());
-    }
-    if commit.sig.len() != 64 {
-        return Err("ATProto commit signature must be 64 bytes".to_owned());
-    }
-    let unsigned = UnsignedAtprotoCommitV3 {
-        did: &commit.did,
-        version: commit.version,
-        data: commit.data,
-        rev: &commit.rev,
-        prev: commit.prev,
-    };
-    let unsigned_bytes = serde_ipld_dagcbor::to_vec(&unsigned)
-        .map_err(|_| "failed to encode unsigned ATProto commit".to_owned())?;
-    if !atproto_key.verify_strict(&commit.sig, &unsigned_bytes) {
-        return Err("ATProto commit signature failed verification under #atproto key".to_owned());
-    }
-    Ok((commit.data, commit.rev))
+    let multikey = space_verifying_key_to_multikey(atproto_key);
+    atproto_repo::verify_atproto_v3_commit_with_rev(commit_bytes, expected_did, &multikey)
+        .map_err(|e| e.to_string())
 }
 
 pub fn verify_atproto_v3_commit(
@@ -480,63 +63,6 @@ pub fn verify_atproto_v3_commit(
 ) -> Result<Cid, String> {
     verify_atproto_v3_commit_with_rev(commit_bytes, expected_did, atproto_key)
         .map(|(mst_root_cid, _)| mst_root_cid)
-}
-
-fn bounded_mst_keys(
-    node: &MstNodeData,
-    lower_bound: Option<&[u8]>,
-    upper_bound: Option<&[u8]>,
-) -> Result<Vec<Vec<u8>>, String> {
-    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(node.e.len());
-    for (idx, entry) in node.e.iter().enumerate() {
-        if entry.p.saturating_add(entry.k.len()) > 1024 {
-            return Err("MST record path exceeds the repository key limit".into());
-        }
-        if entry.k.is_empty() {
-            return Err("MST entry key suffix cannot be empty".to_owned());
-        }
-        let full_key = if idx == 0 {
-            if entry.p != 0 {
-                return Err("first MST entry must have zero prefix length".to_owned());
-            }
-            entry.k.clone()
-        } else {
-            let prev = &keys[idx - 1];
-            if entry.p > prev.len() {
-                return Err("MST entry prefix length exceeds previous key".to_owned());
-            }
-            if entry.p < prev.len() && prev[entry.p] == entry.k[0] {
-                return Err("non-canonical MST entry prefix length".to_owned());
-            }
-            let suffix_total = entry
-                .p
-                .checked_add(entry.k.len())
-                .ok_or_else(|| "MST key length overflow".to_owned())?;
-            let mut full = Vec::with_capacity(suffix_total);
-            full.extend_from_slice(&prev[..entry.p]);
-            full.extend_from_slice(&entry.k);
-            if prev.as_slice() >= full.as_slice() {
-                return Err("MST entries are not in strict lexicographic order".to_owned());
-            }
-            full
-        };
-        if std::str::from_utf8(&full_key).is_err() {
-            return Err("MST entry key is not valid UTF-8".to_owned());
-        }
-        if let Some(lo) = lower_bound {
-            if full_key.as_slice() <= lo {
-                return Err("MST entry key violates parent lower bound".to_owned());
-            }
-        }
-        if let Some(hi) = upper_bound {
-            if full_key.as_slice() >= hi {
-                return Err("MST entry key violates parent upper bound".to_owned());
-            }
-        }
-        keys.push(full_key);
-    }
-
-    Ok(keys)
 }
 
 /// Enumerate every revocation key under the signed commit identified by the
@@ -646,7 +172,8 @@ impl RevocationInventory {
     /// Accept the rootless CAR returned by getBlocks for any of [`Self::wanted_blocks`],
     /// then walk as far as the held blocks allow. Returns how many blocks the walk used.
     pub fn ingest_blocks(&mut self, car: &[u8]) -> Result<usize, String> {
-        let (_, blocks) = verified_car_blocks(car, false)?;
+        let blocks = atproto_repo::parse_verified_car_v1_rootless(car, CarLimits::CLIENT)
+            .map_err(|e| e.to_string())?;
         self.offer(blocks)
     }
 
@@ -692,7 +219,8 @@ impl RevocationInventory {
         let expected = self
             .expected()
             .ok_or("unexpected block after complete inventory")?;
-        let (_, blocks) = verified_car_blocks(car, false)?;
+        let blocks = atproto_repo::parse_verified_car_v1_rootless(car, CarLimits::CLIENT)
+            .map_err(|e| e.to_string())?;
         if blocks.len() != 1 {
             return Err("expected one requested repository block".into());
         }
@@ -733,9 +261,9 @@ impl RevocationInventory {
         const PREFIX: &[u8] = b"blue.catbird.chat.deviceRevocation/";
         // '/' + 1 encloses exactly the keys with this collection prefix.
         const END: &[u8] = b"blue.catbird.chat.deviceRevocation0";
-        let node: MstNodeData = serde_ipld_dagcbor::from_slice(raw)
-            .map_err(|_| "invalid revocation inventory tree node")?;
-        let keys = bounded_mst_keys(&node, lo.as_deref(), hi.as_deref())?;
+        let node = atproto_repo::decode_mst_node(raw).map_err(|e| e.to_string())?;
+        let keys = atproto_repo::bounded_mst_keys(&node, lo.as_deref(), hi.as_deref())
+            .map_err(|e| e.to_string())?;
         let children = std::iter::once(node.l).chain(node.e.iter().map(|entry| entry.t));
         for (idx, child) in children.enumerate() {
             let left = idx.checked_sub(1).and_then(|i| keys.get(i)).or(lo.as_ref());
@@ -771,79 +299,6 @@ impl RevocationInventory {
     }
 }
 
-fn walk_mst_proof(
-    blocks: &HashMap<Cid, Vec<u8>>,
-    node_cid: Cid,
-    target_key: &[u8],
-    lower_bound: Option<&[u8]>,
-    upper_bound: Option<&[u8]>,
-    visited: &mut HashSet<Cid>,
-    depth: usize,
-) -> Result<Option<Cid>, String> {
-    if depth > MST_MAX_DEPTH {
-        return Err("MST proof exceeded maximum depth".to_owned());
-    }
-    if !visited.insert(node_cid) {
-        return Err("cycle detected in MST proof".to_owned());
-    }
-    let node_bytes = blocks
-        .get(&node_cid)
-        .ok_or_else(|| "missing MST node block in CAR proof".to_owned())?;
-    let node: MstNodeData = serde_ipld_dagcbor::from_slice(node_bytes)
-        .map_err(|_| "malformed MST node block".to_owned())?;
-    if depth > 0 && node.e.is_empty() && node.l.is_none() {
-        return Err("non-root MST node cannot be empty".to_owned());
-    }
-
-    let keys = bounded_mst_keys(&node, lower_bound, upper_bound)?;
-    if keys.is_empty() {
-        return match node.l {
-            Some(left_cid) => walk_mst_proof(
-                blocks,
-                left_cid,
-                target_key,
-                lower_bound,
-                upper_bound,
-                visited,
-                depth + 1,
-            ),
-            None => Ok(None),
-        };
-    }
-
-    match keys.binary_search_by(|candidate| candidate.as_slice().cmp(target_key)) {
-        Ok(idx) => Ok(Some(node.e[idx].v)),
-        Err(0) => match node.l {
-            Some(left_cid) => walk_mst_proof(
-                blocks,
-                left_cid,
-                target_key,
-                lower_bound,
-                Some(keys[0].as_slice()),
-                visited,
-                depth + 1,
-            ),
-            None => Ok(None),
-        },
-        Err(insert_pos) => {
-            let idx = insert_pos - 1;
-            let next_upper = keys.get(insert_pos).map(Vec::as_slice).or(upper_bound);
-            match node.e[idx].t {
-                Some(sub_cid) => walk_mst_proof(
-                    blocks,
-                    sub_cid,
-                    target_key,
-                    Some(keys[idx].as_slice()),
-                    next_upper,
-                    visited,
-                    depth + 1,
-                ),
-                None => Ok(None),
-            }
-        }
-    }
-}
-
 /// Verify the same record under today's repository key after a signing-key rotation.
 /// The historical CAR supplies only a content identifier. Authority comes from
 /// a fresh, independently fetched and signature-verified proof of identical bytes.
@@ -859,21 +314,11 @@ pub fn verify_reanchored_record(
         verify_car_record_proof_with_rev(current_car, did, collection, rkey, current_key)?;
     let (cid, _) = current.ok_or("current repository excludes the historical record")?;
     let (root, blocks) = parse_verified_car_v1(historical_car)?;
-    let old: SignedAtprotoCommitV3 = serde_ipld_dagcbor::from_slice(&blocks[&root])
-        .map_err(|_| "malformed historical repository commit")?;
-    if old.did != did || old.version != 3 {
-        return Err("historical repository DID or format mismatch".into());
-    }
+    let (old_data, _) = atproto_repo::parse_unverified_atproto_v3_commit(&blocks[&root], did)
+        .map_err(|e| e.to_string())?;
     let path = format!("{collection}/{rkey}");
-    let old_cid = walk_mst_proof(
-        &blocks,
-        old.data,
-        path.as_bytes(),
-        None,
-        None,
-        &mut HashSet::new(),
-        0,
-    )?;
+    let old_cid = atproto_repo::walk_mst_proof(&blocks, old_data, path.as_bytes())
+        .map_err(|e| e.to_string())?;
     if old_cid != Some(cid) || !blocks.contains_key(&cid) {
         return Err("current repository record differs from historical proof".into());
     }
@@ -896,16 +341,8 @@ pub fn verify_car_record_proof_with_rev(
     let (mst_root_cid, commit_rev) =
         verify_atproto_v3_commit_with_rev(commit_bytes, expected_did, atproto_key)?;
     let mst_key = format!("{collection}/{rkey}");
-    let mut visited = HashSet::new();
-    let Some(record_cid) = walk_mst_proof(
-        &blocks,
-        mst_root_cid,
-        mst_key.as_bytes(),
-        None,
-        None,
-        &mut visited,
-        0,
-    )?
+    let Some(record_cid) = atproto_repo::walk_mst_proof(&blocks, mst_root_cid, mst_key.as_bytes())
+        .map_err(|e| e.to_string())?
     else {
         return Ok((None, commit_rev));
     };
@@ -930,16 +367,14 @@ pub fn verify_car_record_proof(
         .map(|(proved, _)| proved)
 }
 
-/// Encode an ATProto JSON record value to canonical DAG-CBOR via [`petrel_core::Value`]
+/// Encode an ATProto JSON record value to canonical DAG-CBOR via
+/// [`labyrinth_protocol::atproto_repo::atproto_json_to_canonical_dagcbor`]
 /// and compute its CIDv1 (`0x71`, SHA-256).
 pub fn encode_atproto_json_record_dagcbor(
     value: &serde_json::Value,
 ) -> Result<(Cid, Vec<u8>), String> {
-    let raw = serde_json::to_vec(value).map_err(|e| format!("render ATProto JSON record: {e}"))?;
-    let typed: petrel_core::Value = petrel_core::from_json(&raw)
-        .map_err(|e| format!("decode ATProto JSON record value: {e}"))?;
-    let dagcbor = petrel_core::to_dag_cbor(&typed)
-        .map_err(|e| format!("encode ATProto DAG-CBOR record: {e}"))?;
+    let dagcbor =
+        atproto_repo::atproto_json_to_canonical_dagcbor(value).map_err(|e| e.to_string())?;
     verify_canonical_dagcbor(&dagcbor)?;
     Ok((compute_dagcbor_cid(&dagcbor), dagcbor))
 }
