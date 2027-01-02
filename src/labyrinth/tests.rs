@@ -637,6 +637,64 @@ async fn revoked_device_surfaces_rekeyed_code_when_ds_head_publish_fails() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
+async fn immediate_history_refresh_is_scoped_to_one_enrolled_read() {
+    let did = "did:plc:archiveowner000000000000000";
+    let thread = "11111111-2222-4333-8444-555555555555";
+    let ds = Arc::new(Mutex::new(MockDsState {
+        conversations: HashMap::from([(
+            thread.to_owned(),
+            ("did:web:ds.catbird.test".to_owned(), vec![did.to_owned()]),
+        )]),
+        ..Default::default()
+    }));
+    let deps = build_deps(
+        did,
+        "dev-a1",
+        11,
+        ds.clone(),
+        &MemorySpaceHost::default(),
+        &MemoryPublicRepoHost::default(),
+        None,
+    );
+    let take_heads = || std::mem::take(&mut ds.lock().unwrap().own_head_reads);
+    let read = || deps.clone().open_and_load_history(thread, TimeRange::ALL);
+    assert!(read().await.unwrap().is_none());
+    assert_eq!(take_heads(), 0, "no enrollment on a history read");
+    let mut baseline = deps.clone().enable().await.unwrap();
+    take_heads();
+    baseline.refresh_epochs_if_due().await.unwrap();
+    let one_sync = take_heads();
+    assert!(one_sync > 0);
+    drop(baseline);
+    let mut separate = deps.clone().open().await.unwrap().unwrap();
+    separate.load_history(thread, TimeRange::ALL).await.unwrap();
+    let both = take_heads();
+    drop(separate);
+    for _ in 0..2 {
+        let page = read().await.unwrap().unwrap();
+        assert!(page.messages.is_empty());
+        let calls = take_heads();
+        assert!(calls >= one_sync, "each call needs its own refresh");
+        assert_eq!(calls + one_sync, both);
+    }
+
+    let mut marked = deps.clone();
+    marked.epoch_sync_mark = Some(Default::default());
+    marked.clone().open().await.unwrap().unwrap();
+    take_heads();
+    marked
+        .open_and_load_history(thread, TimeRange::ALL)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        take_heads() >= one_sync,
+        "cached open still needs a refresh"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
 async fn native_restore_reuses_only_the_immediately_preceding_forced_sync() {
     use labyrinth::protocol::bindings::MemberDeviceKeyBinding;
 
