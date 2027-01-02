@@ -15,6 +15,8 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use p256::ecdsa::signature::Signer as _;
 
+#[path = "client_live_chat_data_plane/archive_delivery.rs"]
+mod archive_delivery;
 #[path = "client_live_chat_data_plane/archive_established.rs"]
 mod archive_established;
 #[path = "client_live_chat_data_plane/archive_policy.rs"]
