@@ -9201,6 +9201,150 @@ fn participant_removal_policy_answer_requires_its_i13_receipt() {
         .contains(&BOB_DID.to_string()));
 }
 
+/// Holds one `getEntries` answer of a sync while this same device removes a member, and hands
+/// the sync the page mls-ds served between the removal Commit and its policy step.
+struct RemovalDuringEntryRead {
+    inner: Arc<dyn PlatformTransport>,
+    client: Mutex<Option<std::sync::Weak<CatbirdMlsClient>>>,
+    target: (String, String),
+    armed: std::sync::atomic::AtomicBool,
+    held_read: Mutex<Option<PlatformHttpRequest>>,
+    held_page: Mutex<Option<PlatformHttpResponse>>,
+}
+
+impl PlatformTransport for RemovalDuringEntryRead {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        if request.url.contains("/xrpc/blue.catbird.chat.getEntries?")
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            *self.held_read.lock().unwrap() = Some(request);
+            let client = self
+                .client
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap();
+            let (cid, did) = self.target.clone();
+            std::thread::spawn(move || client.remove_group_member(MemberRole::Admin, &cid, &did))
+                .join()
+                .expect("removal thread")
+                .expect("the removal completes while the read is in flight");
+            return Ok(self.held_page.lock().unwrap().take().expect("held page"));
+        }
+        let is_policy = request
+            .url
+            .ends_with("/xrpc/blue.catbird.chat.submitTransition")
+            && request
+                .body
+                .as_deref()
+                .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+                .is_some_and(|body| {
+                    body["signedRequest"]["body"]["$type"]
+                        == "blue.catbird.chat.defs#policyTransitionBody"
+                });
+        if is_policy {
+            if let Some(read) = self.held_read.lock().unwrap().take() {
+                *self.held_page.lock().unwrap() = Some(self.inner.execute_http(read)?);
+            }
+        }
+        self.inner.execute_http(request)
+    }
+
+    fn connect_realtime_stream(&self, _url: String, _cursor: Option<i64>) -> Result<(), MLSError> {
+        Ok(())
+    }
+
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        Ok(())
+    }
+}
+
+/// A removal is a Commit and then a policy step, which moves `stateVersion` but not the epoch. A
+/// sync whose page ends at the Commit, applied after both, leaves the newer coordinate alone.
+///
+/// Fail-before: the late Commit echo put its own older coordinate back. The cursor was already
+/// past the policy entry, so nothing repaired it, and mls-ds refused every later invitation with
+/// `StaleCoordinates`.
+#[test]
+fn late_own_commit_echo_keeps_the_coordinate_of_the_following_policy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ds = SharedMockDs::new();
+    let cid = new_id();
+    let transport = Arc::new(RemovalDuringEntryRead {
+        inner: ds.for_account(ALICE_DID),
+        client: Mutex::new(None),
+        target: (cid.clone(), BOB_DID.to_string()),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        held_read: Mutex::new(None),
+        held_page: Mutex::new(None),
+    });
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: tmp.path().join("alice").to_string_lossy().into(),
+            account_did: ALICE_DID.into(),
+            device_id: new_id(),
+            home_ds_did: DS_DID.into(),
+            home_ds_endpoint: DS_URL.into(),
+            pds_endpoint: PDS_URL.into(),
+        },
+        Arc::new(MemKeyStore::new()),
+        catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+        None,
+    )
+    .unwrap();
+    *transport.client.lock().unwrap() = Some(Arc::downgrade(&alice));
+    let bob = enrolled(&tmp, &ds, "bob", BOB_DID, &new_id());
+    alice.enroll_device(&oauth_scopes()).unwrap();
+    alice
+        .create_group(
+            &cid,
+            DS_DID,
+            vec![BOB_DID.into()],
+            Some("Late echo".into()),
+            None,
+        )
+        .expect("create group");
+    bob.sync().expect("bob accepts the invite");
+    alice.sync().expect("alice adds bob");
+    bob.sync().expect("bob joins");
+
+    let message = new_id();
+    bob.send_message(&cid, &message, "before the removal")
+        .expect("an unread entry makes alice's sync read a page");
+    transport.armed.store(true, Ordering::SeqCst);
+    alice.sync().expect("the sync applies its older page");
+    assert!(
+        !transport.armed.load(Ordering::SeqCst),
+        "the removal ran during the read"
+    );
+
+    let (row, local) = alice
+        .db()
+        .read_tx(|tx| {
+            Ok((
+                tx.get_conversation(&cid)?.unwrap(),
+                tx.get_account_meta(&format!("conversation_coords:{cid}"))?
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
+    let canonical = |value: &Value| chat_wire::canonicalize_wire_coordinate(value, None).unwrap();
+    let served = {
+        let g = ds.inner.lock().unwrap();
+        assert_eq!(row.last_seq, g.entries[&cid].len() as i64);
+        canonical(&g.entries[&cid].last().unwrap()["signedRequest"]["body"]["next"])
+    };
+    assert_eq!(
+        canonical(&serde_json::from_str(&local).unwrap()),
+        served,
+        "the saved coordinate is the policy step's, not the older Commit's"
+    );
+    alice
+        .add_group_members(&cid, vec![BOB_DID.to_string()])
+        .expect("the removed member can be invited again");
+}
+
 /// A late group add signs `participantChanges[].invitationProvenance` as the plain object the
 /// lexicon declares (no `$type`), so the generated serializer accepts it and the DS records it.
 #[test]
