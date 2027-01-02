@@ -558,42 +558,25 @@ pub fn parse_did_doc_ed25519_key(
 ) -> Result<[u8; 32]> {
     let doc: Value =
         serde_json::from_slice(doc_bytes).map_err(|_| Error::Malformed("DID document JSON"))?;
-    let doc_id = doc["id"]
-        .as_str()
-        .ok_or(Error::Malformed("DID document missing id"))?;
-    if let Some(expected) = expected_did {
-        if doc_id != expected {
-            return Err(Error::Malformed("DID document id mismatch"));
-        }
-    }
-    let methods = doc["verificationMethod"]
-        .as_array()
-        .ok_or(Error::Malformed("DID document missing verificationMethod"))?;
-    for vm in methods {
-        let Some(id) = vm["id"].as_str() else {
-            continue;
-        };
-        if let Some(frag) = fragment {
-            let full = format!("{doc_id}{frag}");
-            if id != frag && id != full {
-                continue;
+    labyrinth_protocol::did_multikey::extract_ed25519_multikey(&doc, expected_did, fragment)
+        .map_err(|err| match err {
+            labyrinth_protocol::did_multikey::DidMultikeyError::MissingDocumentId => {
+                Error::Malformed("DID document missing id")
             }
-        }
-        let Some(mb) = vm["publicKeyMultibase"].as_str() else {
-            continue;
-        };
-        let Ok((_, raw)) = multibase::decode(mb) else {
-            continue;
-        };
-        if raw.len() == 34 && raw[..2] == [0xed, 0x01] {
-            let arr: [u8; 32] = raw[2..]
-                .try_into()
-                .map_err(|_| Error::Malformed("Ed25519 multikey length"))?;
-            EdVerifyingKey::from_bytes(&arr).map_err(|_| Error::BadPublicKey)?;
-            return Ok(arr);
-        }
-    }
-    Err(Error::NotFound("Ed25519 verification method"))
+            labyrinth_protocol::did_multikey::DidMultikeyError::DocumentOwnerMismatch => {
+                Error::Malformed("DID document id mismatch")
+            }
+            labyrinth_protocol::did_multikey::DidMultikeyError::MissingVerificationMethods => {
+                Error::Malformed("DID document missing verificationMethod")
+            }
+            labyrinth_protocol::did_multikey::DidMultikeyError::MethodNotFound => {
+                Error::NotFound("Ed25519 verification method")
+            }
+            labyrinth_protocol::did_multikey::DidMultikeyError::InvalidPublicKey => {
+                Error::BadPublicKey
+            }
+            _ => Error::Malformed("invalid Ed25519 verification method"),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -4006,6 +3989,86 @@ pub async fn load_resilient_sharded_history(
 fn _protocol_compat_marker() -> Option<ProtocolError> {
     let _ = ms_from_datetime("2026-12-13T00:00:00Z");
     None
+}
+
+#[cfg(test)]
+mod ed25519_did_doc_tests {
+    use super::*;
+
+    #[test]
+    fn parse_did_doc_ed25519_key_enforces_controller_type_and_base58btc() {
+        let did = "did:web:witness.example";
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let mb = multibase::encode(
+            multibase::Base::Base58Btc,
+            [&[0xed, 0x01][..], &pk].concat(),
+        );
+        let valid_doc = serde_json::to_vec(&serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#labyrinth-witness-1"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": mb,
+            }],
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_did_doc_ed25519_key(&valid_doc, Some(did), Some("#labyrinth-witness-1")).unwrap(),
+            pk
+        );
+        assert_eq!(
+            parse_did_doc_ed25519_key(&valid_doc, Some(did), None).unwrap(),
+            pk
+        );
+
+        let bad_ctrl = serde_json::to_vec(&serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#labyrinth-witness-1"),
+                "type": "Multikey",
+                "controller": "did:web:attacker.example",
+                "publicKeyMultibase": mb,
+            }],
+        }))
+        .unwrap();
+        assert!(
+            parse_did_doc_ed25519_key(&bad_ctrl, Some(did), Some("#labyrinth-witness-1")).is_err()
+        );
+        assert!(parse_did_doc_ed25519_key(&bad_ctrl, Some(did), None).is_err());
+
+        let bad_type = serde_json::to_vec(&serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#labyrinth-witness-1"),
+                "type": "Ed25519VerificationKey2020",
+                "controller": did,
+                "publicKeyMultibase": mb,
+            }],
+        }))
+        .unwrap();
+        assert!(
+            parse_did_doc_ed25519_key(&bad_type, Some(did), Some("#labyrinth-witness-1")).is_err()
+        );
+
+        let non_b58 = serde_json::to_vec(&serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#labyrinth-witness-1"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": multibase::encode(
+                    multibase::Base::Base64Url,
+                    [&[0xed, 0x01][..], &pk].concat(),
+                ),
+            }],
+        }))
+        .unwrap();
+        assert!(
+            parse_did_doc_ed25519_key(&non_b58, Some(did), Some("#labyrinth-witness-1")).is_err()
+        );
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
